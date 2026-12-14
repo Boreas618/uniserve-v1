@@ -623,5 +623,152 @@ fn a_plan_arriving_after_concurrent_free_judges_against_live_shortfall_without_h
     assert_eq!(successor.join().unwrap().unwrap(), 500);
 }
 
+#[test]
+fn reclaim_failed_during_describe_does_not_leave_stale_describe_tombstone() {
+    let server = with_stand_in();
+    let (claim, _daemon, mut pred_head, mut pred_worker) = leaving_predecessor(&server, THIS_BUILD);
+
+    // First demand triggers DescribeRelease #1.
+    let first = successor_allocates(&server, claim);
+    match next_event(&mut pred_head) {
+        Event::DescribeRelease { gpu, need } => assert_eq!((gpu, need), (GPU, 200)),
+        other => panic!("expected first DescribeRelease, got {other:?}"),
+    }
+
+    // The leaving head's describe_release fails and answers with ReclaimFailed instead of
+    // ReleasePlan: the first allocation fails with that cause, and LiftReclaim ends the plan
+    // without leaving a stale_describes tombstone on the surviving epoch.
+    pred_head
+        .reclaim_failed(GPU, "demote_unheld shortage")
+        .unwrap();
+    match first.join().unwrap() {
+        Err(Error::Server { kind, message }) => {
+            assert_eq!(kind, ::storage::protocol::ErrorKind::Quota);
+            assert!(
+                message.contains("demote_unheld shortage"),
+                "unexpected error message: {message}"
+            );
+        }
+        other => panic!("expected QuotaExceeded carrying reclaim failure cause, got {other:?}"),
+    }
+    match next_event(&mut pred_head) {
+        Event::LiftReclaim { gpu } => assert_eq!(gpu, GPU),
+        other => panic!("expected LiftReclaim after ReclaimFailed, got {other:?}"),
+    }
+
+    // A later demand on the same surviving epoch triggers DescribeRelease #2, and its ReleasePlan
+    // must be accepted cleanly rather than dropped as a stale reply from the failed first describe.
+    let second = successor_allocates(&server, claim);
+    match next_event(&mut pred_head) {
+        Event::DescribeRelease { gpu, need } => assert_eq!((gpu, need), (GPU, 200)),
+        other => panic!("expected second DescribeRelease, got {other:?}"),
+    }
+    pred_head
+        .release_plan(GPU, vec![object(12, 200, &[])], true, Vec::new())
+        .unwrap();
+    let command = match next_event(&mut pred_head) {
+        Event::Release {
+            gpu,
+            command,
+            objects,
+        } => {
+            assert_eq!((gpu, objects), (GPU, vec![12]));
+            command
+        }
+        other => panic!("expected Release of object 12 after recovery, got {other:?}"),
+    };
+    pred_worker
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 700)])
+        .unwrap();
+    pred_head.command_done(GPU, command).unwrap();
+    assert_eq!(second.join().unwrap().unwrap(), 300);
+}
+
+#[test]
+fn stale_reclaim_failed_from_lifted_demand_does_not_fail_the_next_plan() {
+    let server = with_stand_in();
+    let (claim, _daemon, mut pred_head, mut pred_worker) = leaving_predecessor(&server, THIS_BUILD);
+
+    // First demand triggers DescribeRelease #1. Keep worker1 connected so its 300-byte segment
+    // remains allocated when the second demand arrives.
+    let socket1 = server.socket.clone();
+    let first = std::thread::spawn(move || {
+        let mut worker = epoch_worker(&socket1, scope("text", 0), 2, claim);
+        let bytes = worker
+            .allocate(
+                Location::Device { gpu: GPU },
+                300,
+                Some(Segment {
+                    epoch: 2,
+                    ordinal: 0,
+                }),
+            )
+            .map(|(_, record, _)| record.bytes);
+        (worker, bytes)
+    });
+    match next_event(&mut pred_head) {
+        Event::DescribeRelease { gpu, need } => assert_eq!((gpu, need), (GPU, 200)),
+        other => panic!("expected first DescribeRelease, got {other:?}"),
+    }
+
+    // Demand #1 settles before the head replies, lifting reclaim while Describe #1 is still in
+    // flight (stale_describes = 1).
+    pred_worker
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 700)])
+        .unwrap();
+    let (_worker1, first_bytes) = first.join().unwrap();
+    assert_eq!(first_bytes.unwrap(), 300);
+    match next_event(&mut pred_head) {
+        Event::LiftReclaim { gpu } => assert_eq!(gpu, GPU),
+        other => panic!("expected LiftReclaim after first demand settled, got {other:?}"),
+    }
+
+    // Second demand triggers DescribeRelease #2 before the stale failure of Describe #1 arrives.
+    let socket2 = server.socket.clone();
+    let second = std::thread::spawn(move || {
+        let mut worker = epoch_worker(&socket2, scope("text", 0), 2, claim);
+        worker
+            .allocate(
+                Location::Device { gpu: GPU },
+                200,
+                Some(Segment {
+                    epoch: 2,
+                    ordinal: 1,
+                }),
+            )
+            .map(|(_, record, _)| record.bytes)
+    });
+    match next_event(&mut pred_head) {
+        Event::DescribeRelease { gpu, need } => assert_eq!((gpu, need), (GPU, 200)),
+        other => panic!("expected second DescribeRelease, got {other:?}"),
+    }
+
+    // The stale ReclaimFailed for Describe #1 arrives first on the FIFO connection, followed by
+    // ReleasePlan #2. The stale failure must be absorbed cleanly without failing Demand #2.
+    pred_head
+        .reclaim_failed(GPU, "stale describe failure")
+        .unwrap();
+    pred_head
+        .release_plan(GPU, vec![object(13, 200, &[])], true, Vec::new())
+        .unwrap();
+
+    let command = match next_event(&mut pred_head) {
+        Event::Release {
+            gpu,
+            command,
+            objects,
+        } => {
+            assert_eq!((gpu, objects), (GPU, vec![13]));
+            command
+        }
+        other => panic!("expected Release of object 13 from second plan, got {other:?}"),
+    };
+    pred_worker
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 500)])
+        .unwrap();
+    pred_head.command_done(GPU, command).unwrap();
+    assert_eq!(second.join().unwrap().unwrap(), 200);
+}
+
 /// This build's window, which agrees on the release plans version.
 const THIS_BUILD: Versions = ::storage::protocol::VERSIONS;
