@@ -1238,14 +1238,19 @@ impl EpochLoop {
                     }
                 };
                 if mapped_ok && let Some((schedulers, head)) = resize_parts {
-                    let _held = binding.restructuring_groups(&groups);
-                    match crate::process::updates::epoch::grow_regions_for_groups(
-                        background,
-                        &schedulers,
-                        &head,
-                        &binding,
-                        &groups,
-                    ) {
+                    let resizing = {
+                        let _held = binding.restructuring_groups(&groups);
+                        crate::process::updates::epoch::ask_resizes_for(
+                            background,
+                            &schedulers,
+                            &head,
+                            &binding,
+                            Some(&groups),
+                        )
+                    };
+                    match resizing
+                        .and_then(|(resizing, _)| crate::process::updates::epoch::reached(resizing))
+                    {
                         Ok(_) => return,
                         Err(error) => tracing::warn!(
                             scheduler,

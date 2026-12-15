@@ -967,6 +967,7 @@ impl Sessions {
     /// Enqueues a pure buffer-pool RPC onto the pool's thread without blocking the server's main
     /// `poll(2)` loop. The result arrives in strict pool-thread FIFO order as [`Notice::PoolReply`]
     /// and is accounted in [`SessionsInFlight::pool_queries`] for live handover quiescence.
+    #[track_caller]
     fn dispatch_pool_rpc(
         &mut self,
         (client, request): (ClientId, u64),

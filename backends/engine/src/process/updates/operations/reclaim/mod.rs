@@ -133,11 +133,13 @@ pub(crate) fn lift_reclaim(
     }
 
     // The reclaim workers waited for above take the structural lock themselves, so the lock is
-    // taken only once they are idle, for the resizes that read the dual arenas.
-    let grown = {
+    // taken only once they are idle, strictly for computing and enqueueing the resizes (never
+    // held while awaiting scheduler replies, per `WeightBinding::restructuring`).
+    let resizing = {
         let _held = binding.restructuring();
-        epoch::grow_regions(background, schedulers, head, binding)
+        epoch::ask_resizes(background, schedulers, head, binding)
     };
+    let grown = resizing.and_then(|(resizing, _)| epoch::reached(resizing));
     if let Err(error) = grown {
         tracing::warn!(
             gpu = %platform::DeviceUuid(gpu),

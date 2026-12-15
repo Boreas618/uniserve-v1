@@ -144,7 +144,7 @@ pub(crate) fn release(
                 if let Some((_, updated)) = try_rehome_unmapped_ro_tail(
                     background,
                     head,
-                    binding,
+                    (binding, &mut held),
                     ro_sched.and_then(|s| schedulers.get(s)),
                     (&ro_name, index, region, reserved),
                     &groups,

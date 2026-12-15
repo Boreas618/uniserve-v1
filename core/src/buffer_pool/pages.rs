@@ -1549,6 +1549,159 @@ impl BufferPool {
         }
     }
 
+    /// Whether `request` is a shrinking `Request::SetTarget` whose requested byte ceiling is
+    /// strictly below the region's current allocated byte capacity (the only `SetTarget` form
+    /// that must wait for open allocator upcalls on that arena before admitting).
+    pub fn is_shrinking_set_target(&self, request: &crate::storage::Request) -> bool
+        requires
+            self.inv(),
+    {
+        match request {
+            crate::storage::Request::SetTarget { arena, bytes } => {
+                if *arena > 255 || (*arena as usize) >= self.topology.regions.len() {
+                    false
+                } else {
+                    *bytes < self.arena_bytes(*arena as u8)
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Computes the exact arena conflict scope of `request` on `queue` for [`crate::PoolGate`]
+    /// per-arena deferral and bypass decisions.
+    pub fn request_arenas(
+        &self,
+        queue: QueueId,
+        request: &crate::storage::Request,
+    ) -> crate::pool_gate::RequestArenas
+        requires
+            self.inv(),
+    {
+        let client = queue.0;
+        match request {
+            crate::storage::Request::SetTarget { arena, .. } => {
+                let mut v: Vec<u32> = Vec::with_capacity(1);
+                v.push(*arena);
+                crate::pool_gate::RequestArenas::Only(v)
+            }
+            crate::storage::Request::Attach { group, .. } => match self.workload.groups_find(client, *group) {
+                Some(gidx) => {
+                    let mut v: Vec<u32> = Vec::with_capacity(1);
+                    v.push(self.workload.groups.val_at(gidx).slots as u32);
+                    crate::pool_gate::RequestArenas::Only(v)
+                }
+                None => crate::pool_gate::RequestArenas::All,
+            },
+            crate::storage::Request::Grow { group, items, .. } => {
+                if self.workload.groups_find(client, *group).is_none() {
+                    return crate::pool_gate::RequestArenas::All;
+                }
+                let mut arenas: Vec<u32> = Vec::new();
+                let mut i: usize = 0;
+                while i < items.len()
+                    invariant
+                        self.inv(),
+                        0 <= i <= items@.len(),
+                    decreases items@.len() - i,
+                {
+                    let reaches = &items[i].1;
+                    let mut j: usize = 0;
+                    while j < reaches.len()
+                        invariant
+                            self.inv(),
+                            0 <= i < items@.len(),
+                            reaches == &items@[i as int].1,
+                            0 <= j <= reaches@.len(),
+                        decreases reaches@.len() - j,
+                    {
+                        let class = reaches[j].0;
+                        let r = match self.workload.region(client, *group, class) {
+                            Ok(r) => r as u32,
+                            Err(_) => return crate::pool_gate::RequestArenas::All,
+                        };
+                        let mut seen = false;
+                        let mut k: usize = 0;
+                        while k < arenas.len()
+                            invariant
+                                0 <= k <= arenas@.len(),
+                            decreases arenas@.len() - k,
+                        {
+                            if arenas[k] == r {
+                                seen = true;
+                                break;
+                            }
+                            k = k + 1;
+                        }
+                        if !seen {
+                            arenas.push(r);
+                        }
+                        j = j + 1;
+                    }
+                    i = i + 1;
+                }
+                crate::pool_gate::RequestArenas::Only(arenas)
+            }
+            crate::storage::Request::Import { owner, tables, .. } => {
+                let group = match self.workload.owners_find(client, *owner) {
+                    Some(oidx) => self.workload.owners.val_at(oidx).group,
+                    None => return crate::pool_gate::RequestArenas::All,
+                };
+                let mut arenas: Vec<u32> = Vec::new();
+                let mut i: usize = 0;
+                while i < tables.len()
+                    invariant
+                        self.inv(),
+                        0 <= i <= tables@.len(),
+                    decreases tables@.len() - i,
+                {
+                    let class = tables[i].0;
+                    let r = match self.workload.region(client, group, class) {
+                        Ok(r) => r as u32,
+                        Err(_) => return crate::pool_gate::RequestArenas::All,
+                    };
+                    let mut seen = false;
+                    let mut k: usize = 0;
+                    while k < arenas.len()
+                        invariant
+                            0 <= k <= arenas@.len(),
+                        decreases arenas@.len() - k,
+                    {
+                        if arenas[k] == r {
+                            seen = true;
+                            break;
+                        }
+                        k = k + 1;
+                    }
+                    if !seen {
+                        arenas.push(r);
+                    }
+                    i = i + 1;
+                }
+                crate::pool_gate::RequestArenas::Only(arenas)
+            }
+            crate::storage::Request::Pin { owner, class, .. }
+            | crate::storage::Request::Commit { owner, class, .. } => {
+                let group = match self.workload.owners_find(client, *owner) {
+                    Some(oidx) => self.workload.owners.val_at(oidx).group,
+                    None => return crate::pool_gate::RequestArenas::All,
+                };
+                if let Some(ro) = self.workload.immutable_region(client, group, *class) {
+                    let mut v: Vec<u32> = Vec::with_capacity(1);
+                    v.push(ro as u32);
+                    crate::pool_gate::RequestArenas::Only(v)
+                } else if let Ok(r) = self.workload.region(client, group, *class) {
+                    let mut v: Vec<u32> = Vec::with_capacity(1);
+                    v.push(r as u32);
+                    crate::pool_gate::RequestArenas::Only(v)
+                } else {
+                    crate::pool_gate::RequestArenas::All
+                }
+            }
+            _ => crate::pool_gate::RequestArenas::All,
+        }
+    }
+
     /// Removes page set `set` from `self.paging.placing`, transferring its block references into `ghost_held`.
     ///
     /// Its proof runs in a prover instance of its own: it re-establishes the reference counts of

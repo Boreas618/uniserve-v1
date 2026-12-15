@@ -710,11 +710,16 @@ impl Arenas {
         self.pending_migrate = false;
         self.question = Question::Migrate { id, unplaced: copy_demands(&unplaced), retry };
         self.next_id = id + 1;
+        let single_arena = if self.arenas.len() == 1 {
+            Some(self.arenas[0].index)
+        } else {
+            None
+        };
         self.outputs.push_back(Output::Migrate(Migrate {
             id,
             owner: self.lessee,
             ledger: (self.owner, self.tag),
-            arena: None,
+            arena: single_arena,
             unplaced,
         }));
         proof {

@@ -211,7 +211,7 @@ fn streaming_follow_completions_keep_in_flight_mapping_until_done() {
                 engine_id,
                 remaining: 1,
                 finish_copy: None,
-                set_target: false,
+                set_target_arena: None,
             }],
             active_copies: Vec::new(),
             deferred_hot: Vec::new(),
@@ -5068,4 +5068,472 @@ fn urgent_converge_target_completes_within_slice_despite_peer_and_blocked_hot_si
         }),
         "deferred Grow on engine_a must unblock immediately on the turn after Resized: {events_a_next:?}"
     );
+}
+
+/// Dual-arena layout: `kv_rw` (arena 0), `kv_ro` (arena 1), and `slots` (arena 2) on `GroupId(0)`.
+fn dual_arena_layout(units: u32) -> Open {
+    let mut open = arena_layout(units);
+    let kv_ro = Region {
+        name: "kv_ro".to_owned(),
+        space: "kv_ro".to_owned(),
+        ..open.regions[0].clone()
+    };
+    let slots = open.regions[1].clone();
+    open.regions = vec![open.regions[0].clone(), kv_ro, slots];
+    open.groups[0].slots = 2;
+    open.groups[0].regions = vec![vec![0, 1]];
+    open
+}
+
+/// Regression for 1C (per-arena `PoolGate` isolation):
+/// While a shrinking `Request::SetTarget` on `kv_ro` (arena 1) is actively converging in
+/// `Maintenance::ConvergeTarget`, concurrent `Request::Attach` (`slots`, arena 2) and
+/// `Request::Grow` (`kv_rw`, arena 0) on the SAME queue pair must execute immediately without
+/// blocking behind `kv_ro`, whereas a `Request::Pin` targeting `kv_ro` (arena 1) remains deferred
+/// until `SetTarget(kv_ro)` finishes.
+#[test]
+fn dual_arena_kv_ro_shrink_does_not_block_concurrent_kv_rw_grow_or_slots_attach() {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::ZERO, None);
+    let layout = dual_arena_layout(32);
+    let mut engine = open_with_layout(&mut hosted, &layout);
+
+    // Attach owner 1, grow 24 pages in `kv_rw` (arena 0), and commit 24 blocks into `kv_ro`
+    // (arena 1) at offsets `64..=24*64` so shrinking `kv_ro` to 64 enters multi-turn
+    // `ConvergeTarget` with `maintenance_slice == 0`.
+    let mut next_id = 1u64;
+    engine.submit(
+        next_id,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    next_id += 1;
+    settle(&mut hosted, 10);
+    let _ = drain_completions(&mut engine);
+
+    let grow_id = next_id;
+    next_id += 1;
+    engine.submit(
+        grow_id,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0u8, 24 * 64)])],
+        },
+    );
+    settle(&mut hosted, 20);
+    let q_grow = engine.question();
+    let offsets: Vec<Option<u64>> = (1..=24).map(|i| Some((i as u64) * 64)).collect();
+    engine.submit(
+        next_id,
+        Request::Reply {
+            question: q_grow,
+            offsets,
+            moves: Vec::new(),
+        },
+    );
+    next_id += 1;
+    settle(&mut hosted, 30);
+    let _ = drain_completions(&mut engine);
+
+    let ro_keys = keys(24, 0x7B);
+    for (at, key) in ro_keys.iter().copied().enumerate() {
+        engine.submit(
+            next_id,
+            Request::Commit {
+                owner: OwnerId(1),
+                class: 0,
+                at: at as u32,
+                key,
+                tokens: 64,
+                after: vec![(GroupId(0), 1)],
+            },
+        );
+        next_id += 1;
+    }
+    engine.complete(1);
+    settle(&mut hosted, 40);
+    // Commitments into `kv_ro` may emit a `Migrate` upcall on `kv_rw` (arena 0) and an `Allocate`
+    // upcall on `kv_ro` (arena 1): decline `kv_rw` compaction and place `kv_ro` blocks at offsets
+    // `64..=24*64`.
+    let mut now = 50u64;
+    let mut placed_ro = 0usize;
+    for _ in 0..64 {
+        let events = drain_completions(&mut engine);
+        let mut answered = false;
+        for (_, (_, comp)) in events {
+            match comp {
+                Completion::Upcall {
+                    question,
+                    migrate,
+                    demands,
+                    arena,
+                    ..
+                } => {
+                    assert!(
+                        arena.is_some(),
+                        "single-arena upcall must always carry Some(arena), got None"
+                    );
+                    let reply_offsets: Vec<Option<u64>> = if migrate {
+                        Vec::new()
+                    } else {
+                        assert_eq!(arena, Some(1), "kv_ro publish upcall must target arena 1");
+                        (0..demands.len())
+                            .map(|_| {
+                                placed_ro += 1;
+                                Some((placed_ro as u64) * 64)
+                            })
+                            .collect()
+                    };
+                    engine.submit(
+                        next_id,
+                        Request::Reply {
+                            question,
+                            offsets: reply_offsets,
+                            moves: Vec::new(),
+                        },
+                    );
+                    next_id += 1;
+                    answered = true;
+                }
+                Completion::Move { id, .. } => {
+                    engine.submit(
+                        next_id,
+                        Request::Moved {
+                            id,
+                            ok: true,
+                            after: Vec::new(),
+                        },
+                    );
+                    next_id += 1;
+                    answered = true;
+                }
+                _ => {}
+            }
+        }
+        if !answered {
+            break;
+        }
+        settle(&mut hosted, now);
+        now += 10;
+    }
+    assert_eq!(
+        placed_ro, 24,
+        "all 24 committed blocks must be placed in kv_ro"
+    );
+
+    // Detach owner 1 so all 24 `kv_ro` tail blocks are unheld cached blocks, and attach owner 2
+    // so owner 2 can issue `Grow` on `kv_rw` while `kv_ro` shrinks.
+    engine.submit(
+        next_id,
+        Request::Detach {
+            owner: OwnerId(1),
+            after: vec![(GroupId(0), 2)],
+        },
+    );
+    next_id += 1;
+    engine.complete(2);
+    engine.submit(
+        next_id,
+        Request::Attach {
+            owner: OwnerId(2),
+            group: GroupId(0),
+        },
+    );
+    next_id += 1;
+    settle(&mut hosted, now);
+    now += 10;
+    // Decline any compaction `Migrate` upcall emitted by `Detach` so `kv_ro` starts clean with
+    // zero open questions.
+    for _ in 0..8 {
+        let mut replied = false;
+        for (_, (_, comp)) in drain_completions(&mut engine) {
+            if let Completion::Upcall {
+                question,
+                migrate: true,
+                ..
+            } = comp
+            {
+                engine.submit(
+                    next_id,
+                    Request::Reply {
+                        question,
+                        offsets: Vec::new(),
+                        moves: Vec::new(),
+                    },
+                );
+                next_id += 1;
+                replied = true;
+            }
+        }
+        if !replied {
+            break;
+        }
+        settle(&mut hosted, now);
+        now += 10;
+    }
+
+    // Submit shrinking `SetTarget` on `kv_ro` (arena 1), immediately followed on the SAME queue
+    // pair by `Attach` (`slots`, arena 2), `Grow` (`kv_rw`, arena 0), and `Pin` (`kv_ro`, arena 1).
+    let shrink_ro_id = next_id;
+    next_id += 1;
+    engine.submit(
+        shrink_ro_id,
+        Request::SetTarget {
+            arena: 1,
+            bytes: 64,
+        },
+    );
+    let attach_id = next_id;
+    next_id += 1;
+    engine.submit(
+        attach_id,
+        Request::Attach {
+            owner: OwnerId(3),
+            group: GroupId(0),
+        },
+    );
+    let grow_rw_id = next_id;
+    next_id += 1;
+    engine.submit(
+        grow_rw_id,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 2,
+            items: vec![(OwnerId(2), vec![(0u8, 64)])],
+        },
+    );
+    let pin_ro_id = next_id;
+    engine.submit(
+        pin_ro_id,
+        Request::Pin {
+            owner: OwnerId(3),
+            class: 0,
+            at: 0,
+            keys: vec![ro_keys[0]],
+        },
+    );
+
+    // With `maintenance_slice == 0`, each turn admits one hot request and steps one maintenance
+    // quantum. Over the first 3 turns, `SetTarget(kv_ro)` stays in `ConvergeTarget`, yet BOTH
+    // `Attach` (`slots`, arena 2) and `Grow` (`kv_rw`, arena 0) MUST execute immediately while
+    // `SetTarget(kv_ro)` is still converging, and `Pin` (`kv_ro`, arena 1) stays deferred.
+    let mut early_events = Vec::new();
+    for _ in 0..3 {
+        let _ = hosted.turn(DEPLOYMENT, now);
+        now += 10;
+        early_events.extend(drain_completions(&mut engine));
+    }
+    assert!(
+        hosted.pool.has_urgent_maintenance(),
+        "SetTarget(kv_ro) with 24 tail blocks and zero slice must stay in ConvergeTarget \
+         (early_events={early_events:?}, refused={})",
+        hosted.refused,
+    );
+    assert!(
+        early_events.iter().any(|(lane, (id, comp))| {
+            *lane == Lane::Hot
+                && *id == RequestId(attach_id)
+                && matches!(comp, Completion::Attached { .. })
+        }),
+        "Attach on slots (arena 2) must bypass SetTarget on kv_ro (arena 1): {early_events:?}"
+    );
+    assert!(
+        early_events.iter().any(|(lane, (id, comp))| {
+            *lane == Lane::Hot
+                && *id == RequestId(0)
+                && matches!(
+                    comp,
+                    Completion::Upcall {
+                        migrate: false,
+                        arena: Some(0),
+                        ..
+                    }
+                )
+        }),
+        "Grow on kv_rw (arena 0) must bypass SetTarget on kv_ro (arena 1): {early_events:?}"
+    );
+    assert!(
+        !early_events
+            .iter()
+            .any(|(_, (id, _))| *id == RequestId(pin_ro_id)),
+        "Pin on kv_ro (arena 1) must stay deferred behind in-flight SetTarget(kv_ro): {early_events:?}"
+    );
+
+    // Finish converging `SetTarget(kv_ro)` even while `kv_rw`'s upcall is still open: `Pin` on
+    // `kv_ro` then runs cleanly once `SetTarget(kv_ro)` finishes.
+    let mut saw_resized = false;
+    let mut saw_pin = false;
+    for _ in 0..64 {
+        let _ = hosted.turn(DEPLOYMENT, now);
+        now += 10;
+        for (_, (id, comp)) in drain_completions(&mut engine) {
+            if id == RequestId(shrink_ro_id) && comp == (Completion::Resized { bytes: 64 }) {
+                saw_resized = true;
+            }
+            if id == RequestId(pin_ro_id) && matches!(comp, Completion::Pinned { .. }) {
+                saw_pin = true;
+            }
+        }
+        if saw_resized && saw_pin {
+            break;
+        }
+    }
+    assert!(saw_resized, "SetTarget(kv_ro) must finish cleanly");
+    assert!(
+        saw_pin,
+        "deferred Pin on kv_ro must run once SetTarget(kv_ro) finishes"
+    );
+    assert_eq!(hosted.refused, 0);
+}
+
+/// Regression for 1C (`#1357` growing `SetTarget` open-upcall bypass):
+/// A growing `Request::SetTarget` (`new_bytes >= current_bytes`) never shrinks the arena or
+/// invalidates an open allocator upcall, so it must execute immediately while an `Allocate`
+/// upcall is still unanswered on the same arena.
+#[test]
+fn growing_set_target_bypasses_open_allocator_upcall_on_same_arena() {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::from_secs(1), None);
+    let mut engine = open(&mut hosted);
+
+    // Shrink arena 0 from 256 to 128 first, then attach owner 1 and open an unanswered `Grow`
+    // upcall `Q1` on arena 0.
+    engine.submit(
+        1,
+        Request::SetTarget {
+            arena: 0,
+            bytes: 128,
+        },
+    );
+    engine.submit(
+        2,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    settle(&mut hosted, 10);
+    let _ = drain_completions(&mut engine);
+
+    engine.submit(
+        3,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 64)])],
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 20);
+    assert!(busy);
+    let q1 = engine.question();
+
+    // Submit a GROWING `SetTarget(0, 256)` while `Q1` is STILL unanswered.
+    engine.submit(
+        4,
+        Request::SetTarget {
+            arena: 0,
+            bytes: 256,
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 30);
+    assert!(busy);
+    assert_eq!(
+        engine.completion_with_lane(),
+        (
+            Lane::Hot,
+            (RequestId(4), Completion::Resized { bytes: 256 })
+        ),
+        "growing SetTarget must complete immediately without waiting for open upcall Q1"
+    );
+
+    // Answering `Q1` afterwards still settles cleanly with zero refusals.
+    engine.submit(
+        5,
+        Request::Reply {
+            question: q1,
+            offsets: vec![Some(0)],
+            moves: Vec::new(),
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 40);
+    assert!(busy);
+    assert!(matches!(
+        engine.completion_with_lane(),
+        (Lane::Hot, (RequestId(3), Completion::Place { .. }))
+    ));
+    assert_eq!(hosted.refused, 0);
+}
+
+/// Regression for 1B (`deployment.rs:931` urgent `StepMaintenance` exit guard):
+/// While `engine_a` is executing urgent `Maintenance::ConvergeTarget`, a sibling session
+/// `engine_b` queuing a ready `Request::Import` (which sits in `deferred_hot` with
+/// `has_ready_import == true` and `has_ready_online == false`) must NOT interrupt
+/// `ConvergeTarget`'s `maintenance_slice`.
+#[test]
+fn urgent_converge_target_completes_within_slice_despite_sibling_ready_import() {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::from_millis(5), None);
+    let layout = arena_layout(32);
+    let mut engine_a = open_with_layout(&mut hosted, &layout);
+    let mut engine_b = open_with_layout(&mut hosted, &layout);
+
+    let next_a = populate_unheld_tail_blocks(&mut hosted, &mut engine_a, 24);
+    engine_b.submit(
+        1,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    settle(&mut hosted, 60);
+    let _ = drain_completions(&mut engine_a);
+    let _ = drain_completions(&mut engine_b);
+
+    // Queue shrinking `SetTarget(64)` on `engine_a` AND a `Request::Import` on sibling `engine_b`.
+    let client_b = hosted
+        .queues
+        .keys()
+        .map(|(client, _)| *client)
+        .max()
+        .expect("engine_b session registered");
+    engine_a.submit(
+        next_a,
+        Request::SetTarget {
+            arena: 0,
+            bytes: 64,
+        },
+    );
+    engine_b.submit(
+        2,
+        Request::Import {
+            owner: OwnerId(1),
+            tables: vec![(0, 0, 1)],
+            lender: storage::runtime::Lender {
+                endpoint: None,
+                session: client_b,
+                owner: OwnerId(1),
+            },
+            follow: false,
+            transport: storage::runtime::TransportCode(0),
+            trace: 99,
+        },
+    );
+
+    // Single turn with 5 ms `maintenance_slice` must finish all 24 blocks of `ConvergeTarget`
+    // without yielding on `engine_b`'s ready deferred `Request::Import`.
+    let _ = hosted.turn(DEPLOYMENT, 80);
+    let events_a = drain_completions(&mut engine_a);
+    assert!(
+        events_a.iter().any(|(lane, (id, comp))| {
+            *lane == Lane::Hot
+                && *id == RequestId(next_a)
+                && *comp == Completion::Resized { bytes: 64 }
+        }),
+        "urgent ConvergeTarget must complete within maintenance_slice despite sibling Import: {events_a:?}"
+    );
+    assert!(
+        !hosted.pool.has_urgent_maintenance(),
+        "urgent maintenance must finish without being chopped by sibling deferred Import"
+    );
+    assert_eq!(hosted.refused, 0);
 }

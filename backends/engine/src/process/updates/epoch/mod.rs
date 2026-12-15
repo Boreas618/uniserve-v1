@@ -42,25 +42,25 @@ pub(super) use dual_arena::{
     PeerReturnOptions, PeerReturnTarget, PeerTailReturn, TailWait, return_peer_borrowed_tail,
 };
 
-pub(in crate::process) use growth::grow_regions_for_groups;
 pub(crate) use growth::{
     MAX_GROW_ROUND, create_fitting, grow_round, settle_warm, state_growth, sync_mapped_tables,
 };
 #[cfg(test)]
-pub(super) use growth::{grant_held, grant_held_with_blocked, is_unit_already_held};
-pub(super) use growth::{grow_regions, withdraw_from, withdraw_from_reclaim};
+pub(super) use growth::{grant_held, grant_held_with_blocked, grow_regions, is_unit_already_held};
+pub(super) use growth::{withdraw_from, withdraw_from_reclaim};
 
 pub(crate) use lifecycle::{
     Opening, Transfers, by_host, drain, drain_for, end_transfers, open_transfers, promote,
     ready_promotion, release, trim_unheld_kv_tail,
 };
 
-pub(in crate::process) use rpc::kv_regions;
-pub(super) use rpc::{
-    ask, bounded_mapped_segments, every, groups_of, receive, resume, scheduler_of, session, stopped,
-};
 #[cfg(test)]
-pub(super) use rpc::{ask_resizes, reached, unshared_kv_units};
+pub(super) use rpc::unshared_kv_units;
+pub(super) use rpc::{
+    ask, ask_resizes, bounded_mapped_segments, every, groups_of, receive, resume, scheduler_of,
+    session, stopped,
+};
+pub(in crate::process) use rpc::{ask_resizes_for, kv_regions, reached};
 pub(crate) use rpc::{at_boundary, at_halt};
 
 #[cfg(test)]

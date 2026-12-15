@@ -107,12 +107,15 @@ pub(crate) fn wake(
     binding
         .restore_graphs()
         .context("restoring the graph pools")?;
-    let held = binding.restructuring();
-    epoch::create_fitting(background, head, binding, None, None)?;
+    let (resizing, _) = {
+        let _held = binding.restructuring();
+        epoch::create_fitting(background, head, binding, None, None)?;
+        epoch::ask_resizes(background, schedulers, head, binding)?
+    };
 
-    // The regions are grown first, so the first request admitted finds its units.
-    let reached = epoch::grow_regions(background, schedulers, head, binding)?;
-    drop(held);
+    // The regions are grown first (awaiting scheduler replies strictly outside `restructuring`),
+    // so the first request admitted finds its units.
+    let reached = epoch::reached(resizing)?;
     resume(schedulers);
     Ok(reached)
 }

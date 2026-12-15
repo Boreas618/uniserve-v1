@@ -18,9 +18,29 @@ use vstd::prelude::*;
 use crate::buffer_pool::{ClientId, QueueId};
 use crate::collections::FifoQueue;
 use crate::machine::Machine;
-use crate::storage::{Request, RequestId};
+use crate::storage::{OwnerId, Request, RequestId};
 
 verus! {
+
+/// Arena conflict scope of a `Lane::Hot` request relative to in-flight shrinking
+/// `Request::SetTarget` operations and earlier deferred hot-lane entries on the same queue pair.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RequestArenas {
+    /// Request touches only the explicitly listed arena IDs and may proceed concurrently with
+    /// pending `SetTarget` or deferred entries on disjoint arenas (subject to per-owner ordering).
+    Only(Vec<u32>),
+    /// Request may touch arbitrary or not-yet-resolved arenas and serializes behind every pending
+    /// `SetTarget` and every earlier deferred entry on the queue.
+    All,
+}
+
+/// Restored deferred hot-lane entry for [`QueueRestore`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct DeferredRestore {
+    pub engine_id: RequestId,
+    pub request: Request,
+    pub arenas: RequestArenas,
+}
 
 /// Submission/completion priority lane of a queue pair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,7 +69,7 @@ pub struct InFlightRecord {
     pub engine_id: RequestId,
     pub remaining: usize,
     pub finish_copy: Option<u64>,
-    pub set_target: bool,
+    pub set_target_arena: Option<u32>,
 }
 
 /// Lossless handover snapshot of one queue pair's gate state (excluding `deferred_hot`, which is
@@ -71,7 +91,7 @@ pub struct QueueRestore {
     pub next_pool_id: u64,
     pub in_flight: Vec<InFlightRecord>,
     pub active_copies: Vec<(u64, u64)>,
-    pub deferred_hot: Vec<(RequestId, Request)>,
+    pub deferred_hot: Vec<DeferredRestore>,
 }
 
 /// Inputs accepted by [`PoolGate`] through [`Machine::take`].
@@ -89,6 +109,8 @@ pub enum PoolGateInput {
         lane: QueueLane,
         engine_id: RequestId,
         request: Request,
+        arenas: RequestArenas,
+        shrinking_set_target: bool,
     },
     /// Admit the front deferred hot request of `queue` when unblocked and matching `import`
     /// (`false` for online requests, `true` for `Request::Import`).
@@ -166,6 +188,13 @@ struct OpenQuestion {
 }
 
 #[derive(Debug)]
+struct DeferredHot {
+    engine_id: RequestId,
+    request: Request,
+    arenas: RequestArenas,
+}
+
+#[derive(Debug)]
 struct QueueGate {
     queue: QueueId,
     last_hot: u64,
@@ -173,7 +202,114 @@ struct QueueGate {
     next_pool_id: u64,
     in_flight: Vec<InFlightRecord>,
     active_copies: Vec<(u64, u64)>,
-    deferred_hot: FifoQueue<(RequestId, Request)>,
+    deferred_hot: Vec<DeferredHot>,
+}
+
+fn arenas_contains(v: &Vec<u32>, arena: u32) -> (res: bool)
+    ensures
+        res <==> exists|k: int| 0 <= k < v@.len() && v@[k] == arena,
+{
+    let mut i: usize = 0;
+    while i < v.len()
+        invariant
+            0 <= i <= v@.len(),
+            forall|k: int| 0 <= k < i ==> v@[k] != arena,
+        decreases v@.len() - i,
+    {
+        if v[i] == arena {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn arenas_conflict(a: &RequestArenas, b: &RequestArenas) -> bool {
+    match (a, b) {
+        (RequestArenas::Only(xs), RequestArenas::Only(ys)) => {
+            let mut i: usize = 0;
+            while i < xs.len()
+                invariant
+                    0 <= i <= xs@.len(),
+                decreases xs@.len() - i,
+            {
+                if arenas_contains(ys, xs[i]) {
+                    return true;
+                }
+                i = i + 1;
+            }
+            false
+        }
+        _ => true,
+    }
+}
+
+fn request_mentions_owner(req: &Request, target: OwnerId) -> bool {
+    match req {
+        Request::Attach { owner, .. }
+        | Request::Detach { owner, .. }
+        | Request::Pin { owner, .. }
+        | Request::Release { owner, .. }
+        | Request::Commit { owner, .. }
+        | Request::Clone { owner, .. }
+        | Request::Lend { owner, .. }
+        | Request::Load { owner, .. }
+        | Request::Save { owner, .. }
+        | Request::Restore { owner, .. }
+        | Request::Replicate { owner, .. }
+        | Request::Import { owner, .. } => owner.0 == target.0,
+        Request::Grow { items, .. } => {
+            let mut i: usize = 0;
+            while i < items.len()
+                invariant
+                    0 <= i <= items@.len(),
+                decreases items@.len() - i,
+            {
+                if items[i].0.0 == target.0 {
+                    return true;
+                }
+                i = i + 1;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn owners_conflict(a: &Request, b: &Request) -> bool {
+    match a {
+        Request::Attach { owner, .. }
+        | Request::Detach { owner, .. }
+        | Request::Pin { owner, .. }
+        | Request::Release { owner, .. }
+        | Request::Commit { owner, .. }
+        | Request::Clone { owner, .. }
+        | Request::Lend { owner, .. }
+        | Request::Load { owner, .. }
+        | Request::Save { owner, .. }
+        | Request::Restore { owner, .. }
+        | Request::Replicate { owner, .. }
+        | Request::Import { owner, .. } => request_mentions_owner(b, *owner),
+        Request::Grow { items, .. } => {
+            let mut i: usize = 0;
+            while i < items.len()
+                invariant
+                    0 <= i <= items@.len(),
+                decreases items@.len() - i,
+            {
+                if request_mentions_owner(b, items[i].0) {
+                    return true;
+                }
+                i = i + 1;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn conflicts_with_deferred(earlier: &DeferredHot, later_req: &Request, later_arenas: &RequestArenas) -> bool {
+    arenas_conflict(&earlier.arenas, later_arenas) || owners_conflict(&earlier.request, later_req)
 }
 
 fn queue_id_eq(a: QueueId, b: QueueId) -> (res: bool)
@@ -221,7 +357,6 @@ impl QueueGate {
         &&& self.next_pool_id >= 1
         &&& in_flight_wf(self.in_flight@)
         &&& active_copies_wf(self.active_copies@)
-        &&& self.deferred_hot.wf()
     }
 
     spec fn has_in_flight_spec(&self, pool_id: u64) -> bool {
@@ -236,7 +371,7 @@ impl QueueGate {
             res.last_cold == 0,
             res.next_pool_id == 1,
             res.in_flight@.len() == 0,
-            res.deferred_hot.view().len() == 0,
+            res.deferred_hot@.len() == 0,
     {
         Self {
             queue,
@@ -245,12 +380,19 @@ impl QueueGate {
             next_pool_id: 1,
             in_flight: Vec::new(),
             active_copies: Vec::new(),
-            deferred_hot: FifoQueue::new(),
+            deferred_hot: Vec::new(),
         }
     }
 
     spec fn has_pending_set_target_spec(&self) -> bool {
-        exists|i: int| 0 <= i < self.in_flight@.len() && (#[trigger] self.in_flight@[i]).set_target
+        exists|i: int|
+            0 <= i < self.in_flight@.len() && (#[trigger] self.in_flight@[i]).set_target_arena.is_some()
+    }
+
+    spec fn has_pending_set_target_for_spec(&self, arena: u32) -> bool {
+        exists|i: int|
+            0 <= i < self.in_flight@.len()
+                && (#[trigger] self.in_flight@[i]).set_target_arena == Some(arena)
     }
 
     fn has_pending_set_target(&self) -> (res: bool)
@@ -264,13 +406,91 @@ impl QueueGate {
             invariant
                 self.wf(),
                 0 <= i <= self.in_flight@.len(),
-                forall|k: int| 0 <= k < i ==> !(#[trigger] self.in_flight@[k]).set_target,
+                forall|k: int|
+                    0 <= k < i ==> (#[trigger] self.in_flight@[k]).set_target_arena.is_none(),
             decreases self.in_flight@.len() - i,
         {
-            if self.in_flight[i].set_target {
+            if self.in_flight[i].set_target_arena.is_some() {
                 return true;
             }
             i = i + 1;
+        }
+        false
+    }
+
+    fn has_pending_set_target_for(&self, arena: u32) -> (res: bool)
+        requires
+            self.wf(),
+        ensures
+            res <==> self.has_pending_set_target_for_spec(arena),
+    {
+        let mut i: usize = 0;
+        while i < self.in_flight.len()
+            invariant
+                self.wf(),
+                0 <= i <= self.in_flight@.len(),
+                forall|k: int|
+                    0 <= k < i ==> (#[trigger] self.in_flight@[k]).set_target_arena != Some(arena),
+            decreases self.in_flight@.len() - i,
+        {
+            if let Some(a) = self.in_flight[i].set_target_arena {
+                if a == arena {
+                    return true;
+                }
+            }
+            i = i + 1;
+        }
+        false
+    }
+
+    fn has_pending_set_target_matching(&self, arenas: &RequestArenas) -> bool
+        requires
+            self.wf(),
+    {
+        match arenas {
+            RequestArenas::All => self.has_pending_set_target(),
+            RequestArenas::Only(v) => {
+                let mut i: usize = 0;
+                while i < self.in_flight.len()
+                    invariant
+                        self.wf(),
+                        0 <= i <= self.in_flight@.len(),
+                    decreases self.in_flight@.len() - i,
+                {
+                    if let Some(a) = self.in_flight[i].set_target_arena {
+                        if arenas_contains(v, a) {
+                            return true;
+                        }
+                    }
+                    i = i + 1;
+                }
+                false
+            }
+        }
+    }
+
+    fn conflicts_with_deferred_prefix(
+        &self,
+        end: usize,
+        req: &Request,
+        arenas: &RequestArenas,
+    ) -> bool
+        requires
+            self.wf(),
+            end <= self.deferred_hot@.len(),
+    {
+        let mut j: usize = 0;
+        while j < end
+            invariant
+                self.wf(),
+                end <= self.deferred_hot@.len(),
+                0 <= j <= end,
+            decreases end - j,
+        {
+            if conflicts_with_deferred(&self.deferred_hot[j], req, arenas) {
+                return true;
+            }
+            j = j + 1;
         }
         false
     }
@@ -304,7 +524,7 @@ impl QueueGate {
             final(self).last_cold == old(self).last_cold,
             final(self).next_pool_id == old(self).next_pool_id,
             final(self).in_flight@ == old(self).in_flight@,
-            final(self).deferred_hot.view() == old(self).deferred_hot.view(),
+            final(self).deferred_hot@ == old(self).deferred_hot@,
     {
         let mut i: usize = 0;
         while i < self.active_copies.len()
@@ -333,7 +553,7 @@ impl QueueGate {
             final(self).last_cold == old(self).last_cold,
             final(self).next_pool_id == old(self).next_pool_id,
             final(self).in_flight@ == old(self).in_flight@,
-            final(self).deferred_hot.view() == old(self).deferred_hot.view(),
+            final(self).deferred_hot@ == old(self).deferred_hot@,
     {
         let mut i: usize = 0;
         while i < self.active_copies.len()
@@ -361,7 +581,7 @@ impl QueueGate {
             final(self).last_cold == old(self).last_cold,
             final(self).next_pool_id == old(self).next_pool_id,
             final(self).active_copies@ == old(self).active_copies@,
-            final(self).deferred_hot.view() == old(self).deferred_hot.view(),
+            final(self).deferred_hot@ == old(self).deferred_hot@,
             final(self).has_in_flight_spec(record.pool_id),
     {
         let mut i: usize = 0;
@@ -399,7 +619,7 @@ impl QueueGate {
             final(self).last_cold == old(self).last_cold,
             final(self).next_pool_id == old(self).next_pool_id,
             final(self).active_copies@ == old(self).active_copies@,
-            final(self).deferred_hot.view() == old(self).deferred_hot.view(),
+            final(self).deferred_hot@ == old(self).deferred_hot@,
             !final(self).has_in_flight_spec(pool_id),
     {
         let mut i: usize = 0;
@@ -595,7 +815,7 @@ impl PoolGate {
     /// Number of deferred hot-lane requests buffered on `queue` (`0` if `queue` is absent).
     pub closed spec fn queue_deferred_len_spec(&self, queue: QueueId) -> nat {
         if self.has_queue_spec(queue) {
-            self.queues@[self.queue_idx_spec(queue)].deferred_hot.view().len()
+            self.queues@[self.queue_idx_spec(queue)].deferred_hot@.len()
         } else {
             0
         }
@@ -706,13 +926,24 @@ impl PoolGate {
         None
     }
 
-    /// Whether `queue` has an admitted shrinking `Request::SetTarget` still converging.
+    /// Whether `queue` has any admitted `Request::SetTarget` still in flight.
     pub fn has_pending_set_target(&self, queue: QueueId) -> bool
         requires
             self.inv(),
     {
         match self.find_queue(queue) {
             Some(idx) => self.queues[idx].has_pending_set_target(),
+            None => false,
+        }
+    }
+
+    /// Whether `queue` has an admitted `Request::SetTarget` targeting `arena` still in flight.
+    pub fn has_pending_set_target_for(&self, queue: QueueId, arena: u32) -> bool
+        requires
+            self.inv(),
+    {
+        match self.find_queue(queue) {
+            Some(idx) => self.queues[idx].has_pending_set_target_for(arena),
             None => false,
         }
     }
@@ -728,61 +959,105 @@ impl PoolGate {
         }
     }
 
-    /// Returns `Some(true)` if `queue`'s front deferred request is an unblocked `Request::Import`,
-    /// `Some(false)` if it is an unblocked online request, and `None` if empty or blocked.
-    fn ready_deferred_kind(&self, queue: QueueId) -> Option<bool>
+    fn blocked_by_live(
+        &self,
+        q: &QueueGate,
+        request: &Request,
+        arenas: &RequestArenas,
+    ) -> bool
         requires
             self.inv(),
+            q.wf(),
+    {
+        if q.has_pending_set_target_matching(arenas) {
+            return true;
+        }
+        // Any `SetTarget` already queued in `deferred_hot` waited behind an earlier conflicting
+        // operation on the same arena (which may have raised that arena's extent since submission),
+        // so it waits for open upcalls on its arena to settle before releasing.
+        if let Request::SetTarget { arena, .. } = request {
+            if self.has_open_question_for(q.queue, *arena) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns the index of the earliest deferred hot-lane request on `queue` that matches
+    /// `import_filter` (`Some(true)` = `Request::Import`, `Some(false)` = online, `None` = any),
+    /// is unblocked by live `SetTarget` / open upcalls on its arena(s), and conflicts with no
+    /// earlier entry in `deferred_hot`.
+    fn find_ready_deferred(&self, queue: QueueId, import_filter: Option<bool>) -> (res: Option<usize>)
+        requires
+            self.inv(),
+        ensures
+            match res {
+                Some(pos) => self.has_queue_spec(queue)
+                    && (pos as int) < self.queues@[self.queue_idx_spec(queue)].deferred_hot@.len(),
+                None => true,
+            },
     {
         let idx = match self.find_queue(queue) {
             Some(i) => i,
             None => return None,
         };
-        if self.queues[idx].has_pending_set_target() {
-            return None;
+        proof {
+            assert(self.has_queue_spec(queue));
+            assert(self.queue_idx_spec(queue) == idx as int);
         }
-        match self.queues[idx].deferred_hot.peek_front() {
-            None => None,
-            Some((_, Request::SetTarget { arena, .. })) => {
-                if self.has_open_question_for(queue, *arena) {
-                    None
-                } else {
-                    Some(false)
-                }
+        let q = &self.queues[idx];
+        let mut i: usize = 0;
+        while i < q.deferred_hot.len()
+            invariant
+                self.inv(),
+                self.has_queue_spec(queue),
+                self.queue_idx_spec(queue) == idx as int,
+                q == &self.queues@[idx as int],
+                0 <= i <= q.deferred_hot@.len(),
+            decreases q.deferred_hot@.len() - i,
+        {
+            let entry = &q.deferred_hot[i];
+            let is_imp = match &entry.request {
+                Request::Import { .. } => true,
+                _ => false,
+            };
+            let matches_kind = match import_filter {
+                Some(want) => is_imp == want,
+                None => true,
+            };
+            if matches_kind
+                && !self.blocked_by_live(q, &entry.request, &entry.arenas)
+                && !q.conflicts_with_deferred_prefix(i, &entry.request, &entry.arenas)
+            {
+                return Some(i);
             }
-            Some((_, Request::Import { .. })) => Some(true),
-            Some(_) => Some(false),
+            i = i + 1;
         }
+        None
     }
 
-    /// Whether `queue` has an unblocked request waiting at the front of `deferred_hot`.
+    /// Whether `queue` has any unblocked request waiting in `deferred_hot`.
     pub fn has_ready_deferred(&self, queue: QueueId) -> bool
         requires
             self.inv(),
     {
-        self.ready_deferred_kind(queue).is_some()
+        self.find_ready_deferred(queue, None).is_some()
     }
 
-    /// Whether `queue` has an unblocked online request at the front of `deferred_hot`.
+    /// Whether `queue` has an unblocked online request waiting in `deferred_hot`.
     pub fn has_ready_online(&self, queue: QueueId) -> bool
         requires
             self.inv(),
     {
-        match self.ready_deferred_kind(queue) {
-            Some(false) => true,
-            _ => false,
-        }
+        self.find_ready_deferred(queue, Some(false)).is_some()
     }
 
-    /// Whether `queue` has an unblocked `Request::Import` at the front of `deferred_hot`.
+    /// Whether `queue` has an unblocked `Request::Import` waiting in `deferred_hot`.
     pub fn has_ready_import(&self, queue: QueueId) -> bool
         requires
             self.inv(),
     {
-        match self.ready_deferred_kind(queue) {
-            Some(true) => true,
-            _ => false,
-        }
+        self.find_ready_deferred(queue, Some(true)).is_some()
     }
 
     /// Snapshot of currently displaced question IDs for handover boundary serialization.
@@ -826,12 +1101,19 @@ impl PoolGate {
     }
 
     /// Borrows the `index`-th deferred hot request buffered for `queue`, in FIFO order.
-    pub fn deferred_at(&self, queue: QueueId, index: usize) -> Option<&(RequestId, Request)>
+    pub fn deferred_at(&self, queue: QueueId, index: usize) -> Option<(RequestId, &Request)>
         requires
             self.inv(),
     {
         match self.find_queue(queue) {
-            Some(idx) => self.queues[idx].deferred_hot.get(index),
+            Some(idx) => {
+                if index < self.queues[idx].deferred_hot.len() {
+                    let entry = &self.queues[idx].deferred_hot[index];
+                    Some((entry.engine_id, &entry.request))
+                } else {
+                    None
+                }
+            }
             None => None,
         }
     }
@@ -1212,8 +1494,8 @@ impl PoolGate {
             final(self).queues@[idx as int].queue == queue,
             final(self).queues@[idx as int].last_hot == old(self).queues@[idx as int].last_hot,
             final(self).queues@[idx as int].last_cold == old(self).queues@[idx as int].last_cold,
-            final(self).queues@[idx as int].deferred_hot.view()
-                == old(self).queues@[idx as int].deferred_hot.view(),
+            final(self).queues@[idx as int].deferred_hot@
+                == old(self).queues@[idx as int].deferred_hot@,
             forall|q: QueueId| final(self).has_queue_spec(q) <==> old(self).has_queue_spec(q),
             final(self).out.view().len() == old(self).out.view().len() + 1,
             match final(self).out.view().last() {
@@ -1258,9 +1540,9 @@ impl PoolGate {
             }
             _ => 1,
         };
-        let set_target = match &request {
-            Request::SetTarget { .. } => true,
-            _ => false,
+        let set_target_arena = match &request {
+            Request::SetTarget { arena, .. } => Some(*arena),
+            _ => None,
         };
 
         let mut finish_copy: Option<u64> = None;
@@ -1285,7 +1567,7 @@ impl PoolGate {
             engine_id,
             remaining,
             finish_copy,
-            set_target,
+            set_target_arena,
         });
 
         self.queues.insert(idx, q);
@@ -1362,7 +1644,7 @@ impl PoolGate {
         // Reverse via O(n) pops then pop into FIFO so wire order is preserved without cloning
         // `Request` payloads inside Verus.
         let mut src = snap.deferred_hot;
-        let mut rev: Vec<(RequestId, Request)> = Vec::new();
+        let mut rev: Vec<DeferredRestore> = Vec::new();
         while src.len() > 0
             decreases src@.len(),
         {
@@ -1377,7 +1659,11 @@ impl PoolGate {
             decreases rev@.len(),
         {
             if let Some(item) = rev.pop() {
-                q.deferred_hot.push_back(item);
+                q.deferred_hot.push(DeferredHot {
+                    engine_id: item.engine_id,
+                    request: item.request,
+                    arenas: item.arenas,
+                });
             }
         }
 
@@ -1648,6 +1934,8 @@ impl PoolGate {
         lane: QueueLane,
         engine_id: RequestId,
         request: Request,
+        arenas: RequestArenas,
+        shrinking_set_target: bool,
     )
         requires
             old(self).inv(),
@@ -1734,9 +2022,13 @@ impl PoolGate {
             return;
         }
 
-        let open_upcall = match &request {
-            Request::SetTarget { arena, .. } => self.has_open_question_for(queue, *arena),
-            _ => false,
+        let open_upcall = if shrinking_set_target {
+            match &request {
+                Request::SetTarget { arena, .. } => self.has_open_question_for(queue, *arena),
+                _ => false,
+            }
+        } else {
+            false
         };
         let is_import = match &request {
             Request::Import { .. } => true,
@@ -1750,12 +2042,16 @@ impl PoolGate {
             q.last_cold = engine_id.0;
         }
         let defer_hot = lane_is_hot(lane)
-            && (!q.deferred_hot.is_empty()
-                || q.has_pending_set_target()
-                || is_import
-                || open_upcall);
+            && (is_import
+                || open_upcall
+                || q.has_pending_set_target_matching(&arenas)
+                || q.conflicts_with_deferred_prefix(q.deferred_hot.len(), &request, &arenas));
         if defer_hot {
-            q.deferred_hot.push_back((engine_id, request));
+            q.deferred_hot.push(DeferredHot {
+                engine_id,
+                request,
+                arenas,
+            });
             self.queues.insert(idx, q);
             proof {
                 assert(self.queues@[idx as int].queue == queue);
@@ -1826,14 +2122,10 @@ impl PoolGate {
                         _ => false,
                     }),
     {
-        let kind = self.ready_deferred_kind(queue);
-        let matches_kind = match kind {
-            Some(is_import) => is_import == import,
-            None => false,
+        let pos = match self.find_ready_deferred(queue, Some(import)) {
+            Some(p) => p,
+            None => return,
         };
-        if !matches_kind {
-            return;
-        }
         let idx = match self.find_queue(queue) {
             Some(i) => i,
             None => return,
@@ -1841,53 +2133,30 @@ impl PoolGate {
         proof {
             assert(self.has_queue_spec(queue));
             assert(self.queue_idx_spec(queue) == idx as int);
+            assert((pos as int) < self.queues@[idx as int].deferred_hot@.len());
         }
         let mut q = self.queues.remove(idx);
-        let popped = q.deferred_hot.pop_front();
+        let popped = q.deferred_hot.remove(pos);
         self.queues.insert(idx, q);
-        if let Some((engine_id, request)) = popped {
-            self.admit_on(idx, queue, QueueLane::Hot, engine_id, request);
-            proof {
-                assert(self.queues@[idx as int].queue == queue);
-                assert(self.has_queue_spec(queue));
-                assert(self.queue_idx_spec(queue) == idx as int);
-                assert forall|q0: QueueId| self.has_queue_spec(q0) <==> old(self).has_queue_spec(q0) by {
-                    if self.has_queue_spec(q0) {
-                        let j = choose|j: int|
-                            0 <= j < self.queues@.len()
-                                && (#[trigger] self.queues@[j]).queue == q0;
-                        assert(old(self).queues@[j].queue == q0);
-                    }
-                    if old(self).has_queue_spec(q0) {
-                        let j = choose|j: int|
-                            0 <= j < old(self).queues@.len()
-                                && (#[trigger] old(self).queues@[j]).queue == q0;
-                        assert(self.queues@[j].queue == q0);
-                    }
-                };
-            }
-        } else {
-            proof {
-                assert(self.queues@[idx as int].queue == queue);
-                assert(self.has_queue_spec(queue));
-                assert(self.queue_idx_spec(queue) == idx as int);
-                assert(self.queues@[idx as int].deferred_hot.view().len()
-                    == old(self).queues@[idx as int].deferred_hot.view().len());
-                assert forall|q0: QueueId| self.has_queue_spec(q0) <==> old(self).has_queue_spec(q0) by {
-                    if self.has_queue_spec(q0) {
-                        let j = choose|j: int|
-                            0 <= j < self.queues@.len()
-                                && (#[trigger] self.queues@[j]).queue == q0;
-                        assert(old(self).queues@[j].queue == q0);
-                    }
-                    if old(self).has_queue_spec(q0) {
-                        let j = choose|j: int|
-                            0 <= j < old(self).queues@.len()
-                                && (#[trigger] old(self).queues@[j]).queue == q0;
-                        assert(self.queues@[j].queue == q0);
-                    }
-                };
-            }
+        self.admit_on(idx, queue, QueueLane::Hot, popped.engine_id, popped.request);
+        proof {
+            assert(self.queues@[idx as int].queue == queue);
+            assert(self.has_queue_spec(queue));
+            assert(self.queue_idx_spec(queue) == idx as int);
+            assert forall|q0: QueueId| self.has_queue_spec(q0) <==> old(self).has_queue_spec(q0) by {
+                if self.has_queue_spec(q0) {
+                    let j = choose|j: int|
+                        0 <= j < self.queues@.len()
+                            && (#[trigger] self.queues@[j]).queue == q0;
+                    assert(old(self).queues@[j].queue == q0);
+                }
+                if old(self).has_queue_spec(q0) {
+                    let j = choose|j: int|
+                        0 <= j < old(self).queues@.len()
+                            && (#[trigger] old(self).queues@[j]).queue == q0;
+                    assert(self.queues@[j].queue == q0);
+                }
+            };
         }
     }
 
@@ -2009,7 +2278,7 @@ impl PoolGate {
                             engine_id: entry.engine_id,
                             remaining: entry.remaining - 1,
                             finish_copy: entry.finish_copy,
-                            set_target: entry.set_target,
+                            set_target_arena: entry.set_target_arena,
                         };
                         q.in_flight.set(pos, updated);
                     }
@@ -2827,8 +3096,17 @@ impl Machine for PoolGate {
                 lane,
                 engine_id,
                 request,
+                arenas,
+                shrinking_set_target,
             } => {
-                self.submit_request(queue, lane, engine_id, request);
+                self.submit_request(
+                    queue,
+                    lane,
+                    engine_id,
+                    request,
+                    arenas,
+                    shrinking_set_target,
+                );
                 proof {
                     Self::lemma_same_views(pre, *self);
                 }
@@ -2929,6 +3207,8 @@ mod tests {
                 arena: 0,
                 bytes: 4096,
             },
+            arenas: RequestArenas::Only(vec![0]),
+            shrinking_set_target: true,
         });
         assert!(drain(&mut gate).is_empty());
         assert!(gate.has_deferred(q1));
@@ -2940,6 +3220,8 @@ mod tests {
             lane: QueueLane::Hot,
             engine_id: RequestId(1),
             request: Request::List,
+            arenas: RequestArenas::All,
+            shrinking_set_target: false,
         });
         assert_eq!(
             drain(&mut gate),
@@ -3032,6 +3314,8 @@ mod tests {
             lane: QueueLane::Cold,
             engine_id: RequestId(1),
             request: Request::List,
+            arenas: RequestArenas::All,
+            shrinking_set_target: false,
         });
         let _ = drain(&mut gate); // pool_id = 2
         gate.take(PoolGateInput::Submit {
@@ -3042,6 +3326,8 @@ mod tests {
                 owner: OwnerId(1),
                 group: GroupId(0),
             },
+            arenas: RequestArenas::Only(vec![1]),
+            shrinking_set_target: false,
         });
         let _ = drain(&mut gate); // pool_id = 3
         gate.take(PoolGateInput::Complete {
@@ -3063,6 +3349,8 @@ mod tests {
                 ok: true,
                 after: Vec::new(),
             },
+            arenas: RequestArenas::All,
+            shrinking_set_target: false,
         });
         assert!(matches!(
             drain(&mut gate)[0],
@@ -3094,6 +3382,8 @@ mod tests {
                 ok: true,
                 after: Vec::new(),
             },
+            arenas: RequestArenas::All,
+            shrinking_set_target: false,
         });
         assert!(matches!(
             drain(&mut gate)[0],
@@ -3117,5 +3407,209 @@ mod tests {
         });
         let _ = drain(&mut gate);
         assert!(gate.queue_snapshot(q1).unwrap().active_copies.is_empty());
+    }
+
+    #[test]
+    fn per_arena_set_target_isolation_and_owner_causality() {
+        let mut gate = PoolGate::new();
+        let q: QueueId = (1, 0);
+        gate.take(PoolGateInput::OpenQueue { queue: q });
+
+        // Arena 3 = kv_rw, Arena 4 = kv_ro, Arena 5 = slots.
+        // 1. Growing SetTarget on kv_ro (arena 4) is NOT blocked by an open upcall on arena 4.
+        gate.take(PoolGateInput::OpenQuestion {
+            queue: q,
+            question: 1,
+            arena: Some(4),
+        });
+        gate.take(PoolGateInput::Submit {
+            queue: q,
+            lane: QueueLane::Hot,
+            engine_id: RequestId(1),
+            request: Request::SetTarget {
+                arena: 4,
+                bytes: 8192,
+            },
+            arenas: RequestArenas::Only(vec![4]),
+            shrinking_set_target: false,
+        });
+        let outs = drain(&mut gate);
+        assert_eq!(outs.len(), 1);
+        assert!(matches!(
+            outs[0],
+            PoolGateOutput::Admit {
+                engine_id: RequestId(1),
+                ..
+            }
+        ));
+        assert!(gate.has_pending_set_target_for(q, 4));
+        assert!(!gate.has_pending_set_target_for(q, 3));
+
+        // 2. While SetTarget(arena 4) is in flight, disjoint kv_rw Grow (arena 3), slots Attach
+        // (arena 5), and kv_rw Import (arena 3) are NOT blocked by arena 4.
+        gate.take(PoolGateInput::Submit {
+            queue: q,
+            lane: QueueLane::Hot,
+            engine_id: RequestId(2),
+            request: Request::Grow {
+                group: GroupId(0),
+                stamp: 1,
+                items: vec![(OwnerId(10), vec![(0, 4)])],
+            },
+            arenas: RequestArenas::Only(vec![3]),
+            shrinking_set_target: false,
+        });
+        assert!(matches!(
+            drain(&mut gate).as_slice(),
+            [PoolGateOutput::Admit {
+                engine_id: RequestId(2),
+                ..
+            }]
+        ));
+        gate.take(PoolGateInput::Submit {
+            queue: q,
+            lane: QueueLane::Hot,
+            engine_id: RequestId(3),
+            request: Request::Attach {
+                owner: OwnerId(11),
+                group: GroupId(0),
+            },
+            arenas: RequestArenas::Only(vec![5]),
+            shrinking_set_target: false,
+        });
+        assert!(matches!(
+            drain(&mut gate).as_slice(),
+            [PoolGateOutput::Admit {
+                engine_id: RequestId(3),
+                ..
+            }]
+        ));
+
+        // 3. Same-arena Pin(owner 11, arena 4) IS deferred behind SetTarget(arena 4), and then:
+        //    - Import(owner 11, arena 3) is blocked by same-owner Pin(owner 11),
+        //    - Import(owner 12, arena 3) is ready immediately (different owner + disjoint arena),
+        //    - Grow(owner 10, arena 3) bypasses deferred Pin(owner 11) immediately.
+        gate.take(PoolGateInput::Submit {
+            queue: q,
+            lane: QueueLane::Hot,
+            engine_id: RequestId(4),
+            request: Request::Pin {
+                owner: OwnerId(11),
+                class: 0,
+                at: 0,
+                keys: Vec::new(),
+            },
+            arenas: RequestArenas::Only(vec![4]),
+            shrinking_set_target: false,
+        });
+        assert!(drain(&mut gate).is_empty());
+        gate.take(PoolGateInput::Submit {
+            queue: q,
+            lane: QueueLane::Hot,
+            engine_id: RequestId(5),
+            request: Request::Import {
+                owner: OwnerId(11),
+                tables: vec![(0, 0, 1)],
+                lender: crate::storage::Lender {
+                    endpoint: None,
+                    session: 2,
+                    owner: OwnerId(1),
+                },
+                follow: false,
+                transport: crate::storage::TransportCode(0),
+                trace: 0,
+            },
+            arenas: RequestArenas::Only(vec![3]),
+            shrinking_set_target: false,
+        });
+        assert!(drain(&mut gate).is_empty());
+        assert!(
+            !gate.has_ready_import(q),
+            "Import(owner 11) must wait behind deferred Pin(owner 11)"
+        );
+
+        gate.take(PoolGateInput::Submit {
+            queue: q,
+            lane: QueueLane::Hot,
+            engine_id: RequestId(6),
+            request: Request::Grow {
+                group: GroupId(0),
+                stamp: 2,
+                items: vec![(OwnerId(10), vec![(0, 8)])],
+            },
+            arenas: RequestArenas::Only(vec![3]),
+            shrinking_set_target: false,
+        });
+        // Grow(owner 10, arena 3) conflicts with Import(owner 11, arena 3) on arena 3, so it waits
+        // behind Import(owner 11) while Import(owner 11) waits for Pin(owner 11); a second
+        // disjoint-arena Attach(owner 12, arena 5) bypasses all of them immediately.
+        assert!(drain(&mut gate).is_empty());
+        gate.take(PoolGateInput::Submit {
+            queue: q,
+            lane: QueueLane::Hot,
+            engine_id: RequestId(7),
+            request: Request::Attach {
+                owner: OwnerId(12),
+                group: GroupId(0),
+            },
+            arenas: RequestArenas::Only(vec![5]),
+            shrinking_set_target: false,
+        });
+        assert!(matches!(
+            drain(&mut gate).as_slice(),
+            [PoolGateOutput::Admit {
+                engine_id: RequestId(7),
+                ..
+            }]
+        ));
+
+        // 4. Completing SetTarget(arena 4) unblocks Pin(owner 11), which then unblocks
+        //    Import(owner 11) and Grow(owner 10) in strict causal order.
+        gate.take(PoolGateInput::Complete {
+            queue: q,
+            pool_id: RequestId(1),
+            is_refused: false,
+            is_intermediate_follow: false,
+            is_copy: false,
+            default_lane: QueueLane::Hot,
+        });
+        let _ = drain(&mut gate);
+        assert!(gate.has_ready_online(q));
+        gate.take(PoolGateInput::ReleaseDeferred {
+            queue: q,
+            import: false,
+        });
+        assert!(matches!(
+            drain(&mut gate).as_slice(),
+            [PoolGateOutput::Admit {
+                engine_id: RequestId(4),
+                ..
+            }]
+        ));
+        assert!(gate.has_ready_import(q));
+        gate.take(PoolGateInput::ReleaseDeferred {
+            queue: q,
+            import: true,
+        });
+        assert!(matches!(
+            drain(&mut gate).as_slice(),
+            [PoolGateOutput::Admit {
+                engine_id: RequestId(5),
+                ..
+            }]
+        ));
+        assert!(gate.has_ready_online(q));
+        gate.take(PoolGateInput::ReleaseDeferred {
+            queue: q,
+            import: false,
+        });
+        assert!(matches!(
+            drain(&mut gate).as_slice(),
+            [PoolGateOutput::Admit {
+                engine_id: RequestId(6),
+                ..
+            }]
+        ));
+        assert!(!gate.has_deferred(q));
     }
 }
