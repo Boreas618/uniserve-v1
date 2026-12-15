@@ -6,6 +6,7 @@ mod gated_delta_moe;
 mod indexed_moe;
 pub mod ops;
 
+pub(crate) use common::supports_sm10x;
 pub use gated_delta_moe::{
     ExpertShape, FUSED_SPAN, FUSED_STEP_TOKENS, GatedDeltaMoeLayer, StreamShape,
 };

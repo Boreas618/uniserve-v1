@@ -15,12 +15,14 @@ use hlse::{Error, Result};
 
 mod experts;
 mod gdn;
+mod prefill_select;
 mod qsa;
 
 /// Registers every kernel of the package.
 pub fn register() {
     experts::register();
     gdn::register();
+    prefill_select::register();
     qsa::register();
 }
 

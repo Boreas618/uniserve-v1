@@ -1,10 +1,15 @@
 //! Model-specific fused decoder layer operators for Qwen3.8 Flash Next.
 
 mod gated_delta_moe;
+mod prefill_select;
 mod sparse_layer;
 
 pub use gated_delta_moe::{
     DeltaShape, GatedDeltaMoe, GatedDeltaMoeArgs, GatedDeltaMoePack, GatedDeltaMoePackArgs,
+};
+pub use prefill_select::{
+    PrefillIndexExpand, PrefillIndexExpandArgs, PrefillIndexPrepare, PrefillIndexPrepareArgs,
+    PrefillIndexTopK, PrefillIndexTopKArgs,
 };
 pub use sparse_layer::{
     ExpertScales, ExpertScalesArgs, PackDenseTiles, PackDenseTilesArgs, PackStreamGates,

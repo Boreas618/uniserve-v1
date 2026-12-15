@@ -19,7 +19,7 @@ const FUSED_NORM_EPS: f32 = 1e-6;
 
 /// Whether the active device is an SM10x (`major == 10`) GPU that supports the fused SM10x
 /// decoder layer modules. Returns `false` when no GPU device is attached (e.g. CPU-only runs).
-pub(super) fn supports_sm10x() -> bool {
+pub(crate) fn supports_sm10x() -> bool {
     compute::properties().is_ok_and(|properties| properties.capability.0 == 10)
 }
 
