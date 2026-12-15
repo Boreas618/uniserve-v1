@@ -311,10 +311,14 @@ impl Drop for Storage {
     }
 }
 impl Server {
-    /// Builds the operator's listing for [`::storage::protocol::Request::List`], from the
+    /// Builds the listing for [`::storage::protocol::Request::List`], from the
     /// ledger: every tensor, the bytes of the storages each scope and epoch retains (a storage
     /// shared by scopes counts for each), every claimed deployment and every quota.
-    pub(super) fn listing(&self) -> Listing {
+    ///
+    /// When `include_buffer_pools` is `false` (for [`Role::Worker`] callers that inspect only
+    /// ledger tensors, scope byte totals, and quotas), skips the synchronous buffer-pool actor
+    /// scan and returns an empty `buffer_pools` vector.
+    pub(super) fn listing(&self, include_buffer_pools: bool) -> Listing {
         let mut device = BTreeMap::<([u8; 16], Retainer), u64>::new();
         let mut host = BTreeMap::<Retainer, u64>::new();
         let mut counted = BTreeSet::<(StorageId, Retainer)>::new();
@@ -435,7 +439,11 @@ impl Server {
             children,
             transfer: self.listed_transfer(),
             quotas: self.quotas(&[], None),
-            buffer_pools: self.sessions.listing(),
+            buffer_pools: if include_buffer_pools {
+                self.sessions.listing()
+            } else {
+                Vec::new()
+            },
         }
     }
 

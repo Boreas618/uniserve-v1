@@ -3459,3 +3459,52 @@ fn a_transferred_lend_is_borrowed_across_hosts_with_host_part_after_lender_retir
     imp_head.close_pool().unwrap();
     drop(host_file);
 }
+
+#[test]
+fn worker_list_omits_buffer_pools_while_operator_and_head_listings_keep_them() {
+    let server = Running::with_children(None);
+    let (_daemon, claim) = claimed(&server.socket, &[0]);
+
+    let mut rank = epoch_worker(&server.socket, scope("prefill", 0), 0, claim);
+    let mut engine = engine_head(&server.socket, 0, claim);
+    let storage_key = key(7);
+    let storage = memfd(&[1; 16]);
+    publish(
+        &mut rank,
+        vec![tensor(storage_key, "weight", 0, 0, Sharing::Shared)],
+        &[(host(16), storage.as_fd())],
+    )
+    .unwrap();
+
+    let (_opened, _descriptors) = engine.open_pool(layout(0)).unwrap();
+
+    let worker_listing = rank.list().unwrap();
+    assert!(
+        worker_listing
+            .tensors
+            .iter()
+            .any(|item| item.key == storage_key),
+        "worker listing must still report retained ledger tensors"
+    );
+    assert!(
+        worker_listing.buffer_pools.is_empty(),
+        "worker Request::List must skip buffer_pools to avoid stalling the buffer-pool actor"
+    );
+
+    let head_listing = engine.list().unwrap();
+    assert!(
+        head_listing
+            .tensors
+            .iter()
+            .any(|item| item.key == storage_key)
+    );
+    assert_eq!(head_listing.buffer_pools.len(), 1);
+    assert_eq!(head_listing.buffer_pools[0].deployment, "model");
+
+    let mut operator = Client::connect(&server.socket, Role::Operator).unwrap();
+    let operator_listing = operator.list().unwrap();
+    assert_eq!(operator_listing.buffer_pools.len(), 1);
+    assert_eq!(operator_listing.buffer_pools[0].deployment, "model");
+
+    engine.close_pool().unwrap();
+}
