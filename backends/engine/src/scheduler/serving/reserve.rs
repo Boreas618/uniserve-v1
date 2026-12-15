@@ -715,9 +715,10 @@ impl Scheduler {
                             // `ro -> rw` when unshared `ro` has room to give up.
                             //
                             // Size the expansion to the exact whole-cell slab requirement of both
-                            // `wanted` and the live multi-size-class working set on `rw` (running
-                            // next-blocks/checkpoints, pending imports, and waiting continuations),
-                            // coalescing concurrent deficits into one multi-segment flight.
+                            // `wanted` and the live unplaced per-size-class demand on `rw`
+                            // (scheduled batches, pending imports, shortage-waiting requests, and
+                            // waiting continuations), coalescing concurrent deficits into one
+                            // multi-segment flight.
                             let wanted_bytes = self.places_deficit_bytes(rw, &wanted);
                             let returning_rw = self.dual_rw_returning(rw);
                             let active_rw = self.dual_rw_active_demand(rw);
@@ -738,12 +739,13 @@ impl Scheduler {
         }
 
         // Proactive lookahead for dual-arena `rw`: inspect per-size-class slab capacity against
-        // the live writable working set (scheduled batches, running next-block/checkpoint demand,
-        // pending/in-flight handoff imports, and waiting continuations) as well as physical
-        // uncarved-cell headroom, so hybrid models expand `rw` before a large page class (e.g.
-        // recurrent-state checkpoints) hits 0 slots while smaller classes still hold free bytes.
-        // Suppressed while `Pause` holds the scheduler at a quiescent boundary so speculative
-        // lookahead does not race with pause-gated switch/drain boundaries.
+        // live unplaced writable demand (scheduled batches, pending/in-flight handoff imports,
+        // shortage-waiting requests, and waiting continuations) as well as physical uncarved-cell
+        // headroom, so hybrid models expand `rw` before a large page class hits 0 slots while
+        // smaller classes still hold free bytes, while keeping `RoToRw`'s upper bound strictly
+        // below `RwToRo`'s working-set retention threshold (`D_expand ⊂ D_retain`). Suppressed
+        // while `Pause` holds the scheduler at a quiescent boundary so speculative lookahead does
+        // not race with pause-gated switch/drain boundaries.
         if !self.control.is_paused() {
             let rw_demand_bytes = need.bytes();
             let mut seen_rw = Vec::new();
@@ -772,9 +774,9 @@ impl Scheduler {
                     continue;
                 }
                 let returning_rw = self.dual_rw_returning(rw);
-                let slot_deficit = self
-                    .dual_rw_slot_deficit_bytes(rw, &active_rw, &returning_rw)
-                    .unwrap_or(0);
+                let slot_deficit_opt =
+                    self.dual_rw_slot_deficit_bytes(rw, &active_rw, &returning_rw);
+                let slot_deficit = slot_deficit_opt.unwrap_or(0);
                 let (rw_held, rw_size) = self.allocator.occupied_usage(rw);
                 let rw_free = rw_size.saturating_sub(rw_held);
                 let free_pool = match self.free_pool_bytes(rw, ro) {
@@ -801,12 +803,15 @@ impl Scheduler {
                         self.expand_arena(rw, lack);
                     }
                 } else {
-                    // Once `free_pool == 0`, trigger proactive growth (either epoch-private quota
-                    // expansion under shared `kv_ro` or single-session `RoToRw` when `ro` holds at
-                    // least one whole free segment or unheld cached block) whenever any writable size
-                    // class lacks slab slots for the live working set (`slot_deficit > 0`) or,
-                    // during active scheduled `Grow` batches, when effective uncarved free bytes
-                    // fall below the compact steady-state headroom band (`rw_headroom_units`).
+                    // Once `free_pool == 0`, every segment added to `rw` is taken from `ro` (or
+                    // epoch-private quota under shared `ro`). Under the built-in slab allocator
+                    // (`Some(slot_deficit)`), trigger growth strictly on exact per-size-class
+                    // slab deficit (`slot_deficit > 0`) for live unplaced demand (`active_rw`),
+                    // so free slots already carved inside `occupied_usage(rw)` are never
+                    // double-counted as an uncarved-byte shortage that steals segments from `ro`
+                    // and inflates `rw` into `RwToRo`'s `rw_high` band. Fall back to the
+                    // byte-level `rw_headroom_units` watermark only when `rw` uses a custom
+                    // allocator without read-only slot queries (`slot_deficit_opt.is_none()`).
                     let ro_shiftable = self.allocator.bytes(ro) > 0
                         && self.immutable_has_shiftable_room(index, ro);
                     let can_grow = match self.can_grow_dual_mutable(rw, ro, ro_shiftable) {
@@ -817,20 +822,24 @@ impl Scheduler {
                         }
                     };
                     if can_grow {
-                        let mut lack = slot_deficit;
-                        if step_demand > 0 {
-                            let steady = match self.dual_steady_rw_headroom_bytes(rw, step_demand) {
-                                Ok(bytes) => bytes,
-                                Err(error) => {
-                                    self.fail(error);
-                                    return;
-                                }
-                            };
-                            let rw_returning_bytes =
-                                returning_rw.bytes().get(&rw).copied().unwrap_or(0);
-                            let rw_effective_free = rw_free.saturating_add(rw_returning_bytes);
-                            lack = lack.max(steady.saturating_sub(rw_effective_free));
-                        }
+                        let lack = match slot_deficit_opt {
+                            Some(deficit) => deficit,
+                            None if step_demand > 0 => {
+                                let steady =
+                                    match self.dual_steady_rw_headroom_bytes(rw, step_demand) {
+                                        Ok(bytes) => bytes,
+                                        Err(error) => {
+                                            self.fail(error);
+                                            return;
+                                        }
+                                    };
+                                let rw_returning_bytes =
+                                    returning_rw.bytes().get(&rw).copied().unwrap_or(0);
+                                let rw_effective_free = rw_free.saturating_add(rw_returning_bytes);
+                                steady.saturating_sub(rw_effective_free)
+                            }
+                            None => 0,
+                        };
                         if lack > 0 {
                             self.expand_arena(rw, lack);
                         }
