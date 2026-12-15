@@ -500,6 +500,7 @@ impl Scheduler {
                     blocks: demote.blocks,
                     bytes: demote.bytes,
                     by_class: demote.by_class,
+                    shortfall: demote.shortfall,
                 });
             }
         }
@@ -579,12 +580,18 @@ impl Scheduler {
             if storing.submitted.is_some() || storing.bucket.reservation.is_some() {
                 continue;
             }
-            let Some(reservation) = reservations.of(storing.bucket.class) else {
+            let Some((reservation, granted)) = reservations.granted(storing.bucket.class) else {
                 continue;
             };
+            let given = self.tier.reserved_stores.entry(reservation).or_default();
+            if *given >= granted {
+                // Reservation already reached its granted unit cap: keep this queued store in
+                // its unreserved bucket rather than oversubscribing `reservation`.
+                continue;
+            }
+            *given += 1;
             moved.entry(storing.bucket).or_default().insert(key);
             storing.bucket.reservation = Some(reservation);
-            *self.tier.reserved_stores.entry(reservation).or_default() += 1;
             self.tier
                 .pending_stores
                 .entry(storing.bucket)
@@ -763,10 +770,69 @@ impl Scheduler {
         by_budget.min(max_ring_keys)
     }
 
+    /// Remaining unconsumed units in `reservations` for `class`.
+    ///
+    /// Returns `Some(n)` when `reservations` carries switch-time reservations (`Some(0)` if
+    /// `class` was granted none or its reservation has reached capacity), and `None` when
+    /// `reservations` is empty (unreserved permanent host tier).
+    fn remaining_reservation_units(&self, reservations: &Reservations, class: u8) -> Option<u32> {
+        if let Some((res_id, granted)) = reservations.granted(class) {
+            let given = self.tier.reserved_stores.get(&res_id).copied().unwrap_or(0);
+            Some(granted.saturating_sub(given))
+        } else if !reservations.pairs().is_empty() {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    /// Drains `queued_demotes[(group, class)]` once `class`'s reservation has `0` units left:
+    /// skips stale/already-hosted blocks, joins blocks already in `self.tier.storing`, and
+    /// records the exact remaining live unheld count in `demote.shortfall[class]` so callers
+    /// renew reservations instead of submitting an over-budget `Request::Store`.
+    fn drain_exhausted_demote_bucket(&mut self, region: u8, group: GroupId, class: u8) {
+        let mut joined_pending: Vec<QueuedDemote> = Vec::new();
+        let mut shortfall_count = 0u32;
+        if let Some(demote) = self.tier.demoting_unheld.get_mut(&region)
+            && let Some(mut queue) = demote.queued_demotes.remove(&(group, class))
+        {
+            let contexts = self.serving.contexts();
+            while let Some(queued) = queue.pop_front() {
+                let digest = hlse_core::key::Key(queued.key.0);
+                let still_live_unheld = contexts
+                    .shared_entry(queued.group_idx, &digest)
+                    .and_then(|shared| shared.id)
+                    == Some(queued.block)
+                    && contexts.holder_count(queued.group_idx, &digest) == 0
+                    && !contexts.has_tier_block(&digest);
+                if !still_live_unheld {
+                    continue;
+                }
+                if self.tier.storing.contains_key(&queued.key) {
+                    joined_pending.push(queued);
+                } else {
+                    shortfall_count = shortfall_count.saturating_add(1);
+                }
+            }
+        }
+        if let Some(demote) = self.tier.demoting_unheld.get_mut(&region) {
+            for queued in joined_pending {
+                demote.pending.insert(queued.key, queued);
+            }
+            if shortfall_count > 0 {
+                let idx = usize::from(class);
+                if demote.shortfall.len() <= idx {
+                    demote.shortfall.resize(idx + 1, 0);
+                }
+                demote.shortfall[idx] = demote.shortfall[idx].saturating_add(shortfall_count);
+            }
+        }
+    }
+
     /// Whether any active `DemoteUnheld` has queued work immediately eligible to advance on the
-    /// next scheduler step (unclassified blocks, remaining reclaims, unavailable host classes, or
-    /// demotes with positive wave capacity and—under online pacing—no active wave already in
-    /// flight).
+    /// next scheduler step (unclassified blocks, remaining reclaims, unavailable host classes,
+    /// exhausted reservation buckets ready to report `shortfall`, or demotes with positive wave
+    /// capacity and—under online pacing—no active wave already in flight).
     pub(in crate::scheduler) fn has_ready_demote_unheld(&self) -> bool {
         let online_paced = self.online_step_time().is_some();
         self.tier.demoting_unheld.values().any(|demote| {
@@ -783,6 +849,8 @@ impl Scheduler {
                         };
                         !queue.is_empty()
                             && (!self.tier.stores_class(class)
+                                || self.remaining_reservation_units(&demote.reservations, class)
+                                    == Some(0)
                                 || ((!online_paced || demote.pending.is_empty())
                                     && self.demote_wave_limit(bucket, 0) > 0))
                     })
@@ -999,6 +1067,11 @@ impl Scheduler {
             }
 
             for (group, class) in active_buckets {
+                let remaining_reserved = self.remaining_reservation_units(&reservations, class);
+                if remaining_reserved == Some(0) {
+                    self.drain_exhausted_demote_bucket(region, group, class);
+                    continue;
+                }
                 let already_staged = staged_group_bytes.get(&group).copied().unwrap_or(0);
                 let bucket = Bucket {
                     group,
@@ -1006,6 +1079,9 @@ impl Scheduler {
                     reservation: reservations.of(class),
                 };
                 let mut wave_budget = self.demote_wave_limit(bucket, already_staged);
+                if let Some(cap) = remaining_reserved {
+                    wave_budget = wave_budget.min(cap as usize);
+                }
                 if wave_budget == 0 {
                     continue;
                 }
@@ -1144,6 +1220,13 @@ impl Scheduler {
                     }
                 }
 
+                // If this class's reservation just reached capacity while live blocks still sit in
+                // `queued_demotes`, fold them into `demote.shortfall` immediately so the pass
+                // replies as soon as the in-flight wave settles without needing an extra step.
+                if self.remaining_reservation_units(&reservations, class) == Some(0) {
+                    self.drain_exhausted_demote_bucket(region, group, class);
+                }
+
                 // Under online pacing, keep one active `Request::Store` wave per region at a time
                 // so a single wave's `Completion::Stored` never combines multiple buckets.
                 if deadline.is_some()
@@ -1187,6 +1270,7 @@ impl Scheduler {
                 blocks: earlier.blocks,
                 bytes: earlier.bytes,
                 by_class: earlier.by_class,
+                shortfall: earlier.shortfall,
             });
         }
         if blocks.is_empty() {
@@ -1208,6 +1292,7 @@ impl Scheduler {
                     blocks: 0,
                     bytes: 0,
                     by_class: Vec::new(),
+                    shortfall: Vec::new(),
                 },
             );
             return;
@@ -1226,6 +1311,7 @@ impl Scheduler {
                 blocks: 0,
                 bytes: 0,
                 by_class: Vec::new(),
+                shortfall: Vec::new(),
             },
         );
         self.classify_demote_unheld_slice(region, &blocks, &reservations);

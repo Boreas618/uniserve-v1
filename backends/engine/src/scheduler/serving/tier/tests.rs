@@ -8794,3 +8794,209 @@ fn compact_bound_distinguishes_additive_catalogue_listing_from_forgetting_shrunk
     assert!(!sched.tier.has_pending_listings());
     assert!(!sched.tier.has_pending_forgetting_listings());
 }
+
+/// Regression for `#1377` (Curve 3 S7 `reservation=7 left=Some(0)` -> `Shortage`):
+/// `Message::TailDemand(..., include_held = true)` must count unhosted blocks already resolved
+/// from `BufferPool` (`CachedBlock`) even when they have not yet been learned into local
+/// `Contexts` (e.g. awaiting an in-flight `PendingListing` or `Completion::Committed`). Once
+/// `Catalogue::learned` inserts them before `DemoteUnheld`, all blocks fit cleanly inside the
+/// reserved unit count with zero oversubscription and empty `shortfall`.
+#[test]
+fn tail_demand_counts_unlearned_pool_blocks_so_subsequent_listing_and_demote_unheld_never_exceed_reservation()
+ {
+    let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    let (attach_tx, attach_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::AttachHost(vec![0], None, attach_tx));
+    assert_eq!(attach_rx.try_recv(), Ok(()));
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    let make_key = |tag: u8| {
+        let mut raw = [0u8; 32];
+        raw[0] = tag;
+        raw[31] = 0xA1;
+        Key(raw)
+    };
+    let k1 = make_key(1);
+    let k2 = make_key(2);
+    let k3 = make_key(3);
+    let k4 = make_key(4);
+
+    // Only `k1` and `k2` are in local `Contexts` when `TailDemand` runs; `k3` and `k4` exist in
+    // `BufferPool` (`CachedBlock`) and are still waiting to be learned by a listing.
+    sched.apply(Message::Relist);
+    finish_listing(
+        &mut sched,
+        &mut pool,
+        vec![(k1, 0, 16, 0, 1, 0), (k2, 0, 16, 0, 1, 0)],
+    );
+
+    let tail = cached(0, 0, [k1, k2, k3, k4]);
+    let (td_false_tx, td_false_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::TailDemand(Arc::clone(&tail), false, td_false_tx));
+    assert_eq!(
+        td_false_rx.try_recv().expect("TailDemand(false) answers"),
+        vec![2],
+        "include_held=false keeps counting only currently known unheld blocks"
+    );
+
+    let (td_true_tx, td_true_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::TailDemand(Arc::clone(&tail), true, td_true_tx));
+    let demand = td_true_rx.try_recv().expect("TailDemand(true) answers");
+    assert_eq!(
+        demand,
+        vec![4],
+        "include_held=true must include unlearned BufferPool tail blocks via cached.class"
+    );
+
+    // Before `DemoteUnheld` runs, the listing finishes and learns `k3` and `k4`.
+    sched.apply(Message::Relist);
+    finish_listing(
+        &mut sched,
+        &mut pool,
+        vec![
+            (k1, 0, 16, 0, 1, 0),
+            (k2, 0, 16, 0, 1, 0),
+            (k3, 0, 16, 0, 1, 0),
+            (k4, 0, 16, 0, 1, 0),
+        ],
+    );
+
+    let (demote_tx, demote_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::DemoteUnheld(
+        0,
+        Arc::clone(&tail),
+        Reservations::new(vec![(0, 77, demand[0])]),
+        demote_tx,
+    ));
+    sched.step();
+
+    let mut stored_under_77 = 0usize;
+    for (id, req) in drain_requests(&mut pool) {
+        if let PoolRequest::Store {
+            keys, reservation, ..
+        } = req
+        {
+            assert_eq!(reservation, Some(77));
+            stored_under_77 += keys.len();
+            push_completion(&mut pool, id, Completion::Stored { keys });
+        }
+    }
+    assert_eq!(stored_under_77, 4);
+    sched.step();
+
+    let demoted = demote_rx
+        .try_recv()
+        .expect("DemoteUnheld finishes once all 4 stores complete");
+    assert_eq!(demoted.unkept, None);
+    assert_eq!(demoted.blocks, 4);
+    assert!(demoted.shortfall.is_empty());
+}
+
+/// Regression for `#1377` Layer 2: when concurrent host-tier drift (e.g. `EvictHost`) leaves more
+/// live unheld tail blocks than a pass's granted reservation holds, `DemoteUnheld` must strictly
+/// enforce `reserved_stores[res] <= granted`, never submit an over-budget `Request::Store`,
+/// report the exact per-class `shortfall`, and finish cleanly on a renewed follow-up pass.
+#[test]
+fn demote_unheld_caps_stores_at_reservation_limit_and_reports_exact_shortfall_for_renewal() {
+    let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    let (attach_tx, attach_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::AttachHost(vec![0], None, attach_tx));
+    assert_eq!(attach_rx.try_recv(), Ok(()));
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    let keys: Vec<Key> = (1..=5u8)
+        .map(|i| {
+            let mut raw = [0u8; 32];
+            raw[0] = i;
+            raw[31] = 0xB2;
+            Key(raw)
+        })
+        .collect();
+    sched.apply(Message::Relist);
+    finish_listing(
+        &mut sched,
+        &mut pool,
+        keys.iter().map(|&k| (k, 0, 16, 0, 1, 0)).collect(),
+    );
+
+    // Pass 1: grant only 3 units for 5 live unheld blocks (simulating 2 blocks losing their host
+    // copy between `TailDemand` and `DemoteUnheld`).
+    let tail = cached(0, 0, keys.iter().copied());
+    let (demote_tx1, demote_rx1) = crossbeam_channel::bounded(1);
+    sched.apply(Message::DemoteUnheld(
+        0,
+        Arc::clone(&tail),
+        Reservations::new(vec![(0, 88, 3)]),
+        demote_tx1,
+    ));
+    sched.step();
+
+    let mut pass1_keys = Vec::new();
+    for (id, req) in drain_requests(&mut pool) {
+        if let PoolRequest::Store {
+            keys, reservation, ..
+        } = req
+        {
+            assert_eq!(reservation, Some(88));
+            pass1_keys.extend(keys.iter().copied());
+            push_completion(&mut pool, id, Completion::Stored { keys });
+        }
+    }
+    assert_eq!(
+        pass1_keys.len(),
+        3,
+        "DemoteUnheld must never submit more Request::Store keys than reservation 88's granted 3 units"
+    );
+    sched.step();
+
+    let demoted1 = demote_rx1
+        .try_recv()
+        .expect("Pass 1 replies as soon as the 3 in-flight stores settle");
+    assert_eq!(demoted1.unkept, None);
+    assert_eq!(demoted1.blocks, 3);
+    assert_eq!(demoted1.shortfall, vec![2]);
+
+    // Drain maintenance evictions from Pass 1 before Pass 2 renewal.
+    let _ = drain_requests(&mut pool);
+
+    // Pass 2: renew reservation for the exact `shortfall` (`2` units) and re-run `DemoteUnheld`.
+    let (demote_tx2, demote_rx2) = crossbeam_channel::bounded(1);
+    sched.apply(Message::DemoteUnheld(
+        0,
+        Arc::clone(&tail),
+        Reservations::new(vec![(0, 89, demoted1.shortfall[0])]),
+        demote_tx2,
+    ));
+    sched.step();
+
+    let mut pass2_keys = Vec::new();
+    for (id, req) in drain_requests(&mut pool) {
+        if let PoolRequest::Store {
+            keys, reservation, ..
+        } = req
+        {
+            assert_eq!(reservation, Some(89));
+            pass2_keys.extend(keys.iter().copied());
+            push_completion(&mut pool, id, Completion::Stored { keys });
+        }
+    }
+    assert_eq!(pass2_keys.len(), 2);
+    for key in &pass2_keys {
+        assert!(
+            !pass1_keys.contains(key),
+            "Pass 2 must store only the 2 remaining blocks"
+        );
+    }
+    sched.step();
+
+    let demoted2 = demote_rx2
+        .try_recv()
+        .expect("Pass 2 finishes remaining 2 blocks cleanly");
+    assert_eq!(demoted2.unkept, None);
+    assert_eq!(demoted2.blocks, 2);
+    assert!(demoted2.shortfall.is_empty());
+}
