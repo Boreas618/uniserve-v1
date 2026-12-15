@@ -257,7 +257,10 @@ fn request_mentions_owner(req: &Request, target: OwnerId) -> bool {
         | Request::Save { owner, .. }
         | Request::Restore { owner, .. }
         | Request::Replicate { owner, .. }
-        | Request::Import { owner, .. } => owner.0 == target.0,
+        | Request::Import { owner, .. }
+        | Request::Take { owner, .. }
+        | Request::SwapOut { owner, .. }
+        | Request::Seal { owner, .. } => owner.0 == target.0,
         Request::Grow { items, .. } => {
             let mut i: usize = 0;
             while i < items.len()
@@ -276,20 +279,38 @@ fn request_mentions_owner(req: &Request, target: OwnerId) -> bool {
     }
 }
 
-fn owners_conflict(a: &Request, b: &Request) -> bool {
-    match a {
+fn owners_conflict(earlier: &Request, later: &Request) -> bool {
+    match earlier {
+        Request::Commit { owner, class, .. } => match later {
+            // An earlier `Commit` publishes an already-placed block `< reach` (in `kv_ro` when
+            // dual-arena), whereas a later `Grow` only allocates new positions `>= reach` (in
+            // `kv_rw`). When their arenas are disjoint (`arenas_conflict == false`), they operate
+            // on disjoint blocks and arenas so one owner's deferred `kv_ro` commit never stalls an
+            // entire batched `kv_rw` decode step.
+            Request::Grow { .. } => false,
+            // A `Commit` and a later `Release` on distinct context classes (e.g. attention vs.
+            // overwritten GDN checkpoints) operate on disjoint per-class block tables.
+            Request::Release {
+                owner: r_owner,
+                class: r_class,
+                ..
+            } => owner.0 == r_owner.0 && *class == *r_class,
+            _ => request_mentions_owner(later, *owner),
+        },
         Request::Attach { owner, .. }
         | Request::Detach { owner, .. }
         | Request::Pin { owner, .. }
         | Request::Release { owner, .. }
-        | Request::Commit { owner, .. }
         | Request::Clone { owner, .. }
         | Request::Lend { owner, .. }
         | Request::Load { owner, .. }
         | Request::Save { owner, .. }
         | Request::Restore { owner, .. }
         | Request::Replicate { owner, .. }
-        | Request::Import { owner, .. } => request_mentions_owner(b, *owner),
+        | Request::Import { owner, .. }
+        | Request::Take { owner, .. }
+        | Request::SwapOut { owner, .. }
+        | Request::Seal { owner, .. } => request_mentions_owner(later, *owner),
         Request::Grow { items, .. } => {
             let mut i: usize = 0;
             while i < items.len()
@@ -297,7 +318,7 @@ fn owners_conflict(a: &Request, b: &Request) -> bool {
                     0 <= i <= items@.len(),
                 decreases items@.len() - i,
             {
-                if request_mentions_owner(b, items[i].0) {
+                if request_mentions_owner(later, items[i].0) {
                     return true;
                 }
                 i = i + 1;
@@ -309,7 +330,31 @@ fn owners_conflict(a: &Request, b: &Request) -> bool {
 }
 
 fn conflicts_with_deferred(earlier: &DeferredHot, later_req: &Request, later_arenas: &RequestArenas) -> bool {
-    arenas_conflict(&earlier.arenas, later_arenas) || owners_conflict(&earlier.request, later_req)
+    if owners_conflict(&earlier.request, later_req) {
+        return true;
+    }
+    // A deferred `Release` / `Detach` / `Lend` (for example one parked strictly behind its own
+    // owner's deferred `Commit(kv_ro)`) never allocates pages or raises an arena extent: unrelated
+    // owners' `Grow` / `Import` / `Attach` / `Release` / `Detach` / `Lend` requests commute safely
+    // without waiting behind it, while later `SetTarget` / `Evict` still observe strict arena order.
+    let earlier_non_allocating_owner_op = matches!(
+        &earlier.request,
+        Request::Release { .. } | Request::Detach { .. } | Request::Lend { .. }
+    );
+    if earlier_non_allocating_owner_op
+        && matches!(
+            later_req,
+            Request::Grow { .. }
+                | Request::Import { .. }
+                | Request::Attach { .. }
+                | Request::Release { .. }
+                | Request::Detach { .. }
+                | Request::Lend { .. }
+        )
+    {
+        return false;
+    }
+    arenas_conflict(&earlier.arenas, later_arenas)
 }
 
 fn queue_id_eq(a: QueueId, b: QueueId) -> (res: bool)
@@ -3610,6 +3655,195 @@ mod tests {
                 ..
             }]
         ));
+        assert!(!gate.has_deferred(q));
+    }
+
+    #[test]
+    fn commit_on_kv_ro_does_not_block_batched_grow_or_disjoint_class_release_but_serializes_same_class_release_and_detach() {
+        let mut gate = PoolGate::new();
+        let q = (1u32, 0u16);
+        gate.take(PoolGateInput::OpenQueue { queue: q });
+        let _ = drain(&mut gate);
+
+        // 1. Shrinking `SetTarget` on `kv_ro` (arena 4) enters `in_flight`.
+        gate.take(PoolGateInput::Submit {
+            queue: q,
+            lane: QueueLane::Hot,
+            engine_id: RequestId(1),
+            request: Request::SetTarget { arena: 4, bytes: 0 },
+            arenas: RequestArenas::Only(vec![4]),
+            shrinking_set_target: true,
+        });
+        assert!(matches!(
+            drain(&mut gate).as_slice(),
+            [PoolGateOutput::Admit {
+                engine_id: RequestId(1),
+                ..
+            }]
+        ));
+
+        // 2. Owner 10 submits `Commit(class 0)` targeting `kv_ro` (arena 4) -> deferred.
+        gate.take(PoolGateInput::Submit {
+            queue: q,
+            lane: QueueLane::Hot,
+            engine_id: RequestId(2),
+            request: Request::Commit {
+                owner: OwnerId(10),
+                class: 0,
+                at: 0,
+                key: crate::key::Key([1u8; 32]),
+                tokens: 16,
+                after: Vec::new(),
+            },
+            arenas: RequestArenas::Only(vec![4]),
+            shrinking_set_target: false,
+        });
+        assert!(drain(&mut gate).is_empty());
+
+        // 3. Batched `Grow([Owner 10, Owner 11])` targeting `kv_rw` (arena 3) MUST admit
+        //    immediately despite Owner 10's deferred `Commit` on `kv_ro`.
+        gate.take(PoolGateInput::Submit {
+            queue: q,
+            lane: QueueLane::Hot,
+            engine_id: RequestId(3),
+            request: Request::Grow {
+                group: GroupId(0),
+                stamp: 1,
+                items: vec![
+                    (OwnerId(10), vec![(0, 8)]),
+                    (OwnerId(11), vec![(0, 8)]),
+                ],
+            },
+            arenas: RequestArenas::Only(vec![3]),
+            shrinking_set_target: false,
+        });
+        assert!(matches!(
+            drain(&mut gate).as_slice(),
+            [PoolGateOutput::Admit {
+                engine_id: RequestId(3),
+                ..
+            }]
+        ));
+
+        // 4. Disjoint-class `Release(Owner 10, class 1)` (e.g. GDN checkpoint) with `Only([])`
+        //    MUST admit immediately; same-class `Release(Owner 10, class 0)` MUST defer behind
+        //    `Commit(Owner 10, class 0)`.
+        gate.take(PoolGateInput::Submit {
+            queue: q,
+            lane: QueueLane::Hot,
+            engine_id: RequestId(4),
+            request: Request::Release {
+                owner: OwnerId(10),
+                class: 1,
+                at: 0,
+                count: 1,
+                after: Vec::new(),
+            },
+            arenas: RequestArenas::Only(Vec::new()),
+            shrinking_set_target: false,
+        });
+        assert!(matches!(
+            drain(&mut gate).as_slice(),
+            [PoolGateOutput::Admit {
+                engine_id: RequestId(4),
+                ..
+            }]
+        ));
+
+        gate.take(PoolGateInput::Submit {
+            queue: q,
+            lane: QueueLane::Hot,
+            engine_id: RequestId(5),
+            request: Request::Release {
+                owner: OwnerId(10),
+                class: 0,
+                at: 0,
+                count: 1,
+                after: Vec::new(),
+            },
+            arenas: RequestArenas::Only(Vec::new()),
+            shrinking_set_target: false,
+        });
+        assert!(drain(&mut gate).is_empty());
+
+        // 5. `Detach(Owner 10)` defers behind `Commit`/`Release(Owner 10)`, while unrelated
+        //    `Detach(Owner 12)` and `Grow([Owner 11])` on `kv_rw` admit immediately.
+        gate.take(PoolGateInput::Submit {
+            queue: q,
+            lane: QueueLane::Hot,
+            engine_id: RequestId(6),
+            request: Request::Detach {
+                owner: OwnerId(10),
+                after: Vec::new(),
+            },
+            arenas: RequestArenas::Only(Vec::new()),
+            shrinking_set_target: false,
+        });
+        assert!(drain(&mut gate).is_empty());
+
+        gate.take(PoolGateInput::Submit {
+            queue: q,
+            lane: QueueLane::Hot,
+            engine_id: RequestId(7),
+            request: Request::Detach {
+                owner: OwnerId(12),
+                after: Vec::new(),
+            },
+            arenas: RequestArenas::Only(Vec::new()),
+            shrinking_set_target: false,
+        });
+        assert!(matches!(
+            drain(&mut gate).as_slice(),
+            [PoolGateOutput::Admit {
+                engine_id: RequestId(7),
+                ..
+            }]
+        ));
+
+        gate.take(PoolGateInput::Submit {
+            queue: q,
+            lane: QueueLane::Hot,
+            engine_id: RequestId(8),
+            request: Request::Grow {
+                group: GroupId(0),
+                stamp: 2,
+                items: vec![(OwnerId(11), vec![(0, 16)])],
+            },
+            arenas: RequestArenas::Only(vec![3]),
+            shrinking_set_target: false,
+        });
+        assert!(matches!(
+            drain(&mut gate).as_slice(),
+            [PoolGateOutput::Admit {
+                engine_id: RequestId(8),
+                ..
+            }]
+        ));
+
+        // 6. Completing `SetTarget(4)` releases `Commit(2) -> Release(5) -> Detach(6)` in order.
+        gate.take(PoolGateInput::Complete {
+            queue: q,
+            pool_id: RequestId(1),
+            is_refused: false,
+            is_intermediate_follow: false,
+            is_copy: false,
+            default_lane: QueueLane::Hot,
+        });
+        let _ = drain(&mut gate);
+        for expected_id in [2u64, 5, 6] {
+            assert!(gate.has_ready_online(q));
+            gate.take(PoolGateInput::ReleaseDeferred {
+                queue: q,
+                import: false,
+            });
+            assert!(matches!(
+                drain(&mut gate).as_slice(),
+                [PoolGateOutput::Admit {
+                    engine_id,
+                    ..
+                }] if *engine_id == RequestId(expected_id)
+            ));
+        }
         assert!(!gate.has_deferred(q));
     }
 }

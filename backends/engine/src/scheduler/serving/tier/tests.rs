@@ -8743,58 +8743,6 @@ fn maintenance_behind_stores_and_cold_kept_evicts_remain_on_cold_lane() {
     );
 }
 
-/// Regression for `#1259 (B)`: an additive `Listing::Catalogue { forget: false }` emitted by
-/// temporary switch-host attachment (`attach_host`) never forgets GPU blocks and must not stall
-/// `BoundMode::Compact` (`has_pending_forgetting_listings() == false`), whereas a forgetting
-/// `Listing::Shrunk` still gates `BoundMode::Compact` (`has_pending_forgetting_listings() == true`).
-#[test]
-fn compact_bound_distinguishes_additive_catalogue_listing_from_forgetting_shrunk_listing() {
-    use storage::queue::Lane;
-
-    let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
-    finish_listing(&mut sched, &mut pool, Vec::new());
-
-    // Attaching a switch host class submits an additive `Listing::Catalogue { forget: false }`.
-    sched.attach_host(vec![0], Some(10_000_000_000));
-    sched.step();
-    assert!(
-        sched.tier.has_pending_listings(),
-        "attach_host must emit a catalogue listing"
-    );
-    assert!(
-        !sched.tier.has_pending_forgetting_listings(),
-        "additive Listing::Catalogue {{ forget: false }} must not count as a forgetting listing"
-    );
-
-    // A post-shrink `Listing::Shrunk` forgets evicted blocks and MUST count as forgetting.
-    sched.relist_shrunk();
-    assert!(
-        sched.tier.has_pending_forgetting_listings(),
-        "Listing::Shrunk must count as a forgetting listing for BoundMode::Compact"
-    );
-
-    // Drain both cold listings cleanly (a second cold `List` posts once the first answers).
-    for _ in 0..4 {
-        sched.step();
-        let cold = drain_requests_on(&mut pool, Lane::Cold);
-        if cold.is_empty() && !sched.tier.has_pending_listings() {
-            break;
-        }
-        for (id, req) in cold {
-            if matches!(req, PoolRequest::List) {
-                push_completion_on(
-                    &mut pool,
-                    Lane::Cold,
-                    id,
-                    Completion::Listing { keys: Vec::new() },
-                );
-            }
-        }
-    }
-    assert!(!sched.tier.has_pending_listings());
-    assert!(!sched.tier.has_pending_forgetting_listings());
-}
-
 /// Regression for `#1377` (Curve 3 S7 `reservation=7 left=Some(0)` -> `Shortage`):
 /// `Message::TailDemand(..., include_held = true)` must count unhosted blocks already resolved
 /// from `BufferPool` (`CachedBlock`) even when they have not yet been learned into local

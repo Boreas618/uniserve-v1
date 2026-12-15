@@ -5537,3 +5537,428 @@ fn urgent_converge_target_completes_within_slice_despite_sibling_ready_import() 
     );
     assert_eq!(hosted.refused, 0);
 }
+
+/// Regression for S6 per-arena isolation collapse (`BufferPool::request_arenas` wildcard fallback
+/// and `PoolGate::owners_conflict` on `Commit(kv_ro) -> Grow(kv_rw)`):
+/// While `SetTarget(kv_ro)` is converging 24 unheld tail blocks in `Maintenance::ConvergeTarget`,
+/// submitting `Release`, `Commit(owner 2, kv_ro)`, batched `Grow([owner 2, owner 4], kv_rw)`, and
+/// `Import(owner 3, kv_rw)` on the same queue pair must NOT freeze `kv_rw` traffic: `Release`,
+/// batched `Grow`, and `Import` all execute immediately while `SetTarget(kv_ro)` is still
+/// converging, whereas `Commit(owner 2, kv_ro)` stays deferred behind `SetTarget(kv_ro)` and
+/// completes cleanly once `SetTarget(kv_ro)` finishes.
+#[test]
+fn dual_arena_kv_ro_shrink_does_not_block_release_commit_batched_grow_or_import() {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::ZERO, None);
+    let mut engine = open_with_layout(&mut hosted, &dual_arena_layout(32));
+
+    let mut next_id = 1u64;
+    // Populate 24 unheld cached blocks in `kv_ro` (arena 1) at offsets `64..=24*64` so
+    // `SetTarget(1, 64)` takes multiple `ConvergeTarget` turns under `maintenance_slice == 0`.
+    engine.submit(
+        next_id,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    next_id += 1;
+    settle(&mut hosted, 10);
+    let _ = drain_completions(&mut engine);
+
+    engine.submit(
+        next_id,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0u8, 24 * 64)])],
+        },
+    );
+    next_id += 1;
+    settle(&mut hosted, 20);
+    let q_grow = engine.question();
+    let offsets: Vec<Option<u64>> = (1..=24).map(|i| Some((i as u64) * 64)).collect();
+    engine.submit(
+        next_id,
+        Request::Reply {
+            question: q_grow,
+            offsets,
+            moves: Vec::new(),
+        },
+    );
+    next_id += 1;
+    settle(&mut hosted, 30);
+    let _ = drain_completions(&mut engine);
+
+    let ro_keys = keys(24, 0x7C);
+    for (at, key) in ro_keys.iter().copied().enumerate() {
+        engine.submit(
+            next_id,
+            Request::Commit {
+                owner: OwnerId(1),
+                class: 0,
+                at: at as u32,
+                key,
+                tokens: 64,
+                after: vec![(GroupId(0), 1)],
+            },
+        );
+        next_id += 1;
+    }
+    engine.complete(1);
+    settle(&mut hosted, 40);
+    let mut now = 50u64;
+    let mut placed_ro = 0usize;
+    for _ in 0..64 {
+        let events = drain_completions(&mut engine);
+        let mut answered = false;
+        for (_, (_, comp)) in events {
+            match comp {
+                Completion::Upcall {
+                    question,
+                    migrate,
+                    demands,
+                    ..
+                } => {
+                    let reply_offsets: Vec<Option<u64>> = if migrate {
+                        Vec::new()
+                    } else {
+                        (0..demands.len())
+                            .map(|_| {
+                                placed_ro += 1;
+                                Some((placed_ro as u64) * 64)
+                            })
+                            .collect()
+                    };
+                    engine.submit(
+                        next_id,
+                        Request::Reply {
+                            question,
+                            offsets: reply_offsets,
+                            moves: Vec::new(),
+                        },
+                    );
+                    next_id += 1;
+                    answered = true;
+                }
+                Completion::Move { id, .. } => {
+                    engine.submit(
+                        next_id,
+                        Request::Moved {
+                            id,
+                            ok: true,
+                            after: Vec::new(),
+                        },
+                    );
+                    next_id += 1;
+                    answered = true;
+                }
+                _ => {}
+            }
+        }
+        if !answered {
+            break;
+        }
+        settle(&mut hosted, now);
+        now += 10;
+    }
+    assert_eq!(placed_ro, 24);
+
+    // Detach Owner 1 (unpinning all 24 `kv_ro` blocks) and attach Owners 2, 3, 4, 5.
+    engine.submit(
+        next_id,
+        Request::Detach {
+            owner: OwnerId(1),
+            after: Vec::new(),
+        },
+    );
+    next_id += 1;
+    settle(&mut hosted, now);
+    now += 10;
+    for (_, (_, comp)) in drain_completions(&mut engine) {
+        if let Completion::Upcall {
+            question,
+            migrate: true,
+            ..
+        } = comp
+        {
+            engine.submit(
+                next_id,
+                Request::Reply {
+                    question,
+                    offsets: Vec::new(),
+                    moves: Vec::new(),
+                },
+            );
+            next_id += 1;
+        }
+    }
+    settle(&mut hosted, now);
+    now += 10;
+    let _ = drain_completions(&mut engine);
+
+    for owner_id in [2u64, 3, 4, 5] {
+        engine.submit(
+            next_id,
+            Request::Attach {
+                owner: OwnerId(owner_id),
+                group: GroupId(0),
+            },
+        );
+        next_id += 1;
+    }
+    settle(&mut hosted, now);
+    now += 10;
+    let _ = drain_completions(&mut engine);
+
+    // Give Owner 2 two private blocks (2 * 64 tokens: pos 0 to Commit, pos 1 to Release) and
+    // Owner 5 one private block (64 tokens) to Lend for Owner 3's Import.
+    engine.submit(
+        next_id,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 2,
+            items: vec![
+                (OwnerId(2), vec![(0u8, 2 * 64)]),
+                (OwnerId(5), vec![(0u8, 64)]),
+            ],
+        },
+    );
+    next_id += 1;
+    settle(&mut hosted, now);
+    now += 10;
+    let mut rw_off = 0u64;
+    for _ in 0..8 {
+        let mut answered = false;
+        for (_, (_, comp)) in drain_completions(&mut engine) {
+            if let Completion::Upcall {
+                question,
+                migrate: false,
+                demands,
+                ..
+            } = comp
+            {
+                let mut offsets = Vec::with_capacity(demands.len());
+                for _ in 0..demands.len() {
+                    offsets.push(Some(rw_off));
+                    rw_off += 64;
+                }
+                engine.submit(
+                    next_id,
+                    Request::Reply {
+                        question,
+                        offsets,
+                        moves: Vec::new(),
+                    },
+                );
+                next_id += 1;
+                answered = true;
+            }
+        }
+        if !answered {
+            break;
+        }
+        settle(&mut hosted, now);
+        now += 10;
+    }
+
+    // Lend Owner 5 so Owner 3 can import from it.
+    engine.submit(
+        next_id,
+        Request::Lend {
+            owner: OwnerId(5),
+            lease: 10_000,
+            after: Vec::new(),
+        },
+    );
+    next_id += 1;
+    settle(&mut hosted, now);
+    now += 10;
+    let _ = drain_completions(&mut engine);
+
+    let session_id = hosted.queues.keys().next().expect("single client").0;
+
+    // Now submit:
+    // 1. `SetTarget(kv_ro = 1, bytes = 64)` -> enters multi-slice `ConvergeTarget`
+    // 2. `Release(Owner 2, class 0, at 1, count 1)` -> `Only([kv_rw = 0])`, must NOT defer
+    // 3. `Commit(Owner 2, class 0, at 0)` -> targets `kv_ro` (arena 1), MUST defer behind SetTarget
+    // 4. Batched `Grow([Owner 2 -> 3 * 64, Owner 4 -> 64])` -> targets `kv_rw` (arena 0), MUST
+    //    bypass BOTH `SetTarget(kv_ro)` AND Owner 2's deferred `Commit(kv_ro)`!
+    // 5. `Import(Owner 3)` -> targets `kv_rw` (arena 0), MUST bypass `SetTarget(kv_ro)`!
+    let shrink_ro_id = next_id;
+    next_id += 1;
+    engine.submit(
+        shrink_ro_id,
+        Request::SetTarget {
+            arena: 1,
+            bytes: 64,
+        },
+    );
+    let release_id = next_id;
+    next_id += 1;
+    engine.submit(
+        release_id,
+        Request::Release {
+            owner: OwnerId(2),
+            class: 0,
+            at: 1,
+            count: 1,
+            after: Vec::new(),
+        },
+    );
+    let commit_ro_id = next_id;
+    next_id += 1;
+    engine.submit(
+        commit_ro_id,
+        Request::Commit {
+            owner: OwnerId(2),
+            class: 0,
+            at: 0,
+            key: Key([0xAA; 32]),
+            tokens: 64,
+            after: Vec::new(),
+        },
+    );
+    let batched_grow_id = next_id;
+    next_id += 1;
+    engine.submit(
+        batched_grow_id,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 3,
+            items: vec![
+                (OwnerId(2), vec![(0u8, 3 * 64)]),
+                (OwnerId(4), vec![(0u8, 64)]),
+            ],
+        },
+    );
+    let import_rw_id = next_id;
+    next_id += 1;
+    engine.submit(
+        import_rw_id,
+        Request::Import {
+            owner: OwnerId(3),
+            tables: vec![(0u8, 0, 1)],
+            lender: storage::runtime::Lender {
+                endpoint: None,
+                session: session_id,
+                owner: OwnerId(5),
+            },
+            follow: false,
+            transport: storage::runtime::TransportCode(0),
+            trace: 77,
+        },
+    );
+
+    // Run 8 turns under `maintenance_slice == 0`: `SetTarget(kv_ro)` stays in `ConvergeTarget`,
+    // yet `Release`, batched `Grow` (arena 0 upcall), and `Import` (arena 0 upcall) ALL execute
+    // immediately, while `Commit(kv_ro)` stays deferred.
+    let mut early_events = Vec::new();
+    let mut rw_upcalls = 0usize;
+    for _ in 0..8 {
+        let _ = hosted.turn(DEPLOYMENT, now);
+        now += 10;
+        for event in drain_completions(&mut engine) {
+            if let (
+                Lane::Hot,
+                (
+                    RequestId(0),
+                    Completion::Upcall {
+                        question,
+                        migrate: false,
+                        arena: Some(0),
+                        demands,
+                        ..
+                    },
+                ),
+            ) = &event
+            {
+                rw_upcalls += 1;
+                let mut offsets = Vec::with_capacity(demands.len());
+                for _ in 0..demands.len() {
+                    offsets.push(Some(rw_off));
+                    rw_off += 64;
+                }
+                engine.submit(
+                    next_id,
+                    Request::Reply {
+                        question: *question,
+                        offsets,
+                        moves: Vec::new(),
+                    },
+                );
+                next_id += 1;
+            }
+            early_events.push(event);
+        }
+    }
+    assert!(
+        hosted.pool.has_urgent_maintenance(),
+        "SetTarget(kv_ro) with 24 tail blocks and zero slice must stay in ConvergeTarget"
+    );
+    assert!(
+        early_events.iter().any(|(lane, (id, comp))| {
+            *lane == Lane::Hot && *id == RequestId(release_id) && *comp == Completion::Done
+        }),
+        "Release must bypass in-flight SetTarget(kv_ro): {early_events:?}"
+    );
+    assert!(
+        early_events.iter().any(|(lane, (id, comp))| {
+            *lane == Lane::Hot
+                && *id == RequestId(batched_grow_id)
+                && matches!(comp, Completion::Place { .. })
+        }),
+        "batched Grow([Owner 2, Owner 4]) on kv_rw must bypass both SetTarget(kv_ro) and Owner 2's \
+         deferred Commit(kv_ro): {early_events:?}"
+    );
+    assert!(
+        rw_upcalls >= 2,
+        "both batched Grow and Import on kv_rw must allocate while SetTarget(kv_ro) is still \
+         converging (rw_upcalls={rw_upcalls}, early_events={early_events:?})"
+    );
+    assert!(
+        !early_events
+            .iter()
+            .any(|(_, (id, _))| *id == RequestId(commit_ro_id)),
+        "Commit(kv_ro) must remain deferred while SetTarget(kv_ro) is converging: {early_events:?}"
+    );
+
+    // Finish `SetTarget(kv_ro)` and verify deferred `Commit(kv_ro)` then executes cleanly.
+    let mut saw_resized = false;
+    let mut saw_commit_upcall = false;
+    for _ in 0..64 {
+        let _ = hosted.turn(DEPLOYMENT, now);
+        now += 10;
+        for (_, (id, comp)) in drain_completions(&mut engine) {
+            if id == RequestId(shrink_ro_id) && comp == (Completion::Resized { bytes: 64 }) {
+                saw_resized = true;
+            }
+            if let Completion::Upcall {
+                question,
+                migrate: false,
+                arena: Some(1),
+                ..
+            } = comp
+            {
+                saw_commit_upcall = true;
+                engine.submit(
+                    next_id,
+                    Request::Reply {
+                        question,
+                        offsets: vec![Some(0)],
+                        moves: Vec::new(),
+                    },
+                );
+                next_id += 1;
+            }
+        }
+        if saw_resized && saw_commit_upcall {
+            break;
+        }
+    }
+    assert!(saw_resized, "SetTarget(kv_ro) must finish cleanly");
+    assert!(
+        saw_commit_upcall,
+        "deferred Commit(kv_ro) must run after SetTarget(kv_ro) completes"
+    );
+    assert_eq!(hosted.refused, 0);
+}

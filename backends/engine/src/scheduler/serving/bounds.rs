@@ -2358,7 +2358,6 @@ impl Scheduler {
                 || pending_compact_retires
                 || self.allocator.has_unstarted(arena)
                 || self.pair.has_moves()
-                || self.tier.has_pending_forgetting_listings()
                 || evictions_in_flight
                 || copies_reading_arena
                 || pending_releases
@@ -6053,5 +6052,133 @@ mod tests {
             "shrinking drain must end every remaining bound"
         );
         assert!(sched.arenas.bounds.is_empty());
+    }
+
+    /// Regression for S6 `RoToRw` `350–635ms` `BoundMode::Compact` stalls:
+    /// When a shrinking `SetTarget(kv_ro)` returns short and `arenas.rs` fires a background
+    /// `relist_shrunk()` (`Request::List` on `Lane::Cold`), `advance_compact_bounds` MUST NOT wait
+    /// for the cold full-pool listing to finish before probing `migrate(&[])` and answering
+    /// `Bounded::Held`; the cold listing continues reconciling asynchronously in the background.
+    #[test]
+    fn compact_bound_does_not_wait_for_in_flight_cold_relist_shrunk() {
+        let part = PAGE;
+        let (mut sched, mut pool, submitted, _stamped) = make_dual_scheduler(2, 2);
+        finish_initial_listing(&mut sched, &mut pool);
+
+        // Seed one published key in `catalogue` so `has_cached_evictables()` is `true` and a
+        // short `SetTarget(kv_ro)` triggers `relist_shrunk()` on `Lane::Cold`.
+        let key = storage::Key([0x42; 32]);
+        let _ = sched.blocks.catalogue.identity(key, 0);
+
+        // Mark both `kv_ro` (arena 1) pages occupied so the tail is pinned at 2 units.
+        let held_pages: Vec<storage::runtime::Page> = (0u64..2)
+            .map(|i| storage::runtime::Page {
+                arena: 1,
+                offset: i * PAGE,
+                bytes: PAGE,
+            })
+            .collect();
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Upcall {
+                question: 1,
+                migrate: false,
+                arena: Some(1),
+                demands: Vec::new(),
+                held: Some(held_pages),
+            },
+        );
+        sched.step();
+        let _ = drain_requests(&mut pool);
+        assert_eq!(sched.allocator.usage(1), (2 * part, 2 * part));
+
+        // Start `BoundMode::Compact` targeting 1 unit on `kv_ro` (arena 1).
+        let (bound_tx, bound_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(
+            1,
+            1,
+            None,
+            crate::scheduler::BoundMode::Compact,
+            bound_tx,
+        ));
+        sched.step();
+
+        // Answer `Lease` + `SetTarget(1 * part)` short (`2 * part`).
+        let mut saw_set_target = false;
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Lease { .. } => push_completion(&mut pool, id, Completion::Done),
+                PoolRequest::SetTarget { arena: 1, bytes } if bytes == part => {
+                    saw_set_target = true;
+                    push_completion(&mut pool, id, Completion::Resized { bytes: 2 * part });
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_set_target, "Compact bound must submit SetTarget first");
+
+        // Next step triggers `relist_shrunk()` (`PoolRequest::List` on `Lane::Cold`). Deliberately
+        // leave that cold `List` UNANSWERED (`has_pending_listings() == true`): `BoundMode::Compact`
+        // must still enter `Probing` immediately and launch its carrier batch without stalling.
+        let batches_before = submitted.lock().unwrap().len();
+        sched.step();
+        assert!(
+            sched.tier.has_pending_listings(),
+            "short SetTarget(kv_ro) with cached blocks must still submit background relist_shrunk()"
+        );
+        let mut cold_reqs = Vec::new();
+        let mut record = Vec::new();
+        while pool
+            .next_request_on(storage::queue::Lane::Cold, &mut record)
+            .unwrap()
+        {
+            cold_reqs.push(PoolRequest::decode(&record).unwrap());
+        }
+        let list_id = cold_reqs
+            .iter()
+            .find_map(|(id, req)| matches!(req, PoolRequest::List).then_some(*id))
+            .expect("relist_shrunk() must post Request::List on Lane::Cold");
+        assert!(
+            submitted.lock().unwrap().len() > batches_before,
+            "BoundMode::Compact must launch its Probing carrier immediately while cold \
+             relist_shrunk() is still in flight"
+        );
+
+        // Answer the empty `migrate(&[])` probe while `list_id` is STILL unanswered: the bound
+        // must settle as `Bounded::Held` immediately.
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Upcall {
+                question: 2,
+                migrate: true,
+                arena: Some(1),
+                demands: Vec::new(),
+                held: None,
+            },
+        );
+        sched.step();
+        match bound_rx.try_recv() {
+            Ok(Bounded::Held { reach, .. }) => assert_eq!(reach, 2),
+            other => panic!(
+                "Compact bound must answer Bounded::Held immediately despite in-flight cold \
+                 relist_shrunk(), got {other:?}"
+            ),
+        }
+        assert!(
+            sched.tier.has_pending_listings(),
+            "background cold relist_shrunk() must still be tracked until answered"
+        );
+
+        // Completing the background cold `List` afterwards drains cleanly.
+        let mut comp_rec = Vec::new();
+        Completion::Listing { keys: Vec::new() }.encode(list_id, &mut comp_rec);
+        assert!(
+            pool.complete_on(storage::queue::Lane::Cold, &comp_rec)
+                .unwrap()
+        );
+        sched.step();
+        assert!(!sched.tier.has_pending_listings());
     }
 }
