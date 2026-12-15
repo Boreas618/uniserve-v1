@@ -574,7 +574,11 @@ fn reserve_switch_host_with_cache<'a>(
                 .detach_temporary_host_parts(&newly_server_attached);
         }
         for name in &newly_server_attached {
-            let _ = ctx.head.detach_host(name.clone());
+            if let Ok(true) = ctx.head.detach_host(name.clone()) {
+                ctx.binding
+                    .host_parts()
+                    .evict_region(Some(ctx.head.deployment()), name);
+            }
         }
         // Any pre-existing host region that already grew on the Storage Server before a later
         // class failed stays at its new `active_units` server-side: ensure its newly active prefix
@@ -793,6 +797,11 @@ fn detach_hosts_while(
     for entry in attached {
         match head.detach_host(entry.name.clone()) {
             Ok(retired) => {
+                if retired {
+                    binding
+                        .host_parts()
+                        .evict_region(Some(head.deployment()), &entry.name);
+                }
                 tracing::info!(
                     class = entry.class,
                     region = %entry.name,

@@ -15,6 +15,25 @@ use crate::{
 };
 
 /// Non-destructively faults physical pages and installs PTEs for `[pointer, pointer + len)`
+/// BEFORE entering `driver_gate`, chunked into `chunk_bytes` slices so each `madvise` syscall
+/// releases Linux `mm->mmap_lock` promptly instead of stalling concurrent `cuMemHostRegister_v2`
+/// calls across a multi-hundred-MiB segment.
+fn prefault_host_range_chunked(pointer: *mut u8, len: usize, read_only: bool, chunk_bytes: usize) {
+    if len == 0 {
+        return;
+    }
+    let step = chunk_bytes.max(1);
+    let mut offset = 0usize;
+    while offset < len {
+        let slice = (len - offset).min(step);
+        // SAFETY: `[pointer + offset, pointer + offset + slice)` is a subslice of the
+        // caller-owned live mapping `[pointer, pointer + len)`.
+        prefault_host_range(unsafe { pointer.add(offset) }, slice, read_only);
+        offset += slice;
+    }
+}
+
+/// Non-destructively faults physical pages and installs PTEs for `[pointer, pointer + len)`
 /// BEFORE entering `driver_gate`.
 ///
 /// On Linux `memfd` mappings (e.g. `TransferServer` host transfers or calibration), newly extended
@@ -469,6 +488,23 @@ impl HostRegistration {
         }
     }
 
+    /// Non-destructively prefaults host pages covering `[pointer, pointer + bytes)` in
+    /// `chunk_bytes`-sized `madvise` slices so a caller can fault sparse `memfd` mappings outside
+    /// per-segment initialization locks without holding Linux `mm->mmap_lock` across an entire
+    /// segment while sibling threads run `cuMemHostRegister_v2`.
+    ///
+    /// # Safety
+    /// `[pointer, pointer + bytes)` must be a live mapping owned by the caller for the duration
+    /// of the call.
+    pub unsafe fn prefault_range_chunked(
+        pointer: *mut u8,
+        bytes: usize,
+        read_only: bool,
+        chunk_bytes: usize,
+    ) {
+        prefault_host_range_chunked(pointer, bytes, read_only, chunk_bytes);
+    }
+
     /// Non-destructively prefaults host pages covering `[pointer, pointer + bytes)` so a caller
     /// can fault sparse `memfd` mappings outside per-segment initialization locks before calling
     /// [`HostRegistration::register_prefaulted`].
@@ -539,7 +575,11 @@ impl HostRegistration {
 
         if prefault {
             let read_only = (flags & sys::CU_MEMHOSTREGISTER_READ_ONLY) != 0;
-            prefault_host_range(pointer.as_ptr(), bytes, read_only);
+            let chunk = DeviceAllocation::granularity(background, device)
+                .ok()
+                .filter(|&g| g > 0)
+                .unwrap_or(bytes);
+            prefault_host_range_chunked(pointer.as_ptr(), bytes, read_only, chunk);
         }
 
         {

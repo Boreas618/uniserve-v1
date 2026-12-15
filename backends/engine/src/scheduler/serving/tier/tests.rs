@@ -9091,3 +9091,159 @@ fn demote_unheld_caps_stores_at_reservation_limit_and_reports_exact_shortfall_fo
     assert_eq!(demoted2.blocks, 2);
     assert!(demoted2.shortfall.is_empty());
 }
+
+/// A draining epoch (`running == 0`, `requests.is_empty()`) that has previously measured a GPU
+/// step duration must keep `online_step_time() == None` and `effective_copy_budget() == None`
+/// (full PCIe offload speed) while still pacing CPU background maintenance via
+/// `measured_step_time()` and yielding unconditionally whenever `should_yield()` fires, so
+/// handover control messages (`Bound`, `Resize`, `Holders`, `Lends`) never stall behind a
+/// multi-hundred-millisecond synchronous maintenance burst.
+#[test]
+fn draining_scheduler_slices_background_work_and_yields_unconditionally() {
+    let (mut sched, mut pool, _) = make_dual_host_tier_scheduler(16);
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    // Simulate a previously serving epoch that has now drained to `running == 0` with a
+    // measured 10ms GPU step duration and a calibrated host link.
+    sched
+        .exec
+        .step_times
+        .insert(("decode".to_owned(), 1, 1), 10_000);
+    sched.tier.host_link_bytes_per_second = Some(16 << 30);
+    assert!(sched.requests.is_empty());
+    assert_eq!(
+        sched.measured_step_time(),
+        Some(std::time::Duration::from_millis(10))
+    );
+    assert!(
+        sched.online_step_time().is_none(),
+        "draining epoch with zero running requests must keep online_step_time() == None"
+    );
+    assert!(
+        sched.effective_copy_budget().is_none(),
+        "draining epoch must keep full PCIe copy speed (unthrottled effective_copy_budget)"
+    );
+    assert!(
+        sched.background_deadline(Instant::now()).is_some(),
+        "draining epoch with measured step time must keep a bounded CPU maintenance deadline"
+    );
+
+    // 1. `TailDemand` defers into `pending_tail_demands` even at `running == 0`.
+    let tail_keys: Vec<Key> = (1..=64u8)
+        .map(|i| {
+            let mut raw = [0u8; 32];
+            raw[0] = i;
+            raw[31] = 0xD1;
+            Key(raw)
+        })
+        .collect();
+    let tail_blocks = cached(0, 0, tail_keys.iter().copied());
+    let (tail_tx, tail_rx) = crossbeam_channel::bounded(1);
+    sched.enqueue_or_answer_tail_demand(tail_blocks, false, tail_tx);
+    assert!(
+        sched.has_ready_background(),
+        "draining scheduler must defer TailDemand into incremental slices"
+    );
+    assert!(
+        tail_rx.try_recv().is_err(),
+        "deferred TailDemand must not finish synchronously during enqueue"
+    );
+
+    // 2. When `should_yield()` reports an inbox message, `advance_background` yields immediately
+    //    without touching the queued work (both with a deadline and with `deadline == None`).
+    let progressed = sched.advance_background(Instant::now(), &mut || true);
+    assert!(!progressed);
+    assert!(
+        tail_rx.try_recv().is_err(),
+        "advance_background must yield before advancing queued work when should_yield() is true"
+    );
+
+    // Even when `step_times` is cleared (`deadline == None`), `advance_tail_demands` must still
+    // honor `should_yield()` unconditionally rather than running synchronously to completion.
+    sched.exec.step_times.clear();
+    assert!(sched.background_deadline(Instant::now()).is_none());
+    sched.advance_tail_demands(None, &mut || true);
+    assert!(
+        tail_rx.try_recv().is_err(),
+        "advance_tail_demands must honor should_yield() even when deadline is None"
+    );
+
+    // 3. Re-enable measured step time and verify normal steps drain the queue cleanly.
+    sched
+        .exec
+        .step_times
+        .insert(("decode".to_owned(), 1, 1), 10_000);
+    for _ in 0..16 {
+        sched.advance_background(Instant::now(), &mut || false);
+        if !sched.has_ready_background() {
+            break;
+        }
+    }
+    assert!(!sched.has_ready_background());
+    assert!(
+        tail_rx.try_recv().is_ok(),
+        "TailDemand must complete once should_yield() clears"
+    );
+
+    // 4. `detach_host` at `running == 0` with measured step time defers `ForgetTier` digests
+    //    incrementally instead of firing a monolithic synchronous `ForgetTier` burst.
+    let switch_keys: Vec<Key> = (1..=32u8)
+        .map(|i| {
+            let mut raw = [0u8; 32];
+            raw[0] = i;
+            raw[31] = 0xD2;
+            Key(raw)
+        })
+        .collect();
+    let (mut switch_sched, mut switch_pool) = switch_host_with_cached(&switch_keys);
+    switch_sched.list_catalogue(false);
+    switch_sched.step();
+    let list_id = drain_requests(&mut switch_pool)
+        .into_iter()
+        .find_map(|(id, req)| matches!(req, PoolRequest::List).then_some(id))
+        .expect("list_catalogue submits Request::List");
+    push_completion(
+        &mut switch_pool,
+        list_id,
+        Completion::Listing {
+            keys: switch_keys
+                .iter()
+                .map(|&k| (k, 0, 16, 0b010, 0, 1))
+                .collect(),
+        },
+    );
+    switch_sched.step();
+    assert_eq!(
+        switch_sched.serving.contexts().tier_blocks().len(),
+        switch_keys.len()
+    );
+    assert!(switch_sched.requests.is_empty());
+    switch_sched
+        .exec
+        .step_times
+        .insert(("decode".to_owned(), 1, 1), 10_000);
+    assert!(switch_sched.online_step_time().is_none());
+    assert!(switch_sched.measured_step_time().is_some());
+
+    let (detach_tx, detach_rx) = crossbeam_channel::bounded(1);
+    switch_sched.apply(Message::DetachHost(vec![0], detach_tx));
+    assert_eq!(detach_rx.try_recv(), Ok(()));
+    assert_eq!(
+        switch_sched.tier.pending_forget_tier.len(),
+        switch_keys.len(),
+        "draining scheduler with measured step time must defer detached ForgetTier digests"
+    );
+    // Yielding on `should_yield()` must leave `pending_forget_tier` untouched even when
+    // `deadline` is `None`.
+    let before = switch_sched.tier.pending_forget_tier.len();
+    assert!(!switch_sched.advance_pending_forget_tier(None, &mut || true));
+    assert_eq!(switch_sched.tier.pending_forget_tier.len(), before);
+
+    for _ in 0..16 {
+        switch_sched.advance_background(Instant::now(), &mut || false);
+        if !switch_sched.has_ready_background() {
+            break;
+        }
+    }
+    assert!(switch_sched.tier.pending_forget_tier.is_empty());
+}

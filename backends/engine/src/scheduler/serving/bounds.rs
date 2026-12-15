@@ -433,7 +433,7 @@ impl Scheduler {
         include_held: bool,
         reply: Sender<Vec<u32>>,
     ) {
-        if blocks.is_empty() || self.online_step_time().is_none() {
+        if blocks.is_empty() || self.measured_step_time().is_none() {
             let _ = reply.send(self.tail_host_demand(&blocks, include_held));
             return;
         }
@@ -462,9 +462,13 @@ impl Scheduler {
         while let Some(mut pending) = self.tier.pending_tail_demands.pop_front() {
             let mut yielded = false;
             while pending.cursor < pending.blocks.len() {
+                if should_yield() {
+                    yielded = true;
+                    break;
+                }
                 if let Some(limit) = deadline {
                     let now = Instant::now();
-                    if now >= limit || should_yield() {
+                    if now >= limit {
                         yielded = true;
                         break;
                     }

@@ -836,12 +836,22 @@ impl HostMapping {
             return Ok(());
         };
         let base = self._memory.address as *mut u8;
+        let prefault_chunk = DeviceAllocation::granularity(background, *device)
+            .ok()
+            .filter(|&g| g > 0);
         table.ensure_units_with_prefault(
             active_units,
             |offset, len| {
                 // SAFETY: `[base + offset, base + offset + len)` lies strictly within
                 // `self._memory`, which stays mapped for the lifetime of `&self`.
-                unsafe { HostRegistration::prefault_range(base.add(offset), len, *read_only) };
+                unsafe {
+                    HostRegistration::prefault_range_chunked(
+                        base.add(offset),
+                        len,
+                        *read_only,
+                        prefault_chunk.unwrap_or(len),
+                    );
+                }
             },
             |offset, len| {
                 // SAFETY: `[base + offset, base + offset + len)` lies strictly within

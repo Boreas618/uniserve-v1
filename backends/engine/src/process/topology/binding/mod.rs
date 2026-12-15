@@ -758,6 +758,11 @@ impl WeightBinding {
         Restructuring::acquire(locks)
     }
 
+    /// Process-wide shared host-part registry inherited from [`EpochContext`].
+    pub(crate) fn host_parts(&self) -> &Arc<crate::storage::pool::host_pages::HostParts> {
+        &self.switch_host_parts
+    }
+
     /// Takes the structural locks of every worker group in the epoch in ascending [`GroupId`]
     /// order ([`Restructuring`]).
     pub(crate) fn restructuring(&self) -> Restructuring<'_> {

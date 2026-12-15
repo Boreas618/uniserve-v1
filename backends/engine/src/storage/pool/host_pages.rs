@@ -22,6 +22,7 @@
 //! (`storage-server`'s `server::sessions`, which states what read-only units would take).
 
 use std::collections::BTreeMap;
+use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::sync::{Arc, Mutex, Weak};
 
 use platform::runtime::DeviceRuntime;
@@ -47,32 +48,88 @@ pub(crate) fn os_page_size() -> u64 {
     u64::try_from(size).ok().filter(|&n| n > 0).unwrap_or(4096)
 }
 
-/// Resolves the hardware/runtime physical segment target in bytes for incremental host-part
-/// registration (`cuMemHostRegister_v2` / `cuMemHostUnregister`) on `device` from existing
-/// declared granularities (zero magic constants):
-/// 1. The resident [`platform::runtime::SlabPool::slab_bytes`] of `device` when `runtime` is
-///    present (coarse ~256–512 MiB segments so each switch-time host region triggers only a
-///    handful of `cuMemHostUnregister` calls instead of hundreds of fixed ~22 ms Linux/CUDA
-///    MMU/TLB shootdowns);
-/// 2. Otherwise the CUDA driver's [`DeviceAllocation::granularity`] on `device`;
-/// 3. Otherwise the host OS page size [`os_page_size`].
+/// OS file identity `(st_dev, st_ino)` of a host region `memfd` returned by the Storage Server.
+///
+/// Verified via `fstat` before reusing any retained [`HostPart`] across epoch boundaries so a
+/// retired, replaced, or recreated host shared-memory segment is never aliased with a stale
+/// pinned mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileIdentity {
+    dev: libc::dev_t,
+    ino: libc::ino_t,
+}
+
+/// Reads the OS `(st_dev, st_ino)` identity of an open file descriptor via `fstat(2)`.
+fn file_identity(fd: &OwnedFd) -> Result<FileIdentity> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `fd.as_raw_fd()` is a live descriptor owned by `fd`, and `stat` is valid writable
+    // storage for `libc::fstat`.
+    let rc = unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(Error::transport_source(
+            "reading OS file identity of a host region descriptor",
+            std::io::Error::last_os_error(),
+        ));
+    }
+    // SAFETY: `libc::fstat` returned 0 and initialized `stat`.
+    let stat = unsafe { stat.assume_init() };
+    Ok(FileIdentity {
+        dev: stat.st_dev,
+        ino: stat.st_ino,
+    })
+}
+
+/// Balances host registration segment size between two hardware bounds (zero magic constants):
+/// - Lower bound `granularity`: CUDA VMM [`DeviceAllocation::granularity`] (2 MiB on
+///   Hopper/Blackwell), or [`os_page_size`] without a CUDA device. Using `granularity` alone
+///   multiplies fixed-cost `cuMemHostUnregister` MMU shootdowns across hundreds of segments.
+/// - Upper bound `slab_bytes`: resident [`platform::runtime::SlabPool::slab_bytes`] (~256 MiB on
+///   GB200). Using `slab_bytes` alone holds `driver_gate` across a single `cuMemHostRegister_v2`
+///   call for 40–125 ms and stalls concurrent `collective_submit`.
+///
+/// Their geometric mean `sqrt(granularity * slab_bytes)` rounded up to a power-of-two multiple of
+/// `granularity` (clamped to `[granularity, slab_bytes]`) minimizes the product of per-call
+/// `driver_gate` registration latency (`O(C)`) and teardown shootdown count (`O(1/C)`): on GB200
+/// (`2 MiB` / `256 MiB`) it yields `32 MiB` (8× shorter `driver_gate` hold than 256 MiB and 16×
+/// fewer unregisters than 2 MiB).
+fn balanced_host_segment_target(granularity: u64, slab_bytes: u64) -> u64 {
+    let gran = granularity.max(1);
+    if slab_bytes <= gran {
+        return gran;
+    }
+    let ratio = slab_bytes / gran;
+    let root = ratio.isqrt();
+    let ceil_root = if root.saturating_mul(root) < ratio {
+        root.saturating_add(1)
+    } else {
+        root.max(1)
+    };
+    let multiple = ceil_root.checked_next_power_of_two().unwrap_or(1).max(1);
+    gran.saturating_mul(multiple).min(slab_bytes)
+}
+
+/// Resolves the hardware-derived physical segment target in bytes for incremental host-part
+/// registration (`cuMemHostRegister_v2` / `cuMemHostUnregister`) on `device`:
+/// 1. When `runtime` supplies [`platform::runtime::SlabPool::slab_bytes`], returns
+///    [`balanced_host_segment_target`] between hardware granularity
+///    ([`DeviceAllocation::granularity`] or [`os_page_size`]) and `slab_bytes`;
+/// 2. Otherwise returns [`DeviceAllocation::granularity`] on `device` (or [`os_page_size`]).
 fn host_registration_segment_target(
     background: &Background,
     device: DeviceId,
     runtime: Option<&dyn DeviceRuntime>,
 ) -> u64 {
+    let granularity = DeviceAllocation::granularity(background, device)
+        .ok()
+        .filter(|&g| g > 0)
+        .map_or_else(os_page_size, |g| g as u64);
     if let Some(runtime) = runtime
         && let Ok(slab_bytes) = runtime.slab_pool().slab_bytes(background, device)
         && slab_bytes > 0
     {
-        return slab_bytes as u64;
+        return balanced_host_segment_target(granularity, slab_bytes as u64);
     }
-    if let Ok(granularity) = DeviceAllocation::granularity(background, device)
-        && granularity > 0
-    {
-        return granularity as u64;
-    }
-    os_page_size()
+    granularity
 }
 
 /// The rank's part of one host region, mapped into the rank and registered with its device.
@@ -80,6 +137,8 @@ pub(crate) struct HostPart {
     /// The region's name in the session's layout, which errors name.
     region: String,
     storage: Arc<Storage>,
+    /// OS `(st_dev, st_ino)` identity of the mapped `memfd` backing `storage`.
+    identity: FileIdentity,
     /// How many units the part holds (`limit_units`).
     units: u32,
     /// The bytes of one unit of the part.
@@ -87,29 +146,30 @@ pub(crate) struct HostPart {
 }
 
 impl HostPart {
-    /// Maps the sparse `memfd` backing part `part` of host region `region` without registering any
-    /// segments yet (`active_units = 0`), allowing [`HostPartCache::get_or_map`] to publish the
-    /// shared [`Arc<HostPart>`] and drop the slot mutex before running `cuMemHostRegister_v2`.
-    fn map_unregistered(
+    /// Whether this mapped part backs the exact same OS `memfd` inode, unit capacity, and unit
+    /// byte length.
+    fn matches_backing(&self, identity: FileIdentity, units: u32, bytes: u64) -> bool {
+        self.identity == identity && self.units == units && self.bytes == bytes
+    }
+
+    /// Maps an already-fetched sparse `memfd` descriptor backing part `part` of host region
+    /// `region` without registering any segments yet (`active_units = 0`), allowing
+    /// [`HostPartCache::get_or_map`] to publish the shared [`Arc<HostPart>`] and drop the slot
+    /// mutex before running `cuMemHostRegister_v2`.
+    fn map_unregistered_from_fd(
         background: &Background,
-        client: &StorageClient,
+        runtime: Option<&dyn DeviceRuntime>,
         device: DeviceId,
-        (region, part): (&str, u32),
-        bytes: u64,
-        numa_node: Option<u32>,
+        region: &str,
+        (units, bytes, descriptor, identity): (u32, u64, OwnedFd, FileIdentity),
     ) -> Result<Self> {
-        let (units, descriptor) = client.host_part(region, part, bytes, numa_node)?;
         if units == 0 {
             return Err(Error::Resource(
                 "the rank's part of a host region holds no unit",
             ));
         }
 
-        let segment_target = host_registration_segment_target(
-            background,
-            device,
-            client.runtime().map(|r| r.as_ref()),
-        );
+        let segment_target = host_registration_segment_target(background, device, runtime);
         let storage = Storage::map_host_units(
             background,
             descriptor,
@@ -121,6 +181,7 @@ impl HostPart {
         Ok(Self {
             region: region.to_owned(),
             storage,
+            identity,
             units,
             bytes,
         })
@@ -182,15 +243,65 @@ impl RegisteredUnits for HostPart {
 /// from ever aliasing the same region name.
 type PartKey = (Option<String>, String, u32);
 
-/// One part's weak slot in [`HostPartCache`]: retains no strong reference of its own so the last
-/// rank/epoch dropping its [`Arc`] unregisters (`cuMemHostUnregister`) and unmaps (`munmap`) the
-/// part cleanly, while every co-resident epoch shares the same portable registration while live.
-type WeakSlot<T> = Arc<Mutex<Weak<T>>>;
+/// Outcome of resolving a cache miss or idle retained slot in [`HostPartCache`].
+enum ResolveOutcome<T> {
+    /// Verified that the previously retained [`Arc<T>`] still backs the exact same OS `memfd`
+    /// inode and layout: reuse it directly with zero `mmap` or `cuMemHostRegister_v2`.
+    Reuse(Arc<T>),
+    /// Mapped a fresh backing part (the previous retained entry, if any, is dropped immediately
+    /// outside the slot mutex).
+    Fresh(T),
+}
 
-/// Generic weak-refcounted shared cache backing [`HostParts`] (also exercised directly by pure-CPU
-/// unit tests without a CUDA driver or Storage Server).
+/// One part's slot in [`HostPartCache`]: tracks both the live [`Weak`] handle for active ranks
+/// and an optional strong [`Arc`] retained across epoch boundaries while the Storage Server keeps
+/// the backing `memfd` alive.
+///
+/// Co-resident live ranks hit the fast path (`has_external_owner() == true`) with zero IPC. When
+/// no external rank holds the part (`has_external_owner() == false`), the next caller verifies
+/// the Storage Server's current `memfd` `(st_dev, st_ino)` against `retained` before reusing it,
+/// immediately dropping and unregistering any replaced mapping. Calling `evict_region` (when the
+/// Storage Server retires a region) or `evict_deployment` (when a deployment's last epoch exits)
+/// clears `retained` immediately.
+struct SlotState<T> {
+    live: Weak<T>,
+    retained: Option<Arc<T>>,
+}
+
+impl<T> Default for SlotState<T> {
+    fn default() -> Self {
+        Self {
+            live: Weak::new(),
+            retained: None,
+        }
+    }
+}
+
+impl<T> SlotState<T> {
+    /// Upgrades `live` ONLY when at least one external caller (rank/epoch) currently holds an
+    /// [`Arc<T>`] beyond `self.retained`.
+    fn upgrade_external(&self) -> Option<Arc<T>> {
+        let held = self.live.upgrade()?;
+        let retained_refs = usize::from(
+            self.retained
+                .as_ref()
+                .is_some_and(|retained| Arc::ptr_eq(retained, &held)),
+        );
+        // `held` adds +1 to `strong_count`; an external owner exists iff count > retained_refs + 1.
+        (Arc::strong_count(&held) > retained_refs + 1).then_some(held)
+    }
+
+    fn is_dead(&self) -> bool {
+        self.retained.is_none() && self.live.strong_count() == 0
+    }
+}
+
+type CacheSlot<T> = Arc<Mutex<SlotState<T>>>;
+
+/// Generic shared cache backing [`HostParts`] (also exercised directly by pure-CPU unit tests
+/// without a CUDA driver or Storage Server).
 struct HostPartCache<T> {
-    parts: Mutex<BTreeMap<PartKey, WeakSlot<T>>>,
+    parts: Mutex<BTreeMap<PartKey, CacheSlot<T>>>,
 }
 
 impl<T> Default for HostPartCache<T> {
@@ -202,30 +313,59 @@ impl<T> Default for HostPartCache<T> {
 }
 
 impl<T> HostPartCache<T> {
-    fn get_or_map(
+    /// Looks up `key`, returning a co-resident live mapping immediately (running `on_hit` strictly
+    /// outside the slot mutex) or resolving an idle retained / unmapped slot via `resolve`.
+    ///
+    /// When `retain` is `true`, newly mapped parts are retained strongly in `slot.retained` until
+    /// replaced by a mismatched OS inode or explicitly evicted by [`Self::evict_region`] /
+    /// [`Self::evict_deployment`]. Any replaced stale [`Arc<T>`] is dropped strictly outside all
+    /// cache mutexes.
+    fn get_or_resolve(
         &self,
         key: PartKey,
+        retain: bool,
         on_hit: impl FnOnce(&Arc<T>) -> Result<()>,
-        on_miss: impl FnOnce() -> Result<T>,
+        resolve: impl FnOnce(Option<&Arc<T>>) -> Result<ResolveOutcome<T>>,
     ) -> Result<Arc<T>> {
         let slot = {
             let mut parts = service::lock(&self.parts);
             Arc::clone(parts.entry(key).or_default())
         };
 
-        // Hold the per-slot mutex strictly across the weak upgrade / lightweight `mmap` publication
-        // and drop it BEFORE running `on_hit` or caller-side CUDA segment registration so sibling
-        // ranks and `register_region` never contend behind `cuMemHostRegister_v2`.
+        // Hold the per-slot mutex strictly across weak upgrade / inode verification / lightweight
+        // `mmap` publication and drop it BEFORE running `on_hit`, stale drop, or caller-side CUDA
+        // segment registration so sibling ranks and `register_region` never contend behind
+        // `cuMemHostRegister_v2`.
+        let mut stale_to_drop: Option<Arc<T>> = None;
         let lookup = {
             let mut guard = service::lock(&slot);
-            if let Some(held) = guard.upgrade() {
+            if let Some(held) = guard.upgrade_external() {
                 Ok(held)
             } else {
-                let held = Arc::new(on_miss()?);
-                *guard = Arc::downgrade(&held);
-                Err(held)
+                match resolve(guard.retained.as_ref())? {
+                    ResolveOutcome::Reuse(held) => {
+                        guard.live = Arc::downgrade(&held);
+                        if retain {
+                            guard.retained = Some(Arc::clone(&held));
+                        } else {
+                            stale_to_drop = guard.retained.take();
+                        }
+                        Ok(held)
+                    }
+                    ResolveOutcome::Fresh(fresh) => {
+                        let held = Arc::new(fresh);
+                        guard.live = Arc::downgrade(&held);
+                        stale_to_drop = if retain {
+                            guard.retained.replace(Arc::clone(&held))
+                        } else {
+                            guard.retained.take()
+                        };
+                        Err(held)
+                    }
+                }
             }
         };
+        drop(stale_to_drop);
         match lookup {
             Ok(held) => {
                 on_hit(&held)?;
@@ -235,23 +375,36 @@ impl<T> HostPartCache<T> {
         }
     }
 
+    #[cfg(test)]
+    fn get_or_map(
+        &self,
+        key: PartKey,
+        on_hit: impl FnOnce(&Arc<T>) -> Result<()>,
+        on_miss: impl FnOnce() -> Result<T>,
+    ) -> Result<Arc<T>> {
+        self.get_or_resolve(key, false, on_hit, |_| {
+            Ok(ResolveOutcome::Fresh(on_miss()?))
+        })
+    }
+
     /// Removes `key` from the map only if the map holds the sole [`Arc`] handle to the slot
-    /// (`Arc::strong_count(slot) == 1`, guaranteeing zero in-flight `get_or_map` callers hold a
-    /// clone about to lock it) and its weak reference has no live strong owners
-    /// (`weak.strong_count() == 0`).
+    /// (`Arc::strong_count(slot) == 1`, guaranteeing zero in-flight `get_or_resolve` callers hold
+    /// a clone about to lock it) and its slot has neither a retained strong owner nor any live
+    /// external owners.
     fn prune_key(&self, key: &PartKey) {
         let mut parts = service::lock(&self.parts);
         let dead = parts.get(key).is_some_and(|slot| {
-            Arc::strong_count(slot) == 1
-                && slot.try_lock().is_ok_and(|weak| weak.strong_count() == 0)
+            Arc::strong_count(slot) == 1 && slot.try_lock().is_ok_and(|state| state.is_dead())
         });
         if dead {
             parts.remove(key);
         }
     }
 
-    /// Registers units `0..units` of every live part of `(deployment, region)`, the parts of
-    /// the region this process maps now, and returns how many there are.
+    /// Registers units `0..units` of every actively mapped live part of `(deployment, region)`
+    /// (parts held by at least one live rank/epoch in this process) and returns how many there
+    /// are. Idle retained parts are intentionally skipped so registration never touches a region
+    /// whose backing `memfd` has not been re-verified against `fstat`.
     fn register_region(
         &self,
         background: &Background,
@@ -261,14 +414,14 @@ impl<T> HostPartCache<T> {
     where
         T: RegisteredUnits,
     {
-        let slots: Vec<WeakSlot<T>> = service::lock(&self.parts)
+        let slots: Vec<CacheSlot<T>> = service::lock(&self.parts)
             .iter()
             .filter(|((dep, name, _), _)| dep.as_deref() == deployment && name == region)
             .map(|(_, slot)| Arc::clone(slot))
             .collect();
         let parts: Vec<Arc<T>> = slots
             .iter()
-            .filter_map(|slot| service::lock(slot).upgrade())
+            .filter_map(|slot| service::lock(slot).upgrade_external())
             .collect();
         for part in &parts {
             part.register_units(background, units)?;
@@ -283,9 +436,45 @@ impl<T> HostPartCache<T> {
             if dep.as_deref() != deployment || name != region {
                 return true;
             }
-            !(Arc::strong_count(slot) == 1
-                && slot.try_lock().is_ok_and(|weak| weak.strong_count() == 0))
+            !(Arc::strong_count(slot) == 1 && slot.try_lock().is_ok_and(|state| state.is_dead()))
         });
+    }
+
+    /// Drops any strong retained handles matching `predicate` outside all mutexes and prunes
+    /// slots that now have zero live owners, without disturbing any active external holder.
+    fn evict_matching(&self, predicate: impl Fn(&PartKey) -> bool) {
+        let slots: Vec<CacheSlot<T>> = service::lock(&self.parts)
+            .iter()
+            .filter(|(key, _)| predicate(key))
+            .map(|(_, slot)| Arc::clone(slot))
+            .collect();
+        let mut dropped = Vec::with_capacity(slots.len());
+        for slot in &slots {
+            if let Some(held) = service::lock(slot).retained.take() {
+                dropped.push(held);
+            }
+        }
+        drop(slots);
+        drop(dropped);
+        let mut parts = service::lock(&self.parts);
+        parts.retain(|key, slot| {
+            if !predicate(key) {
+                return true;
+            }
+            !(Arc::strong_count(slot) == 1 && slot.try_lock().is_ok_and(|state| state.is_dead()))
+        });
+    }
+
+    /// Evicts retained parts for `(deployment, region)` (called when the Storage Server retires
+    /// the host region).
+    fn evict_region(&self, deployment: Option<&str>, region: &str) {
+        self.evict_matching(|(dep, name, _)| dep.as_deref() == deployment && name == region);
+    }
+
+    /// Evicts every retained part of `deployment` (called when the deployment's last epoch in
+    /// this process exits).
+    fn evict_deployment(&self, deployment: &str) {
+        self.evict_matching(|(dep, _, _)| dep.as_deref() == Some(deployment));
     }
 }
 
@@ -293,10 +482,10 @@ impl<T> HostPartCache<T> {
 /// and portably registered once across all co-resident epochs and ranks (module documentation).
 ///
 /// Ownership is explicit (held by [`crate::process::control::host::Process`], never a
-/// process-global static or TLS lookup). Slots store [`Weak<HostPart>`] so co-resident epochs
-/// share one mapping/registration while live, non-last epoch detaches leave sibling epochs
-/// untouched, and the last epoch dropping its [`Arc<HostPart>`] immediately unregisters and unmaps
-/// the region cleanly.
+/// process-global static or TLS lookup). Co-resident epochs share live mappings with zero IPC,
+/// and cross-epoch reuse verifies the Storage Server `memfd`'s OS `(st_dev, st_ino)` identity
+/// before reusing a retained [`HostPart`], immediately dropping and unregistering replaced,
+/// retired, or deployment-exited mappings.
 #[derive(Default)]
 pub(crate) struct HostParts {
     cache: HostPartCache<HostPart>,
@@ -304,13 +493,13 @@ pub(crate) struct HostParts {
 
 impl HostParts {
     /// The process's mapping of part `part` of host region `region`, `bytes` of every unit,
-    /// mapped through `client` and registered with `device` by [`HostPart::map`] when no live
-    /// rank or epoch of this process currently maps it. When already live, ensures segments up to
+    /// mapped through `client` and registered with `device` when no live or verified same-inode
+    /// retained mapping exists. When already live or same-inode retained, ensures segments up to
     /// `active_units` are registered without re-mapping or re-registering existing segments.
     ///
     /// # Errors
     ///
-    /// A part the process mapped with other bytes of a unit, or [`HostPart::map`]'s errors.
+    /// A part the process mapped with other bytes of a unit, or mapping/registration errors.
     pub(crate) fn map(
         &self,
         background: &Background,
@@ -326,8 +515,10 @@ impl HostParts {
             part,
         );
         let mut mapped_fresh = false;
-        let held = self.cache.get_or_map(
+        let mut reused_retained = false;
+        let held = self.cache.get_or_resolve(
             key,
+            true,
             |held| {
                 if held.bytes != bytes {
                     return Err(Error::Invalid(format!(
@@ -338,16 +529,24 @@ impl HostParts {
                 }
                 Ok(())
             },
-            || {
+            |retained| {
+                let (units, descriptor) = client.host_part(region, part, bytes, numa_node)?;
+                let identity = file_identity(&descriptor)?;
+                if let Some(cached) = retained
+                    && cached.matches_backing(identity, units, bytes)
+                {
+                    reused_retained = true;
+                    return Ok(ResolveOutcome::Reuse(Arc::clone(cached)));
+                }
                 mapped_fresh = true;
-                HostPart::map_unregistered(
+                let fresh = HostPart::map_unregistered_from_fd(
                     background,
-                    client,
+                    client.runtime().map(|r| r.as_ref()),
                     device,
-                    (region, part),
-                    bytes,
-                    numa_node,
-                )
+                    region,
+                    (units, bytes, descriptor, identity),
+                )?;
+                Ok(ResolveOutcome::Fresh(fresh))
             },
         )?;
         let initial_active = active_units.unwrap_or(held.units).min(held.units);
@@ -360,6 +559,14 @@ impl HostParts {
                 bytes,
                 numa_node,
                 "mapped the rank's part of a host region"
+            );
+        } else if reused_retained {
+            tracing::info!(
+                region,
+                active_units = initial_active,
+                limit_units = held.units,
+                bytes,
+                "reused retained host region part after verifying OS memfd identity"
             );
         }
         Ok(held)
@@ -390,7 +597,7 @@ impl HostParts {
             .register_region(background, (deployment, region), units)
     }
 
-    /// Prunes the cached slot for `(deployment, region, part)` once no rank or sibling epoch still
+    /// Prunes the cached slot for `(deployment, region, part)` once no rank or retained entry
     /// holds an [`Arc<HostPart>`] for it.
     pub(crate) fn prune(&self, deployment: Option<&str>, region: &str, part: u32) {
         let key = (deployment.map(str::to_owned), region.to_owned(), part);
@@ -398,9 +605,20 @@ impl HostParts {
     }
 
     /// Prunes every dead cached slot belonging to temporary host `region` in `deployment` without
-    /// disturbing any sibling epoch that still holds a live [`Arc<HostPart>`].
+    /// disturbing any sibling epoch or retained entry that still holds an [`Arc<HostPart>`].
     pub(crate) fn prune_region(&self, deployment: Option<&str>, region: &str) {
         self.cache.prune_region(deployment, region);
+    }
+
+    /// Evicts any retained host part for `(deployment, region)` once the Storage Server has
+    /// retired the region so retired `memfd` mappings are unregistered and unmapped immediately.
+    pub(crate) fn evict_region(&self, deployment: Option<&str>, region: &str) {
+        self.cache.evict_region(deployment, region);
+    }
+
+    /// Evicts every retained host part of `deployment` once its last epoch in this process exits.
+    pub(crate) fn evict_deployment(&self, deployment: &str) {
+        self.cache.evict_deployment(deployment);
     }
 }
 
@@ -663,13 +881,13 @@ mod tests {
         // table entry so a sibling rank hits the exact same `Arc<FakePart>`.
         let remapped = {
             let mut guard = service::lock(&in_flight_slot);
-            assert!(guard.upgrade().is_none());
+            assert!(guard.live.upgrade().is_none());
             let fresh = Arc::new(FakePart {
                 bytes: 4096,
                 registered_units: AtomicU32::new(16),
                 drops: Arc::clone(&drops),
             });
-            *guard = Arc::downgrade(&fresh);
+            guard.live = Arc::downgrade(&fresh);
             fresh
         };
         drop(in_flight_slot);
@@ -772,12 +990,22 @@ mod tests {
         assert!(service::lock(&race_cache.parts).is_empty());
     }
 
-    /// `host_registration_segment_target` uses the explicit runtime's coarse `slab_bytes` (so
-    /// switch-time host teardown never multiplies fixed-cost `cuMemHostUnregister` MMU shootdowns
-    /// across hundreds of tiny 2 MiB segments) and ignores ambient thread-local `EpochContext`
-    /// runtimes when `runtime` is `None`.
+    /// `host_registration_segment_target` derives a balanced geometric-mean target between the
+    /// hardware granularity lower bound (`DeviceAllocation::granularity` or `os_page_size`) and
+    /// the explicit runtime's `slab_bytes` upper bound—minimizing both per-call `driver_gate`
+    /// hold during `cuMemHostRegister_v2` and shootdown count during `cuMemHostUnregister`—while
+    /// ignoring ambient thread-local `EpochContext` runtimes when `runtime` is `None`.
     #[test]
-    fn host_registration_segment_target_uses_explicit_runtime_slab_bytes_and_ignores_tls() {
+    fn host_registration_segment_target_balances_granularity_and_slab_bytes_and_ignores_tls() {
+        // Pure hardware-bound geometric mean verification (zero magic constants):
+        // GB200 (2 MiB / 256 MiB) -> 32 MiB; H100 (2 MiB / 128 MiB) -> 16 MiB;
+        // 512 MiB slab (2 MiB / 512 MiB) -> 32 MiB; degenerate slab <= gran -> gran.
+        assert_eq!(balanced_host_segment_target(2 << 20, 256 << 20), 32 << 20);
+        assert_eq!(balanced_host_segment_target(2 << 20, 128 << 20), 16 << 20);
+        assert_eq!(balanced_host_segment_target(2 << 20, 512 << 20), 32 << 20);
+        assert_eq!(balanced_host_segment_target(2 << 20, 2 << 20), 2 << 20);
+        assert_eq!(balanced_host_segment_target(2 << 20, 1 << 20), 2 << 20);
+
         platform::background::run(platform::Admission::Immediate, |background| {
             use platform::runtime::{DeviceKind, DeviceRuntime, MockRuntime, RuntimeConfig};
 
@@ -801,19 +1029,203 @@ mod tests {
             tls_ctx.runtime = Some(Arc::clone(&explicit_rt));
 
             let _guard = tls_ctx.enter();
-            assert_eq!(
-                host_registration_segment_target(background, DeviceId(0), Some(&*explicit_rt)),
-                256 << 20,
-                "explicit runtime must supply coarse slab_bytes to bound cuMemHostUnregister count"
-            );
             let without_runtime = host_registration_segment_target(background, DeviceId(0), None);
             assert!(without_runtime >= os_page_size());
-            assert_ne!(
-                without_runtime,
-                256 << 20,
-                "absent explicit runtime must not read thread-local EpochContext"
+            let with_runtime =
+                host_registration_segment_target(background, DeviceId(0), Some(&*explicit_rt));
+            assert_eq!(
+                with_runtime,
+                balanced_host_segment_target(without_runtime, 256 << 20),
+                "explicit runtime must balance hardware granularity against slab_bytes"
             );
+            assert!(with_runtime > without_runtime && with_runtime < (256 << 20));
         });
+    }
+
+    /// Verifies the `#1543` memory-lifecycle hard invariant on [`HostPartCache`]:
+    /// 1. Retained parts reuse across sequential epochs when OS `(st_dev, st_ino)` matches.
+    /// 2. When the Storage Server replaces the backing `memfd` (new `(st_dev, st_ino)`), the stale
+    ///    retained part drops immediately (`cuMemHostUnregister`) and is replaced cleanly.
+    /// 3. `evict_region` (on `detach_host -> retired == true`) and `evict_deployment` (on last
+    ///    epoch exit) drop retained mappings immediately without disturbing active live holders
+    ///    or other deployments, and `register_region` skips unverified idle retained parts.
+    #[test]
+    fn retained_host_part_verifies_os_inode_and_evicts_on_replace_retire_or_deployment_exit() {
+        struct InodePart {
+            identity: FileIdentity,
+            registered_units: AtomicU32,
+            drops: Arc<AtomicUsize>,
+        }
+        impl Drop for InodePart {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        impl RegisteredUnits for InodePart {
+            fn register_units(&self, _background: &Background, units: u32) -> Result<()> {
+                self.registered_units.fetch_max(units, Ordering::AcqRel);
+                Ok(())
+            }
+        }
+
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let cache = HostPartCache::<InodePart>::default();
+            let drops = Arc::new(AtomicUsize::new(0));
+            let key = (Some("dep-a".to_owned()), "host kv 0".to_owned(), 0);
+            let id1 = FileIdentity { dev: 7, ino: 1001 };
+            let id2 = FileIdentity { dev: 7, ino: 1002 };
+
+            // Epoch 1 maps `id1` and retains it after Epoch 1 detaches.
+            let epoch1 = cache
+                .get_or_resolve(
+                    key.clone(),
+                    true,
+                    |_| panic!("first epoch misses"),
+                    |retained| {
+                        assert!(retained.is_none());
+                        Ok(ResolveOutcome::Fresh(InodePart {
+                            identity: id1,
+                            registered_units: AtomicU32::new(32),
+                            drops: Arc::clone(&drops),
+                        }))
+                    },
+                )
+                .expect("epoch 1 maps");
+            let epoch1_ptr = Arc::as_ptr(&epoch1);
+            drop(epoch1);
+            assert_eq!(
+                drops.load(Ordering::Acquire),
+                0,
+                "retained part survives epoch boundary until evicted or replaced"
+            );
+
+            // Idle retained part must NOT be registered by `register_region` before inode check.
+            assert_eq!(
+                cache
+                    .register_region(background, (Some("dep-a"), "host kv 0"), 128)
+                    .unwrap(),
+                0
+            );
+
+            // Epoch 2 observes the exact same OS inode `id1`: reuses retained `Arc` with 0 drops.
+            let epoch2 = cache
+                .get_or_resolve(
+                    key.clone(),
+                    true,
+                    |_| Ok(()),
+                    |retained| {
+                        let cached = retained.expect("retained part present");
+                        assert_eq!(cached.identity, id1);
+                        Ok(ResolveOutcome::Reuse(Arc::clone(cached)))
+                    },
+                )
+                .expect("epoch 2 reuses same inode");
+            assert_eq!(Arc::as_ptr(&epoch2), epoch1_ptr);
+            assert_eq!(drops.load(Ordering::Acquire), 0);
+            drop(epoch2);
+
+            // Epoch 3 receives a replaced Storage Server memfd (`id2 != id1`): stale `id1` must
+            // drop immediately and be replaced by `id2`.
+            let epoch3 = cache
+                .get_or_resolve(
+                    key.clone(),
+                    true,
+                    |_| panic!("fresh replacement does not invoke on_hit"),
+                    |retained| {
+                        let cached = retained.expect("previous retained present");
+                        assert_ne!(cached.identity, id2);
+                        Ok(ResolveOutcome::Fresh(InodePart {
+                            identity: id2,
+                            registered_units: AtomicU32::new(64),
+                            drops: Arc::clone(&drops),
+                        }))
+                    },
+                )
+                .expect("epoch 3 replaces stale inode");
+            assert_eq!(
+                drops.load(Ordering::Acquire),
+                1,
+                "stale retained part must drop immediately upon inode mismatch"
+            );
+
+            // `evict_region` while `epoch3` is still live clears retention without dropping the
+            // live holder; dropping `epoch3` then drops `id2` immediately.
+            cache.evict_region(Some("dep-a"), "host kv 0");
+            assert_eq!(drops.load(Ordering::Acquire), 1);
+            drop(epoch3);
+            assert_eq!(drops.load(Ordering::Acquire), 2);
+            cache.prune_key(&key);
+            assert!(service::lock(&cache.parts).is_empty());
+
+            // Deployment isolation + `evict_deployment` on last epoch exit.
+            let key_b = (Some("dep-b".to_owned()), "host kv 0".to_owned(), 0);
+            let p_a = cache
+                .get_or_resolve(
+                    key.clone(),
+                    true,
+                    |_| Ok(()),
+                    |_| {
+                        Ok(ResolveOutcome::Fresh(InodePart {
+                            identity: id1,
+                            registered_units: AtomicU32::new(8),
+                            drops: Arc::clone(&drops),
+                        }))
+                    },
+                )
+                .unwrap();
+            let p_b = cache
+                .get_or_resolve(
+                    key_b.clone(),
+                    true,
+                    |_| Ok(()),
+                    |_| {
+                        Ok(ResolveOutcome::Fresh(InodePart {
+                            identity: id2,
+                            registered_units: AtomicU32::new(8),
+                            drops: Arc::clone(&drops),
+                        }))
+                    },
+                )
+                .unwrap();
+            drop(p_a);
+            drop(p_b);
+            assert_eq!(drops.load(Ordering::Acquire), 2);
+
+            cache.evict_deployment("dep-a");
+            assert_eq!(
+                drops.load(Ordering::Acquire),
+                3,
+                "exiting dep-a must drop all retained parts of dep-a immediately"
+            );
+            assert_eq!(service::lock(&cache.parts).len(), 1);
+            cache.evict_deployment("dep-b");
+            assert_eq!(drops.load(Ordering::Acquire), 4);
+            assert!(service::lock(&cache.parts).is_empty());
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn file_identity_distinguishes_distinct_memfds_and_matches_dups() {
+        use std::os::fd::FromRawFd as _;
+
+        let make_memfd = || {
+            let name = std::ffi::CString::new("hlse-test-id").unwrap();
+            // SAFETY: valid NUL-terminated name and flags.
+            let raw = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+            assert!(raw >= 0, "memfd_create failed");
+            // SAFETY: `raw` is a newly created owned fd.
+            unsafe { OwnedFd::from_raw_fd(raw) }
+        };
+        let fd_a = make_memfd();
+        let fd_a_dup = fd_a.try_clone().expect("dup fd_a");
+        let fd_b = make_memfd();
+
+        let id_a = file_identity(&fd_a).expect("fstat fd_a");
+        let id_a_dup = file_identity(&fd_a_dup).expect("fstat dup");
+        let id_b = file_identity(&fd_b).expect("fstat fd_b");
+        assert_eq!(id_a, id_a_dup);
+        assert_ne!(id_a, id_b);
     }
 
     /// `HostPartCache::get_or_map` drops its per-slot mutex before invoking `on_hit`, so slow

@@ -864,8 +864,12 @@ fn operate(
                     .and_then(|_| hosts.attach_host_with_limit(peer_attach).map(drop));
                 if let Err(error) = attached {
                     for name in peer_attached {
-                        if rollback_names.contains(&name) {
-                            let _ = hosts.detach_host(name);
+                        if rollback_names.contains(&name)
+                            && let Ok(true) = hosts.detach_host(name.clone())
+                        {
+                            binding
+                                .host_parts()
+                                .evict_region(Some(hosts.deployment()), &name);
                         }
                     }
                     return Err(error);
@@ -881,7 +885,11 @@ fn operate(
                 Ok(places) => OperatedReply::Places(places),
                 Err(error) => {
                     for name in &rollback_names {
-                        let _ = hosts.detach_host(name.clone());
+                        if let Ok(true) = hosts.detach_host(name.clone()) {
+                            binding
+                                .host_parts()
+                                .evict_region(Some(hosts.deployment()), name);
+                        }
                     }
                     return Err(error.into());
                 }
@@ -890,7 +898,11 @@ fn operate(
         Operation::DetachHost { names } => {
             binding.detach_temporary_host_parts_here(&names);
             for name in names {
-                let _ = hosts.detach_host(name);
+                if let Ok(true) = hosts.detach_host(name.clone()) {
+                    binding
+                        .host_parts()
+                        .evict_region(Some(hosts.deployment()), &name);
+                }
             }
             OperatedReply::Unit
         }

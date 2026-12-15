@@ -719,7 +719,7 @@ impl Scheduler {
         let lists = match entry {
             Some(Listing::Arrival { lists, .. }) => lists,
             Some(Listing::Shrunk) => {
-                if self.online_step_time().is_some() {
+                if self.measured_step_time().is_some() {
                     let groups = (0..self.groups.len()).collect();
                     self.enqueue_pending_listing(completion, PendingListingKind::Shrunk, groups);
                 } else {
@@ -734,7 +734,7 @@ impl Scheduler {
             }) => {
                 let first_known = !std::mem::replace(&mut self.tier.catalogue_known, true);
                 if !first_known
-                    && (self.online_step_time().is_some() || !self.handoff.imports.is_empty())
+                    && (self.measured_step_time().is_some() || !self.handoff.imports.is_empty())
                 {
                     let groups = (0..self.groups.len()).collect();
                     self.enqueue_pending_listing(
@@ -762,11 +762,13 @@ impl Scheduler {
         groups.sort_unstable();
         groups.dedup();
 
-        // While online GPU traffic is active, defer catalogue reconciliation of `Listing::Arrival`
+        // While a GPU step duration has been measured (including draining `running == 0` epochs)
+        // or handoff imports are active, defer catalogue reconciliation of `Listing::Arrival`
         // into incremental post-dispatch `PendingListing` slices so a 200k-400k key snapshot never
-        // blocks the online step loop. Keep `self.tier.relist` active until reconciliation ends.
+        // blocks online batch dispatch or handover control messages. Keep `self.tier.relist`
+        // active until reconciliation ends.
         if matches!(completion, Completion::Listing { .. })
-            && (self.online_step_time().is_some() || !self.handoff.imports.is_empty())
+            && (self.measured_step_time().is_some() || !self.handoff.imports.is_empty())
         {
             let relist = self.tier.relist;
             self.enqueue_pending_listing(
@@ -1198,11 +1200,11 @@ impl Scheduler {
                     regions_to_check.push(region);
                 }
             }
-            if self.online_step_time().is_none() {
+            if self.measured_step_time().is_none() {
                 self.advance_demote_unheld(None, &mut || false);
                 self.flush_evicts();
             }
-            if !regions_to_check.is_empty() || self.online_step_time().is_none() {
+            if !regions_to_check.is_empty() || self.measured_step_time().is_none() {
                 self.reply_to_demote();
             }
         }
@@ -1265,7 +1267,7 @@ impl Scheduler {
                 "the host tier of these blocks' classes is detached: the scheduler forgets the \
                  blocks only the host held"
             );
-            if self.online_step_time().is_some() {
+            if self.measured_step_time().is_some() {
                 for digest in digests {
                     if self.tier.pending_forget_tier_queued.insert(digest) {
                         self.tier.pending_forget_tier.push_back(digest);
@@ -1618,12 +1620,14 @@ impl Scheduler {
         self.tier.relist
     }
 
-    /// Shortest positive measured GPU step duration across served shapes while online requests are
-    /// active (`None` when idle or before any step has been measured).
-    pub(in crate::scheduler) fn online_step_time(&self) -> Option<Duration> {
-        if self.requests.is_empty() {
-            return None;
-        }
+    /// Shortest positive measured GPU step duration across served shapes, independent of whether
+    /// requests are currently active (`None` only before any step has been measured).
+    ///
+    /// Used as the CPU maintenance slicing timebase so draining (`running == 0`) epochs still
+    /// slice large background queues (`pending_listings`, `pending_forget_tier`, `pending_stored`,
+    /// `pending_tail_demands`, `demote_unheld`) and poll handover control messages without
+    /// multi-hundred-millisecond uninterruptible CPU stalls.
+    pub(in crate::scheduler) fn measured_step_time(&self) -> Option<Duration> {
         self.exec
             .step_times
             .values()
@@ -1633,13 +1637,27 @@ impl Scheduler {
             .map(Duration::from_micros)
     }
 
+    /// Shortest positive measured GPU step duration across served shapes while online requests are
+    /// active (`None` when idle or before any step has been measured).
+    ///
+    /// Governs GPU/PCIe copy-bandwidth throttling (`effective_copy_budget`, `demote_wave_limit`,
+    /// single-wave-in-flight pacing) so draining (`running == 0`) epochs transfer KV at full link
+    /// speed while still keeping CPU maintenance slices responsive via [`Self::measured_step_time`].
+    pub(in crate::scheduler) fn online_step_time(&self) -> Option<Duration> {
+        if self.requests.is_empty() {
+            return None;
+        }
+        self.measured_step_time()
+    }
+
     /// Wall-clock deadline for one turn's post-dispatch background maintenance, derived strictly
-    /// from [`Self::online_step_time`]: at most half of one measured GPU step (`step_time / 2`)
+    /// from [`Self::measured_step_time`]: at most half of one measured GPU step (`step_time / 2`)
     /// from `step_start`, so worst-case pre-dispatch completion work (`<= step_time / 2`) plus
-    /// post-dispatch staging (`<= step_time / 2`) stays within one normal online step time.
-    /// Returns `None` when idle or unmeasured so background work runs at full ring speed.
+    /// post-dispatch staging (`<= step_time / 2`) stays within one normal step time—both while
+    /// serving online traffic and while draining (`running == 0`) alongside handover control RPCs.
+    /// Returns `None` only before any step has been measured.
     pub(in crate::scheduler) fn background_deadline(&self, step_start: Instant) -> Option<Instant> {
-        let step_time = self.online_step_time()?;
+        let step_time = self.measured_step_time()?;
         Some(step_start + step_time / 2)
     }
 
@@ -1684,9 +1702,7 @@ impl Scheduler {
             return false;
         }
         let deadline = self.background_deadline(step_start);
-        if let Some(limit) = deadline
-            && (Instant::now() >= limit || should_yield())
-        {
+        if should_yield() || deadline.is_some_and(|limit| Instant::now() >= limit) {
             return false;
         }
         let mut posted_work = false;
@@ -1732,9 +1748,7 @@ impl Scheduler {
         let mut emitted = false;
         let mut pacer = AdaptivePacer::new();
         while !self.tier.pending_forget_tier.is_empty() {
-            if let Some(limit) = deadline
-                && (Instant::now() >= limit || should_yield())
-            {
+            if should_yield() || deadline.is_some_and(|limit| Instant::now() >= limit) {
                 break;
             }
             let take = if deadline.is_some() {
@@ -1842,9 +1856,7 @@ impl Scheduler {
             let mut yielded = false;
 
             while pending.group_cursor < pending.groups.len() {
-                if let Some(limit) = deadline
-                    && (Instant::now() >= limit || should_yield())
-                {
+                if should_yield() || deadline.is_some_and(|limit| Instant::now() >= limit) {
                     yielded = true;
                     break;
                 }

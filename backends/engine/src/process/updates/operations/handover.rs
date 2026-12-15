@@ -955,7 +955,12 @@ impl Region {
 }
 
 /// The KV regions of the epoch that span `gpu` and can give segments back.
-fn regions_on(parts: &Parts<'_>, gpu: [u8; 16]) -> Result<Vec<Region>> {
+///
+/// When `query_shared` is `true` (release planning), queries the Storage Server's
+/// `gpu_reclaim_info` so each segmented region's `tail_start` skips segments shared with another
+/// session. Callers executing an already-planned `release` supply `query_shared = false` to avoid
+/// redundant cross-host Storage Server RPCs inside `_serial`.
+fn regions_on(parts: &Parts<'_>, gpu: [u8; 16], query_shared: bool) -> Result<Vec<Region>> {
     let gpu_groups = parts.binding.groups_on_gpu(gpu);
     let (open, opened) = epoch::session(parts.head)?;
     // Acquire the structural lock for every group spanned by any KV region touching `gpu` in
@@ -1052,7 +1057,7 @@ fn regions_on(parts: &Parts<'_>, gpu: [u8; 16]) -> Result<Vec<Region>> {
     drop(_held);
     // Query `gpu_reclaim_info` after `device_rooms` has populated remote `peer_gpus` so even a
     // cold first call on a remote GPU routes to that peer's Storage Server for shared segments.
-    if regions.iter().any(|region| !region.unsegmented) {
+    if query_shared && regions.iter().any(|region| !region.unsegmented) {
         let shared =
             reclaim::gpu_reclaim_info(parts.head, parts.binding, gpu)?.shared_cache_segments;
         for region in &mut regions {
@@ -1533,7 +1538,12 @@ pub(crate) fn describe_release(
         .release_free_slabs_for_gpu(parts.background, gpu, u64::MAX);
     // Mark this GPU active before reading regions so concurrent `GrowRound` and same-region
     // `ExpandArena` jobs pause and never append segments behind the stated release plan.
-    let mut active_guard = ActivePlanGuard::enter(parts.plans, gpu, gpu_kv_regions(parts, gpu));
+    let gpu_regions = gpu_kv_regions(parts, gpu);
+    let known_region_numbers: Vec<u8> = gpu_regions
+        .as_ref()
+        .map(|set| set.iter().copied().collect())
+        .unwrap_or_default();
+    let mut active_guard = ActivePlanGuard::enter(parts.plans, gpu, gpu_regions);
     let serial = releasing_locks(parts, gpu);
     // Track regions already compacted by this `describe_release` invocation so a pinned
     // (`Bounded::Held`) tail falls through cleanly to holder reporting without looping.
@@ -1550,6 +1560,15 @@ pub(crate) fn describe_release(
         mut holders,
         tail_floors,
     ) = loop {
+        // Wait outside `_serial` if a sibling GPU is still committing a detached release on any
+        // known KV region of `gpu`, avoiding wasted `_serial` contention and `regions_on` RPCs.
+        if !known_region_numbers.is_empty() && tail_gate.any_finishing(&known_region_numbers) {
+            if !tail_gate.wait_finishing_unless(&known_region_numbers, cancel) {
+                drop(active_guard);
+                return finish_cancelled("waiting for shared-region release commit");
+            }
+            continue;
+        }
         // Plans are stated and released one at a time per overlapping worker-group set: disjoint
         // GPUs (such as DP4/DEP4 replicas) proceed concurrently while GPUs sharing a region still
         // serialize its plan, fences, and releases. Slow host demotion and GPU tail compaction
@@ -1562,7 +1581,7 @@ pub(crate) fn describe_release(
         }
         // A dual arena's writable half that maps no page past its floor gives its borrowed handles
         // back before the plan is read: no request holds that return.
-        let regions = regions_on(parts, gpu)?;
+        let regions = regions_on(parts, gpu, true)?;
         let region_numbers: Vec<u8> = regions.iter().map(|region| region.number).collect();
         if tail_gate.any_finishing(&region_numbers) {
             // A sibling GPU detached tail segments of a shared region and is still committing its
@@ -1586,7 +1605,7 @@ pub(crate) fn describe_release(
             returned |= provision_dual_writable(parts, region)?;
         }
         let regions = if returned {
-            regions_on(parts, gpu)?
+            regions_on(parts, gpu, true)?
         } else {
             regions
         };
@@ -2155,12 +2174,13 @@ pub(crate) fn describe_release(
             lock(parts.plans).set_fence_owners(writable.region, writable.scheduler, []);
         }
     }
-    // Drop `active_guard` now so `plans.planning` no longer covers this GPU after plan commit
-    // (`plans.gpus` owns any remaining planned objects from here on), and lift any fence that no
-    // remaining planned object requires (e.g. an empty or chunk-only plan).
+    // Drop `active_guard` and `_serial` now so `plans.planning` no longer covers this GPU after
+    // plan commit and sibling GPUs never serialize behind this GPU's `report_plan` Storage Server
+    // RPC (`plans.gpus` and all scheduler fences are already committed).
     drop(active_guard);
     let cleared = lock(parts.plans).drain_cleared_fences();
     lift_cleared_fences(parts.schedulers, cleared);
+    drop(_serial);
     report_plan(parts, gpu, steps, complete, lends.into_iter().collect())
 }
 
@@ -2206,8 +2226,9 @@ pub(crate) fn release(
     // registration, and initial `BoundMode::Wait`) strictly OUTSIDE `_serial`, protected
     // exclusively by `tail_guard` (`RegionTailOp::Releasing`), so sibling GPUs sharing `_serial`
     // never stall behind multi-second host registration or D2H demotion.
+    let mut any_remaining = !chunks.is_empty();
     {
-        let regions = regions_on(parts, gpu)?;
+        let regions = regions_on(parts, gpu, false)?;
         for (number, segments) in &by_region {
             let Some(&from) = segments.first() else {
                 continue;
@@ -2227,65 +2248,94 @@ pub(crate) fn release(
                      {missing:?}: a region gives its tail back from the end"
                 );
             }
+            any_remaining = true;
             prepare_release_tail(parts, gpu, region, from)?;
         }
     }
 
     let mut pending_releases = crate::process::topology::binding::PendingSegmentReleases::empty();
     let mut detached_regions: Vec<u8> = Vec::new();
-    let release_outcome: Result<u64> = (|| {
-        let serial = releasing_locks(parts, gpu);
-        let _serial: Vec<_> = serial.iter().map(|mutex| lock(mutex)).collect();
+    let mut place_groups: BTreeSet<GroupId> = BTreeSet::new();
+    let release_outcome: Result<u64> = if !any_remaining {
+        // Every target segment on this GPU was already detached by a sibling GPU spanning the
+        // same shared region(s): prune this GPU's local plan without acquiring `_serial` or
+        // repeating `regions_on`, then wait on `tail_gate.wait_finishing` below before sending
+        // `command_done`.
+        let mut plans = lock(parts.plans);
+        if let Some(plan) = plans.gpus.get_mut(&gpu) {
+            plan.objects
+                .retain(|object| !objects.contains(&object.id()));
+            plan.chunks.retain(|chunk| !objects.contains(&chunk.id()));
+            plan.order.retain(|id| !objects.contains(id));
+        }
+        Ok(0)
+    } else {
+        (|| {
+            let serial = releasing_locks(parts, gpu);
+            let _serial: Vec<_> = serial.iter().map(|mutex| lock(mutex)).collect();
 
-        let mut freed = if chunks.is_empty() {
-            0
-        } else {
-            handover_steps::release(parts, gpu, &chunks)?
-        };
-        let regions = regions_on(parts, gpu)?;
-        for (number, segments) in &by_region {
-            let Some(&from) = segments.first() else {
-                continue;
+            let mut freed = if chunks.is_empty() {
+                0
+            } else {
+                handover_steps::release(parts, gpu, &chunks)?
             };
-            // A segment the region no longer holds was released already, by the release of the
-            // same object on another GPU the region spans.
-            let Some(region) = regions.iter().find(|region| region.number == *number) else {
-                continue;
-            };
-            if from >= region.table.len() {
-                continue;
+            let regions = regions_on(parts, gpu, false)?;
+            for (number, segments) in &by_region {
+                let Some(&from) = segments.first() else {
+                    continue;
+                };
+                // A segment the region no longer holds was released already, by the release of the
+                // same object on another GPU the region spans.
+                let Some(region) = regions.iter().find(|region| region.number == *number) else {
+                    continue;
+                };
+                if from >= region.table.len() {
+                    continue;
+                }
+                let missing: Vec<usize> = (from..region.table.len())
+                    .filter(|segment| !segments.contains(segment))
+                    .collect();
+                if !missing.is_empty() {
+                    bail!(
+                        "the release of region {number} from segment {from} names no segment \
+                         {missing:?}: a region gives its tail back from the end"
+                    );
+                }
+                let (region_freed, pending) =
+                    detach_release_tail(parts, gpu, region, from, &mut place_groups)?;
+                freed = freed.saturating_add(region_freed);
+                detached_regions.push(*number);
+                pending_releases.extend(pending);
             }
-            let missing: Vec<usize> = (from..region.table.len())
-                .filter(|segment| !segments.contains(segment))
-                .collect();
-            if !missing.is_empty() {
-                bail!(
-                    "the release of region {number} from segment {from} names no segment \
-                     {missing:?}: a region gives its tail back from the end"
-                );
+            {
+                let mut plans = lock(parts.plans);
+                if let Some(plan) = plans.gpus.get_mut(&gpu) {
+                    plan.objects
+                        .retain(|object| !objects.contains(&object.id()));
+                    plan.chunks.retain(|chunk| !objects.contains(&chunk.id()));
+                    plan.order.retain(|id| !objects.contains(id));
+                }
             }
-            let (region_freed, pending) = detach_release_tail(parts, gpu, region, from)?;
-            freed = freed.saturating_add(region_freed);
-            detached_regions.push(*number);
-            pending_releases.extend(pending);
-        }
-        {
-            let mut plans = lock(parts.plans);
-            if let Some(plan) = plans.gpus.get_mut(&gpu) {
-                plan.objects
-                    .retain(|object| !objects.contains(&object.id()));
-                plan.chunks.retain(|chunk| !objects.contains(&chunk.id()));
-                plan.order.retain(|id| !objects.contains(id));
-            }
-        }
-        Ok(freed)
-    })();
+            Ok(freed)
+        })()
+    };
 
     // Atomically release `RegionTailOp::Releasing` and register `finishing` on every region whose
     // segments are in `pending_releases`: every withdrawn segment has left the region table and
-    // scheduler, while sibling GPUs sharing those regions must wait for `pending_releases.finish()`
-    // to commit the Storage Server release RPCs before reporting `CommandDone` or replanning.
+    // scheduler, while sibling GPUs sharing those regions must wait for `place_peers` and
+    // `pending_releases.finish()` to commit the Storage Server RPCs before reporting `CommandDone`
+    // or replanning.
     let finish_guard = tail_guard.into_finishing(&detached_regions);
+
+    // Publish updated peer placements strictly OUTSIDE `Restructuring` and `_serial` (still under
+    // `finish_guard` and strictly before `pending_releases.finish()` unmaps/releases the backing
+    // segments), removing cross-host `ask_peers` + `place_remote` RPCs from `_serial`.
+    let place_outcome = if place_groups.is_empty() {
+        Ok(())
+    } else {
+        let groups: Vec<GroupId> = place_groups.into_iter().collect();
+        parts.binding.place_peers(parts.head, Some(&groups))
+    };
 
     // Execute deferred `cuMemUnmap`, `cuMemRelease`, Storage Server retention release, and free
     // slab teardown strictly after dropping `RegionTailOp::Releasing`, `WeightBinding::restructure`,
@@ -2298,6 +2348,7 @@ pub(crate) fn release(
         .release_free_slabs_for_gpu(parts.background, gpu, u64::MAX);
     drop(finish_guard);
     let freed = release_outcome?;
+    place_outcome?;
     finish_outcome?;
 
     // Wait for any sibling GPU's already-detached release on the same shared region(s) to finish
@@ -2378,6 +2429,7 @@ fn detach_release_tail(
     gpu: [u8; 16],
     region: &Region,
     from: usize,
+    place_groups: &mut BTreeSet<GroupId>,
 ) -> Result<(
     u64,
     crate::process::topology::binding::PendingSegmentReleases,
@@ -2509,9 +2561,7 @@ fn detach_release_tail(
                 region.number,
                 parkable,
             )?;
-            parts
-                .binding
-                .place_peers(parts.head, Some(&region.groups))?;
+            place_groups.extend(region.groups.iter().copied());
             layout = parts.binding.dual_layout(&region.groups, region.number)?;
         }
     }
@@ -2535,9 +2585,7 @@ fn detach_release_tail(
         keep_owned,
         bounded_mapped,
     )?;
-    parts
-        .binding
-        .place_peers(parts.head, Some(&region.groups))?;
+    place_groups.extend(region.groups.iter().copied());
     // A dual arena's writable half places its pages in the free units the release left.
     if let Some(layout) = layout
         && let Some(pool) = parts

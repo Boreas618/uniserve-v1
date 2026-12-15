@@ -200,7 +200,7 @@ impl Scheduler {
         &mut self,
         ended: impl IntoIterator<Item = (Key, StoreEnd)>,
     ) {
-        if self.online_step_time().is_none() {
+        if self.measured_step_time().is_none() {
             self.apply_stored_batch(ended);
             return;
         }
@@ -240,9 +240,7 @@ impl Scheduler {
         let mut progressed = false;
         let mut pacer = AdaptivePacer::new();
         while !self.tier.pending_stored.is_empty() {
-            if let Some(limit) = deadline
-                && (Instant::now() >= limit || should_yield())
-            {
+            if should_yield() || deadline.is_some_and(|limit| Instant::now() >= limit) {
                 break;
             }
             let take = if deadline.is_some() {
@@ -1037,9 +1035,7 @@ impl Scheduler {
                 .and_then(|demote| demote.unclassified.as_ref())
                 .map(|(blocks, cursor)| (Arc::clone(blocks), *cursor))
             {
-                if let Some(limit) = deadline
-                    && (Instant::now() >= limit || should_yield())
-                {
+                if should_yield() || deadline.is_some_and(|limit| Instant::now() >= limit) {
                     break 'regions;
                 }
                 let remaining = blocks.len().saturating_sub(cursor);
@@ -1079,9 +1075,7 @@ impl Scheduler {
                 if queued_len == 0 {
                     break;
                 }
-                if let Some(limit) = deadline
-                    && (Instant::now() >= limit || should_yield())
-                {
+                if should_yield() || deadline.is_some_and(|limit| Instant::now() >= limit) {
                     break 'regions;
                 }
                 let take = if deadline.is_some() {
@@ -1140,7 +1134,7 @@ impl Scheduler {
                 }
             }
 
-            if deadline.is_some()
+            if self.online_step_time().is_some()
                 && self
                     .tier
                     .demoting_unheld
@@ -1187,15 +1181,15 @@ impl Scheduler {
                     if queue_len == 0 {
                         break;
                     }
-                    if let Some(limit) = deadline {
-                        // Yield to an inbox message BEFORE staging any keys for this wave; once
-                        // a `Request::Store` wave has begun, fill it up to `limit` (at most
-                        // `step_time / 2`) or `wave_budget` so routine `Message::Submit` /
-                        // `pair.signals()` traffic never truncates a wave to 1-3 blocks and
-                        // wastes a multi-step GPU copy round-trip.
-                        if Instant::now() >= limit || (!staged_for_bucket && should_yield()) {
-                            break 'regions;
-                        }
+                    // Yield to an inbox message BEFORE staging any keys for this wave; once
+                    // a `Request::Store` wave has begun, fill it up to `limit` (at most
+                    // `step_time / 2`) or `wave_budget` so routine `Message::Submit` /
+                    // `pair.signals()` traffic never truncates a wave to 1-3 blocks and
+                    // wastes a multi-step GPU copy round-trip.
+                    if (!staged_for_bucket && should_yield())
+                        || deadline.is_some_and(|limit| Instant::now() >= limit)
+                    {
+                        break 'regions;
                     }
                     let mut_cap = if deadline.is_some() {
                         wave_mut_pacer.quantum.min(wave_budget).min(queue_len)
@@ -1361,7 +1355,7 @@ impl Scheduler {
             let _ = reply.send(types::DemotedUnheld::default());
             return;
         }
-        if self.online_step_time().is_some() {
+        if self.measured_step_time().is_some() {
             self.tier.demoting_unheld.insert(
                 region,
                 DemoteUnheld {

@@ -2081,6 +2081,7 @@ impl Process {
                     None => {}
                 },
                 ProcessEvent::EpochExited(done) => {
+                    let exited_deployment = done.deployment.clone();
                     let key: EpochKey = (done.deployment, done.epoch, done.engine);
                     let removed = epochs.remove(&key);
                     if let Some(route_id) = active_epochs.remove(&key) {
@@ -2121,6 +2122,12 @@ impl Process {
 
                     if let Some(handle) = removed {
                         let _ = handle.thread.join();
+                    }
+                    // Release every retained `HostPart` of `exited_deployment` as soon as its last
+                    // epoch in this process has joined so zero pinned host mappings outlive the
+                    // deployment.
+                    if !epochs.keys().any(|(dep, ..)| dep == &exited_deployment) {
+                        host_parts.evict_deployment(&exited_deployment);
                     }
                     if done.code != 0 && !epochs.is_empty() {
                         tracing::warn!(
