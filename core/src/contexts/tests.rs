@@ -3109,3 +3109,114 @@ fn set_fenced_blocks_only_fenced_keys_and_preserves_below_fence_prefix_hits() {
     assert_eq!(mapped2.len(), 3);
     m.check().unwrap();
 }
+
+#[test]
+fn learned_fast_path_reemits_for_known_identity_and_still_rejects_conflicts() {
+    let mut m = Contexts::new(2, 16, 8, 2, vec![kv(), kv()], 1, comp(1));
+    let r0 = add(&mut m, 0, vec![1, 2, 3, 4, 5]);
+    assert_eq!(admit_request(&mut m, r0), (0, Vec::new()));
+    let top = pick(&mut m, r0, 4);
+    place(&mut m, r0, top);
+    forward(&mut m, r0, Vec::new());
+
+    let mut published = Vec::new();
+    for out in take(
+        &mut m,
+        Input::Commit {
+            request: r0,
+            snapshots: Vec::new(),
+            adopted: Vec::new(),
+        },
+    ) {
+        if let Output::Committed {
+            published: blocks, ..
+        } = out
+        {
+            published.extend(blocks);
+        }
+    }
+    let (_, _, key0) = published[0].clone();
+    let digest0 = key0.digest;
+
+    // Initial learn binds block id 42.
+    assert_eq!(
+        take(
+            &mut m,
+            Input::Learned {
+                group: 0,
+                block: 42,
+                key: key0.clone(),
+            },
+        ),
+        vec![Output::Learned {
+            group: 0,
+            block: 42,
+            digest: digest0,
+        }]
+    );
+    // Re-learning the exact same `(group, block, key)` hits the O(1) fast path and still emits
+    // `Output::Learned` with unchanged catalogue state.
+    assert_eq!(
+        take(
+            &mut m,
+            Input::Learned {
+                group: 0,
+                block: 42,
+                key: key0.clone(),
+            },
+        ),
+        vec![Output::Learned {
+            group: 0,
+            block: 42,
+            digest: digest0,
+        }]
+    );
+
+    // Mismatched metadata (different `ctx` or `computation`) under the same digest and block id
+    // must still be rejected.
+    let mut wrong_ctx = key0.clone();
+    wrong_ctx.ctx = 1;
+    assert!(matches!(
+        take(
+            &mut m,
+            Input::Learned {
+                group: 0,
+                block: 42,
+                key: wrong_ctx,
+            },
+        )
+        .as_slice(),
+        [Output::Rejected { .. }]
+    ));
+
+    let mut wrong_comp = key0.clone();
+    wrong_comp.computation = comp(99);
+    assert!(matches!(
+        take(
+            &mut m,
+            Input::Learned {
+                group: 0,
+                block: 42,
+                key: wrong_comp,
+            },
+        )
+        .as_slice(),
+        [Output::Rejected { .. }]
+    ));
+
+    // Reusing block id 42 under a different digest must still be rejected.
+    let (_, _, key1) = published[1].clone();
+    assert!(matches!(
+        take(
+            &mut m,
+            Input::Learned {
+                group: 0,
+                block: 42,
+                key: key1,
+            },
+        )
+        .as_slice(),
+        [Output::Rejected { .. }]
+    ));
+    m.check().unwrap();
+}

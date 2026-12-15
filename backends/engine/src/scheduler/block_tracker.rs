@@ -17,9 +17,17 @@ use super::Scheduler;
 use super::catalogue::{Blocks, FastBuildHasher};
 use super::serving;
 
-/// A block a `Publish` commits: its owner, class, position and key, and the identity the pool's
-/// answer gave it (`Some(None)`: not published; `None`: not answered yet).
-pub(super) type Committing = (OwnerId, u8, u32, Key, Option<Option<usize>>);
+/// A block a `Publish` commits: its owner, class, position and key, the identity the pool's
+/// answer gave it (`Some(None)`: not published; `None`: not answered yet), and whether it was
+/// taken in place from a lent owner (already offered to the host tier on the lender).
+pub(super) struct Committing {
+    pub(super) owner: OwnerId,
+    pub(super) class: u8,
+    pub(super) at: u32,
+    pub(super) key: Key,
+    pub(super) identity: Option<Option<usize>>,
+    pub(super) in_place: bool,
+}
 
 /// A `Publish` whose commits the pool has not all answered: its token, per block its owner,
 /// class, index, key and the identity the pool's answer gave it (`Some(None)`: not published),
@@ -81,15 +89,15 @@ impl PublishTable {
         let pub_id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
         let mut pending = 0usize;
-        for (block_idx, &(block_owner, class, at, key, identity)) in blocks.iter().enumerate() {
-            if identity.is_none() {
+        for (block_idx, block) in blocks.iter().enumerate() {
+            if block.identity.is_none() {
                 pending += 1;
                 self.by_commit
-                    .entry((block_owner, class, at))
+                    .entry((block.owner, block.class, block.at))
                     .or_default()
                     .push_back((pub_id, block_idx));
-                *self.by_owner.entry(block_owner).or_insert(0) += 1;
-                self.record_key(key);
+                *self.by_owner.entry(block.owner).or_insert(0) += 1;
+                self.record_key(block.key);
             }
         }
         self.entries.insert(
@@ -165,9 +173,9 @@ impl PublishTable {
         let (key, done) = {
             let waiting = self.entries.get_mut(&pub_id)?;
             let block = &mut waiting.blocks[block_idx];
-            block.4 = Some(identity);
+            block.identity = Some(identity);
             waiting.pending = waiting.pending.saturating_sub(1);
-            (block.3, waiting.pending == 0)
+            (block.key, waiting.pending == 0)
         };
         if let Some(count) = self.by_owner.get_mut(&owner) {
             if *count <= 1 {

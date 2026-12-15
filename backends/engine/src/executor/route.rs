@@ -1868,8 +1868,9 @@ impl Route {
             let reporting = (&route.watermark, route.workers.len() + index);
             dispatch(remote.send(frame, Some(reporting)))?;
         }
+        let shared_mappings: Arc<[Mapping]> = Arc::from(mappings);
         for worker in &route.workers {
-            dispatch(worker.map(first, mappings.clone()))?;
+            dispatch(worker.map(first, Arc::clone(&shared_mappings)))?;
         }
 
         joined(parts)

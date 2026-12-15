@@ -237,6 +237,12 @@ impl Blocks {
             .map_or(0, BTreeSet::len)
     }
 
+    /// Whether block `id` is currently marked held across every caching group.
+    #[inline]
+    pub(super) fn is_held(&self, id: usize) -> bool {
+        self.entries.get(&id).is_some_and(|entry| entry.held)
+    }
+
     /// Updates whether block `id` is currently held on every caching group, removing it from or
     /// restoring it to `Blocks::evictable[class]` in O(log N) on state transitions.
     pub(super) fn set_held(&mut self, id: usize, held: bool) {

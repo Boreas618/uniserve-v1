@@ -960,12 +960,12 @@ mod tests {
     fn map_job(position: u64) -> Job {
         Job::Map {
             first: position,
-            mappings: vec![crate::scheduler::Mapping {
+            mappings: Arc::from([crate::scheduler::Mapping {
                 slot: u32::MAX,
                 id: RequestId(0),
                 request: None,
                 completion: storage::runtime::Completion::Freed { pages: Vec::new() },
-            }],
+            }]),
         }
     }
 

@@ -9225,3 +9225,156 @@ fn import_shortage_and_clone_manage_copy_write_pins_cleanly() {
         "Clone destination page must be movable again after Finish"
     );
 }
+
+/// Bulk `Request::Take` transfers a contiguous interior slice `[at, at + count)` out of a lender's
+/// table (leaving entries before `at` and after `at + count` intact) directly into a target table
+/// that already holds entries both before `at` and after `at + count`, and scales linearly to
+/// multi-thousand-block runs without losing or corrupting any block.
+#[test]
+fn a_take_splices_interior_and_large_contiguous_runs_preserving_neighbors() {
+    // 1) Interior splice into a non-empty target with entries both before and after `[at, at + 3)`.
+    let mut fixture = Fixture::built(PART, PART, 12, 2);
+    fixture.attach(1, PREFILL);
+    let mut lender_pages = Vec::new();
+    for pos in 0..6u32 {
+        let p = fixture.allocate(1, pos, 1)[0];
+        lender_pages.push(p);
+        let mut raw = [0u8; 32];
+        raw[0] = (pos + 1) as u8;
+        assert_eq!(
+            fixture.ask(Request::Commit {
+                owner: OwnerId(1),
+                class: KV,
+                at: pos,
+                key: Key(raw),
+                tokens: 0,
+                after: Vec::new(),
+            }),
+            Some(Completion::Committed)
+        );
+    }
+    assert_eq!(
+        fixture.ask(Request::Lend {
+            owner: OwnerId(1),
+            lease: 100,
+            after: Vec::new(),
+        }),
+        Some(Completion::Done)
+    );
+
+    // Target owner 2 already holds pos 0 (before the splice) and pos 5 (after the splice), with
+    // interior positions 1..5 released so `[2, 5)` is vacant.
+    fixture.attach(2, PREFILL);
+    let _t = fixture.allocate(2, 0, 6);
+    assert_eq!(
+        fixture.ask(Request::Release {
+            owner: OwnerId(2),
+            class: KV,
+            at: 1,
+            count: 4,
+            after: Vec::new(),
+        }),
+        Some(Completion::Done)
+    );
+    assert_eq!(
+        fixture.ask(Request::Take {
+            owner: OwnerId(2),
+            session: SERVING,
+            lent: OwnerId(1),
+            class: KV,
+            at: 2,
+            count: 3,
+        }),
+        Some(Completion::Taken {
+            blocks: vec![
+                vec![page(lender_pages[2])],
+                vec![page(lender_pages[3])],
+                vec![page(lender_pages[4])],
+            ],
+        })
+    );
+    fixture.checked();
+
+    // Positions 0..2 and 5 remain on lender 1 and can still be taken by another continuation after
+    // owner 2 detaches (freeing a slot row on PREFILL).
+    assert_eq!(fixture.detach(2, Vec::new()), Some(Completion::Done));
+    fixture.attach(3, PREFILL);
+    assert_eq!(
+        fixture.ask(Request::Take {
+            owner: OwnerId(3),
+            session: SERVING,
+            lent: OwnerId(1),
+            class: KV,
+            at: 0,
+            count: 2,
+        }),
+        Some(Completion::Taken {
+            blocks: vec![vec![page(lender_pages[0])], vec![page(lender_pages[1])]],
+        })
+    );
+    assert_eq!(
+        fixture.ask(Request::Take {
+            owner: OwnerId(3),
+            session: SERVING,
+            lent: OwnerId(1),
+            class: KV,
+            at: 5,
+            count: 1,
+        }),
+        Some(Completion::Taken {
+            blocks: vec![vec![page(lender_pages[5])]],
+        })
+    );
+    assert!(fixture.pool.give_back(SERVING, OwnerId(1)));
+    fixture.checked();
+
+    // 2) Multi-thousand-block run (4,600 committed + 1 uncommitted tail) transfers in one O(N) pass.
+    const COMMITTED: u32 = 4_600;
+    let mut large = Fixture::built(PART, PART, COMMITTED + 4, 2);
+    large.attach(10, PREFILL);
+    let pages = large.allocate(10, 0, COMMITTED + 1);
+    assert_eq!(pages.len(), (COMMITTED + 1) as usize);
+    for pos in 0..COMMITTED {
+        let mut raw = [0u8; 32];
+        raw[..4].copy_from_slice(&pos.to_le_bytes());
+        assert_eq!(
+            large.ask(Request::Commit {
+                owner: OwnerId(10),
+                class: KV,
+                at: pos,
+                key: Key(raw),
+                tokens: 0,
+                after: Vec::new(),
+            }),
+            Some(Completion::Committed)
+        );
+    }
+    assert_eq!(
+        large.ask(Request::Lend {
+            owner: OwnerId(10),
+            lease: 100,
+            after: Vec::new(),
+        }),
+        Some(Completion::Done)
+    );
+    large.attach(11, PREFILL);
+    let expected: Vec<Vec<Page>> = pages[..COMMITTED as usize]
+        .iter()
+        .map(|&p| vec![page(p)])
+        .collect();
+    assert_eq!(
+        large.ask(Request::Take {
+            owner: OwnerId(11),
+            session: SERVING,
+            lent: OwnerId(10),
+            class: KV,
+            at: 0,
+            count: COMMITTED + 1,
+        }),
+        Some(Completion::Taken { blocks: expected })
+    );
+    assert!(large.pool.give_back(SERVING, OwnerId(10)));
+    large.checked();
+    // Returning the lend freed only the single uncommitted tail block (4 -> 4 free out of COMMITTED + 4).
+    assert_eq!(large.free(UNITS), 4);
+}

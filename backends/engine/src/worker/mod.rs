@@ -898,7 +898,10 @@ pub(crate) enum Job {
     },
     /// Map `mappings`, in order, into the rank's device block tables ([`PageTable::map`]):
     /// mapping `i` is the group's table job number `first + i`.
-    Map { first: u64, mappings: Vec<Mapping> },
+    Map {
+        first: u64,
+        mappings: Arc<[Mapping]>,
+    },
     /// Apply requests to the rank's device block tables ([`PageTable::apply_request`]) and return them
     /// stamped with the number of the last job the rank launched, as the group's table job number
     /// `position`. The worker applies them once it launched the batch numbered `after`, the last
@@ -1685,7 +1688,7 @@ impl Worker {
     /// # Errors
     ///
     /// Once the queue is closed.
-    pub(crate) fn map(&self, first: u64, mappings: Vec<Mapping>) -> Result<Submission> {
+    pub(crate) fn map(&self, first: u64, mappings: Arc<[Mapping]>) -> Result<Submission> {
         self.queue.submit(Job::Map { first, mappings })
     }
 

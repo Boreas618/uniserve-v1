@@ -151,11 +151,25 @@ impl Scheduler {
                 if first_appended == Some(*context) {
                     touched_first_appended = true;
                 }
-                blocks.push((owner, class, at, key, Some(Some(identity))));
+                blocks.push(super::super::block_tracker::Committing {
+                    owner,
+                    class,
+                    at,
+                    key,
+                    identity: Some(Some(identity)),
+                    in_place: true,
+                });
                 continue;
             }
             all_in_place = false;
-            blocks.push((owner, class, at, key, None));
+            blocks.push(super::super::block_tracker::Committing {
+                owner,
+                class,
+                at,
+                key,
+                identity: None,
+                in_place: false,
+            });
             self.pair.submit(runtime::Request::Commit {
                 owner,
                 class,
@@ -182,7 +196,7 @@ impl Scheduler {
         if all_in_place {
             let ids: Vec<usize> = blocks
                 .into_iter()
-                .filter_map(|block| block.4.flatten())
+                .filter_map(|block| block.identity.flatten())
                 .collect();
             self.note_cache_blocks(&ids);
             self.take(publish.learned(ids.clone()));
@@ -391,10 +405,11 @@ impl Scheduler {
             let ids: Vec<usize> = waiting
                 .blocks
                 .iter()
-                .map_while(|block| block.4.flatten())
+                .map_while(|block| block.identity.flatten())
                 .collect();
-            // The blocks published, with their identities, which the host tier's write policy
-            // offers once the machine knows them; a tail is never stored.
+            // The blocks newly published (excluding blocks taken in place, whose host tier offers
+            // were the lender's publication's), with their identities, which the host tier's write
+            // policy offers once the machine knows them; a tail is never stored.
             let request = waiting.publish.request();
             let offered: Vec<(usize, usize, Key, usize)> = match waiting.publish.tokens() {
                 Some(_) => Vec::new(),
@@ -402,15 +417,23 @@ impl Scheduler {
                     .publish
                     .blocks()
                     .iter()
-                    .zip(&ids)
-                    .map(|((context, index, key), id)| (*context, *index, Key(key.digest.0), *id))
+                    .zip(&waiting.blocks)
+                    .map_while(|((context, index, key), block)| {
+                        let id = block.identity.flatten()?;
+                        Some((!block.in_place, *context, *index, Key(key.digest.0), id))
+                    })
+                    .filter_map(|(should_offer, context, index, key, id)| {
+                        should_offer.then_some((context, index, key, id))
+                    })
                     .collect(),
             };
             self.note_cache_blocks(&ids);
             self.take(waiting.publish.learned(ids.clone()));
             self.sync_catalogue_held_ids(&ids);
             self.perform();
-            self.offer(request, offered);
+            if !offered.is_empty() {
+                self.offer(request, offered);
+            }
         }
         // The terminals that waited for these commits leave once the machine knows the blocks'
         // identities: a shrinking drain answered then reclaims every block it published.

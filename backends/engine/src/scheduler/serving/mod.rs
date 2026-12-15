@@ -168,8 +168,21 @@ impl Scheduler {
     /// name, from the free units no reservation holds.
     pub(super) fn perform_into(
         &mut self,
+        issued_stores: Option<&mut HashSet<storage::Key>>,
+        reservations: Option<&super::Reservations>,
+    ) -> (u64, bool) {
+        self.perform_with_forgets(issued_stores, reservations, None)
+    }
+
+    /// Performs every output the machine queued; when `deferred_forgets` is `Some`, pushes
+    /// `Output::Forget` tokens there so burst completions (such as coalesced `Request::Lend`
+    /// answers) can deliver every `Event::Migratable` before running scheduler-side block-release
+    /// cleanup.
+    fn perform_with_forgets(
+        &mut self,
         mut issued_stores: Option<&mut HashSet<storage::Key>>,
         reservations: Option<&super::Reservations>,
+        mut deferred_forgets: Option<&mut Vec<Forget>>,
     ) -> (u64, bool) {
         let mut grows = Vec::new();
         let mut emitted = Vec::new();
@@ -208,7 +221,13 @@ impl Scheduler {
                         Emitted::End(end) => self.end(id, end),
                     }
                 }
-                Output::Forget(forget) => self.forget(&forget),
+                Output::Forget(forget) => {
+                    if let Some(deferred) = deferred_forgets.as_deref_mut() {
+                        deferred.push(forget);
+                    } else {
+                        self.forget(&forget);
+                    }
+                }
                 Output::Migrate(migrate) => self.migrate(migrate),
                 Output::Load(load) => self.load(load),
                 Output::List(list) => self.enqueue_arrival_list(list),
@@ -1375,10 +1394,14 @@ impl Scheduler {
         self.blocks.catalogue.set_held(block, held);
     }
 
-    /// Synchronizes held state in `Blocks::evictable` for every block ID in `ids`.
+    /// Synchronizes held state in `Blocks::evictable` for every block ID in `ids` after an
+    /// additive transition (`learned`, `migrated`, `loaded`). Blocks already marked held across
+    /// every caching group stay held and are skipped without re-probing `Contexts::holder_count`.
     pub(super) fn sync_catalogue_held_ids(&mut self, ids: &[usize]) {
         for &block in ids {
-            self.sync_catalogue_held(block);
+            if !self.blocks.catalogue.is_held(block) {
+                self.sync_catalogue_held(block);
+            }
         }
     }
 
@@ -1557,7 +1580,155 @@ impl Scheduler {
     /// `Forget`: the request's owner is detached and its entry leaves. Its home group holds the
     /// owner's slot row until the pool answers the `Detach` ([`Scheduler::detached`]); a lent
     /// owner's row is the lend's, which the pool gives back when the lend ends.
+    /// `Forget`: the request leaves the scheduler. Every slot, owner, and shared-block catalogue
+    /// reference is released now.
     fn forget(&mut self, forget: &Forget) {
+        self.forget_with_seen(forget, None);
+    }
+
+    /// Completes a handoff `Request::Lend` answered `Completion::Done`: updates standing-lend and
+    /// drain tracking, informs the serving machine (`lend.taken()` or `lend.refused()` when
+    /// cancelled mid-flight), and performs the resulting outputs (emitting `Event::Migratable`
+    /// immediately while optionally deferring `Output::Forget` to the end of a coalesced burst).
+    pub(in crate::scheduler) fn complete_lent_handoff(
+        &mut self,
+        owner: OwnerId,
+        deferred_forgets: Option<&mut Vec<Forget>>,
+    ) {
+        let Some(lend) = self.handoff.lending.remove(&owner) else {
+            return;
+        };
+        let id = lend.request();
+        // A request that ended while its lend was on the way (a cancellation) was told of its end
+        // and of no lend: no continuation will name the lend the pool took, so nothing but its
+        // lender ends it. The lend is not kept: the request is forgotten as one that lent nothing,
+        // and the `Detach` of its owner that follows ends the lend at the pool with the owner.
+        let ended = self
+            .requests
+            .get(&id)
+            .is_none_or(|entry| entry.delivery.ended);
+        if ended {
+            tracing::info!(
+                request = id.0,
+                owner = owner.0,
+                "a lend of a request that ended is not kept"
+            );
+            self.hand_lent(id, None);
+            self.take(lend.refused());
+            self.perform_with_forgets(None, None, deferred_forgets);
+            self.note_standing_lend_ended(owner);
+            return;
+        }
+        // The lend holds the committed positions `[0, through)`, which the continuation's prompt
+        // (the record whose tokens were all sent) extends.
+        let tokens = u32::try_from(lend.through()).unwrap_or(u32::MAX);
+        // A drain's lend migrates the request for the drain's cause, so the daemon routes its
+        // continuation as a drain's; a P/D lend hands it off.
+        let cause = if lend.drains() || self.lends_for_hand(id) {
+            self.lifecycle
+                .drain
+                .as_ref()
+                .map_or(proto::request::MigrationCause::Drain, |drain| drain.cause)
+        } else {
+            proto::request::MigrationCause::Handoff
+        };
+        // The root of the keys and class representations the request's blocks were computed under:
+        // an importer of another root publishes nothing the request commits.
+        let root = self
+            .requests
+            .homes
+            .get(&id)
+            .map(|&home| self.lend_root(home));
+        let mut entered_standing = false;
+        if let Some(entry) = self.requests.get_mut(&id) {
+            let lent = proto::request::Lend {
+                endpoint: self.policy.config.storage.clone(),
+                session: self.handoff.session,
+                owner: owner.0,
+                tokens,
+                root,
+            };
+            entry.handoff.lent = Some((lent, cause));
+            // The pool keeps the lent owner's slot row until the lend ends (its importer returns
+            // it, its lease passes, or this scheduler detaches the owner): the row counts on its
+            // group until then, so that no owner is attached to a row the pool has not freed.
+            if let Some(&home) = self.requests.homes.get(&id) {
+                self.handoff.standing.insert(
+                    owner,
+                    super::handoff::StandingLend {
+                        home,
+                        drain: lend.drains(),
+                    },
+                );
+                entered_standing = true;
+            }
+        }
+        self.note_lent(id, owner);
+        if !entered_standing {
+            self.note_standing_lend_ended(owner);
+        }
+        tracing::info!(
+            request = id.0,
+            owner = owner.0,
+            tokens,
+            drain = lend.drains(),
+            "a handoff's lend stands"
+        );
+        // A drain's reply waits until the pool tells that this lend ended. If a rollback `Resume`
+        // already cancelled the drain while this `Request::Lend` was in flight, the lend ends at
+        // once, so that its pages and its slot row never stand under `kv_cache_config.lease ==
+        // None`.
+        let mut cancelled_drain_lend = false;
+        if lend.drains() {
+            self.control
+                .take(hlse_core::serving::ControlInput::RecordDrainLent {
+                    owner: owner.0,
+                    request: id,
+                });
+            while let Some(out) = self.control.next() {
+                if matches!(out, hlse_core::serving::ControlOutput::EndOwnLend { .. }) {
+                    cancelled_drain_lend = true;
+                }
+            }
+        }
+        self.pair.lent(owner);
+        if cancelled_drain_lend {
+            self.end_own_lend(owner);
+        }
+        self.hand_lent(id, Some(owner));
+        self.take(lend.taken());
+        self.perform_with_forgets(None, None, deferred_forgets);
+    }
+
+    /// Runs a batch of deferred `Output::Forget` tokens collected across a coalesced `Lend` burst,
+    /// deduplicating already-released shared prefix keys within the burst, and triggers
+    /// `give_back` once lending drains.
+    pub(in crate::scheduler) fn finish_deferred_forgets(
+        &mut self,
+        forgets: Vec<Forget>,
+        check_give_back: bool,
+    ) {
+        if forgets.len() > 1 {
+            let mut seen_unheld: HashSet<Key, super::catalogue::FastBuildHasher> =
+                HashSet::default();
+            for forget in &forgets {
+                self.forget_with_seen(forget, Some(&mut seen_unheld));
+            }
+        } else {
+            for forget in &forgets {
+                self.forget_with_seen(forget, None);
+            }
+        }
+        if check_give_back && self.handoff.lending.is_empty() && self.serving.drained() {
+            self.give_back();
+        }
+    }
+
+    fn forget_with_seen(
+        &mut self,
+        forget: &Forget,
+        mut seen_unheld: Option<&mut HashSet<Key, super::catalogue::FastBuildHasher>>,
+    ) {
         let id = forget.request();
         self.obs.shortage_warned.remove(&id);
         self.control
@@ -1579,16 +1750,24 @@ impl Scheduler {
         if !shared.is_empty() {
             let contexts = self.serving.contexts();
             for key in shared {
+                if seen_unheld.as_ref().is_some_and(|seen| seen.contains(&key)) {
+                    continue;
+                }
                 let now_unheld = match home {
                     Some(h) => contexts.holder_count(h, &hlse_core::key::Key(key.0)) == 0,
                     None => true,
                 };
-                if now_unheld && self.blocks.catalogue.release_by_key(&key, now) {
-                    if home.is_some() {
-                        unheld_shared = true;
+                if now_unheld {
+                    if let Some(seen) = seen_unheld.as_deref_mut() {
+                        seen.insert(key);
                     }
-                    if has_bounds {
-                        unheld_for_bounds.push(key);
+                    if self.blocks.catalogue.release_by_key(&key, now) {
+                        if home.is_some() {
+                            unheld_shared = true;
+                        }
+                        if has_bounds {
+                            unheld_for_bounds.push(key);
+                        }
                     }
                 }
             }
@@ -2130,116 +2309,9 @@ impl Scheduler {
                 self.move_lent(*owner);
             }
             (runtime::Request::Lend { owner, .. }, Completion::Done) => {
-                if let Some(lend) = self.handoff.lending.remove(owner) {
-                    let id = lend.request();
-                    // A request that ended while its lend was on the way (a cancellation) was
-                    // told of its end and of no lend: no continuation will name the lend the
-                    // pool took, so nothing but its lender ends it. The lend is not kept: the
-                    // request is forgotten as one that lent nothing, and the `Detach` of its
-                    // owner that follows ends the lend at the pool with the owner.
-                    let ended = self
-                        .requests
-                        .get(&id)
-                        .is_none_or(|entry| entry.delivery.ended);
-                    if ended {
-                        tracing::info!(
-                            request = id.0,
-                            owner = owner.0,
-                            "a lend of a request that ended is not kept"
-                        );
-                        self.hand_lent(id, None);
-                        self.take(lend.refused());
-                        self.perform();
-                        self.note_standing_lend_ended(*owner);
-                        if self.handoff.lending.is_empty() && self.serving.drained() {
-                            self.give_back();
-                        }
-                        return;
-                    }
-                    // The lend holds the committed positions `[0, through)`, which the
-                    // continuation's prompt (the record whose tokens were all sent) extends.
-                    let tokens = u32::try_from(lend.through()).unwrap_or(u32::MAX);
-                    // A drain's lend migrates the request for the drain's cause, so the daemon
-                    // routes its continuation as a drain's; a P/D lend hands it off.
-                    let cause = if lend.drains() || self.lends_for_hand(id) {
-                        self.lifecycle
-                            .drain
-                            .as_ref()
-                            .map_or(proto::request::MigrationCause::Drain, |drain| drain.cause)
-                    } else {
-                        proto::request::MigrationCause::Handoff
-                    };
-                    // The root of the keys and class representations the request's blocks were
-                    // computed under: an importer of another root publishes nothing the request
-                    // commits.
-                    let root = self
-                        .requests
-                        .homes
-                        .get(&id)
-                        .map(|&home| self.lend_root(home));
-                    let mut entered_standing = false;
-                    if let Some(entry) = self.requests.get_mut(&id) {
-                        let lent = proto::request::Lend {
-                            endpoint: self.policy.config.storage.clone(),
-                            session: self.handoff.session,
-                            owner: owner.0,
-                            tokens,
-                            root,
-                        };
-                        entry.handoff.lent = Some((lent, cause));
-                        // The pool keeps the lent owner's slot row until the lend ends (its
-                        // importer returns it, its lease passes, or this scheduler detaches the
-                        // owner): the row counts on its group until then, so that no owner is
-                        // attached to a row the pool has not freed.
-                        if let Some(&home) = self.requests.homes.get(&id) {
-                            self.handoff.standing.insert(
-                                *owner,
-                                super::handoff::StandingLend {
-                                    home,
-                                    drain: lend.drains(),
-                                },
-                            );
-                            entered_standing = true;
-                        }
-                    }
-                    self.note_lent(id, *owner);
-                    if !entered_standing {
-                        self.note_standing_lend_ended(*owner);
-                    }
-                    tracing::info!(
-                        request = id.0,
-                        owner = owner.0,
-                        tokens,
-                        drain = lend.drains(),
-                        "a handoff's lend stands"
-                    );
-                    // A drain's reply waits until the pool tells that this lend ended. If a
-                    // rollback `Resume` already cancelled the drain while this `Request::Lend` was
-                    // in flight, the lend ends at once, so that its pages and its slot row never
-                    // stand under `kv_cache_config.lease == None`.
-                    let mut cancelled_drain_lend = false;
-                    if lend.drains() {
-                        self.control
-                            .take(hlse_core::serving::ControlInput::RecordDrainLent {
-                                owner: owner.0,
-                                request: id,
-                            });
-                        while let Some(out) = self.control.next() {
-                            if matches!(out, hlse_core::serving::ControlOutput::EndOwnLend { .. }) {
-                                cancelled_drain_lend = true;
-                            }
-                        }
-                    }
-                    self.pair.lent(*owner);
-                    if cancelled_drain_lend {
-                        self.end_own_lend(*owner);
-                    }
-                    self.hand_lent(id, Some(*owner));
-                    self.take(lend.taken());
-                    self.perform();
-                    if self.handoff.lending.is_empty() && self.serving.drained() {
-                        self.give_back();
-                    }
+                self.complete_lent_handoff(*owner, None);
+                if self.handoff.lending.is_empty() && self.serving.drained() {
+                    self.give_back();
                 }
             }
             (runtime::Request::Lend { owner, .. }, Completion::Refused { cause })

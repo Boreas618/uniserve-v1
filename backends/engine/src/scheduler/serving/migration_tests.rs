@@ -2644,3 +2644,382 @@ fn migrated_decode_continuation_reports_prior_generated_and_interleaves_with_chu
     );
     assert_eq!(g0_batches[1].1, vec![RequestId(3)]);
 }
+
+/// Regression for coalesced `Request::Lend -> Completion::Done` bursts:
+/// When multiple running requests sharing a published prefix have their `Request::Lend` answers
+/// arrive in the same `Scheduler::step`, every `Event::Migratable` must be emitted immediately
+/// across the burst while deferred `Output::Forget` cleanup runs at flush and releases the shared
+/// prefix blocks back to the evictable catalogue exactly once.
+#[test]
+fn coalesced_lend_burst_delivers_all_migratables_and_releases_shared_prefix() {
+    let mut fix = TwoGroupFixture::new_attention_only(Some(Duration::from_secs(30)));
+    let shared_prefix: Vec<u32> = (1..=32).collect();
+
+    let add_req = |fix: &mut TwoGroupFixture, id: u64, tail_base: u32| {
+        let mut prompt = shared_prefix.clone();
+        prompt.extend(tail_base..tail_base + 8);
+        fix.sched.apply(Message::AddRequest(
+            Request::Generation(Box::new(GenerationRequest {
+                request_id: RequestId(id),
+                prompt_token_ids: prompt,
+                multimodal_inputs: Default::default(),
+                sampling: SamplingParams::default(),
+                max_und_tokens: 16,
+                priority: 0,
+                cache: CachePolicy::default(),
+                generated_token_ids: Vec::new(),
+                adapter: 0,
+                transfer: false,
+                lend: None,
+                extras: Default::default(),
+                trace: 0,
+            })),
+            std::num::NonZeroU32::new(64).expect("nonzero window"),
+            Vec::new(),
+        ));
+    };
+
+    // Admit and prefill Request 1 on group 0 first so the 2 shared prefix blocks are published,
+    // then admit Request 2 (group 1) and Request 3 (group 0, hitting Request 1's shared prefix)
+    // so group 0 has two running holders of the exact same published prefix blocks when the
+    // coalesced `Request::Lend` burst fires.
+    add_req(&mut fix, 1, 100);
+    let mut committed_keys = Vec::new();
+    let mut prefilled = std::collections::HashSet::new();
+    let mut added_peers = false;
+    for _ in 0..32 {
+        fix.sched.step();
+        for (pid, req) in fix.drain_pool_requests() {
+            match req {
+                PoolRequest::Attach { group, .. } => {
+                    let g = group.0 as usize;
+                    let slot = fix.next_slot[g];
+                    fix.next_slot[g] += 1;
+                    fix.push_completion(pid, Completion::Attached { slot });
+                }
+                PoolRequest::Grow { items, .. } => {
+                    for (o, reaches) in items {
+                        let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                        fix.push_completion(
+                            pid,
+                            Completion::Place {
+                                owner: o,
+                                blocks: Vec::new(),
+                                through,
+                            },
+                        );
+                    }
+                }
+                PoolRequest::Pin { keys, .. } => {
+                    fix.push_completion(
+                        pid,
+                        Completion::Pinned {
+                            blocks: vec![Vec::new(); keys.len()],
+                            host: 0,
+                        },
+                    );
+                }
+                PoolRequest::Commit { key, .. } => {
+                    committed_keys.push(key);
+                    fix.push_completion(pid, Completion::Committed);
+                }
+                _ => {}
+            }
+        }
+        for batch in fix.take_batches() {
+            for &id in &batch.requests {
+                prefilled.insert(id);
+            }
+            let calls = batch
+                .requests
+                .iter()
+                .enumerate()
+                .map(|(i, _)| {
+                    let span = batch
+                        .columns
+                        .rows
+                        .query_offsets
+                        .get(i + 1)
+                        .zip(batch.columns.rows.query_offsets.get(i))
+                        .map_or(1, |(&end, &start)| (end - start).max(1) as u32);
+                    CallOutput {
+                        status: CallStatus::Ok,
+                        error_code: None,
+                        error_message: None,
+                        tokens: vec![900 + i as u32],
+                        committed: span,
+                        token_logprobs: Vec::new(),
+                        prompt_logprobs: Vec::new(),
+                        media_output: None,
+                    }
+                })
+                .collect();
+            fix.sched.apply(Message::Output(
+                batch,
+                Ok(BatchOutput {
+                    calls,
+                    timing: TimingCounters::default(),
+                    forward_stats: None,
+                }),
+            ));
+        }
+        if !added_peers
+            && prefilled.contains(&RequestId(1))
+            && committed_keys.len() >= 2
+            && fix.sched.blocks.publishes.is_empty()
+        {
+            added_peers = true;
+            add_req(&mut fix, 2, 200);
+            add_req(&mut fix, 3, 300);
+        }
+        if added_peers
+            && prefilled.len() == 3
+            && fix.sched.blocks.publishes.is_empty()
+            && fix.sched.groups.iter().all(|g| g.in_flight == 0)
+        {
+            break;
+        }
+    }
+    assert_eq!(prefilled.len(), 3, "all three requests must finish prefill");
+    assert!(
+        committed_keys.len() >= 2,
+        "expected at least 2 published shared blocks before drain, got {}",
+        committed_keys.len()
+    );
+    while fix.out_rx.try_recv().is_ok() {}
+
+    // Trigger a lending drain and answer ALL 3 `Request::Lend` completions in the same ring batch.
+    let (reply_tx, _reply_rx) = crossbeam_channel::bounded(1);
+    fix.sched.apply(Message::Drain(
+        proto::request::MigrationCause::Drain,
+        Some(std::time::Instant::now()),
+        false,
+        true,
+        reply_tx,
+    ));
+    let mut lend_pids = Vec::new();
+    for _ in 0..16 {
+        fix.sched.step();
+        for (pid, req) in fix.drain_pool_requests() {
+            match req {
+                PoolRequest::Lend { .. } => lend_pids.push(pid),
+                PoolRequest::Grow { items, .. } => {
+                    for (o, reaches) in items {
+                        let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                        fix.push_completion(
+                            pid,
+                            Completion::Place {
+                                owner: o,
+                                blocks: Vec::new(),
+                                through,
+                            },
+                        );
+                    }
+                }
+                PoolRequest::Commit { .. } => {
+                    fix.push_completion(pid, Completion::Committed);
+                }
+                _ => {}
+            }
+        }
+        for batch in fix.take_batches() {
+            let calls = batch
+                .requests
+                .iter()
+                .enumerate()
+                .map(|(i, _)| {
+                    let span = batch
+                        .columns
+                        .rows
+                        .query_offsets
+                        .get(i + 1)
+                        .zip(batch.columns.rows.query_offsets.get(i))
+                        .map_or(1, |(&end, &start)| (end - start).max(1) as u32);
+                    CallOutput {
+                        status: CallStatus::Ok,
+                        error_code: None,
+                        error_message: None,
+                        tokens: vec![950 + i as u32],
+                        committed: span,
+                        token_logprobs: Vec::new(),
+                        prompt_logprobs: Vec::new(),
+                        media_output: None,
+                    }
+                })
+                .collect();
+            fix.sched.apply(Message::Output(
+                batch,
+                Ok(BatchOutput {
+                    calls,
+                    timing: TimingCounters::default(),
+                    forward_stats: None,
+                }),
+            ));
+        }
+        if lend_pids.len() == 3 {
+            break;
+        }
+    }
+    assert_eq!(
+        lend_pids.len(),
+        3,
+        "drain must lend all three running requests"
+    );
+
+    // Push all 3 `Completion::Done` before stepping so `dispatch_or_coalesce` batches the burst.
+    for pid in lend_pids {
+        fix.push_completion(pid, Completion::Done);
+    }
+    fix.sched.step();
+
+    let mut migrated = Vec::new();
+    while let Ok(out) = fix.out_rx.try_recv() {
+        if let Output::Events(events) = out {
+            for (id, ev) in events {
+                if let Event::Migratable { lend: Some(_), .. } = ev {
+                    migrated.push(id);
+                }
+            }
+        }
+    }
+    migrated.sort_by_key(|id| id.0);
+    assert_eq!(
+        migrated,
+        vec![RequestId(1), RequestId(2), RequestId(3)],
+        "coalesced Lend burst must emit Event::Migratable for every lent request"
+    );
+    assert!(
+        fix.sched.requests.is_empty(),
+        "deferred Forget cleanup must run at CoalescedCompletions::flush"
+    );
+    for key in &committed_keys {
+        let id = fix
+            .sched
+            .blocks
+            .catalogue
+            .id_of(key)
+            .expect("published block must remain in catalogue");
+        assert!(
+            !fix.sched.blocks.catalogue.is_held(id),
+            "shared prefix block {id} must be unheld after all lent holders are forgotten"
+        );
+    }
+}
+
+/// Regression for mixed in-place + newly committed tail `Publish`:
+/// When a migrated continuation takes a leading prefix in place via `Request::Take` and imports a
+/// newly filled tail block via `Request::Import`, only the newly committed tail issues
+/// `Request::Commit`, in-place blocks are tracked with `in_place = true` so host-tier offers skip
+/// them, and all published blocks end up held in the catalogue after the tail commits.
+#[test]
+fn mixed_in_place_and_new_commit_publish_marks_in_place_and_commits_only_tail() {
+    let mut fix = TwoGroupFixture::new_attention_only(Some(Duration::from_secs(30)));
+    let root = fix.sched.lend_root_for_test(0);
+
+    // 50 prompt tokens with 48 lent positions (= 3 full 16-token blocks: 0, 1, 2).
+    // `endpoint: None` matches this scheduler's own local pool (`Request::Take` in-place adoption).
+    fix.sched.apply(Message::AddRequest(
+        Request::Generation(Box::new(GenerationRequest {
+            request_id: RequestId(11),
+            prompt_token_ids: (10..60).collect(),
+            multimodal_inputs: Default::default(),
+            sampling: SamplingParams::default(),
+            max_und_tokens: 8,
+            priority: 0,
+            cache: CachePolicy::default(),
+            generated_token_ids: Vec::new(),
+            adapter: 0,
+            transfer: false,
+            lend: Some(proto::request::Lend {
+                endpoint: None,
+                session: 99,
+                owner: 700,
+                tokens: 48,
+                root: Some(root),
+            }),
+            extras: Default::default(),
+            trace: 0,
+        })),
+        std::num::NonZeroU32::new(64).expect("nonzero window"),
+        Vec::new(),
+    ));
+
+    let mut commit_positions = Vec::new();
+    let mut saw_take = false;
+    let mut saw_import = false;
+    let mut pending_commit: Option<PoolRequestId> = None;
+    for _ in 0..16 {
+        fix.sched.step();
+        for (pid, req) in fix.drain_pool_requests() {
+            match req {
+                PoolRequest::Attach { group, .. } => {
+                    let g = group.0 as usize;
+                    let slot = fix.next_slot[g];
+                    fix.next_slot[g] += 1;
+                    fix.push_completion(pid, Completion::Attached { slot });
+                }
+                PoolRequest::Take { count, .. } => {
+                    assert_eq!(count, 3, "three full blocks should be requested via Take");
+                    saw_take = true;
+                    // Only positions 0 and 1 are taken in place; position 2 falls back to Import.
+                    fix.push_completion(
+                        pid,
+                        Completion::Taken {
+                            blocks: vec![Vec::new(), Vec::new()],
+                        },
+                    );
+                }
+                PoolRequest::Import { tables, .. } => {
+                    saw_import = true;
+                    assert_eq!(
+                        tables,
+                        vec![(0, 2, 1)],
+                        "Import must copy only the remaining position 2 not taken in place"
+                    );
+                    fix.push_completion(pid, Completion::Imported { pages: Vec::new() });
+                }
+                PoolRequest::Commit { at, .. } => {
+                    commit_positions.push(at);
+                    pending_commit = Some(pid);
+                }
+                _ => {}
+            }
+        }
+        if pending_commit.is_some() {
+            break;
+        }
+    }
+
+    assert!(saw_take, "local-pool continuation must issue Request::Take");
+    assert!(
+        saw_import,
+        "partial Take must follow up with Request::Import"
+    );
+    assert_eq!(
+        commit_positions,
+        vec![2],
+        "only newly imported position 2 (not in-place positions 0..2) must submit Request::Commit"
+    );
+
+    // Complete the single tail commit and verify the mixed publish settles cleanly.
+    fix.push_completion(
+        pending_commit.expect("tail commit pending"),
+        Completion::Committed,
+    );
+    fix.sched.step();
+    assert!(
+        fix.sched.blocks.publishes.is_empty(),
+        "mixed in-place + tail Publish must complete once position 2 commits"
+    );
+    assert_eq!(
+        fix.sched.blocks.catalogue.len(),
+        3,
+        "all 3 blocks (2 in-place + 1 newly committed) must be registered in the catalogue"
+    );
+    for id in 0..3 {
+        assert!(
+            fix.sched.blocks.catalogue.is_held(id),
+            "published block {id} must be marked held in catalogue"
+        );
+    }
+}

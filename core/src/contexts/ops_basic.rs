@@ -2140,6 +2140,19 @@ impl Contexts {
         // refused, while the block under the digest may hold it already (a commit's duplicate
         // learns the identity of the copy the pool kept).
         let digest = key.digest;
+        // Fast path: when `(group, digest)` already carries this exact identity and key metadata,
+        // `id_index_inv` guarantees no other entry holds `block`, so re-learning only emits
+        // `Output::Learned` without rewriting `shared` or `by_id`.
+        if let Some(e) = self.shared[group].get(&digest) {
+            if e.id == Some(block)
+                && e.computation.key_eq(&key.computation)
+                && e.ctx == key.ctx
+                && key_form_eq(e.form, key.form)
+            {
+                self.emit(Output::Learned { group, block, digest });
+                return;
+            }
+        }
         match self.find_block(block) {
             Some((g, d)) => {
                 if g != group || !d.key_eq(&digest) {
