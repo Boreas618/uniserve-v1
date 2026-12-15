@@ -15,10 +15,10 @@ use super::dual_arena::{
     dual_pair_state, dual_pairs, region_segment_table, return_peer_borrowed_tail,
     try_rehome_unmapped_ro_tail,
 };
-use super::growth::{state_growth, withdraw_from};
+use super::growth::{restore_reserved_segments, state_growth, withdraw_from};
 use super::rpc::{
     ask, ask_resizes, bounded_mapped_segments, groups_of, index_of, kv_regions, mapped_units,
-    reached, receive, resume, scheduler_of, session, stopped, unshared_kv_units,
+    reached, receive, resume, scheduler_of, segments_covering, session, stopped, unshared_kv_units,
 };
 use crate::process::topology::binding::{Released, WeightBinding};
 use crate::scheduler::Message;
@@ -239,11 +239,7 @@ pub(crate) fn release(
     }
 
     let (from, mut released) = {
-        let end = reserved.saturating_add(units);
-        let first = table
-            .iter()
-            .position(|&(_, start, _)| start.max(reserved) >= end)
-            .unwrap_or(table.len());
+        let first = segments_covering(&table, reserved, units);
 
         let (from, withdrawn) = if unsegmented {
             (first, Ok(()))
@@ -1824,6 +1820,13 @@ pub(crate) fn promote(
             .grow_step_pages(background)
             .context("pre-mapping the promoted engine's step pages")?;
     }
+
+    // Ensure every `reserved > 0` device KV region (in particular `ImmutableArena` segment 0 at
+    // `VA_ARENA_BASE + 0`) maps its reserved leading prefix before `ask_resizes` and `resume`
+    // open admission, refusing to serve with an unmapped padding-gather page.
+    let mut blocked_grants = BTreeSet::new();
+    restore_reserved_segments(background, head, binding, None, &mut blocked_grants, true)
+        .context("restoring the promoted engine's reserved leading segments")?;
 
     let began = Instant::now();
     let (resizing, wait_before_resume) = ask_resizes(background, schedulers, head, binding)

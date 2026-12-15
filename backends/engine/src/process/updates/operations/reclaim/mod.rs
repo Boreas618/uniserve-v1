@@ -928,17 +928,19 @@ fn reclaim_claimed_regions(
             candidate.reach_bytes = u64::from(tail.reach).saturating_mul(part);
             candidate.running_reach_bytes = u64::from(tail.running_reach).saturating_mul(part);
             let tail_start = unshared_tail_start(&candidate.table, region_shared);
-            let free_start = candidate.reserved.saturating_add(tail.reach);
-            let free_units: u64 = candidate.table[tail_start..]
+            let free_from =
+                epoch::segments_covering(&candidate.table, candidate.reserved, tail.reach)
+                    .max(tail_start);
+            let free_units: u64 = candidate.table[free_from..]
                 .iter()
-                .filter(|&&(_, start, _)| start.max(candidate.reserved) >= free_start)
                 .map(|&(_, _, units)| u64::from(units))
                 .sum();
             candidate.immediately_free_bytes = free_units.saturating_mul(candidate.unit_bytes);
-            let unpinned_start = candidate.reserved.saturating_add(tail.running_reach);
-            let unpinned_units: u64 = candidate.table[tail_start..]
+            let unpinned_from =
+                epoch::segments_covering(&candidate.table, candidate.reserved, tail.running_reach)
+                    .max(tail_start);
+            let unpinned_units: u64 = candidate.table[unpinned_from..]
                 .iter()
-                .filter(|&&(_, start, _)| start.max(candidate.reserved) >= unpinned_start)
                 .map(|&(_, _, units)| u64::from(units))
                 .sum();
             candidate.unpinned_tail_bytes = unpinned_units.saturating_mul(candidate.unit_bytes);
@@ -1135,12 +1137,12 @@ fn reclaim_claimed_regions(
             if !candidate.retained && state.running_reach > 0 && safe_units <= state.running_reach {
                 safe_units = state.running_reach.saturating_add(1);
             }
-            let partial_end = candidate.reserved.saturating_add(safe_units);
-            let partial_pos = candidate
-                .table
-                .iter()
-                .position(|&(_, start, _)| start.max(candidate.reserved) >= partial_end)
-                .filter(|&pos| pos >= 1 && pos < candidate.table.len());
+            let partial_pos = Some(epoch::segments_covering(
+                &candidate.table,
+                candidate.reserved,
+                safe_units,
+            ))
+            .filter(|&pos| pos >= 1 && pos < candidate.table.len());
             if let Some(pos) = partial_pos {
                 let partial_kept = candidate.table[pos].1.saturating_sub(candidate.reserved);
                 let partial_kept_bytes = u64::from(partial_kept).saturating_mul(part);
@@ -1265,18 +1267,14 @@ fn reclaim_claimed_regions(
                 {
                     safe_units = state.running_reach.saturating_add(1);
                 }
-                let unpinned_end = candidate.reserved.saturating_add(safe_units);
-                let unpinned_pos = candidate
-                    .table
-                    .iter()
-                    .enumerate()
-                    .skip(first)
-                    .find(|&(_, &(_, start, _))| start.max(candidate.reserved) >= unpinned_end)
-                    .map(|(pos, _)| pos)
-                    .filter(|&pos| {
-                        pos >= unshared_tail_start(&candidate.table, region_shared)
-                            && pos < candidate.table.len()
-                    });
+                let unpinned_pos = Some(
+                    epoch::segments_covering(&candidate.table, candidate.reserved, safe_units)
+                        .max(first),
+                )
+                .filter(|&pos| {
+                    pos >= unshared_tail_start(&candidate.table, region_shared)
+                        && pos < candidate.table.len()
+                });
                 if let Some(pos) = unpinned_pos {
                     let unpinned_kept = candidate.table[pos].1.saturating_sub(candidate.reserved);
                     let unpinned_kept_bytes = u64::from(unpinned_kept).saturating_mul(part);

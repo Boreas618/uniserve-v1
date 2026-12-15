@@ -603,8 +603,30 @@ pub(crate) fn at_halt<T>(
     done
 }
 
-/// Returns the number of leading segments required to cover `units` usable units past `reserved`,
-/// enforcing the `NoUnboundedDetach` lower bound for `DualPool::detach`.
+/// Returns the index of the first segment in `table` that lies strictly past the half-open unit
+/// interval `[0, reserved + units)` — equivalently, the number of leading segments in `table`
+/// required to cover both `[0, reserved)` (such as `ImmutableArena`'s padding-gather page at
+/// `VA_ARENA_BASE + 0`) and `units` usable units past `reserved`.
+///
+/// Using exact `start >= reserved + units` (never `start.max(reserved) >= reserved + units`)
+/// retains every segment intersecting `[0, reserved)` even when `units == 0` (so a living epoch
+/// never unmaps segment 0 of a `reserved > 0` region), while still returning `0` when
+/// `reserved == 0 && units == 0` (so epoch-private regions such as `kv_rw` release all segments
+/// cleanly without special-case constants).
+pub(in crate::process::updates) fn segments_covering(
+    table: &[(storage::Segment, u32, u32)],
+    reserved: u32,
+    units: u32,
+) -> usize {
+    let end = reserved.saturating_add(units);
+    table
+        .iter()
+        .position(|&(_, start, _)| start >= end)
+        .unwrap_or(table.len())
+}
+
+/// Returns the number of leading segments required to cover `[0, reserved + units)`, enforcing
+/// the `NoUnboundedDetach` lower bound for `DualPool::detach`.
 pub(in crate::process::updates) fn bounded_mapped_segments(
     table: &[(storage::Segment, u32, u32)],
     reserved: u32,
@@ -615,11 +637,7 @@ pub(in crate::process::updates) fn bounded_mapped_segments(
         .last()
         .map_or(0, |&(_, start, seg_units)| start.saturating_add(seg_units));
     if end <= table_end {
-        let pos = table
-            .iter()
-            .position(|&(_, start, _)| start.max(reserved) >= end)
-            .unwrap_or(table.len());
-        u32::try_from(pos).unwrap_or(u32::MAX)
+        u32::try_from(segments_covering(table, reserved, units)).unwrap_or(u32::MAX)
     } else {
         let tail_units = table
             .last()
