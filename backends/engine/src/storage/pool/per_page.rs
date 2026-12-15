@@ -409,6 +409,36 @@ impl PerPage {
         Ok(Some(plane.lease().slice(4 * first, 4 * spanned)?))
     }
 
+    /// Validates `[first, first + count)` and returns `(written_flags_lease, scale_leases)` so
+    /// callers can issue per-page resets outside `Mutex<KvStorage>` without holding the pool lock
+    /// across CUDA driver calls. Returns `Ok(None)` for meta arenas or empty ranges.
+    pub(crate) fn reset_leases(
+        &self,
+        first: usize,
+        count: usize,
+    ) -> Result<Option<(Lease, Vec<Lease>)>> {
+        match &self.backing {
+            PerPageBacking::Meta => Ok(None),
+            PerPageBacking::Device {
+                indices,
+                written,
+                scales,
+                ..
+            } => {
+                if count == 0 {
+                    return Ok(None);
+                }
+                Self::check_range(first as u64, count as u64, *indices, "reset")?;
+                let flags = written.lease().slice(first as u64, count as u64)?;
+                let mut scale_leases = Vec::new();
+                for scale in scales.iter().flatten() {
+                    scale_leases.push(scale.lease().slice(4 * first as u64, 4 * count as u64)?);
+                }
+                Ok(Some((flags, scale_leases)))
+            }
+        }
+    }
+
     /// Resets `[first, first + count)` (`written = 0`, `scales = 1.0f32`).
     pub(crate) fn reset_run(
         &self,
@@ -416,28 +446,15 @@ impl PerPage {
         count: usize,
         stream: &Stream,
     ) -> Result<Event<Recording>> {
-        match &self.backing {
-            PerPageBacking::Meta => Ok(Event::recording(stream)),
-            PerPageBacking::Device {
-                indices,
-                written,
-                scales,
-                ..
-            } => {
-                let mut issued = Event::recording(stream);
-                if count == 0 {
-                    return Ok(issued);
-                }
-                Self::check_range(first as u64, count as u64, *indices, "reset")?;
-                let flags = written.lease().slice(first as u64, count as u64)?;
-                issued.join(platform::fill_u8(&flags, 0, stream)?)?;
-                for scale in scales.iter().flatten() {
-                    let entries = scale.lease().slice(4 * first as u64, 4 * count as u64)?;
-                    issued.join(platform::fill_u32(&entries, UNIT_SCALE, stream)?)?;
-                }
-                Ok(issued)
-            }
+        let mut issued = Event::recording(stream);
+        let Some((flags, scale_leases)) = self.reset_leases(first, count)? else {
+            return Ok(issued);
+        };
+        issued.join(platform::fill_u8(&flags, 0, stream)?)?;
+        for entries in &scale_leases {
+            issued.join(platform::fill_u32(entries, UNIT_SCALE, stream)?)?;
         }
+        Ok(issued)
     }
 
     /// Resets every mapped page of this class (`written = 0`, `scales = 1.0f32`).
@@ -448,6 +465,24 @@ impl PerPage {
         }
     }
 
+    /// Validates `[first, first + count)` and returns the `written` flags lease so callers can
+    /// mark pages written outside `Mutex<KvStorage>`. Returns `Ok(None)` for meta arenas or empty
+    /// ranges.
+    pub(crate) fn written_lease(&self, first: usize, count: usize) -> Result<Option<Lease>> {
+        match &self.backing {
+            PerPageBacking::Meta => Ok(None),
+            PerPageBacking::Device {
+                indices, written, ..
+            } => {
+                if count == 0 {
+                    return Ok(None);
+                }
+                Self::check_range(first as u64, count as u64, *indices, "mark_written")?;
+                Ok(Some(written.lease().slice(first as u64, count as u64)?))
+            }
+        }
+    }
+
     /// Marks `[first, first + count)` written (`1u8`).
     pub(crate) fn mark_written(
         &self,
@@ -455,19 +490,10 @@ impl PerPage {
         count: usize,
         stream: &Stream,
     ) -> Result<Event<Recording>> {
-        match &self.backing {
-            PerPageBacking::Meta => Ok(Event::recording(stream)),
-            PerPageBacking::Device {
-                indices, written, ..
-            } => {
-                if count == 0 {
-                    return Ok(Event::recording(stream));
-                }
-                Self::check_range(first as u64, count as u64, *indices, "mark_written")?;
-                let flags = written.lease().slice(first as u64, count as u64)?;
-                Ok(platform::fill_u8(&flags, 1, stream)?)
-            }
-        }
+        let Some(flags) = self.written_lease(first, count)? else {
+            return Ok(Event::recording(stream));
+        };
+        Ok(platform::fill_u8(&flags, 1, stream)?)
     }
 
     fn push_move_range_with(

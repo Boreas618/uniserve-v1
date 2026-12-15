@@ -585,8 +585,14 @@ impl Scheduler {
 
     /// Reports occupancy and the host copies needed if running requests
     /// yield. The pool resolves unowned pages only for the selected tail.
+    ///
+    /// When inspecting a dual-arena mutable half (`kv_rw`) whose running reach still extends past
+    /// the requested tail bound, latches `(bytes, donor_free_seq)` in `compact_held` (matching
+    /// `answer_held` for `BoundMode::Compact`) so any genuine tail-freeing event between
+    /// `InspectTail` (`T0`) and the operations thread's `CancelExpand { donor_pinned: true }`
+    /// (`T2`) deterministically clears a stale `donor_pinned` latch.
     pub(in crate::scheduler) fn inspect_tail(
-        &self,
+        &mut self,
         region: u8,
         units: u32,
         reply: Sender<TailState>,
@@ -602,6 +608,12 @@ impl Scheduler {
         } else {
             self.allocator.running_owner_reach_in(arena, running.keys())
         };
+        if (running_reach_bytes > bytes || reach_bytes > bytes)
+            && self.dual_pair(arena).is_some_and(|(rw, _)| rw == arena)
+        {
+            let seq = self.arenas.donor_free_seq_of(arena);
+            self.arenas.compact_held.insert(arena, (bytes, seq));
+        }
         let running_reach = u32::try_from(running_reach_bytes.div_ceil(part)).unwrap_or(u32::MAX);
         let past_running: BTreeSet<RequestId> = self
             .allocator

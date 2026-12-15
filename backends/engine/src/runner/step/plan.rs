@@ -2127,41 +2127,51 @@ pub(crate) mod wiring {
         stream: Option<Stream>,
     ) -> PageWorkHook {
         Box::new(move |work: PageWork<'_>| {
-            if let PageWork::Copies(copies, copied, deferred) = work {
-                return KvStorage::plan_block_copies(
-                    &cache_arc,
-                    copies,
-                    stream.as_ref(),
-                    copied,
-                    deferred,
-                );
-            }
-
-            let mut cache = lock(&cache_arc);
-
             match work {
+                PageWork::Copies(copies, copied, deferred) => {
+                    return KvStorage::plan_block_copies(
+                        &cache_arc,
+                        copies,
+                        stream.as_ref(),
+                        copied,
+                        deferred,
+                    );
+                }
                 PageWork::Tables(tables) => {
-                    cache.sync_tables(tables, stream.as_ref())?;
+                    return KvStorage::sync_tables_locked(&cache_arc, tables, stream.as_ref());
                 }
-                PageWork::Moves(moves, completion) => {
-                    *completion = cache.move_pages(moves, stream.as_ref())?;
-                }
-                PageWork::Copies(..) => unreachable!("handled above without holding cache lock"),
-                PageWork::BeforeReplay(batch, tables) => {
-                    let restores = state_copies(&cache, batch, tables)?;
-                    if !restores.is_empty() {
-                        cache.copy_states(&restores, stream.as_ref())?;
+                work => {
+                    let mut cache = lock(&cache_arc);
+
+                    match work {
+                        PageWork::Tables(_) | PageWork::Copies(..) => {
+                            unreachable!("handled above without holding cache lock across CUDA ops")
+                        }
+                        PageWork::Moves(moves, completion) => {
+                            *completion = cache.move_pages(moves, stream.as_ref())?;
+                        }
+                        PageWork::BeforeReplay(batch, tables) => {
+                            let restores = state_copies(&cache, batch, tables)?;
+                            if !restores.is_empty() {
+                                cache.copy_states(&restores, stream.as_ref())?;
+                            }
+                            cache.trace_forward_pages(batch, tables, stream.as_ref())?;
+                        }
+                        PageWork::Holds(region, held) => held.set(cache.holds(region)),
+                        PageWork::AliasMove(from, to, out) => {
+                            let alias = cache.is_alias_move(&from, &to);
+                            let zero_copy = alias && cache.is_zero_copy_alias_move(&from, &to);
+                            out.set((alias, zero_copy));
+                        }
+                        PageWork::DiagnoseNumericalFault(background, tables, ctx) => {
+                            cache.diagnose_numerical_fault(
+                                background,
+                                tables,
+                                ctx,
+                                stream.as_ref(),
+                            );
+                        }
                     }
-                    cache.trace_forward_pages(batch, tables, stream.as_ref())?;
-                }
-                PageWork::Holds(region, held) => held.set(cache.holds(region)),
-                PageWork::AliasMove(from, to, out) => {
-                    let alias = cache.is_alias_move(&from, &to);
-                    let zero_copy = alias && cache.is_zero_copy_alias_move(&from, &to);
-                    out.set((alias, zero_copy));
-                }
-                PageWork::DiagnoseNumericalFault(background, tables, ctx) => {
-                    cache.diagnose_numerical_fault(background, tables, ctx, stream.as_ref());
                 }
             }
             Ok(())

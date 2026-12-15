@@ -1722,8 +1722,8 @@ impl WeightBinding {
         mesh::agree_on("dual-arena pool state", here, peers)
     }
 
-    /// Publishes the agreed local multi-rank dual-pool unit snapshot for every dual-arena
-    /// `(GroupId, region)` matching `groups` and `region`.
+    /// Publishes the agreed local multi-rank dual-pool unit and layout snapshots for every
+    /// dual-arena `(GroupId, region)` matching `groups` and `region`.
     ///
     /// Callers MUST invoke this either during [`WeightBinding::new`] (before publication to other
     /// threads) or while holding the affected ranks' `vmm_gates` so concurrent VMM writers never
@@ -1733,8 +1733,8 @@ impl WeightBinding {
         groups: Option<&[GroupId]>,
         region: Option<u8>,
     ) {
-        let mut per_group_pair: BTreeMap<(GroupId, u8, u8), Option<DualPoolUnits>> =
-            BTreeMap::new();
+        type PairSnapshot = (DualPoolUnits, DualLayout, DualLayout);
+        let mut per_group_pair: BTreeMap<(GroupId, u8, u8), Option<PairSnapshot>> = BTreeMap::new();
         let mut disagreed: BTreeSet<(GroupId, u8, u8)> = BTreeSet::new();
         for rank in &self.ranks {
             let Some(group) = rank.group() else {
@@ -1761,15 +1761,27 @@ impl WeightBinding {
             if disagreed.contains(&key) {
                 continue;
             }
-            let pool = lock(cache).dual_pool_units();
-            match (per_group_pair.get(&key), pool) {
+            let snapshot = {
+                let guard = lock(cache);
+                match (
+                    guard.dual_pool_units(),
+                    guard.dual_layout(ro),
+                    guard.dual_layout(rw),
+                ) {
+                    (Some(units), Some(ro_layout), Some(rw_layout)) => {
+                        Some((units, ro_layout, rw_layout))
+                    }
+                    _ => None,
+                }
+            };
+            match (per_group_pair.get(&key), snapshot) {
                 (_, None) => {
                     disagreed.insert(key);
                 }
-                (None, Some(pool)) => {
-                    per_group_pair.insert(key, Some(pool));
+                (None, Some(snap)) => {
+                    per_group_pair.insert(key, Some(snap));
                 }
-                (Some(Some(prev)), Some(pool)) if *prev == pool => {}
+                (Some(Some(prev)), Some(snap)) if *prev == snap => {}
                 (Some(_), Some(_)) => {
                     disagreed.insert(key);
                 }
@@ -1784,10 +1796,22 @@ impl WeightBinding {
             published.remove(&(group, rw));
             per_group_pair.remove(&(group, ro, rw));
         }
-        for ((group, ro, rw), pool) in per_group_pair {
-            if let Some(pool) = pool {
-                published.insert((group, ro), pool);
-                published.insert((group, rw), pool);
+        for ((group, ro, rw), snapshot) in per_group_pair {
+            if let Some((units, ro_layout, rw_layout)) = snapshot {
+                published.insert(
+                    (group, ro),
+                    PublishedDualEntry {
+                        units,
+                        layout: ro_layout,
+                    },
+                );
+                published.insert(
+                    (group, rw),
+                    PublishedDualEntry {
+                        units,
+                        layout: rw_layout,
+                    },
+                );
             } else {
                 published.remove(&(group, ro));
                 published.remove(&(group, rw));
@@ -2291,6 +2315,30 @@ impl WeightBinding {
     }
 
     fn dual_reclaim_info_here(&self, groups: &[GroupId], region: u8) -> Result<Option<DualLayout>> {
+        // Lock-free ownership check: collect the local worker groups owning dual-arena `region`.
+        let mut matching_groups = BTreeSet::new();
+        for rank in &self.ranks {
+            if let Some(group) = rank.group()
+                && groups.contains(&group)
+                && rank.owns_dual_region(region)
+            {
+                matching_groups.insert(group);
+            }
+        }
+        if matching_groups.is_empty() {
+            return Ok(None);
+        }
+
+        // Fast path: read the last agreed multi-rank layout under the leaf `published_dual_pool`
+        // lock (~50ns) without acquiring heavy per-rank `vmm_gates` or `Mutex<KvStorage>`.
+        if let Some(layout) =
+            read_published_dual_layout(&self.published_dual_pool, &matching_groups, region)?
+        {
+            return Ok(Some(layout));
+        }
+
+        // Slow fallback (only after an invalidated failed VMM write or unseeded disagreement):
+        // acquire `vmm_gates`, verify exact multi-rank agreement live, and re-seed on agreement.
         let vmm_gates = self.vmm_gates(Some(groups));
         let _vmm_guards: Vec<_> = vmm_gates.iter().map(|gate| lock(gate)).collect();
         let mut expected: Option<DualLayout> = None;
@@ -2315,6 +2363,9 @@ impl WeightBinding {
             } else {
                 expected = Some(info);
             }
+        }
+        if expected.is_some() {
+            self.publish_dual_pool_for_ranks(Some(groups), Some(region));
         }
         Ok(expected)
     }
@@ -4033,19 +4084,53 @@ pub(super) fn read_published_dual_pool(
     region: u8,
 ) -> Result<Option<DualPoolUnits>> {
     let published = lock(published);
-    let mut expected: Option<(u32, u32, u32, u32)> = None;
+    let mut expected: Option<DualPoolUnits> = None;
     for &group in matching_groups {
-        let Some(&pool) = published.get(&(group, region)) else {
+        let Some(entry) = published.get(&(group, region)) else {
             return Ok(None);
         };
         if let Some(prev) = expected
-            && prev != pool
+            && prev != entry.units
         {
             return Err(Error::Invariant(format!(
-                "ranks of dual-arena region {region} disagree on pool units: {prev:?} vs {pool:?}"
+                "ranks of dual-arena region {region} disagree on pool units: {prev:?} vs {:?}",
+                entry.units
             )));
         }
-        expected = Some(pool);
+        expected = Some(entry.units);
+    }
+    Ok(expected)
+}
+
+/// Reads the last agreed multi-rank [`DualLayout`] snapshot for `(matching_groups, region)` under
+/// the leaf `published_dual_pool` mutex without acquiring heavy per-rank `vmm_gates` or
+/// `Mutex<KvStorage>`.
+///
+/// Returns `Ok(Some(layout))` when every group in `matching_groups` has a published entry and they
+/// all agree, `Ok(None)` when any matching group is unseeded/invalidated (triggering the live
+/// `vmm_gates` fallback scan), or `Err(Error::Invariant)` when two matching groups disagree.
+pub(super) fn read_published_dual_layout(
+    published: &Mutex<PublishedDualPools>,
+    matching_groups: &BTreeSet<GroupId>,
+    region: u8,
+) -> Result<Option<DualLayout>> {
+    let published = lock(published);
+    let mut expected: Option<DualLayout> = None;
+    for &group in matching_groups {
+        let Some(entry) = published.get(&(group, region)) else {
+            return Ok(None);
+        };
+        if let Some(ref prev) = expected {
+            if *prev != entry.layout {
+                return Err(Error::Invariant(format!(
+                    "ranks disagree on dual-arena reclaim state for region {region}: \
+                     {prev:?} vs {:?}",
+                    entry.layout
+                )));
+            }
+        } else {
+            expected = Some(entry.layout.clone());
+        }
     }
     Ok(expected)
 }

@@ -14080,3 +14080,159 @@ fn hybrid_triggered_ro_to_rw_coalesces_retained_working_set_without_crossing_rw_
         "coalesced RoToRw must stay strictly below RwToRo threshold with zero bounce"
     );
 }
+
+/// Regression for the 45 Hz `ExpandArena(ro, rw) -> dual_layout -> CancelExpand(donor_pinned)`
+/// steady-state spin under `write_protection = "always"`:
+/// - Case 1 (multi-segment `kv_rw` with occupied tail): freeing a below-tail page in `kv_rw` MUST
+///   NOT clear `donor_pinned(rw)`, while freeing the last page in `kv_rw`'s tail segment
+///   (`reach(rw) <= rw_bytes - rw_seg_bytes`) MUST deterministically clear `donor_pinned(rw)` and
+///   re-allow `ExpandArena(ro, rw)`.
+/// - Case 2 (`T0..T2` race): if `Message::InspectTail` (`T0`) observes tail occupancy past the
+///   bound on `kv_rw`, and `handle_freed` (`T1`) frees the tail segment before `CancelExpand {
+///   donor_pinned: true }` (`T2`) arrives, `cancel_expand` MUST clear the stale cancellation.
+/// - Case 3 (`1`-segment floor `rw_bytes == rw_seg_bytes`): freeing pages inside segment 0 MUST
+///   NOT clear `donor_pinned(rw)`.
+#[test]
+fn rw_donor_pinned_ignores_below_tail_and_floor_frees_then_wakes_on_tail_clear_and_t0_t2_race() {
+    let HybridDualFixture {
+        mut sched,
+        mut pool,
+        out_rx,
+        seg,
+        kv_page,
+        ..
+    } = make_hybrid_dual_scheduler(6, 244);
+
+    let place_rw_pages =
+        |sched: &mut Scheduler, pool: &mut QueuePair, question: u64, pages: Vec<Page>| {
+            push_completion(
+                pool,
+                RequestId(0),
+                Completion::Upcall {
+                    question,
+                    migrate: false,
+                    arena: Some(0),
+                    demands: Vec::new(),
+                    held: Some(pages),
+                },
+            );
+            sched.control.take(hlse_core::serving::ControlInput::Pause);
+            sched.step();
+            sched.control.take(hlse_core::serving::ControlInput::Resume);
+            let _ = drain_requests(pool);
+        };
+
+    // Case 1: place one page in segment 0 (`offset = 0`) and one page in tail segment 5
+    // (`offset = 5 * seg`) so `kv_rw` (`arena = 0`) spans 6 segments with an occupied tail.
+    let low_page = Page {
+        arena: 0,
+        offset: 0,
+        bytes: kv_page,
+    };
+    let tail_page = Page {
+        arena: 0,
+        offset: 5 * seg,
+        bytes: kv_page,
+    };
+    place_rw_pages(&mut sched, &mut pool, 1, vec![low_page, tail_page]);
+    assert_eq!(sched.allocator.bytes(0), 6 * seg);
+    assert!(sched.allocator.reach(0).0 > 5 * seg);
+
+    pin_writable_donor(&mut sched, &out_rx);
+    assert!(
+        sched.arenas.expand.donor_pinned(0),
+        "CancelExpand(donor_pinned=true) must latch donor_pinned(rw)"
+    );
+
+    // Freeing the low-offset page leaves `reach(0) > 5 * seg` (tail still occupied): must NOT
+    // clear `donor_pinned(0)` or emit another `ExpandArena(1, 0)`.
+    while out_rx.try_recv().is_ok() {}
+    sched.handle_freed(&[low_page]);
+    assert!(
+        sched.arenas.expand.donor_pinned(0),
+        "below-tail free in kv_rw must not clear donor_pinned while tail segment stays occupied"
+    );
+    assert!(
+        !out_rx
+            .try_iter()
+            .any(|out| matches!(out, Output::ExpandArena { target: 1, .. })),
+        "below-tail free must not emit a spurious RwToRo ExpandArena"
+    );
+
+    // Freeing the tail page drops `reach(0)` to `0 <= 5 * seg`: must deterministically clear
+    // `donor_pinned(0)` and re-enable `ExpandArena(1, 0)`.
+    sched.handle_freed(&[tail_page]);
+    assert!(
+        !sched.arenas.expand.donor_pinned(0),
+        "clearing the tail physical segment of kv_rw must clear donor_pinned(rw)"
+    );
+
+    // Case 2: `T0..T2` race between `Message::InspectTail` and `CancelExpand(donor_pinned=true)`.
+    place_rw_pages(&mut sched, &mut pool, 2, vec![tail_page]);
+    while out_rx.try_recv().is_ok() {}
+    assert!(sched.expand_arena(1, seg));
+    let flight_t0 = out_rx
+        .try_iter()
+        .find_map(|out| match out {
+            Output::ExpandArena {
+                target: 1,
+                donor: 0,
+                flight_id,
+                ..
+            } => Some(flight_id),
+            _ => None,
+        })
+        .expect("RwToRo ExpandArena flight emitted");
+
+    // T0: `InspectTail` observes `reach > 5` and latches `compact_held[0]`.
+    let (inspect_tx, inspect_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::InspectTail(0, 5, inspect_tx));
+    sched.step();
+    let tail_state = inspect_rx.try_recv().expect("InspectTail replied");
+    assert!(tail_state.reach > 5);
+
+    // T1: tail page is freed before `CancelExpand` arrives from the operations thread.
+    sched.handle_freed(&[tail_page]);
+
+    // T2: stale `CancelExpand(donor_pinned=true)` arrives -> must NOT latch `donor_pinned(0)`.
+    sched.apply(Message::CancelExpand {
+        target: 1,
+        flight_id: flight_t0,
+        free_units: None,
+        donor_pinned: true,
+    });
+    sched.step();
+    assert!(
+        !sched.arenas.expand.donor_pinned(0),
+        "tail-clearing free between InspectTail (T0) and CancelExpand (T2) must not latch donor_pinned"
+    );
+
+    // Case 3: `1`-segment floor (`rw_bytes == rw_seg_bytes`) must never clear `donor_pinned(0)`
+    // on `handle_freed`.
+    let HybridDualFixture {
+        mut sched,
+        mut pool,
+        out_rx,
+        seg,
+        kv_page,
+        ..
+    } = make_hybrid_dual_scheduler(6, 244);
+    pin_writable_donor(&mut sched, &out_rx);
+    assert!(sched.arenas.expand.donor_pinned(0));
+    sched
+        .allocator
+        .resized(0, seg)
+        .expect("resize kv_rw allocator to 1-segment floor");
+    assert_eq!(sched.allocator.bytes(0), seg);
+    let floor_page = Page {
+        arena: 0,
+        offset: 0,
+        bytes: kv_page,
+    };
+    place_rw_pages(&mut sched, &mut pool, 3, vec![floor_page]);
+    sched.handle_freed(&[floor_page]);
+    assert!(
+        sched.arenas.expand.donor_pinned(0),
+        "freeing a page at the 1-segment kv_rw floor must not clear donor_pinned(rw)"
+    );
+}

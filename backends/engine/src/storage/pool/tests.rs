@@ -1548,3 +1548,124 @@ fn kv_cache_fixed_bytes_reserves_zero_static_attention_workspace() {
         assert_eq!(blocks.layers(), 32);
     }
 }
+
+/// `KvStorage::sync_tables_locked` and `prepare_sync_entries` validate/apply host mirrors under a
+/// brief `Mutex<KvStorage>` and release the lock before submission (while refusing invalid entries
+/// atomically without mutating host state).
+#[test]
+fn sync_tables_locked_updates_host_mirror_and_releases_cache_lock_before_submission() {
+    use std::sync::{Arc, Mutex};
+    use storage::runtime::{
+        Completion, GroupId, Lender, OwnerId, Request, RequestId, TransportCode,
+    };
+
+    let layout = hybrid_gpu_layout();
+    let unit = super::layout::MAX_ALIGN;
+    let config = super::KvCacheConfig {
+        layout: Arc::clone(&layout),
+        units: 4,
+        unit_bytes: unit,
+        slots: 4,
+        width: 4,
+        segments: None,
+        step: StepCounts { pages: 12 },
+        queue_depth: 2,
+        write_protection: proto::config::WriteProtection::Off,
+    };
+    let cache = Arc::new(Mutex::new(KvStorage::meta(config).unwrap()));
+
+    let mut host = super::PageTable::new(GroupId(0), &[(0, unit)], &[1]);
+    host.map(
+        1,
+        RequestId(1),
+        Some(&Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        }),
+        &Completion::Attached { slot: 1 },
+    )
+    .unwrap();
+
+    let (app_class, app) = layout.appended().next().unwrap();
+    let block_bytes = app.block_bytes();
+    let import_at = |pos: u32| Request::Import {
+        owner: OwnerId(1),
+        tables: vec![(app_class, pos, 1)],
+        lender: Lender {
+            endpoint: None,
+            session: 1,
+            owner: OwnerId(1),
+        },
+        follow: false,
+        transport: TransportCode(0),
+        trace: 0,
+    };
+    let valid_page = Page {
+        arena: 0,
+        offset: 0,
+        bytes: block_bytes,
+    };
+    host.map(
+        1,
+        RequestId(2),
+        Some(&import_at(0)),
+        &Completion::Imported {
+            pages: vec![valid_page],
+        },
+    )
+    .unwrap();
+
+    // `prepare_sync_entries` completes cleanly under the lock and allows immediate relocking
+    // before any out-of-lock submission runs.
+    let prepared = {
+        let mut guard = service::lock(&cache);
+        guard
+            .prepare_sync_entries(host.pending(), false)
+            .expect("valid pending entries prepare cleanly")
+    };
+    assert!(
+        cache.try_lock().is_ok(),
+        "Mutex<KvStorage> must be released before out-of-lock submission"
+    );
+    drop(prepared);
+
+    // `sync_tables_locked` drives the full locked-prepare + unlocked-submit path.
+    host.mark_written();
+    let second_page = Page {
+        arena: 0,
+        offset: block_bytes,
+        bytes: block_bytes,
+    };
+    host.map(
+        1,
+        RequestId(3),
+        Some(&import_at(1)),
+        &Completion::Imported {
+            pages: vec![second_page],
+        },
+    )
+    .unwrap();
+    KvStorage::sync_tables_locked(&cache, &host, None).expect("sync_tables_locked succeeds");
+    assert!(cache.try_lock().is_ok());
+
+    // Out-of-bounds entry must be refused before mutating the host mirror.
+    host.mark_written();
+    let oob_page = Page {
+        arena: 0,
+        offset: 8 * unit,
+        bytes: block_bytes,
+    };
+    host.map(
+        1,
+        RequestId(4),
+        Some(&import_at(2)),
+        &Completion::Imported {
+            pages: vec![oob_page],
+        },
+    )
+    .unwrap();
+    assert!(
+        KvStorage::sync_tables_locked(&cache, &host, None).is_err(),
+        "out-of-bounds page must be refused by sync_tables_locked"
+    );
+}

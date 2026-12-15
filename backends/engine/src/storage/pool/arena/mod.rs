@@ -78,7 +78,7 @@ use proto::config::WriteProtection;
 use storage::runtime::Page;
 
 pub(super) use extent::{EventWaiters, wait_state_or_cancel};
-pub(crate) use extent::{Extent, InFlightWork};
+pub(crate) use extent::{Extent, InFlightWork, InFlightWorkGuard};
 #[cfg(test)]
 pub(crate) use split::max_dual_rw_segments;
 pub(super) use split::{CommittedSubregionRelease, PlannedSubregionRelease};

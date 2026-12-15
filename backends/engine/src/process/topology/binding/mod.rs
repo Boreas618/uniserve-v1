@@ -112,7 +112,7 @@ use crate::executor::peers::{PendingResponse, Remote, operated};
 use crate::storage::client::{ReclaimGpuInfo, StorageClient, quota_limit};
 use crate::storage::graph_pool::GraphPool;
 use crate::storage::pool::KvStorage;
-use crate::storage::pool::info::CacheTable;
+use crate::storage::pool::info::{CacheTable, DualLayout};
 use crate::storage::reload::{Reload, paired};
 use crate::storage::weights::WeightStore;
 use crate::worker::completion::Status;
@@ -397,8 +397,16 @@ type QuiescedWork<T> = Box<
 /// Agreed local dual-arena pool unit capacities `(ro_units, rw_units, free_units, seg_units)`.
 pub(super) type DualPoolUnits = (u32, u32, u32, u32);
 
-/// Published multi-rank dual-arena pool snapshots indexed by `(GroupId, region)`.
-pub(super) type PublishedDualPools = BTreeMap<(GroupId, u8), DualPoolUnits>;
+/// Agreed local multi-rank dual-arena snapshot for one `(GroupId, region)`: both the shared pool
+/// unit capacities and this region's authoritative [`DualLayout`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PublishedDualEntry {
+    pub(super) units: DualPoolUnits,
+    pub(super) layout: DualLayout,
+}
+
+/// Published multi-rank dual-arena snapshots indexed by `(GroupId, region)`.
+pub(super) type PublishedDualPools = BTreeMap<(GroupId, u8), PublishedDualEntry>;
 
 /// What a segment decision reads of one rank whose KV planes are split: its GPU's identity, its
 /// device's room, its segment table, and the device bytes one unit of its planes takes, which a

@@ -1,14 +1,18 @@
 //! KV page-table synchronization, per-page state resets/raises, and arena poison/readback.
 
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
-use platform::{Background, Event, Recording, Stream};
+use platform::{Background, Event, Lease, ReadWrite, Recording, Stream};
+use service::lock;
 use storage::runtime::Page;
 use tensor::DType;
 
 use super::KvStorage;
+use super::arena::InFlightWorkGuard;
 use super::layout;
-use super::tables::{PageTable, PendingEntry, TableEntry};
+use super::per_page::UNIT_SCALE;
+use super::tables::{PageTable, PendingEntry, PreparedTableWrites, TableEntry};
 use crate::error::{Error, Result};
 
 /// Cold-path context passed into [`KvStorage::diagnose_numerical_fault`] and
@@ -116,6 +120,81 @@ impl ApplyScratch {
     }
 }
 
+/// Pre-validated GPU table synchronization work prepared under `Mutex<KvStorage>` and submitted
+/// on `stream` strictly outside `Mutex<KvStorage>`.
+///
+/// Holding `in_flight_guard` (acquired before releasing `Mutex<KvStorage>`) together with every
+/// `Extent`-backed fill [`Lease`] guarantees that concurrent dual-arena retires (`SplitRelease` /
+/// `DualPool`) observe and await every out-of-lock fill before unmapping any segment, while CUDA
+/// driver backpressure on `cuMemsetD8Async` / `cuMemsetD32Async` / `scatter_u32` never blocks
+/// control-plane readers or VMM operations on `Mutex<KvStorage>`.
+pub(crate) struct PreparedTableSync {
+    cleared_rw: Vec<Lease>,
+    cleared_ro: Vec<Lease<ReadWrite>>,
+    reset_flags: Vec<Lease>,
+    reset_scales: Vec<Lease>,
+    raised_flags: Vec<Lease>,
+    in_flight_guard: Option<InFlightWorkGuard>,
+    trace_places: Vec<platform::trace::Range>,
+    trace_fills: Vec<platform::trace::IssueOp>,
+    trace_entries: Option<(u64, Vec<platform::trace::EntryWrite>)>,
+    table_writes: Option<PreparedTableWrites>,
+}
+
+impl PreparedTableSync {
+    /// Submits all prepared fills and device page-table updates on `stream` outside
+    /// `Mutex<KvStorage>`.
+    pub(crate) fn submit(self, stream: &Stream) -> Result<()> {
+        if !self.trace_places.is_empty() {
+            platform::trace::try_place_batch(&self.trace_places)?;
+        }
+
+        let has_fills = !self.cleared_rw.is_empty()
+            || !self.cleared_ro.is_empty()
+            || !self.reset_flags.is_empty()
+            || !self.reset_scales.is_empty()
+            || !self.raised_flags.is_empty();
+        if has_fills {
+            let mut filled = Event::recording(stream);
+            for range in &self.cleared_rw {
+                filled.join(platform::fill_u8(range, 0, stream)?)?;
+            }
+            for write in &self.cleared_ro {
+                filled.join(platform::fill_u8(write, 0, stream)?)?;
+            }
+            if !self.trace_fills.is_empty() {
+                platform::trace::try_issue_batch(stream.raw(), &self.trace_fills)?;
+            }
+            for flags in &self.reset_flags {
+                filled.join(platform::fill_u8(flags, 0, stream)?)?;
+            }
+            for scales in &self.reset_scales {
+                filled.join(platform::fill_u32(scales, UNIT_SCALE, stream)?)?;
+            }
+            for flags in &self.raised_flags {
+                filled.join(platform::fill_u8(flags, 1, stream)?)?;
+            }
+            if let Some(guard) = self.in_flight_guard {
+                filled.hold_guard(guard);
+            }
+            // Drop records the event and hands lease/guard retirement to `cuda-reclaim-pa`,
+            // matching `KvStorage::retain_work` without holding `Mutex<KvStorage>`.
+            drop(filled.record()?);
+        }
+
+        if let Some((base, entries)) = self.trace_entries
+            && !entries.is_empty()
+        {
+            platform::trace::try_entry_batch(stream.raw(), base, &entries)?;
+        }
+
+        if let Some(table_writes) = self.table_writes {
+            table_writes.submit(stream)?;
+        }
+        Ok(())
+    }
+}
+
 impl KvStorage {
     /// Marks `[first, first + count)` written (`1u8`) in appended class `class`'s per-page state
     /// through the base-private `Lease<ReadWrite>` (for immutable pages) or RW `Lease` (for
@@ -128,6 +207,25 @@ impl KvStorage {
         stream: &Stream,
     ) -> Result<Event<Recording>> {
         self.per_page(class)?.mark_written(first, count, stream)
+    }
+
+    /// Synchronizes all pending entries from `host` into `cache_arc`'s device page tables and
+    /// per-page state on `stream`, releasing `Mutex<KvStorage>` strictly before submitting any
+    /// CUDA fills (`cuMemsetD8Async` / `cuMemsetD32Async`) or table scatters (`scatter_u32` /
+    /// `cuMemcpyAsync`).
+    pub(crate) fn sync_tables_locked(
+        cache_arc: &Arc<Mutex<Self>>,
+        host: &PageTable,
+        stream: Option<&Stream>,
+    ) -> Result<()> {
+        let prepared = {
+            let mut cache = lock(cache_arc);
+            cache.prepare_sync_entries(host.pending(), stream.is_some())?
+        };
+        if let Some(stream) = stream {
+            prepared.submit(stream)?;
+        }
+        Ok(())
     }
 
     /// Synchronizes all pending entries from the worker's host [`PageTable`] into this rank's
@@ -149,24 +247,45 @@ impl KvStorage {
         entries: impl IntoIterator<Item = PendingEntry<'a>>,
         stream: Option<&Stream>,
     ) -> Result<()> {
+        let prepared = self.prepare_sync_entries(entries, stream.is_some())?;
+        if let Some(stream) = stream {
+            prepared.submit(stream)?;
+        }
+        Ok(())
+    }
+
+    /// Pure-CPU preparation phase of [`Self::sync_entries`] under `Mutex<KvStorage>`: validates
+    /// every entry, updates the host table mirror, clones every fill/table `Lease`, and acquires
+    /// `InFlightWorkGuard` (when device fills exist) so callers can drop `Mutex<KvStorage>` before
+    /// issuing any CUDA driver work via [`PreparedTableSync::submit`].
+    pub(crate) fn prepare_sync_entries<'a>(
+        &mut self,
+        entries: impl IntoIterator<Item = PendingEntry<'a>>,
+        has_stream: bool,
+    ) -> Result<PreparedTableSync> {
         let (arena_rw, arena_ro) = self.region_ids();
         let mut scratch = std::mem::take(&mut self.apply_scratch);
         scratch.clear();
-        let result =
-            self.sync_entries_with_scratch(entries, &mut scratch, arena_rw, arena_ro, stream);
+        let result = self.prepare_sync_entries_with_scratch(
+            entries,
+            &mut scratch,
+            arena_rw,
+            arena_ro,
+            has_stream,
+        );
         scratch.clear();
         self.apply_scratch = scratch;
         result
     }
 
-    fn sync_entries_with_scratch<'a>(
+    fn prepare_sync_entries_with_scratch<'a>(
         &mut self,
         entries: impl IntoIterator<Item = PendingEntry<'a>>,
         scratch: &mut ApplyScratch,
         arena_rw: Option<u32>,
         arena_ro: Option<u32>,
-        stream: Option<&Stream>,
-    ) -> Result<()> {
+        has_stream: bool,
+    ) -> Result<PreparedTableSync> {
         let classes = self.config.layout.classes.len();
         let clears = self.config.layout.clears_placed_pages();
         let trace_issues = platform::trace::wants("issue");
@@ -271,39 +390,39 @@ impl KvStorage {
             });
         }
 
-        if let Some(stream) = stream {
-            // State placements before their clearing fills so `DeviceModel` (`NoUninitRead`)
-            // enforces that placed pages in mixed/hybrid arenas are cleared before any forward
-            // reads them.
+        let mut cleared_rw = Vec::new();
+        let mut cleared_ro = Vec::new();
+        let mut reset_flags = Vec::new();
+        let mut reset_scales = Vec::new();
+        let mut raised_flags = Vec::new();
+        let mut places = Vec::new();
+        let mut fills = Vec::new();
+
+        if has_stream {
             if trace_places && !scratch.cleared_pages.is_empty() {
-                let places: Vec<platform::trace::Range> = scratch
+                places = scratch
                     .cleared_pages
                     .iter()
                     .map(|page| self.traced_arena(page))
                     .collect();
-                platform::trace::try_place_batch(&places)?;
             }
 
-            let mut filled = Event::recording(stream);
-
-            // One fill per range of side-by-side placed blocks, using `Lease<ReadWrite>` if any
-            // cleared range falls in hardware-RO `ImmutableArena`.
             if !scratch.cleared_rw.is_empty() {
                 byte_runs_into(&mut scratch.cleared_rw, &mut scratch.byte_runs);
+                cleared_rw.reserve(scratch.byte_runs.len());
                 for &(start, end) in &scratch.byte_runs {
-                    let range = self.arena.range(start, end - start)?;
-                    filled.join(platform::fill_u8(&range, 0, stream)?)?;
+                    cleared_rw.push(self.arena.range(start, end - start)?);
                 }
             }
             if !scratch.cleared_ro.is_empty() {
                 byte_runs_into(&mut scratch.cleared_ro, &mut scratch.byte_runs);
+                cleared_ro.reserve(scratch.byte_runs.len());
                 for &(start, end) in &scratch.byte_runs {
-                    let write = self.arena.write_lease_at(start, end - start)?;
-                    filled.join(platform::fill_u8(&write, 0, stream)?)?;
+                    cleared_ro.push(self.arena.write_lease_at(start, end - start)?);
                 }
             }
             if trace_issues && !scratch.cleared_pages.is_empty() {
-                let fills: Vec<platform::trace::IssueOp> = scratch
+                fills = scratch
                     .cleared_pages
                     .iter()
                     .map(|page| platform::trace::IssueOp {
@@ -314,32 +433,35 @@ impl KvStorage {
                         lease: 0,
                     })
                     .collect();
-                platform::trace::try_issue_batch(stream.raw(), &fills)?;
             }
 
-            // One fill per run of consecutive page indices of a class.
             if !scratch.resets.is_empty() {
                 index_runs_into(&mut scratch.resets, &mut scratch.index_runs);
                 for &(class, first, count) in &scratch.index_runs {
                     let per_page = self.per_page(class)?;
-                    filled.join(per_page.reset_run(first, count, stream)?)?;
+                    if let Some((flags, scales)) = per_page.reset_leases(first, count)? {
+                        reset_flags.push(flags);
+                        reset_scales.extend(scales);
+                    }
                 }
             }
             if !scratch.raised.is_empty() {
                 index_runs_into(&mut scratch.raised, &mut scratch.index_runs);
                 for &(class, first, count) in &scratch.index_runs {
                     let per_page = self.per_page(class)?;
-                    filled.join(per_page.mark_written(first, count, stream)?)?;
+                    if let Some(flags) = per_page.written_lease(first, count)? {
+                        raised_flags.push(flags);
+                    }
                 }
             }
-            if !scratch.cleared_rw.is_empty()
-                || !scratch.cleared_ro.is_empty()
-                || !scratch.resets.is_empty()
-                || !scratch.raised.is_empty()
-            {
-                self.retain_work(filled)?;
-            }
         }
+
+        // Validate and apply host-mirror table updates BEFORE acquiring `in_flight_guard` or
+        // recording trace entries so any table refusal leaves all state untouched.
+        let table_writes = self
+            .tables
+            .prepare_apply_entries(&scratch.entries, has_stream)?;
+
         if trace_issues {
             for &entry in &scratch.entries {
                 if self.per_page(entry.class).is_ok() {
@@ -347,25 +469,46 @@ impl KvStorage {
                 }
             }
         }
-        // The memory trace states each entry written, naming the unit its block's pages lie in.
-        if let Some(stream) = stream
-            && platform::trace::wants("entry")
-            && !scratch.entries.is_empty()
-        {
-            let entries: Vec<platform::trace::EntryWrite> = scratch
-                .entries
-                .iter()
-                .map(|entry| {
-                    let unit = entry.page.map(|page| self.arena.unit_address(page.offset));
-                    platform::trace::EntryWrite {
-                        entry: (entry.class, entry.slot, entry.position),
-                        unit,
-                    }
-                })
-                .collect();
-            platform::trace::try_entry_batch(stream.raw(), self.arena.address(0), &entries)?;
-        }
-        self.tables.apply_entries(&scratch.entries, stream)
+
+        let trace_entries =
+            if has_stream && platform::trace::wants("entry") && !scratch.entries.is_empty() {
+                let entries: Vec<platform::trace::EntryWrite> = scratch
+                    .entries
+                    .iter()
+                    .map(|entry| {
+                        let unit = entry.page.map(|page| self.arena.unit_address(page.offset));
+                        platform::trace::EntryWrite {
+                            entry: (entry.class, entry.slot, entry.position),
+                            unit,
+                        }
+                    })
+                    .collect();
+                Some((self.arena.address(0), entries))
+            } else {
+                None
+            };
+
+        let has_fills = !cleared_rw.is_empty()
+            || !cleared_ro.is_empty()
+            || !reset_flags.is_empty()
+            || !reset_scales.is_empty()
+            || !raised_flags.is_empty();
+        // Acquire `InFlightWorkGuard` strictly BEFORE releasing `Mutex<KvStorage>` so any
+        // concurrent dual-arena retire observes and awaits these fills before unmapping.
+        let in_flight_guard = has_fills.then(|| self.in_flight_work.enter());
+
+        Ok(PreparedTableSync {
+            cleared_rw,
+            cleared_ro,
+            reset_flags,
+            reset_scales,
+            raised_flags,
+            in_flight_guard,
+            trace_places: places,
+            trace_fills: fills,
+            trace_entries,
+            table_writes,
+        })
     }
 
     /// Poisons the entire held arena on `stream` with the canonical quiet-NaN word `poison_word`

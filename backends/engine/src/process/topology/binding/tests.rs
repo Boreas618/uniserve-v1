@@ -4,7 +4,7 @@ use crate::executor::messages::{
 };
 use crate::executor::peers::{Liveness, accept, register};
 use crate::storage::pool::StepChunks;
-use crate::storage::pool::info::{CacheSegment, SegmentReach};
+use crate::storage::pool::info::{CacheSegment, DualLayout, SegmentReach};
 use std::thread::JoinHandle;
 use storage::StorageTag;
 
@@ -2147,10 +2147,40 @@ fn published_dual_pool_decouples_reads_from_vmm_gates_with_atomic_multi_rank_pub
         const RW: u8 = 6;
         let initial = (64, 32, 16, 16);
         let after = (48, 48, 16, 16);
+        let mk_layout = |peer_region: u8, mapped: u32, peer_mapped: u32| DualLayout {
+            peer_region,
+            mapped,
+            peer_mapped,
+            peer_borrowed: 0,
+            peer_borrowed_floor: peer_mapped,
+            peer_borrowed_slots: Vec::new(),
+            peer_relocation_aliases: Vec::new(),
+            parked_owned: 1,
+            peer_parked_owned: 0,
+            borrowed_tail: 0,
+            owned: mapped + 1,
+            seg_units: 16,
+        };
+        let initial_ro = PublishedDualEntry {
+            units: initial,
+            layout: mk_layout(RW, 4, 2),
+        };
+        let initial_rw = PublishedDualEntry {
+            units: initial,
+            layout: mk_layout(RO, 2, 4),
+        };
+        let after_ro = PublishedDualEntry {
+            units: after,
+            layout: mk_layout(RW, 3, 3),
+        };
+        let after_rw = PublishedDualEntry {
+            units: after,
+            layout: mk_layout(RO, 3, 3),
+        };
 
         let published: Arc<Mutex<PublishedDualPools>> = Arc::new(Mutex::new(BTreeMap::from([
-            ((G0, RO), initial),
-            ((G0, RW), initial),
+            ((G0, RO), initial_ro.clone()),
+            ((G0, RW), initial_rw.clone()),
         ])));
         let gates = [Arc::new(Mutex::new(())), Arc::new(Mutex::new(()))];
         let rank_pools = [Arc::new(Mutex::new(initial)), Arc::new(Mutex::new(initial))];
@@ -2158,6 +2188,8 @@ fn published_dual_pool_decouples_reads_from_vmm_gates_with_atomic_multi_rank_pub
         let (entered_tx, entered_rx) = crossbeam_channel::bounded(2);
         let (release_tx, release_rx) = crossbeam_channel::bounded(1);
         let published_bg = Arc::clone(&published);
+        let after_ro_bg = after_ro.clone();
+        let after_rw_bg = after_rw.clone();
         let selected: Vec<_> = gates
             .iter()
             .cloned()
@@ -2192,8 +2224,8 @@ fn published_dual_pool_decouples_reads_from_vmm_gates_with_atomic_multi_rank_pub
                         assert!(gates[0].try_lock().is_err());
                         assert!(gates[1].try_lock().is_err());
                         let mut map = lock(&published_bg);
-                        map.insert((G0, RO), after);
-                        map.insert((G0, RW), after);
+                        map.insert((G0, RO), after_ro_bg);
+                        map.insert((G0, RW), after_rw_bg);
                         Ok(())
                     },
                 )
@@ -2209,7 +2241,8 @@ fn published_dual_pool_decouples_reads_from_vmm_gates_with_atomic_multi_rank_pub
             );
 
             // Reader completes immediately without touching `vmm_gates` and observes the clean
-            // pre-commit agreed snapshot (zero blocking, zero torn multi-rank read).
+            // pre-commit agreed snapshot for BOTH pool units and `DualLayout` (zero blocking,
+            // zero torn multi-rank read).
             let g0_only = BTreeSet::from([G0]);
             assert_eq!(
                 segments::read_published_dual_pool(&published, &g0_only, RW).unwrap(),
@@ -2219,6 +2252,14 @@ fn published_dual_pool_decouples_reads_from_vmm_gates_with_atomic_multi_rank_pub
                 segments::read_published_dual_pool(&published, &g0_only, RO).unwrap(),
                 Some(initial)
             );
+            assert_eq!(
+                segments::read_published_dual_layout(&published, &g0_only, RW).unwrap(),
+                Some(initial_rw.layout.clone())
+            );
+            assert_eq!(
+                segments::read_published_dual_layout(&published, &g0_only, RO).unwrap(),
+                Some(initial_ro.layout.clone())
+            );
 
             // Release rank 1 so VMM commits and publishes `after` atomically under `vmm_gates`.
             release_tx.send(()).unwrap();
@@ -2227,21 +2268,36 @@ fn published_dual_pool_decouples_reads_from_vmm_gates_with_atomic_multi_rank_pub
                 segments::read_published_dual_pool(&published, &g0_only, RW).unwrap(),
                 Some(after)
             );
+            assert_eq!(
+                segments::read_published_dual_layout(&published, &g0_only, RW).unwrap(),
+                Some(after_rw.layout.clone())
+            );
+            assert_eq!(
+                segments::read_published_dual_layout(&published, &g0_only, RO).unwrap(),
+                Some(after_ro.layout.clone())
+            );
 
-            // Invalidation returns `Ok(None)` so `dual_pool_units_here` falls back to live scan.
+            // Invalidation returns `Ok(None)` so readers fall back to live `vmm_gates` scan.
             lock(&published).remove(&(G0, RW));
             assert_eq!(
                 segments::read_published_dual_pool(&published, &g0_only, RW).unwrap(),
                 None
             );
+            assert_eq!(
+                segments::read_published_dual_layout(&published, &g0_only, RW).unwrap(),
+                None
+            );
 
-            // Cross-group disagreement surfaces `Error::Invariant`.
-            lock(&published).insert((G0, RW), after);
-            lock(&published).insert((G1, RW), initial);
+            // Cross-group disagreement surfaces `Error::Invariant` for both pool units and layout.
+            lock(&published).insert((G0, RW), after_rw);
+            lock(&published).insert((G1, RW), initial_rw);
             let both_groups = BTreeSet::from([G0, G1]);
             let err = segments::read_published_dual_pool(&published, &both_groups, RW)
                 .expect_err("disagreeing groups must surface Error::Invariant");
             assert!(matches!(err, Error::Invariant(_)), "{err:?}");
+            let layout_err = segments::read_published_dual_layout(&published, &both_groups, RW)
+                .expect_err("disagreeing groups must surface Error::Invariant for DualLayout");
+            assert!(matches!(layout_err, Error::Invariant(_)), "{layout_err:?}");
         });
     });
 }

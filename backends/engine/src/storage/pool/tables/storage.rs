@@ -14,13 +14,14 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};
+use std::sync::{Arc, Mutex};
 
 use platform::{
     Access, Background, CopyBatch, Device, DeviceId, DualMapping, Event, Function, LaunchConfig,
-    Lease, Library, Pending, PinnedBuffer, SegmentKind, Stream,
+    Lease, Library, Pending, PinnedBuffer, ReadWrite, SegmentKind, Stream,
 };
+use service::lock;
 use storage::runtime::Page;
 use tensor::{DType, Tensor};
 
@@ -87,6 +88,8 @@ struct Staging {
     /// Regions held, oldest first: their bytes `[start, end)` and their copy/scatter work behind
     /// the point recorded after it.
     held: VecDeque<(usize, usize, Event<Pending>)>,
+    /// Reusable scratch buffer of contiguous word payloads for H2D copy.
+    scratch_words: Vec<u32>,
 }
 
 impl Staging {
@@ -107,6 +110,7 @@ impl Staging {
             scatter,
             head: 0,
             held: VecDeque::new(),
+            scratch_words: Vec::new(),
         })
     }
 
@@ -254,7 +258,6 @@ impl Staging {
         table_dst: &Lease<A>,
         dst_addr: u64,
         updates: &[WordWrite],
-        scratch_words: &mut Vec<u32>,
         stream: &Stream,
     ) -> Result<()> {
         if updates.is_empty() {
@@ -265,14 +268,18 @@ impl Staging {
         let contiguous = updates.len() > CONTIGUOUS_COPY_THRESHOLD_WORDS
             && (last - first) as usize + 1 == updates.len();
         if contiguous {
-            scratch_words.clear();
-            scratch_words.extend(updates.iter().map(|write| write.value));
-            self.copy_bytes(
+            let mut words = std::mem::take(&mut self.scratch_words);
+            words.clear();
+            words.extend(updates.iter().map(|write| write.value));
+            let result = self.copy_bytes(
                 table_dst,
                 u64::from(first) * 4,
-                bytemuck::cast_slice(scratch_words),
+                bytemuck::cast_slice(&words),
                 stream,
-            )
+            );
+            words.clear();
+            self.scratch_words = words;
+            result
         } else {
             let limit = self.capacity() / std::mem::size_of::<WordWrite>();
             for chunk in updates.chunks(limit) {
@@ -280,6 +287,44 @@ impl Staging {
                 unsafe { self.scatter(table_dst, dst_addr, chunk, stream)? };
             }
             Ok(())
+        }
+    }
+}
+
+/// Destination device lease and base address for an out-of-lock table update submission.
+enum TableWriteTarget {
+    Protected {
+        lease: Lease<ReadWrite>,
+        dst_addr: u64,
+    },
+    Linear {
+        lease: Lease,
+        dst_addr: u64,
+    },
+}
+
+/// Coalesced GPU page-table updates prepared under `Mutex<KvStorage>` and submitted on `stream`
+/// strictly outside `Mutex<KvStorage>` so CUDA driver launches/staging ring waits never block
+/// control-plane readers or VMM operations.
+pub(crate) struct PreparedTableWrites {
+    staging: Arc<Mutex<Staging>>,
+    target: TableWriteTarget,
+    updates: Vec<WordWrite>,
+}
+
+impl PreparedTableWrites {
+    /// Submits the prepared table updates on `stream` under the dedicated leaf staging mutex.
+    pub(crate) fn submit(self, stream: &Stream) -> Result<()> {
+        let mut staging = lock(&self.staging);
+        match self.target {
+            TableWriteTarget::Protected { lease, dst_addr } => {
+                // SAFETY: `dst_addr` is the exact device address backed by `lease`.
+                unsafe { staging.apply_word_writes(&lease, dst_addr, &self.updates, stream) }
+            }
+            TableWriteTarget::Linear { lease, dst_addr } => {
+                // SAFETY: `dst_addr` is the exact device address backed by `lease`.
+                unsafe { staging.apply_word_writes(&lease, dst_addr, &self.updates, stream) }
+            }
         }
     }
 }
@@ -311,12 +356,12 @@ enum TableBacking {
     Protected {
         device: DeviceId,
         mapping: Arc<DualMapping>,
-        staging: Staging,
+        staging: Arc<Mutex<Staging>>,
     },
     /// Unprotected linear device storage (`write_protection = "off"`).
     Linear {
         storage: Arc<Storage>,
-        staging: Staging,
+        staging: Arc<Mutex<Staging>>,
     },
     /// Meta-only backing producing aligned `ops::meta_at` tensors with zero device allocations.
     Meta,
@@ -341,8 +386,6 @@ pub(crate) struct DeviceTables {
     scratch_writes: Vec<(usize, usize, u32)>,
     /// Reusable scratch buffer of coalesced `(word_offset, value)` updates.
     scratch_updates: Vec<WordWrite>,
-    /// Reusable scratch buffer of contiguous word payloads for H2D copy.
-    scratch_words: Vec<u32>,
     backing: TableBacking,
 }
 
@@ -440,7 +483,6 @@ impl DeviceTables {
             word_offsets,
             scratch_writes: Vec::new(),
             scratch_updates: Vec::new(),
-            scratch_words: Vec::new(),
             backing,
         })
     }
@@ -474,7 +516,7 @@ impl DeviceTables {
 
         // Allocate the page-locked staging ring before serving begins so a host registration never
         // races with live collectives (`runner::step::commit`).
-        let staging = Staging::new(background, device, staging_bytes)?;
+        let staging = Arc::new(Mutex::new(Staging::new(background, device, staging_bytes)?));
         let tables = Self::new_mirror(
             layout,
             slots,
@@ -502,7 +544,7 @@ impl DeviceTables {
     ) -> Result<Self> {
         let tables_bytes = Self::logical_bytes(layout, slots, width) as usize;
         let storage = Storage::linear(background, device, tables_bytes.max(4))?;
-        let staging = Staging::new(background, device, staging_bytes)?;
+        let staging = Arc::new(Mutex::new(Staging::new(background, device, staging_bytes)?));
         let tables = Self::new_mirror(
             layout,
             slots,
@@ -640,15 +682,15 @@ impl DeviceTables {
         Ok((entry != NO_PAGE).then_some(entry))
     }
 
-    /// Atomically validates `entries`, applies them to the dense host mirror, and synchronizes
-    /// coalesced updates to the device table on `stream` (`None` for meta tables).
-    pub(crate) fn apply_entries(
+    /// Atomically validates `entries`, applies them to the dense host mirror, and prepares
+    /// coalesced device updates for out-of-lock submission via [`PreparedTableWrites::submit`].
+    pub(crate) fn prepare_apply_entries(
         &mut self,
         entries: &[TableEntry],
-        stream: Option<&Stream>,
-    ) -> Result<()> {
+        has_stream: bool,
+    ) -> Result<Option<PreparedTableWrites>> {
         let device_present = self.has_device();
-        if device_present != stream.is_some() {
+        if device_present != has_stream {
             return Err(Error::Invalid(
                 "device tables are written on a stream exactly when they are on a device".into(),
             ));
@@ -751,53 +793,56 @@ impl DeviceTables {
             host[word] = value;
         }
 
-        let Some(stream) = stream else {
-            return Ok(());
-        };
-        if self.scratch_updates.is_empty() {
-            return Ok(());
+        if !has_stream || self.scratch_updates.is_empty() {
+            return Ok(None);
         }
         coalesce_writes(&mut self.scratch_updates);
 
-        match &mut self.backing {
+        let prepared = match &self.backing {
             TableBacking::Protected {
                 mapping, staging, ..
             } => {
-                let table_rw = mapping.segment_write_lease(1)?;
+                let lease = mapping.segment_write_lease(1)?;
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "base scatter_u32 micro-kernel writes table_rw via Lease<ReadWrite>"
                 )]
                 // SAFETY: address stays exclusively inside `scatter_u32` launch params and never
                 // enters `ops::Tensor` or `Handles<ObjectEntry>`.
-                let dst_addr = unsafe { table_rw.launch_address() };
-                // SAFETY: `dst_addr` is the exact device address backed by `table_rw`.
-                unsafe {
-                    staging.apply_word_writes(
-                        &table_rw,
-                        dst_addr,
-                        &self.scratch_updates,
-                        &mut self.scratch_words,
-                        stream,
-                    )
-                }
+                let dst_addr = unsafe { lease.launch_address() };
+                Some(PreparedTableWrites {
+                    staging: Arc::clone(staging),
+                    target: TableWriteTarget::Protected { lease, dst_addr },
+                    updates: self.scratch_updates.clone(),
+                })
             }
             TableBacking::Linear { storage, staging } => {
-                let dst = storage.lease();
-                let dst_addr = dst.address();
-                // SAFETY: `dst_addr` is the exact device address backed by `dst`.
-                unsafe {
-                    staging.apply_word_writes(
-                        &dst,
-                        dst_addr,
-                        &self.scratch_updates,
-                        &mut self.scratch_words,
-                        stream,
-                    )
-                }
+                let lease = storage.lease();
+                let dst_addr = lease.address();
+                Some(PreparedTableWrites {
+                    staging: Arc::clone(staging),
+                    target: TableWriteTarget::Linear { lease, dst_addr },
+                    updates: self.scratch_updates.clone(),
+                })
             }
-            TableBacking::Meta => Ok(()),
+            TableBacking::Meta => None,
+        };
+        Ok(prepared)
+    }
+
+    /// Atomically validates `entries`, applies them to the dense host mirror, and synchronizes
+    /// coalesced updates to the device table on `stream` (`None` for meta tables).
+    #[cfg(test)]
+    pub(crate) fn apply_entries(
+        &mut self,
+        entries: &[TableEntry],
+        stream: Option<&Stream>,
+    ) -> Result<()> {
+        let prepared = self.prepare_apply_entries(entries, stream.is_some())?;
+        if let (Some(prepared), Some(stream)) = (prepared, stream) {
+            prepared.submit(stream)?;
         }
+        Ok(())
     }
 
     #[cfg(test)]

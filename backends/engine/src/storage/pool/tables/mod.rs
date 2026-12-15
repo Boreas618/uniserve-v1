@@ -29,7 +29,7 @@ use ::storage::runtime::{
 
 #[cfg(test)]
 use self::storage::NO_PAGE;
-pub(crate) use self::storage::{DeviceTables, STAGING_BYTES};
+pub(crate) use self::storage::{DeviceTables, PreparedTableWrites, STAGING_BYTES};
 use crate::error::{Error, Result};
 
 /// Borrowed view of one pending host position update in [`PageTable::pending`].

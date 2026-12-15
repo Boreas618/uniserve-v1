@@ -2805,16 +2805,40 @@ impl Scheduler {
                     (arena == rw).then_some(ro).or((arena == ro).then_some(rw))
                 })
             });
-        // Notify verified `DualExpandPolicy` when live mutable pages are freed in `rw` so a
-        // pinned `rw` donor wakes deterministically (and mark relocation carriers if queued),
-        // and when a freed page in `ro` lies past the held bound of a previous
-        // `BoundMode::Compact` refusal (for instance a retiring tail page whose `Hold::Retiring`
-        // deferred release completed after `answer_held`). Below-bound `ro` LRU frees do not
-        // clear `ro_donor_pinned`, preventing spin while a tail holder stands.
+        // Notify verified `DualExpandPolicy` deterministically when freed pages genuinely unblock
+        // a pinned donor tail, without waking on below-tail frees that cannot shrink a segment:
+        // - For `rw` (which shrinks via non-evicting `TailWait::Immediate`): always mark queued
+        //   relocation carriers on any freed page (low-offset holes accept relocated tail blocks),
+        //   but emit `expand_donor_freed(rw)` only once `rw` spans more than its 1-segment floor
+        //   (`rw_bytes > rw_seg_bytes`) AND its post-free high-water reach has dropped out of the
+        //   tail physical segment (`reach(rw) <= rw_bytes - rw_seg_bytes`). Otherwise steady-state
+        //   block publishes in `kv_rw` spin `ExpandArena -> dual_layout -> InspectTail ->
+        //   CancelExpand(donor_pinned)` at ~45 Hz while live decode slots still pin the tail.
+        // - For `ro` (which shrinks via `BoundMode::Compact`): emit `expand_donor_freed(ro)` only
+        //   when a freed page lies past the held bound of a previous `BoundMode::Compact` refusal
+        //   (for instance a retiring tail page whose `Hold::Retiring` deferred release completed
+        //   after `answer_held`). Below-bound `ro` LRU frees do not clear `ro_donor_pinned`.
         let mut freed_arenas = Vec::new();
+        let mut relocated_rw_arenas = Vec::new();
         for page in pages {
             let (should_wake, is_rw) = match self.dual_pair(page.arena) {
-                Some((rw, _)) if page.arena == rw => (true, true),
+                Some((rw, _)) if page.arena == rw => {
+                    let rw_seg_bytes = self
+                        .arenas
+                        .expand
+                        .quantum_units(rw)
+                        .and_then(|q| {
+                            self.arenas
+                                .part_bytes_of(rw)
+                                .ok()
+                                .map(|p| u64::from(q).saturating_mul(p))
+                        })
+                        .unwrap_or_else(|| self.part(rw));
+                    let rw_bytes = self.allocator.bytes(rw);
+                    let tail_segment_free = rw_bytes > rw_seg_bytes
+                        && self.allocator.reach(rw).0 <= rw_bytes.saturating_sub(rw_seg_bytes);
+                    (tail_segment_free, true)
+                }
                 Some((_, ro)) if page.arena == ro => (
                     self.arenas
                         .compact_held
@@ -2826,12 +2850,16 @@ impl Scheduler {
                 ),
                 _ => (false, false),
             };
+            if is_rw
+                && !relocated_rw_arenas.contains(&page.arena)
+                && self.allocator.has_queued_relocations(page.arena)
+            {
+                relocated_rw_arenas.push(page.arena);
+                self.mark_relocation_carriers(page.arena);
+            }
             if should_wake && !freed_arenas.contains(&page.arena) {
                 freed_arenas.push(page.arena);
                 self.expand_donor_freed(page.arena);
-                if is_rw && self.allocator.has_queued_relocations(page.arena) {
-                    self.mark_relocation_carriers(page.arena);
-                }
             }
         }
         // A shrinking drain gives back, and each bound shrinks its region toward it, what the
