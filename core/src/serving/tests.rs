@@ -2833,6 +2833,70 @@ fn checkpoint_interval_skips_intermediate_prefill_snapshots_and_keeps_128k_bound
     );
 }
 
+/// Regression for Curve 3 `S6` (`request=416` `Cause::Position` on class 1 position 96): when a
+/// schedule-switch trial calls `SetPublishing(false)` before `Grow` and `CommitSchedule` restores
+/// `SetPublishing(true)` before the in-flight step lands in `land_row`, `checkpoint_position` must
+/// still report the checkpoint position during `SetPublishing(false)` so `Grow` allocates the
+/// overwritten slot that `land_row` will publish — while still skipping intermediate chunks under
+/// `checkpoint_interval`.
+#[test]
+fn checkpoint_position_allocates_across_trial_set_publishing_toggle() {
+    let mut s = Serving::try_new(ServingConfig {
+        groups: 1,
+        budget: Budget {
+            tokens: 32,
+            requests: 4,
+            queue_depth: 2,
+            call_window: 2,
+        },
+        stall: 100,
+        block_size: 4,
+        max_len: 64,
+        max_bound: 16,
+        decls: vec![ContextDecl::append(), ContextDecl::overwrite()],
+        snapshots: vec![1],
+        computation: Key([0; 32]),
+    })
+    .unwrap();
+    s.take(Input::SetCheckpointInterval { interval: 32 });
+
+    let id = RequestId(902);
+    let prompt_tokens: Vec<Token> = (1..=16).collect();
+    let outs = arrive(&mut s, id, &prompt_tokens, 8);
+    let _ = answer_next(&mut s, outs, 16);
+
+    // Pause publishing (`Message::SwitchSchedule` trial) before picking the step that crosses the
+    // prompt end `[0, 16)` (boundary 16 = table position 4, cell 3).
+    s.take(Input::SetPublishing { publishing: false });
+    let outs = decide(&mut s, &[(id, 16)]);
+    assert_eq!(
+        s.checkpoint_position(id, 0, 16),
+        4,
+        "Grow during SetPublishing(false) trial must still allocate checkpoint slot for boundary 16"
+    );
+    // Intermediate prefill chunk `[0, 4)` below `last = 12` and below `interval = 32` still skips.
+    assert_eq!(
+        s.checkpoint_position(id, 0, 4),
+        0,
+        "checkpoint_interval compression must still hold while publishing is false"
+    );
+
+    let mut outs = place(&mut s, outs);
+    let step = launches(&mut outs).pop_front().unwrap();
+    let _ = answer_next(&mut s, outs, 8);
+
+    // Restore publishing (`Message::CommitSchedule`) while `[0, 16)` is still in flight.
+    s.take(Input::SetPublishing { publishing: true });
+    let landed = finish(&mut s, step, &[&[101]]);
+    assert!(
+        landed.iter().any(|o| matches!(
+            o,
+            Output::Publish(p) if p.blocks().iter().any(|&(c, k, _)| c == 1 && k == 3)
+        )),
+        "land_row after CommitSchedule must publish cell 3 matching Grow's checkpoint_position 4: {landed:?}"
+    );
+}
+
 // The tests of drains, of requests with inputs, of the host tier and of imports.
 mod drains;
 mod imports;

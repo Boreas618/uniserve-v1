@@ -932,8 +932,12 @@ impl Serving {
     ///
     /// Shares the exact verified [`should_snapshot`] predicate used by `Serving::land_row` so
     /// `Request::Grow`, `Request::Import`, room accounting, and `Contexts::commit` always agree.
+    /// Intentionally does not gate on `self.contexts.publishing`: a schedule-switch trial can
+    /// toggle `SetPublishing(false)` before `Grow` and restore `SetPublishing(true)` via
+    /// `CommitSchedule` before `land_row`, so `Grow` must still allocate the checkpoint slot
+    /// whenever `should_snapshot` holds.
     pub fn checkpoint_position(&self, request: RequestId, base: usize, top: usize) -> u32 {
-        if !self.contexts.publishing || self.snapshots.is_empty() {
+        if self.snapshots.is_empty() {
             return 0;
         }
         let Some(&slot) = self.ids.get(&request) else {
