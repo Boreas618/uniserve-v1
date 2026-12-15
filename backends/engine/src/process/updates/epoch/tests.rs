@@ -3918,3 +3918,420 @@ fn active_epochs_clear_idle_tail_trimmer_drains_in_flight_trim_before_teardown()
         "unique ownership must be restored once clear_idle_tail_trimmer returns"
     );
 }
+
+/// Regression for 1A (`WeightBinding::restructuring` contract):
+/// `lift_reclaim`, `grow_round`, and `expand_arena` (both terminal `send_resize` and
+/// `TailWait::Immediate` `Message::Bound`) must drop `WeightBinding::restructuring` /
+/// `restructuring_groups` before awaiting scheduler replies so a stalled or slow scheduler
+/// `Resize`/`Bound` never blocks concurrent structural operations across the epoch.
+#[test]
+fn restructuring_lock_is_not_held_across_scheduler_waits_in_lift_reclaim_grow_round_and_expand_arena()
+ {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use hlse_core::Machine;
+    use hlse_core::dual_pool::{DualPool, DualPoolInput, SlotHandle, Subregion};
+    use service::lock;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    use crate::executor::messages::{
+        DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
+    };
+    use crate::executor::peers::{Liveness, Remote, accept, register};
+    use crate::executor::tests::GROUP;
+    use crate::process::topology::binding::{Target, WeightBinding};
+    use crate::process::updates::operations::{handover, reclaim};
+    use crate::scheduler::{Bounded, Message};
+    use crate::storage::client::StorageClient;
+    use crate::storage::pool::StepChunks;
+    use crate::storage::pool::info::{CacheTable, DualLayout, SegmentReach};
+
+    let server = StorageServer::start();
+    let head = Arc::new(
+        StorageClient::connect_head(
+            &server.socket,
+            DEPLOYMENT,
+            1,
+            1,
+            server.claim(1),
+            crate::storage::client::StorageContext::default(),
+        )
+        .unwrap(),
+    );
+    let mut open = dual_open(1, "kv-rw-unlocked", "kv-ro-unlocked", false);
+    open.regions[1].segments = vec![(
+        storage::Segment {
+            epoch: 1,
+            ordinal: 0,
+        },
+        0,
+        SEGMENT_UNITS,
+    )];
+    let _pairs = head.open(open).unwrap();
+    let (rw_num, ro_num) = {
+        let (_, opened) = super::session(&head).unwrap();
+        (opened.regions[0].0, opened.regions[1].0)
+    };
+    let config = testkit::serving::launch().engine_config;
+
+    // Seed a full `DualPool` (`KV_UNITS / SEGMENT_UNITS` segments total): 1 `Immutable`,
+    // `total - 2` `Mutable`, and 1 parked `Mutable` in `free_slots`.
+    let total_segs = (KV_UNITS / SEGMENT_UNITS) as usize;
+    let mut pool = DualPool::new(total_segs);
+    pool.take(DualPoolInput::SeedMapped {
+        subregion: Subregion::Immutable,
+        handle: SlotHandle {
+            handle_id: 0,
+            owner: Subregion::Immutable,
+            column: 0,
+        },
+    });
+    while pool.next().is_some() {}
+    for id in 1..total_segs.saturating_sub(1) {
+        pool.take(DualPoolInput::SeedMapped {
+            subregion: Subregion::Mutable,
+            handle: SlotHandle {
+                handle_id: 100 + id as u64,
+                owner: Subregion::Mutable,
+                column: 3,
+            },
+        });
+        while pool.next().is_some() {}
+    }
+    // Park 1 Mutable segment into `free_slots` so `expand_arena(kv_rw)` first exercises the
+    // `free_slots` -> terminal `send_resize` path, then leaves `free_slots` empty with a full
+    // pool (`ro + rw == max_dual`) so `expand_arena(kv_ro)` exercises `TailWait::Immediate`.
+    pool.take(DualPoolInput::AllocateParked {
+        handle: SlotHandle {
+            handle_id: 999,
+            owner: Subregion::Mutable,
+            column: 3,
+        },
+        front: false,
+    });
+    while pool.next().is_some() {}
+
+    let peer_pool = Arc::new(Mutex::new(pool));
+    let peer_pool_bg = Arc::clone(&peer_pool);
+    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.endpoint().to_string();
+    let peer_thread = std::thread::spawn(move || {
+        let mut channel = register(&address, 1, 1, LONG).unwrap();
+        loop {
+            let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                continue;
+            };
+            match request {
+                MainProcessRequest::Data { operation } => {
+                    let reply = {
+                        let mut p = peer_pool_bg.lock().unwrap();
+                        match &operation {
+                            DataOperation::DualPoolUnits { .. } => OperatedReply::DualPool(Some((
+                                p.ro_held() as u32 * SEGMENT_UNITS,
+                                p.rw_held() as u32 * SEGMENT_UNITS,
+                                p.free_slots().len() as u32 * SEGMENT_UNITS,
+                                SEGMENT_UNITS,
+                            ))),
+                            DataOperation::DualLayout { region, .. } => {
+                                let (sub, peer_sub, peer_region, mapped, peer_mapped) =
+                                    if *region == ro_num {
+                                        (
+                                            Subregion::Immutable,
+                                            Subregion::Mutable,
+                                            rw_num,
+                                            p.ro_held() as u32,
+                                            p.rw_held() as u32,
+                                        )
+                                    } else {
+                                        (
+                                            Subregion::Mutable,
+                                            Subregion::Immutable,
+                                            ro_num,
+                                            p.rw_held() as u32,
+                                            p.ro_held() as u32,
+                                        )
+                                    };
+                                let (borrowed_slots, aliases) = p.relocation_plan(peer_sub);
+                                OperatedReply::DualLayout(Some(DualLayout {
+                                    peer_region,
+                                    mapped,
+                                    peer_mapped,
+                                    peer_borrowed: p.borrowed_by_peer(sub) as u32,
+                                    peer_borrowed_floor: p.peer_borrowed_floor(sub) as u32,
+                                    peer_borrowed_slots: borrowed_slots
+                                        .into_iter()
+                                        .map(|s| s as u32)
+                                        .collect(),
+                                    peer_relocation_aliases: aliases
+                                        .into_iter()
+                                        .map(|(s, d)| (s as u32, d as u32))
+                                        .collect(),
+                                    parked_owned: p.parked_owned(sub) as u32,
+                                    peer_parked_owned: p.parked_owned(peer_sub) as u32,
+                                    borrowed_tail: p.borrowed_tail_count(sub) as u32,
+                                    owned: p.owned_count(sub) as u32,
+                                    seg_units: SEGMENT_UNITS,
+                                }))
+                            }
+                            DataOperation::MapFreeSegments { region, count, .. } => {
+                                let sub = if *region == ro_num {
+                                    Subregion::Immutable
+                                } else {
+                                    Subregion::Mutable
+                                };
+                                p.take(DualPoolInput::MapFree {
+                                    target: sub,
+                                    count: *count as usize,
+                                });
+                                let mapped = match p.next() {
+                                    Some(hlse_core::dual_pool::DualPoolOutput::MapFree {
+                                        count,
+                                        ..
+                                    }) => count as u32,
+                                    other => panic!("unexpected MapFree output: {other:?}"),
+                                };
+                                while p.next().is_some() {}
+                                OperatedReply::MappedFree {
+                                    pool: Some((
+                                        p.ro_held() as u32 * SEGMENT_UNITS,
+                                        p.rw_held() as u32 * SEGMENT_UNITS,
+                                        p.free_slots().len() as u32 * SEGMENT_UNITS,
+                                        SEGMENT_UNITS,
+                                    )),
+                                    mapped,
+                                }
+                            }
+                            DataOperation::StepChunks { .. } => {
+                                OperatedReply::StepChunks(StepChunks::unchunked())
+                            }
+                            DataOperation::GrowStepPages => OperatedReply::Count(0),
+                            DataOperation::SetDualRwDemand { .. } => OperatedReply::Unit,
+                            DataOperation::Places { .. } => OperatedReply::Places(Vec::new()),
+                            DataOperation::SegmentTables { .. } => {
+                                OperatedReply::Tables(vec![Some(CacheTable {
+                                    held: 1,
+                                    mapped: 1,
+                                    segments: Vec::new(),
+                                })])
+                            }
+                            DataOperation::FittingSegments { .. } => {
+                                OperatedReply::Reach(Some(SegmentReach {
+                                    fewest: 1,
+                                    most: 1,
+                                    reach: 1,
+                                }))
+                            }
+                            DataOperation::DeviceRooms { .. } => {
+                                OperatedReply::DeviceRooms(Vec::new())
+                            }
+                            other => panic!("unexpected peer operation: {other:?}"),
+                        }
+                    };
+                    channel
+                        .deliver(&FromPeer {
+                            id,
+                            response: MainProcessResponse::Operated { reply },
+                        })
+                        .unwrap();
+                }
+                MainProcessRequest::Close => return,
+                other => panic!("unexpected peer request: {other:?}"),
+            }
+        }
+    });
+
+    let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+    let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+    let binding = Arc::new(WeightBinding::new(
+        Vec::new(),
+        Target::of(&config, BTreeMap::new()),
+        vec![(vec![GROUP], Arc::clone(&remote))],
+    ));
+
+    type WaitOp =
+        Box<dyn FnOnce(&platform::Background, &crossbeam_channel::Sender<Message>) + Send>;
+
+    // Helper: runs `op` on a worker thread while a fake scheduler pauses on the first matching
+    // blocking message (`Resize` or `InspectTail`), proves `binding.restructuring()` is
+    // immediately acquirable while the scheduler wait is blocked, then releases the reply.
+    let assert_unlocked_during = |label: &'static str, pause_on_inspect: bool, op: WaitOp| {
+        let (tx, rx) = crossbeam_channel::unbounded::<Message>();
+        let (paused_tx, paused_rx) = crossbeam_channel::bounded::<()>(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
+        let sched = std::thread::spawn(move || {
+            let mut paused = false;
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    Message::Resize(_, units, reply) => {
+                        if !pause_on_inspect && !paused {
+                            paused = true;
+                            let _ = paused_tx.send(());
+                            let _ = release_rx.recv();
+                        }
+                        let _ = reply.send(units);
+                    }
+                    Message::Bound(_, units, _, _, reply) => {
+                        let _ = reply.send(Bounded::Held {
+                            units,
+                            reach: units,
+                            requests: 1,
+                            lends: 0,
+                        });
+                    }
+                    Message::InspectTail(_, _, reply) => {
+                        if pause_on_inspect && !paused {
+                            paused = true;
+                            let _ = paused_tx.send(());
+                            let _ = release_rx.recv();
+                        }
+                        let _ = reply.send(crate::scheduler::TailState {
+                            reach: KV_UNITS,
+                            running_reach: KV_UNITS,
+                            past_unowned: 0,
+                            past_running: 0,
+                            pending_demand: 0,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let tx_op = tx.clone();
+        let worker = std::thread::spawn(move || {
+            platform::background::run(platform::Admission::Immediate, |bg| op(bg, &tx_op));
+        });
+
+        paused_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|e| panic!("{label}: scheduler never hit expected wait: {e}"));
+
+        // If `op` held `binding.restructuring()` or `restructuring_groups(&[GROUP])` across the
+        // scheduler wait, this lock acquisition would deadlock and fail the 2s timeout.
+        let binding_probe = Arc::clone(&binding);
+        let (got_lock_tx, got_lock_rx) = crossbeam_channel::bounded::<()>(1);
+        let probe = std::thread::spawn(move || {
+            let _held = binding_probe.restructuring();
+            let _ = got_lock_tx.send(());
+        });
+        let acquired = got_lock_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        let _ = release_tx.send(());
+        worker.join().unwrap();
+        drop(tx);
+        sched.join().unwrap();
+        probe.join().unwrap();
+        assert!(
+            acquired,
+            "{label}: WeightBinding::restructuring must NOT be held across scheduler wait"
+        );
+    };
+
+    // 1. `reclaim::lift_reclaim` must drop `binding.restructuring()` before awaiting `Resize`.
+    {
+        let head = Arc::clone(&head);
+        let binding = Arc::clone(&binding);
+        assert_unlocked_during(
+            "lift_reclaim",
+            false,
+            Box::new(move |bg, tx| {
+                let switch_host = Mutex::new(reclaim::ReclaimState::default());
+                let plans = Mutex::new(handover::Plans::default());
+                let gpu = [0x88_u8; 16];
+                let lift_gen = lock(&switch_host).clear_pending(gpu);
+                let _ = reclaim::lift_reclaim(
+                    bg,
+                    std::slice::from_ref(tx),
+                    &head,
+                    &binding,
+                    &switch_host,
+                    &plans,
+                    (gpu, lift_gen),
+                )
+                .expect("lift_reclaim succeeds");
+            }),
+        );
+    }
+
+    // 2. `epoch::grow_round` must drop `restructuring_groups` before awaiting `Resize`.
+    {
+        let head = Arc::clone(&head);
+        let binding = Arc::clone(&binding);
+        assert_unlocked_during(
+            "grow_round",
+            false,
+            Box::new(move |bg, tx| {
+                let mut blocked = BTreeSet::new();
+                let _ = super::grow_round(
+                    bg,
+                    std::slice::from_ref(tx),
+                    &head,
+                    &binding,
+                    1,
+                    &mut blocked,
+                )
+                .expect("grow_round succeeds");
+            }),
+        );
+    }
+
+    // 3. `epoch::expand_arena` (free_slots -> terminal `send_resize`) must drop `held` before `Resize`.
+    {
+        let head = Arc::clone(&head);
+        let binding = Arc::clone(&binding);
+        assert_unlocked_during(
+            "expand_arena(free_slots)",
+            false,
+            Box::new(move |bg, tx| {
+                super::expand_arena(
+                    bg,
+                    tx,
+                    &head,
+                    &binding,
+                    false,
+                    super::ExpandRequest {
+                        target: rw_num,
+                        donor: ro_num,
+                        units: SEGMENT_UNITS,
+                        flight_id: crate::scheduler::ExpandFlightId::Policy(1),
+                    },
+                )
+                .expect("expand_arena from free_slots succeeds");
+            }),
+        );
+    }
+
+    // 4. `epoch::expand_arena` (`RwToRo` -> `TailWait::Immediate` `Message::Bound`) must run
+    //    `bound_region_tail` via `held.unlocked(...)` instead of holding `restructuring_groups`.
+    {
+        let head = Arc::clone(&head);
+        let binding = Arc::clone(&binding);
+        assert_unlocked_during(
+            "expand_arena(TailWait::Immediate)",
+            true,
+            Box::new(move |bg, tx| {
+                super::expand_arena(
+                    bg,
+                    tx,
+                    &head,
+                    &binding,
+                    false,
+                    super::ExpandRequest {
+                        target: ro_num,
+                        donor: rw_num,
+                        units: SEGMENT_UNITS,
+                        flight_id: crate::scheduler::ExpandFlightId::Policy(2),
+                    },
+                )
+                .expect("expand_arena TailWait::Immediate succeeds");
+            }),
+        );
+    }
+
+    drop(binding);
+    remote.close();
+    peer_thread.join().unwrap();
+    drop(head);
+    drop(server);
+}

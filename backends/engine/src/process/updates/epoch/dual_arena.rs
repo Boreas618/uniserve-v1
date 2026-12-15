@@ -644,6 +644,10 @@ pub(crate) fn expand_arena(
             cancel_local(Some((free_units, init_pool_version)), false);
             return Ok(());
         };
+        let mut new_ro = new_ro;
+        let mut new_rw = new_rw;
+        let mut new_free = new_free;
+        let mut mapped_version = mapped_version;
         // If `kv_rw` mapped parked `Immutable`-owned handles under `ExpandSingleSession`,
         // withdraw any unmapped `kv_ro` tail from `BufferPool::segments` and rehome them to
         // `Mutable` immediately so `peer_borrowed(Immutable)` returns to `0`.
@@ -653,10 +657,20 @@ pub(crate) fn expand_arena(
             && let Some(ro_info) = binding.dual_layout(&groups, ro_num)?
             && ro_info.peer_borrowed > 0
         {
-            let _ = send_resize(ro_num, new_ro.saturating_sub(ro_reserved))?;
-            let (w_from, w_res) = withdraw_from(head, ro_index, ro_info.mapped as usize);
-            if w_res.is_ok() && w_from <= ro_info.mapped as usize {
-                let _ = binding.rehome_dual_segments(background, &groups, rw_num)?;
+            let _ = held.unlocked(|| send_resize(ro_num, new_ro.saturating_sub(ro_reserved)))?;
+            if let Some(ro_info_after) = binding.dual_layout(&groups, ro_num)?
+                && ro_info_after.peer_borrowed > 0
+            {
+                let (w_from, w_res) = withdraw_from(head, ro_index, ro_info_after.mapped as usize);
+                if w_res.is_ok() && w_from <= ro_info_after.mapped as usize {
+                    let _ = binding.rehome_dual_segments(background, &groups, rw_num)?;
+                }
+            }
+            if let Some(refreshed) = binding.dual_pool_units_versioned(&groups, target)? {
+                new_ro = refreshed.ro_units;
+                new_rw = refreshed.rw_units;
+                new_free = refreshed.free_units;
+                mapped_version = refreshed.version;
             }
         }
         binding.place_peers(head, Some(&groups))?;
@@ -679,8 +693,10 @@ pub(crate) fn expand_arena(
         // Sync actual remaining free-pool units before `Resize` (so `in_flight` clearing on a
         // peer-capped `reached < new_target` never leaves phantom `free_units`) and again after
         // `Resize` (using the same `mapped_version` so any newer VMM mutation arriving during
-        // `Resize` supersedes it instead of being overwritten).
+        // `Resize` supersedes it instead of being overwritten). Drop `held` before awaiting
+        // scheduler `Resize` reply.
         let _ = inbox.send(Message::PoolFree(rw_num, new_free, mapped_version));
+        drop(held);
         let reached = send_resize(target, new_target_usable)?;
         let _ = inbox.send(Message::PoolFree(rw_num, new_free, mapped_version));
         tracing::info!(
@@ -767,6 +783,7 @@ pub(crate) fn expand_arena(
                 let total_units = new_ro.saturating_add(new_rw).saturating_add(new_free);
                 let _ = inbox.send(Message::PoolCapacity(rw_num, total_units, grown_version));
                 let _ = inbox.send(Message::PoolFree(rw_num, new_free, grown_version));
+                drop(held);
                 let reached = match send_resize(rw_num, new_rw.saturating_sub(rw_reserved)) {
                     Ok(reached) => reached,
                     Err(error) => {
@@ -876,33 +893,44 @@ pub(crate) fn expand_arena(
     let bound_segs = cur_donor_segs
         .saturating_sub(effective_want_segs)
         .max(MIN_DONOR_SEGS);
-    let bounded = if target_is_ro {
-        bound_region_tail(
-            inbox,
-            0,
-            (donor, donor_reserved, seg_units),
-            (cur_donor_segs, bound_segs),
-            TailWait::Immediate,
-        )?
+    let wait_mode = if target_is_ro {
+        TailWait::Immediate
     } else {
+        TailWait::Compact
+    };
+    let bounded = {
         let outcome = held.unlocked(|| {
             bound_region_tail(
                 inbox,
                 0,
                 (donor, donor_reserved, seg_units),
                 (cur_donor_segs, bound_segs),
-                TailWait::Compact,
+                wait_mode,
             )
         })?;
         // Re-validate that no other structural operation changed the dual-arena mappings while the
-        // lock was released during compaction.
+        // lock was released during the scheduler `Bound` / `Resize` wait.
         let Some(after) = binding.dual_pool_units_versioned(&groups, target)? else {
             cancel_local(None, false);
             return Ok(());
         };
-        if after.ro_units != ro_units || after.rw_units != rw_units {
+        let ro_borrowed_changed = if target_is_ro {
+            binding
+                .dual_layout(&groups, ro_num)?
+                .map_or(0, |info| info.peer_borrowed)
+                != ro_peer_borrowed
+        } else {
+            false
+        };
+        if after.ro_units != ro_units || after.rw_units != rw_units || ro_borrowed_changed {
+            let after_donor = if target_is_ro {
+                after.rw_units
+            } else {
+                after.ro_units
+            };
+            drop(held);
             if matches!(outcome, TailBound::Reached { .. }) {
-                let _ = send_resize(donor, after.ro_units.saturating_sub(donor_reserved))?;
+                let _ = send_resize(donor, after_donor.saturating_sub(donor_reserved))?;
             }
             cancel_local(Some((after.free_units, after.version)), false);
             return Ok(());
@@ -931,7 +959,22 @@ pub(crate) fn expand_arena(
                 let partial_target = keep
                     .saturating_mul(seg_units)
                     .saturating_sub(donor_reserved);
-                let reached = send_resize(donor, partial_target)?;
+                let reached = held.unlocked(|| send_resize(donor, partial_target))?;
+                let Some(after) = binding.dual_pool_units_versioned(&groups, target)? else {
+                    cancel_local(None, false);
+                    return Ok(());
+                };
+                if after.ro_units != ro_units || after.rw_units != rw_units {
+                    let after_donor = if target_is_ro {
+                        after.rw_units
+                    } else {
+                        after.ro_units
+                    };
+                    drop(held);
+                    let _ = send_resize(donor, after_donor.saturating_sub(donor_reserved))?;
+                    cancel_local(Some((after.free_units, after.version)), false);
+                    return Ok(());
+                }
                 keep = donor_reserved
                     .saturating_add(reached)
                     .div_ceil(seg_units)
@@ -954,13 +997,23 @@ pub(crate) fn expand_arena(
         // `DualShell::table_targets` caps `ro_target` at `total - rw_warm_segments` whenever
         // `rw_warm_segments` covers most of a tight pool) so `BufferPool::mapped[(client, kv_ro)]`
         // grows cleanly and stays exact.
-        let ro_before_owned = ro_reclaim_info.map_or(ro_units / seg_units, |info| info.owned);
-        let _ = send_resize(
-            donor,
-            keep_donor_segs
-                .saturating_mul(seg_units)
-                .saturating_sub(donor_reserved),
-        )?;
+        let donor_target_usable = keep_donor_segs
+            .saturating_mul(seg_units)
+            .saturating_sub(donor_reserved);
+        let _ = held.unlocked(|| send_resize(donor, donor_target_usable))?;
+        let Some(after) = binding.dual_pool_units_versioned(&groups, target)? else {
+            cancel_local(None, false);
+            return Ok(());
+        };
+        if after.ro_units != ro_units || after.rw_units != rw_units {
+            drop(held);
+            let _ = send_resize(donor, after.rw_units.saturating_sub(donor_reserved))?;
+            cancel_local(Some((after.free_units, after.version)), false);
+            return Ok(());
+        }
+        let ro_before_owned = binding
+            .dual_layout(&groups, ro_num)?
+            .map_or(ro_units / seg_units, |info| info.owned);
         let mut released_rw_segs = 0u32;
         if let Some(rw_info) = binding.dual_layout(&groups, rw_num)? {
             let keep_rw_owned = rw_info.safe_keep_owned(keep_donor_segs, keep_donor_segs);
@@ -1064,6 +1117,7 @@ pub(crate) fn expand_arena(
             // same-version `PoolFree`, which `SetPoolCapacity` rejects as `StaleVersion` and leaves
             // phantom `free_units` if `SetTarget` is peer-capped).
             let _ = inbox.send(Message::PoolFree(rw_num, new_free, converted_version));
+            drop(held);
             let reached = send_resize(target, ro_usable)?;
             if reached < ro_usable
                 && let Ok(((rw_s, ro_s), sess_ver)) = dual_pair_sessions(head, rw_num, ro_num)
@@ -1091,24 +1145,25 @@ pub(crate) fn expand_arena(
         } else {
             Some(ro_idx.context("the read-only donor has no region")?)
         };
-        let resize_donor = |mapped: u32| -> Result<()> {
+        let donor_resize_target = |mapped: u32| -> Result<Option<u32>> {
             let mut usable = mapped.saturating_sub(donor_reserved);
             if let Some(index) = readonly {
                 usable = usable.min(granted_ro_usable(head, index)?);
             }
             if new_donor_units.saturating_sub(donor_reserved) != usable {
-                send_resize(donor, usable)?;
+                Ok(Some(usable))
+            } else {
+                Ok(None)
             }
-            Ok(())
         };
-        let restore_donor = || -> Result<()> {
+        let prepare_restore_donor = || -> Result<Option<u32>> {
             if let Some(index) = readonly {
                 // A failed VMM operation need not have retained the original mapping.
                 // Only grant the common mapped prefix and advertise what the server accepted.
                 let tables = binding.segment_tables(&groups, ro_num)?;
                 grant_held_with_blocked(head, index, &tables, &mut BTreeSet::new())?;
             }
-            resize_donor(cur_donor)
+            donor_resize_target(cur_donor)
         };
         let migrate = || -> Result<_> {
             let count = match readonly {
@@ -1127,10 +1182,10 @@ pub(crate) fn expand_arena(
         };
         let (
             DualPoolSnapshot {
-                ro_units: new_ro,
-                rw_units: new_rw,
-                free_units: new_free,
-                version: migrated_version,
+                ro_units: mut new_ro,
+                rw_units: mut new_rw,
+                free_units: mut new_free,
+                version: mut migrated_version,
                 ..
             },
             migrated_segs,
@@ -1138,7 +1193,11 @@ pub(crate) fn expand_arena(
             Ok(Some(state)) => state,
             Ok(None) => {
                 // A blocked donor remains mapped. A later release will wake expansion.
-                resize_donor(cur_donor)?;
+                let restore_target = donor_resize_target(cur_donor)?;
+                drop(held);
+                if let Some(usable) = restore_target {
+                    send_resize(donor, usable)?;
+                }
                 cancel_local(Some((free_units, init_pool_version)), true);
                 return Ok(());
             }
@@ -1146,15 +1205,29 @@ pub(crate) fn expand_arena(
                 if crate::error::has_partial_unmap(&error) {
                     return Err(error);
                 }
-                restore_donor().with_context(|| format!("restoring the donor after {error:#}"))?;
+                let restore_target = prepare_restore_donor()
+                    .with_context(|| format!("restoring the donor after {error:#}"))?;
+                drop(held);
+                if let Some(usable) = restore_target {
+                    send_resize(donor, usable)
+                        .with_context(|| format!("restoring the donor after {error:#}"))?;
+                }
                 cancel_local(None, false);
                 return Err(error);
             }
         };
         binding.place_peers(head, Some(&groups))?;
         let new_donor_exact = if target_is_ro { new_rw } else { new_ro };
+        if let Some(usable) = donor_resize_target(new_donor_exact)? {
+            held.unlocked(|| send_resize(donor, usable))?;
+            if let Some(refreshed) = binding.dual_pool_units_versioned(&groups, target)? {
+                new_ro = refreshed.ro_units;
+                new_rw = refreshed.rw_units;
+                new_free = refreshed.free_units;
+                migrated_version = refreshed.version;
+            }
+        }
         let new_target_exact = if target_is_ro { new_ro } else { new_rw };
-        resize_donor(new_donor_exact)?;
         if readonly.is_some() {
             binding.rehome_dual_segments(background, &groups, rw_num)?;
             binding.place_peers(head, Some(&groups))?;
@@ -1195,6 +1268,7 @@ pub(crate) fn expand_arena(
             );
         } else {
             let _ = inbox.send(Message::PoolFree(rw_num, new_free, migrated_version));
+            drop(held);
             let reached = send_resize(target, target_usable)?;
             if target_is_ro
                 && reached < target_usable
@@ -1216,7 +1290,8 @@ pub(crate) fn expand_arena(
         }
     } else {
         // Donor pages pinned: restore any partial shrink on `donor` and mark `donor_pinned` until
-        // `DonorFreed`.
+        // `DonorFreed`. Drop `held` before awaiting scheduler `Resize` reply.
+        drop(held);
         if donor_resized && new_donor_units != cur_donor {
             let _ = send_resize(donor, cur_donor.saturating_sub(donor_reserved))?;
         }
@@ -1684,7 +1759,7 @@ pub(in crate::process::updates) fn return_peer_borrowed_tail(
                     && let Some((from, updated)) = try_rehome_unmapped_ro_tail(
                         background,
                         head,
-                        binding,
+                        (binding, held),
                         schedulers.get(target.scheduler),
                         (target.name, target.index, target.region, target.reserved),
                         target.groups,
@@ -1704,7 +1779,6 @@ pub(in crate::process::updates) fn return_peer_borrowed_tail(
         }
     }
 
-    let waits = matches!(options.wait, TailWait::Bound { .. });
     let bound = || {
         bound_region_tail(
             peer_inbox,
@@ -1714,18 +1788,14 @@ pub(in crate::process::updates) fn return_peer_borrowed_tail(
             options.wait,
         )
     };
-    let outcome = if waits {
-        held.unlocked(bound)?
-    } else {
-        bound()?
-    };
+    let outcome = held.unlocked(bound)?;
     if (options.is_cancelled)() {
         return Ok(PeerTailReturn::Cancelled);
     }
 
-    // The plan below (`park_count`, `target_peer_segs`) was made from `info`: after a wait without
-    // the lock it holds only while the layout is still `info`.
-    if waits && let TailBound::Reached { units, .. } | TailBound::Held { units, .. } = outcome {
+    // The plan below (`park_count`, `target_peer_segs`) was made from `info`: after waiting on the
+    // scheduler without the lock it holds only while the layout is still `info`.
+    if let TailBound::Reached { units, .. } | TailBound::Held { units, .. } = outcome {
         let Some(current) = binding.dual_layout(target.groups, target.region)? else {
             return Ok(PeerTailReturn::Cancelled);
         };
@@ -1770,8 +1840,10 @@ pub(in crate::process::updates) fn return_peer_borrowed_tail(
                     binding.place_peers(head, Some(target.groups))?;
                     let restored_units = (if target.unsegmented { new_ro } else { new_rw })
                         .saturating_sub(peer_reserved);
-                    let _ = ask(std::slice::from_ref(peer_inbox), |reply| {
-                        Message::Resize(info.peer_region, restored_units, reply)
+                    let _ = held.unlocked(|| {
+                        ask(std::slice::from_ref(peer_inbox), |reply| {
+                            Message::Resize(info.peer_region, restored_units, reply)
+                        })
                     })?;
                     updated = binding
                         .dual_layout(target.groups, target.region)?
@@ -1815,39 +1887,53 @@ pub(in crate::process::updates) fn return_peer_borrowed_tail(
                 let partial_kept = kept_segs
                     .saturating_mul(info.seg_units)
                     .saturating_sub(peer_reserved);
+                let mut layout_changed = false;
                 let actual_units = if !resized && units > partial_kept {
-                    ask(std::slice::from_ref(peer_inbox), |reply| {
-                        Message::Resize(info.peer_region, partial_kept, reply)
-                    })?
-                    .into_iter()
-                    .next()
-                    .unwrap_or(units)
+                    let resized_units = held
+                        .unlocked(|| {
+                            ask(std::slice::from_ref(peer_inbox), |reply| {
+                                Message::Resize(info.peer_region, partial_kept, reply)
+                            })
+                        })?
+                        .into_iter()
+                        .next()
+                        .unwrap_or(units);
+                    let Some(current) = binding.dual_layout(target.groups, target.region)? else {
+                        return Ok(PeerTailReturn::Cancelled);
+                    };
+                    if current != info {
+                        info = current;
+                        layout_changed = true;
+                    }
+                    resized_units
                 } else {
                     units
                 };
-                let actual_segs = peer_reserved
-                    .saturating_add(actual_units.max(partial_kept))
-                    .div_ceil(info.seg_units)
-                    .max(target_peer_segs);
-                let parkable = info.peer_mapped.saturating_sub(actual_segs).min(park_count);
-                if parkable > 0 && !(options.is_cancelled)() {
-                    binding.park_dual_segments(
-                        background,
-                        target.groups,
-                        info.peer_region,
-                        parkable,
-                    )?;
-                    binding.place_peers(head, Some(target.groups))?;
-                    parked = parkable;
-                    if let Some(updated) = binding.dual_layout(target.groups, target.region)? {
-                        info = updated;
-                        if info.peer_borrowed == 0 {
-                            return Ok(PeerTailReturn::Ready {
-                                layout: info,
-                                peer_scheduler,
-                                parked,
-                                restored_peer_owned: 0,
-                            });
+                if !layout_changed {
+                    let actual_segs = peer_reserved
+                        .saturating_add(actual_units.max(partial_kept))
+                        .div_ceil(info.seg_units)
+                        .max(target_peer_segs);
+                    let parkable = info.peer_mapped.saturating_sub(actual_segs).min(park_count);
+                    if parkable > 0 && !(options.is_cancelled)() {
+                        binding.park_dual_segments(
+                            background,
+                            target.groups,
+                            info.peer_region,
+                            parkable,
+                        )?;
+                        binding.place_peers(head, Some(target.groups))?;
+                        parked = parkable;
+                        if let Some(updated) = binding.dual_layout(target.groups, target.region)? {
+                            info = updated;
+                            if info.peer_borrowed == 0 {
+                                return Ok(PeerTailReturn::Ready {
+                                    layout: info,
+                                    peer_scheduler,
+                                    parked,
+                                    restored_peer_owned: 0,
+                                });
+                            }
                         }
                     }
                 }
@@ -2003,7 +2089,10 @@ fn relocate_peer_borrowed_slots(
 pub(in crate::process::updates) fn try_rehome_unmapped_ro_tail(
     background: &Background,
     head: &StorageClient,
-    binding: &WeightBinding,
+    (binding, held): (
+        &WeightBinding,
+        &mut crate::process::topology::binding::Restructuring<'_>,
+    ),
     ro_inbox: Option<&Sender<Message>>,
     (ro_name, ro_index, ro_region, ro_reserved): (&str, usize, u8, u32),
     groups: &[GroupId],
@@ -2018,26 +2107,34 @@ pub(in crate::process::updates) fn try_rehome_unmapped_ro_tail(
         return Ok(None);
     }
 
+    let mut current = info.clone();
     if let Some(inbox) = ro_inbox {
-        let mapped_usable = info
+        let mapped_usable = current
             .mapped
-            .saturating_mul(info.seg_units)
+            .saturating_mul(current.seg_units)
             .saturating_sub(ro_reserved);
-        let _ = ask(std::slice::from_ref(inbox), |reply| {
-            Message::Resize(ro_region, mapped_usable, reply)
+        let _ = held.unlocked(|| {
+            ask(std::slice::from_ref(inbox), |reply| {
+                Message::Resize(ro_region, mapped_usable, reply)
+            })
         })?;
+        let Some(refreshed) = binding.dual_layout(groups, ro_region)? else {
+            return Ok(None);
+        };
+        if refreshed.peer_borrowed == 0 {
+            return Ok(None);
+        }
+        current = refreshed;
     }
 
-    let (from, withdrawn) = withdraw_from(head, ro_index, info.mapped as usize);
-    if withdrawn.is_err() || from > info.mapped as usize {
+    let (from, withdrawn) = withdraw_from(head, ro_index, current.mapped as usize);
+    if withdrawn.is_err() || from > current.mapped as usize {
         return Ok(None);
     }
 
-    let _ = binding.rehome_dual_segments(background, groups, info.peer_region)?;
+    let _ = binding.rehome_dual_segments(background, groups, current.peer_region)?;
     binding.place_peers(head, Some(groups))?;
-    let updated = binding
-        .dual_layout(groups, ro_region)?
-        .unwrap_or_else(|| info.clone());
+    let updated = binding.dual_layout(groups, ro_region)?.unwrap_or(current);
     Ok(Some((from, updated)))
 }
 

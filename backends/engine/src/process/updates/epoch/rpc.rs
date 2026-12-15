@@ -169,7 +169,7 @@ pub(in crate::process::updates) fn scheduler_of(
 
 /// A region's resize a scheduler took ([`ask_resizes`]), by the scheduler's index and the
 /// region's number, with the channel its reply, the units the region reached, comes on.
-pub(in crate::process::updates) type Resizing = Vec<(usize, u8, Receiver<u32>)>;
+pub(in crate::process) type Resizing = Vec<(usize, u8, Receiver<u32>)>;
 
 /// The unshared device KV regions of scheduler `scheduler` and the units each already maps:
 /// regions whose segment tables hold segments created solely by `epoch` (never segments of an
@@ -234,7 +234,7 @@ pub(in crate::process::updates) fn ask_resizes(
 /// Like [`ask_resizes`], restricted to regions and dual-arena pairs belonging to `filter_groups`
 /// when `Some` (so a per-group operation holding only `binding.restructuring_groups(groups)` never
 /// reads or mutates unrelated worker groups' dual layouts).
-pub(in crate::process::updates) fn ask_resizes_for(
+pub(in crate::process) fn ask_resizes_for(
     background: &Background,
     schedulers: &[Sender<Message>],
     head: &StorageClient,
@@ -498,7 +498,7 @@ pub(in crate::process::updates) fn receive<T>(reply: Receiver<T>) -> Result<Opti
 /// # Errors
 ///
 /// The epoch was cancelled or a scheduler stopped before it replied.
-pub(in crate::process::updates) fn reached(resizing: Resizing) -> Result<Vec<(u8, u32)>> {
+pub(in crate::process) fn reached(resizing: Resizing) -> Result<Vec<(u8, u32)>> {
     resizing
         .into_iter()
         .map(|(scheduler, number, replied)| {

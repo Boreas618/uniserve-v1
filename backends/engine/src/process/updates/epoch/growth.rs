@@ -12,8 +12,8 @@ use super::dual_arena::{
     query_dual_rw_demand,
 };
 use super::rpc::{
-    ask_resizes, device_regions, groups_of, index_of, kv_regions, mapped_units, reached,
-    scheduler_of, session, stopped,
+    ask_resizes, ask_resizes_for, device_regions, groups_of, index_of, kv_regions, mapped_units,
+    reached, scheduler_of, session, stopped,
 };
 use crate::process::topology::binding::WeightBinding;
 use crate::scheduler::Message;
@@ -66,8 +66,11 @@ pub(crate) fn grow_round(
     group_buckets.dedup();
 
     if group_buckets.is_empty() {
-        let _held = binding.restructuring();
-        let reached = grow_regions(background, schedulers, head, binding)?;
+        let (resizing, _) = {
+            let _held = binding.restructuring();
+            ask_resizes(background, schedulers, head, binding)?
+        };
+        let reached = reached(resizing)?;
         return Ok((step_mapped, reached));
     }
 
@@ -78,9 +81,9 @@ pub(crate) fn grow_round(
         let demands = query_dual_rw_demand(schedulers, head, binding, Some(&groups))?;
 
         // Phase A: grow primary (`kv_rw`) regions first up to `MAX_GROW_ROUND` (capped by live
-        // `rw_demand_segments`), map newly parked handles, and immediately resize this group's
-        // schedulers before releasing the group lock.
-        let rw_created = {
+        // `rw_demand_segments`), map newly parked handles, and enqueue this group's resizes under
+        // the lock before releasing `restructuring_groups` and awaiting scheduler replies.
+        let (rw_created, rw_resizing) = {
             let _held = binding.restructuring_groups(&groups);
             apply_dual_rw_demand(binding, &demands)?;
             let created = create_fitting_scoped(
@@ -93,7 +96,7 @@ pub(crate) fn grow_round(
                 Some(&groups),
                 Some(true),
             )?;
-            if created > 0 {
+            let resizing = if created > 0 {
                 map_parked_owned_after_grow_for_groups(
                     background,
                     head,
@@ -101,17 +104,20 @@ pub(crate) fn grow_round(
                     Some(&groups),
                     blocked_grants,
                 )?;
-                all_reached.extend(grow_regions_for_groups(
-                    background, schedulers, head, binding, &groups,
-                )?);
-            }
-            created
+                Some(ask_resizes_for(background, schedulers, head, binding, Some(&groups))?.0)
+            } else {
+                None
+            };
+            (created, resizing)
         };
+        if let Some(resizing) = rw_resizing {
+            all_reached.extend(reached(resizing)?);
+        }
 
         // Phase B: re-acquire ONLY this group's structural lock (allowing any waiting
         // `ExpandArena` for `groups` to preempt `kv_ro` growth) and grow secondary (`kv_ro`)
         // regions up to `round` segments unless `kv_rw` still lags its live demand.
-        let ro_created = {
+        let (ro_created, ro_resizing) = {
             let _held = binding.restructuring_groups(&groups);
             let skip_ro = rw_created > 0 && primary_lags_demand(head, binding, &groups)?;
             let created = if skip_ro {
@@ -137,13 +143,16 @@ pub(crate) fn grow_round(
                     blocked_grants,
                 )?;
             }
-            if created > 0 || rw_created == 0 {
-                all_reached.extend(grow_regions_for_groups(
-                    background, schedulers, head, binding, &groups,
-                )?);
-            }
-            created
+            let resizing = if created > 0 || rw_created == 0 {
+                Some(ask_resizes_for(background, schedulers, head, binding, Some(&groups))?.0)
+            } else {
+                None
+            };
+            (created, resizing)
         };
+        if let Some(resizing) = ro_resizing {
+            all_reached.extend(reached(resizing)?);
+        }
 
         total_created += rw_created + ro_created;
     }
@@ -1033,6 +1042,7 @@ pub(in crate::process::updates) fn grant_held_with_blocked(
 /// # Errors
 ///
 /// When the head opened no session, or a scheduler has stopped.
+#[cfg(test)]
 pub(in crate::process::updates) fn grow_regions(
     background: &Background,
     schedulers: &[Sender<Message>],
@@ -1040,18 +1050,6 @@ pub(in crate::process::updates) fn grow_regions(
     binding: &WeightBinding,
 ) -> Result<Vec<(u8, u32)>> {
     reached(ask_resizes(background, schedulers, head, binding)?.0)
-}
-
-/// Like [`grow_regions`], scoped strictly to the regions belonging to `groups` so per-group
-/// operations holding `binding.restructuring_groups(groups)` do not touch unrelated worker groups.
-pub(in crate::process) fn grow_regions_for_groups(
-    background: &Background,
-    schedulers: &[Sender<Message>],
-    head: &StorageClient,
-    binding: &WeightBinding,
-    groups: &[GroupId],
-) -> Result<Vec<(u8, u32)>> {
-    reached(super::rpc::ask_resizes_for(background, schedulers, head, binding, Some(groups))?.0)
 }
 
 #[cfg(test)]

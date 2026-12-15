@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use hlse_core::Machine;
 use hlse_core::machine::Backend;
 use hlse_core::pool_gate::{
-    InFlightRecord, PoolGate, PoolGateInput, PoolGateOutput, QueueLane, QueueRestore,
+    DeferredRestore, InFlightRecord, PoolGate, PoolGateInput, PoolGateOutput, QueueLane,
+    QueueRestore,
 };
 use hlse_core::region_book::{RegionBook, RegionBookInput, RegionBookOutput};
 use serde::{Deserialize, Serialize};
@@ -378,7 +379,7 @@ struct InFlightState {
     remaining: u32,
     finish_copy: Option<u64>,
     #[serde(default)]
-    set_target: bool,
+    set_target_arena: Option<u32>,
 }
 
 /// Pure data-plane state for one scheduler's v4 dual-lane queue pair (rings, signals, encoded
@@ -841,7 +842,7 @@ impl Deployment {
         // execute this single segmented `Machine::take` path and record every `StepMaintenance`
         // slice with its exact budget so `log::replay` and `replay::replay` reproduce the exact
         // same transitions and completion ordering.
-        while let Some(input) = turn.wait() {
+        while let Some(input) = turn.wait_with(&self.pool) {
             // An empty `Request::Grow` either refuses synchronously (`Cause::Group`/`Cause::Class`)
             // or succeeds synchronously with zero completions; remove any remaining `in_flight`
             // entry right after this step drains so it never leaks.
@@ -928,7 +929,8 @@ impl Deployment {
                     let urgent = self.pool.has_urgent_maintenance();
                     if !more
                         || (!urgent && turn.any_hot_signal())
-                        || turn.any_ready_deferred()
+                        || (!urgent && turn.any_ready_deferred())
+                        || (urgent && turn.any_ready_online())
                         || now >= deadline
                         || (!turn.started.is_empty() && !urgent)
                     {
@@ -1467,9 +1469,9 @@ impl Turn<'_> {
         })
     }
 
-    /// Whether any live queue pair has an unblocked request waiting at the front of
-    /// [`PoolGate`]'s deferred hot FIFO, signalling maintenance to yield and keeping the polling
-    /// thread awake until it drains.
+    /// Whether any live queue pair has an unblocked request waiting in [`PoolGate`]'s deferred
+    /// hot list, signalling non-urgent maintenance to yield and keeping the polling thread awake
+    /// until it drains.
     fn any_ready_deferred(&self) -> bool {
         self.order.iter().any(|&id| {
             self.to
@@ -1479,11 +1481,24 @@ impl Turn<'_> {
         })
     }
 
+    /// Whether any live queue pair has an unblocked online (non-`Import`) request waiting in
+    /// [`PoolGate`]'s deferred hot list, signalling urgent maintenance to yield once an online
+    /// request can make progress without letting continuous sibling `Request::Import` traffic
+    /// starve `ConvergeTarget`.
+    fn any_ready_online(&self) -> bool {
+        self.order.iter().any(|&id| {
+            self.to
+                .queues
+                .get(&id)
+                .is_some_and(|served| !served.broken && self.to.gate.has_ready_online(id))
+        })
+    }
+
     /// The next request on `lane` of the queue pair `queue` the pool takes: a reply consumes the
     /// token it names, and one that names nothing held is dropped. Any other request is taken and
     /// handed once the queue pair's words were read again ([`Turn::hand_taken`]); the trace
     /// keeps each record as the pool is handed it.
-    fn request_on(&mut self, queue: usize, lane: Lane) -> Option<PoolInput> {
+    fn request_on(&mut self, pool: &BufferPool, queue: usize, lane: Lane) -> Option<PoolInput> {
         let deployment = self.to.deployment;
         let id = *self.order.get(queue)?;
         loop {
@@ -1537,11 +1552,15 @@ impl Turn<'_> {
                     }
                 }
                 Ok((number, request)) => {
+                    let arenas = pool.request_arenas(id, &request);
+                    let shrinking_set_target = pool.is_shrinking_set_target(&request);
                     self.to.gate.take(PoolGateInput::Submit {
                         queue: id,
                         lane: to_gate_lane(lane),
                         engine_id: number,
                         request,
+                        arenas,
+                        shrinking_set_target,
                     });
                     match self.to.gate.next() {
                         Some(PoolGateOutput::Refuse {
@@ -1664,8 +1683,14 @@ impl Backend<BufferPool> for Turn<'_> {
     }
 
     fn wait(&mut self) -> Option<PoolInput> {
+        None
+    }
+}
+
+impl Turn<'_> {
+    fn wait_with(&mut self, pool: &BufferPool) -> Option<PoolInput> {
         self.account();
-        let input = self.next_input();
+        let input = self.next_input(pool);
         // The account's kinds: request, `completed` word, clock, and reply kinds
         // (`Answered` / `Migrated` / `Moved`).
         let kind = match &input {
@@ -1682,9 +1707,7 @@ impl Backend<BufferPool> for Turn<'_> {
         self.timing = kind.map(|kind| (kind, Instant::now()));
         input
     }
-}
 
-impl Turn<'_> {
     /// Stages one request already admitted by [`PoolGate`] (with monotonic internal `pool_id`
     /// and translated `Finish::copy`) for [`Self::hand_taken`].
     fn stage_admitted(
@@ -1812,7 +1835,7 @@ impl Turn<'_> {
     /// The turn's next input: the `completed` words that moved, the replies and online requests
     /// on the submission queues, each that gave up blocks followed by a word given again, a
     /// waiting import once no online request is left, then the clock.
-    fn next_input(&mut self) -> Option<PoolInput> {
+    fn next_input(&mut self, pool: &BufferPool) -> Option<PoolInput> {
         self.settle();
         if let Some(held_too) = self.again.take()
             && let Some(input) = self.again(held_too)
@@ -1848,7 +1871,7 @@ impl Turn<'_> {
                 Phase::HotRequests { queue, any_in_pass } => {
                     let hot_deadline = self.hot_deadline;
                     let hot_budget_ok = || Instant::now() < hot_deadline;
-                    if let Some(input) = self.request_on(queue, Lane::Hot) {
+                    if let Some(input) = self.request_on(pool, queue, Lane::Hot) {
                         let next = queue + 1;
                         self.phase = if next < self.order.len() {
                             Phase::HotRequests {
@@ -1911,7 +1934,7 @@ impl Turn<'_> {
                         continue;
                     }
                     let queue = (self.cold_cursor + checked) % self.order.len();
-                    if let Some(input) = self.request_on(queue, Lane::Cold) {
+                    if let Some(input) = self.request_on(pool, queue, Lane::Cold) {
                         self.next_cold_cursor = (queue + 1) % self.order.len();
                         self.phase = Phase::Clock;
                         return Some(input);
@@ -3200,7 +3223,7 @@ impl Deployment {
             for idx in 0..deferred_len {
                 if let Some((engine_id, request)) = self.gate.deferred_at(*queue, idx) {
                     let mut record = Vec::new();
-                    request.encode(*engine_id, &mut record);
+                    request.encode(engine_id, &mut record);
                     deferred_hot.push(record);
                 }
             }
@@ -3228,7 +3251,7 @@ impl Deployment {
                                 engine_id: entry.engine_id.0,
                                 remaining: u32::try_from(entry.remaining).unwrap_or(u32::MAX),
                                 finish_copy: entry.finish_copy,
-                                set_target: entry.set_target,
+                                set_target_arena: entry.set_target_arena,
                             })
                             .collect()
                     })
@@ -3327,11 +3350,17 @@ impl Deployment {
                 .deferred_hot
                 .into_iter()
                 .map(|record| {
-                    Request::decode(&record).map_err(|error| {
+                    let (engine_id, request) = Request::decode(&record).map_err(|error| {
                         failed(format!(
                             "deferred hot request of {deployment}'s queue {:?}: {error}",
                             queue.queue
                         ))
+                    })?;
+                    let arenas = hosted.pool.request_arenas(queue.queue, &request);
+                    Ok(DeferredRestore {
+                        engine_id,
+                        request,
+                        arenas,
                     })
                 })
                 .collect::<io::Result<Vec<_>>>()?;
@@ -3350,7 +3379,7 @@ impl Deployment {
                             .unwrap_or(usize::MAX)
                             .max(1),
                         finish_copy: entry.finish_copy,
-                        set_target: entry.set_target,
+                        set_target_arena: entry.set_target_arena,
                     })
                     .collect(),
                 active_copies: queue.active_copies,

@@ -122,8 +122,12 @@ pub(in crate::server::sessions) enum SessionNotice {
     Helper(HelperNotice),
 }
 
-/// Work the main loop sends the thread, run with the thread's state.
-pub(super) type Work = Box<dyn FnOnce(&mut Pools) + Send>;
+/// Work the main loop sends the thread, run with the thread's state, tagged with the call-site
+/// location for slow-job attribution.
+pub(super) type Work = (
+    &'static std::panic::Location<'static>,
+    Box<dyn FnOnce(&mut Pools) + Send>,
+);
 
 /// What sends the main loop notices and wakes it: the buffer pool's
 /// thread, and the helpers that talk to other hosts for its tasks.
@@ -250,24 +254,28 @@ impl Thread {
     }
 
     /// Runs `work` on the thread, at its next turn.
+    #[track_caller]
     pub(super) fn send(&self, work: impl FnOnce(&mut Pools) + Send + 'static) {
+        let caller = std::panic::Location::caller();
         if let Some(sender) = &self.work {
-            let _ = sender.send(Box::new(work));
+            let _ = sender.send((caller, Box::new(work)));
         }
         self.awake.wake();
     }
 
     /// Runs `work` on the thread at its next turn, returning an error if the thread has already
     /// ended so callers that track in-flight asynchronous replies never leak counts.
+    #[track_caller]
     pub(super) fn try_send(
         &self,
         work: impl FnOnce(&mut Pools) + Send + 'static,
     ) -> io::Result<()> {
+        let caller = std::panic::Location::caller();
         let Some(sender) = &self.work else {
             return Err(io::Error::other("the buffer pool's thread ended"));
         };
         sender
-            .send(Box::new(work))
+            .send((caller, Box::new(work)))
             .map_err(|_| io::Error::other("the buffer pool's thread ended"))?;
         self.awake.wake();
         Ok(())
@@ -275,6 +283,7 @@ impl Thread {
 
     /// Runs `work` on the thread and returns its result; `None` when the
     /// thread has ended. The thread responds within one of its turns.
+    #[track_caller]
     pub(super) fn call<T: Send + 'static>(
         &self,
         work: impl FnOnce(&mut Pools) -> T + Send + 'static,
@@ -328,7 +337,7 @@ fn serve(jobs: &mpsc::Receiver<Work>, mut waker: Waker, mut pools: Pools) {
     loop {
         loop {
             match jobs.try_recv() {
-                Ok(work) => {
+                Ok((caller, work)) => {
                     let wall_start = std::time::Instant::now();
                     let cpu_start = ::service::thread_cpu_us();
                     work(&mut pools);
@@ -341,7 +350,7 @@ fn serve(jobs: &mpsc::Receiver<Work>, mut waker: Waker, mut pools: Pools) {
                             "buffer_pool.job",
                             wall_us,
                             cpu_us,
-                            format_args!("deployments={}", pools.deployments.len()),
+                            format_args!("caller={caller} deployments={}", pools.deployments.len()),
                         );
                     }
                 }

@@ -24,8 +24,8 @@ use crossbeam_channel::Sender;
 use storage::runtime::GroupId;
 
 use super::dual_arena::dual_mutable_regions;
-use super::growth::{grant_held_with_blocked, grow_regions_for_groups};
-use super::rpc::{groups_of, index_of, mapped_units, session};
+use super::growth::grant_held_with_blocked;
+use super::rpc::{ask_resizes_for, groups_of, index_of, mapped_units, reached, session};
 use crate::process::topology::binding::WeightBinding;
 use crate::scheduler::{Message, Refusal};
 use crate::storage::client::StorageClient;
@@ -67,7 +67,7 @@ pub(crate) fn answer_demand(
             is_dual_mutable,
         )
     };
-    let _held = binding.restructuring_groups(&groups);
+    let mut held = binding.restructuring_groups(&groups);
     if part_bytes == 0 {
         return Ok(Some(Refusal {
             shortfall: bytes,
@@ -162,10 +162,13 @@ pub(crate) fn answer_demand(
     };
 
     // Every scheduler of `groups` resizes its regions to what the head granted before the
-    // demanding one is answered. Growth is measured against `anchor` (the scheduler's baseline
-    // capped at current capacity), so concurrent growth that already satisfied `target` settles
-    // cleanly once the scheduler has received its resize.
-    grow_regions_for_groups(background, schedulers, head, binding, &groups)?;
+    // demanding one is answered. Enqueue under `held`, then drop the structural lock while
+    // awaiting scheduler replies so concurrent `ExpandArena` / `Bound` never stalls behind it.
+    // Growth is measured against `anchor` (the scheduler's baseline capped at current capacity),
+    // so concurrent growth that already satisfied `target` settles cleanly once the scheduler has
+    // received its resize.
+    let (resizing, _) = ask_resizes_for(background, schedulers, head, binding, Some(&groups))?;
+    held.unlocked(|| reached(resizing))?;
     let bytes_after = backed_bytes(
         head,
         binding,

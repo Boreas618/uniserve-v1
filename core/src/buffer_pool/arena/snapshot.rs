@@ -1355,13 +1355,18 @@ impl Arenas {
     pub(crate) fn outstanding(&self) -> Vec<Output> {
         let mut outstanding = Vec::new();
         let ledger = (self.owner, self.tag);
+        let single_arena = if self.arenas.len() == 1 {
+            Some(self.arenas[0].index)
+        } else {
+            None
+        };
         match &self.question {
             Question::Allocate { id, demands, .. } | Question::Publish { id, demands } => {
                 outstanding.push(Output::Allocate(Allocate {
                     id: *id,
                     owner: self.lessee,
                     ledger,
-                    arena: None,
+                    arena: single_arena,
                     demands: demands.clone(),
                     held: None,
                 }))
@@ -1370,7 +1375,7 @@ impl Arenas {
                 id: *id,
                 owner: self.lessee,
                 ledger,
-                arena: None,
+                arena: single_arena,
                 unplaced: unplaced.clone(),
             })),
             Question::Idle | Question::Waiting { .. } => {}
