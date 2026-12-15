@@ -52,7 +52,7 @@ pub(super) use growth::{grow_regions, withdraw_from, withdraw_from_reclaim};
 
 pub(crate) use lifecycle::{
     Opening, Transfers, by_host, drain, drain_for, end_transfers, open_transfers, promote,
-    ready_promotion, release,
+    ready_promotion, release, trim_unheld_kv_tail,
 };
 
 pub(in crate::process) use rpc::kv_regions;

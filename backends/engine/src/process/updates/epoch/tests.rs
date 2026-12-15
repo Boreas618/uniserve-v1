@@ -2909,8 +2909,13 @@ fn ready_promotion_premaps_leading_step_chunks_for_predecessor_active_requests()
                                     mapped: mapped_chunks_bg.lock().unwrap().clone(),
                                 }),
                             },
-                            DataOperation::MapStepChunks { chunks, .. } => {
-                                asked_chunks_bg.lock().unwrap().push(chunks.clone());
+                            DataOperation::StepChunkShortfalls { .. } => {
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::Room(BTreeMap::new()),
+                                }
+                            }
+                            DataOperation::PreMapStepChunkIfRoom { chunk, .. } => {
+                                asked_chunks_bg.lock().unwrap().push(vec![chunk]);
                                 if quota_refuse_bg.load(Ordering::Acquire) {
                                     MainProcessResponse::failed_error(
                                         MainProcessResponseError::quota("simulated GPU quota full"),
@@ -2918,12 +2923,9 @@ fn ready_promotion_premaps_leading_step_chunks_for_predecessor_active_requests()
                                         0,
                                     )
                                 } else {
-                                    let mut mapped = mapped_chunks_bg.lock().unwrap();
-                                    for chunk in chunks {
-                                        mapped.insert(chunk);
-                                    }
+                                    mapped_chunks_bg.lock().unwrap().insert(chunk);
                                     MainProcessResponse::Operated {
-                                        reply: OperatedReply::Unit,
+                                        reply: OperatedReply::Count(1),
                                     }
                                 }
                             }
@@ -3022,7 +3024,7 @@ fn ready_promotion_premaps_leading_step_chunks_for_predecessor_active_requests()
         assert_eq!(*asked_chunks.lock().unwrap(), vec![vec![1]]);
         assert_eq!(*mapped_chunks.lock().unwrap(), BTreeSet::from([0, 1]));
 
-        // Pass 3: idle switch (`pred_active = 0`, `precopied = 0`) sends zero MapStepChunks.
+        // Pass 3: idle switch (`pred_active = 0`, `precopied = 0`) sends zero PreMapStepChunkIfRoom.
         *mapped_chunks.lock().unwrap() = BTreeSet::from([0]);
         asked_chunks.lock().unwrap().clear();
         pred_active.store(0, Ordering::Release);
@@ -3070,4 +3072,849 @@ fn ready_promotion_premaps_leading_step_chunks_for_predecessor_active_requests()
         drop(pred);
         drop(server);
     })
+}
+
+/// Regression for `#1308` (Figure 2 U2 + Curve 4 E06 + Curve 3 S7):
+/// 1. When unreclaimed GPU room falls short of a leading step-page chunk (`StepChunkShortfalls`),
+///    the preparing target asks the serving predecessor to voluntarily trim ONLY strictly-unheld
+///    (`past_running == 0`, `past_unowned == 0`, `pending_demand == 0`) `kv_rw` tail segments
+///    without touching shared `kv_ro`. Once the trimmed segments free enough room, the target
+///    re-checks `StepChunkShortfalls` and maps chunk `[1]` via `PreMapStepChunkIfRoom`.
+/// 2. When the predecessor's tail is pinned by live running requests (`past_running > 0`, E06
+///    98.5% full HBM), voluntary trim sends zero `Resize` and releases zero segments, and
+///    `ready_promotion` defers cleanly without sending `PreMapStepChunkIfRoom` or `MapStepChunks`.
+/// 3. When the predecessor's tail holds unowned cached blocks (`past_unowned > 0`, S7 cached
+///    prefix tail), voluntary trim sends zero `Resize`, zero `DemoteUnheld`, zero `Bound`, and
+///    releases zero segments, and `ready_promotion` defers cleanly without mapping.
+#[test]
+fn ready_promotion_voluntary_predecessor_trim_covers_u2_and_defers_e06_and_s7() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use storage::runtime::GroupId;
+    use testkit::LONG;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    use crate::executor::messages::{
+        DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
+    };
+    use crate::executor::peers::{Liveness, Remote, accept, register};
+    use crate::process::control::host::{ActiveEpochs, IdleTailTrimmer, PrefixCompatibility};
+    use crate::process::topology::binding::{Target, WeightBinding};
+    use crate::scheduler::TailState;
+    use crate::storage::capacity::Room;
+    use crate::storage::client::StorageClient;
+    use crate::storage::pool::info::{CacheSegment, CacheTable, DualLayout};
+
+    const G0: GroupId = crate::executor::tests::GROUP;
+    const GPU0: [u8; 16] = [0xA1; 16];
+    const CHUNK_BYTES: u64 = 4096;
+    const SEG_UNITS: u32 = 8;
+    const UNIT_BYTES: u64 = 256;
+    // Each segment frees `SEG_UNITS * UNIT_BYTES = 2048` bytes on GPU0; with 1024 free and
+    // `CHUNK_BYTES = 4096`, shortfall is `3072`, requiring exactly `2` trimmed segments (4096 B).
+
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let server = StorageServer::start();
+        let connect = |epoch: u64| {
+            StorageClient::connect_head(
+                &server.socket,
+                DEPLOYMENT,
+                epoch,
+                epoch,
+                server.claim(epoch),
+                crate::storage::client::StorageContext::default(),
+            )
+            .expect("head")
+        };
+
+        let pred = connect(1);
+        let pred_pairs = pred
+            .open(dual_open(1, "kv-rw-u2", "kv-ro-u2", false))
+            .expect("open predecessor dual session");
+        let (_, pred_opened) = super::session(&pred).unwrap();
+        let pred_rw_num = pred_opened.regions[0].0;
+        let pred_ro_num = pred_opened.regions[1].0;
+
+        let target = connect(2);
+        let target_pairs = target
+            .open(dual_open(2, "kv-rw-u2-target", "kv-ro-u2", false))
+            .expect("open target dual session");
+
+        // Shared simulated GPU free room observed by both predecessor and target peers.
+        let free_bytes = Arc::new(AtomicU64::new(1024));
+        let pred_rw_owned = Arc::new(AtomicUsize::new(4));
+        let pred_rw_mapped = Arc::new(AtomicUsize::new(4));
+        let pred_released: Arc<Mutex<Vec<(u8, u32, u32)>>> = Arc::default();
+
+        // Predecessor peer serving `DeviceRooms`, `DualLayout`, and `ReleaseSegments`.
+        let pred_listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let pred_addr = pred_listener.endpoint().to_string();
+        let free_pred = Arc::clone(&free_bytes);
+        let owned_pred = Arc::clone(&pred_rw_owned);
+        let mapped_pred = Arc::clone(&pred_rw_mapped);
+        let released_pred = Arc::clone(&pred_released);
+        let pred_peer = std::thread::spawn(move || {
+            let mut channel = register(&pred_addr, 1, 1, LONG).unwrap();
+            loop {
+                let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                    continue;
+                };
+                match request {
+                    MainProcessRequest::Data { operation } => {
+                        let response = match operation {
+                            DataOperation::DeviceRooms { .. } => {
+                                let free = free_pred.load(Ordering::Acquire);
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::DeviceRooms(vec![(
+                                        GPU0,
+                                        Room {
+                                            quota: free,
+                                            quota_deficit: 0,
+                                            free,
+                                            elsewhere: 0,
+                                        },
+                                        UNIT_BYTES,
+                                    )]),
+                                }
+                            }
+                            DataOperation::DualLayout { region, .. } => {
+                                let layout = if region == pred_rw_num {
+                                    let owned = owned_pred.load(Ordering::Acquire) as u32;
+                                    let mapped = mapped_pred.load(Ordering::Acquire) as u32;
+                                    Some(DualLayout {
+                                        owned,
+                                        mapped,
+                                        peer_region: pred_ro_num,
+                                        peer_mapped: 2,
+                                        peer_borrowed: 0,
+                                        peer_borrowed_floor: 2,
+                                        peer_borrowed_slots: Vec::new(),
+                                        peer_relocation_aliases: Vec::new(),
+                                        borrowed_tail: 0,
+                                        parked_owned: owned.saturating_sub(mapped),
+                                        peer_parked_owned: 0,
+                                        seg_units: SEG_UNITS,
+                                    })
+                                } else {
+                                    Some(DualLayout {
+                                        owned: 2,
+                                        mapped: 2,
+                                        peer_region: pred_rw_num,
+                                        peer_mapped: mapped_pred.load(Ordering::Acquire) as u32,
+                                        peer_borrowed: 0,
+                                        peer_borrowed_floor: 4,
+                                        peer_borrowed_slots: Vec::new(),
+                                        peer_relocation_aliases: Vec::new(),
+                                        borrowed_tail: 0,
+                                        parked_owned: 0,
+                                        peer_parked_owned: 0,
+                                        seg_units: SEG_UNITS,
+                                    })
+                                };
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::DualLayout(layout),
+                                }
+                            }
+                            DataOperation::ReleaseSegments {
+                                region,
+                                from,
+                                bounded_mapped,
+                                ..
+                            } => {
+                                assert_eq!(
+                                    region, pred_rw_num,
+                                    "shared kv_ro must never be released by voluntary trim"
+                                );
+                                released_pred.lock().unwrap().push((
+                                    region,
+                                    from,
+                                    bounded_mapped.unwrap_or(from),
+                                ));
+                                let prev = owned_pred.swap(from as usize, Ordering::AcqRel);
+                                mapped_pred.store(
+                                    bounded_mapped.unwrap_or(from) as usize,
+                                    Ordering::Release,
+                                );
+                                let freed_segs = prev.saturating_sub(from as usize) as u64;
+                                free_pred.fetch_add(
+                                    freed_segs * u64::from(SEG_UNITS) * UNIT_BYTES,
+                                    Ordering::AcqRel,
+                                );
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::Devices(vec![0]),
+                                }
+                            }
+                            DataOperation::Places { .. } => MainProcessResponse::Operated {
+                                reply: OperatedReply::Places(Vec::new()),
+                            },
+                            other => panic!("unexpected predecessor peer op: {other:?}"),
+                        };
+                        channel.deliver(&FromPeer { id, response }).unwrap();
+                    }
+                    MainProcessRequest::Close => return,
+                    other => panic!("unexpected predecessor peer req: {other:?}"),
+                }
+            }
+        });
+        let (pred_accepted, pred_channel) =
+            accept(&pred_listener, 1, 1, LONG).unwrap().pop().unwrap();
+        let pred_remote =
+            Remote::spawn(pred_accepted, pred_channel, Liveness::new(Arc::new(|| {}))).unwrap();
+        let config = crate::process::updates::program_occupancy_tests::test_engine_config();
+        let pred_binding = Arc::new(WeightBinding::new(
+            Vec::new(),
+            Target::of(&config, BTreeMap::new()),
+            vec![(vec![G0], Arc::clone(&pred_remote))],
+        ));
+
+        // Target peer serving `StepChunkShortfalls` & `PreMapStepChunkIfRoom`.
+        let target_mapped = Arc::new(Mutex::new(BTreeSet::from([0u32])));
+        let target_premap_calls: Arc<Mutex<Vec<u32>>> = Arc::default();
+        let target_listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let target_addr = target_listener.endpoint().to_string();
+        let free_target = Arc::clone(&free_bytes);
+        let mapped_target = Arc::clone(&target_mapped);
+        let premap_target = Arc::clone(&target_premap_calls);
+        let target_peer = std::thread::spawn(move || {
+            let mut channel = register(&target_addr, 1, 1, LONG).unwrap();
+            loop {
+                let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                    continue;
+                };
+                match request {
+                    MainProcessRequest::Data { operation } => {
+                        let response = match operation {
+                            DataOperation::ReserveServing => MainProcessResponse::Operated {
+                                reply: OperatedReply::Unit,
+                            },
+                            DataOperation::SegmentTables { .. } => MainProcessResponse::Operated {
+                                reply: OperatedReply::Tables(vec![Some(CacheTable {
+                                    held: 1,
+                                    mapped: 1,
+                                    segments: vec![CacheSegment {
+                                        epoch: 1,
+                                        ordinal: 0,
+                                        units: SEG_UNITS,
+                                    }],
+                                })]),
+                            },
+                            DataOperation::DualPoolUnits { .. } => MainProcessResponse::Operated {
+                                reply: OperatedReply::DualPool(None),
+                            },
+                            DataOperation::DualLayout { .. } => MainProcessResponse::Operated {
+                                reply: OperatedReply::DualLayout(None),
+                            },
+                            DataOperation::DeviceRooms { .. } => {
+                                let free = free_target.load(Ordering::Acquire);
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::DeviceRooms(vec![(
+                                        GPU0,
+                                        Room {
+                                            quota: free,
+                                            quota_deficit: 0,
+                                            free,
+                                            elsewhere: 0,
+                                        },
+                                        UNIT_BYTES,
+                                    )]),
+                                }
+                            }
+                            DataOperation::FittingSegments { .. } => {
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::Reach(None),
+                                }
+                            }
+                            DataOperation::Places { .. } => MainProcessResponse::Operated {
+                                reply: OperatedReply::Places(Vec::new()),
+                            },
+                            DataOperation::StepChunks { .. } => MainProcessResponse::Operated {
+                                reply: OperatedReply::StepChunks(StepChunks {
+                                    slots_per_chunk: 8,
+                                    total: 16,
+                                    mapped: mapped_target.lock().unwrap().clone(),
+                                }),
+                            },
+                            DataOperation::StepChunkShortfalls { .. } => {
+                                let free = free_target.load(Ordering::Acquire);
+                                let mut room = BTreeMap::new();
+                                if free < CHUNK_BYTES {
+                                    room.insert(GPU0, CHUNK_BYTES);
+                                }
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::Room(room),
+                                }
+                            }
+                            DataOperation::PreMapStepChunkIfRoom { chunk, .. } => {
+                                premap_target.lock().unwrap().push(chunk);
+                                let free = free_target.load(Ordering::Acquire);
+                                assert!(
+                                    free >= CHUNK_BYTES,
+                                    "PreMapStepChunkIfRoom must never be sent when room < chunk"
+                                );
+                                mapped_target.lock().unwrap().insert(chunk);
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::Count(1),
+                                }
+                            }
+                            other => panic!("unexpected target peer op: {other:?}"),
+                        };
+                        channel.deliver(&FromPeer { id, response }).unwrap();
+                    }
+                    MainProcessRequest::Close => return,
+                    other => panic!("unexpected target peer req: {other:?}"),
+                }
+            }
+        });
+        let (target_accepted, target_channel) =
+            accept(&target_listener, 1, 1, LONG).unwrap().pop().unwrap();
+        let target_remote = Remote::spawn(
+            target_accepted,
+            target_channel,
+            Liveness::new(Arc::new(|| {})),
+        )
+        .unwrap();
+        let target_binding = WeightBinding::new(
+            Vec::new(),
+            Target::of(&config, BTreeMap::new()),
+            vec![(vec![G0], Arc::clone(&target_remote))],
+        );
+
+        // Predecessor scheduler whose tail occupancy is controlled per scenario.
+        let tail_state = Arc::new(Mutex::new(TailState {
+            reach: 15, // reserved=1 + 15 = 16 units = 2 segments; segments 2..4 are strictly empty!
+            running_reach: 15,
+            past_unowned: 0,
+            past_running: 0,
+            pending_demand: 0,
+        }));
+        let pred_resizes: Arc<Mutex<Vec<(u8, u32)>>> = Arc::default();
+        let tail_state_bg = Arc::clone(&tail_state);
+        let pred_resizes_bg = Arc::clone(&pred_resizes);
+        let (pred_tx, pred_rx) = crossbeam_channel::unbounded();
+        let pred_sched = std::thread::spawn(move || {
+            while let Ok(msg) = pred_rx.recv() {
+                match msg {
+                    Message::ActiveRequests(reply) => {
+                        let _ = reply.send(16);
+                    }
+                    Message::PinSharedPrefixes(reply) => {
+                        let _ = reply.send(Vec::new());
+                    }
+                    Message::UnpinSharedPrefixes(_) => {}
+                    Message::InspectTail(_region, _units, reply) => {
+                        let _ = reply.send(tail_state_bg.lock().unwrap().clone());
+                    }
+                    Message::Resize(region, units, reply) => {
+                        pred_resizes_bg.lock().unwrap().push((region, units));
+                        let _ = reply.send(units);
+                    }
+                    other => panic!("voluntary trim must not send disruptive msg: {other:?}"),
+                }
+            }
+        });
+
+        let (target_tx, target_rx) = crossbeam_channel::unbounded();
+        let target_sched = std::thread::spawn(move || {
+            while let Ok(msg) = target_rx.recv() {
+                match msg {
+                    Message::Precopy(reply) => {
+                        let _ = reply.send(Vec::new());
+                    }
+                    Message::Resize(_, units, reply) => {
+                        let _ = reply.send(units);
+                    }
+                    Message::PrecopyDemand(reply) => {
+                        let _ = reply.send(Vec::new());
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let active_epochs = Arc::new(ActiveEpochs::default());
+        let pred_key = (DEPLOYMENT.to_owned(), 1, 1);
+        let target_key = (DEPLOYMENT.to_owned(), 2, 2);
+        active_epochs.register(pred_key.clone(), PrefixCompatibility::of(&config));
+        active_epochs.publish_schedulers(&pred_key, vec![pred_tx.clone()]);
+        let pred_head_trim = pred.clone();
+        let pred_binding_weak = Arc::downgrade(&pred_binding);
+        let pred_scheds_trim = vec![pred_tx.clone()];
+        let trimmer: IdleTailTrimmer = Arc::new(move |bg, needed| {
+            let Some(binding) = pred_binding_weak.upgrade() else {
+                return Ok(crate::process::control::host::IdleTrimResult::default());
+            };
+            super::trim_unheld_kv_tail(bg, &pred_scheds_trim, &pred_head_trim, &binding, needed)
+        });
+        active_epochs.publish_idle_tail_trimmer(&pred_key, trimmer);
+        active_epochs.register(target_key.clone(), PrefixCompatibility::of(&config));
+
+        let mut ctx = EpochContext::default();
+        ctx.active_epochs = Some(Arc::clone(&active_epochs));
+        ctx.epoch_key = Some(target_key.clone());
+        let _entered = ctx.enter();
+
+        // Scenario 1 (Figure 2 U2): strictly-unheld `kv_rw` tail trims 2 segments (4 -> 2), freeing
+        // 4096 B so `free_bytes` rises from 1024 -> 5120 >= 4096, and chunk `[1]` maps cleanly.
+        super::ready_promotion(
+            background,
+            std::slice::from_ref(&target_tx),
+            &target,
+            &target_binding,
+            2,
+        )
+        .expect("U2 ready_promotion succeeds after voluntary kv_rw tail trim");
+        assert_eq!(*pred_resizes.lock().unwrap(), vec![(pred_rw_num, 15)]);
+        assert_eq!(*pred_released.lock().unwrap(), vec![(pred_rw_num, 2, 2)]);
+        assert_eq!(*target_premap_calls.lock().unwrap(), vec![1]);
+        assert_eq!(*target_mapped.lock().unwrap(), BTreeSet::from([0, 1]));
+
+        // Scenario 2 (Curve 4 E06): tight HBM (`free = 1024 < 4096`) and live running requests pin
+        // the predecessor tail (`past_running = 39`, `running_reach = 31`). Must send ZERO `Resize`,
+        // ZERO `ReleaseSegments`, and ZERO `PreMapStepChunkIfRoom` / `MapStepChunks`.
+        free_bytes.store(1024, Ordering::Release);
+        pred_rw_owned.store(4, Ordering::Release);
+        pred_rw_mapped.store(4, Ordering::Release);
+        *target_mapped.lock().unwrap() = BTreeSet::from([0]);
+        pred_resizes.lock().unwrap().clear();
+        pred_released.lock().unwrap().clear();
+        target_premap_calls.lock().unwrap().clear();
+        *tail_state.lock().unwrap() = TailState {
+            reach: 31,
+            running_reach: 31,
+            past_unowned: 0,
+            past_running: 39,
+            pending_demand: 0,
+        };
+        super::ready_promotion(
+            background,
+            std::slice::from_ref(&target_tx),
+            &target,
+            &target_binding,
+            2,
+        )
+        .expect("E06 tight HBM must defer cleanly without reclaim or handover");
+        assert!(pred_resizes.lock().unwrap().is_empty());
+        assert!(pred_released.lock().unwrap().is_empty());
+        assert!(target_premap_calls.lock().unwrap().is_empty());
+        assert_eq!(*target_mapped.lock().unwrap(), BTreeSet::from([0]));
+
+        // Scenario 3 (Curve 3 S7): cached unowned blocks occupy the tail (`past_unowned = 12`,
+        // `past_running = 0`). Voluntary trim must NEVER evict cached blocks -> ZERO `Resize`,
+        // ZERO `ReleaseSegments`, ZERO `PreMapStepChunkIfRoom`.
+        *tail_state.lock().unwrap() = TailState {
+            reach: 15,
+            running_reach: 15,
+            past_unowned: 12,
+            past_running: 0,
+            pending_demand: 0,
+        };
+        super::ready_promotion(
+            background,
+            std::slice::from_ref(&target_tx),
+            &target,
+            &target_binding,
+            2,
+        )
+        .expect("S7 cached unowned tail must defer cleanly without eviction");
+        assert!(pred_resizes.lock().unwrap().is_empty());
+        assert!(pred_released.lock().unwrap().is_empty());
+        assert!(target_premap_calls.lock().unwrap().is_empty());
+        assert_eq!(*target_mapped.lock().unwrap(), BTreeSet::from([0]));
+
+        active_epochs.clear_idle_tail_trimmer(&pred_key);
+        active_epochs.remove(&pred_key);
+        assert!(
+            Arc::into_inner(pred_binding).is_some(),
+            "clearing idle_tail_trimmer must leave zero leaked Arc<WeightBinding> refs"
+        );
+        drop(_entered);
+        drop(active_epochs);
+        drop(pred_tx);
+        drop(target_tx);
+        pred_sched.join().unwrap();
+        target_sched.join().unwrap();
+        drop(target_binding);
+        pred_remote.close();
+        target_remote.close();
+        pred_peer.join().unwrap();
+        target_peer.join().unwrap();
+        drop(target_pairs);
+        drop(target);
+        drop(pred_pairs);
+        drop(pred);
+        drop(server);
+    })
+}
+
+/// Regression for `#1308` multi-group concurrency and asymmetric rank safety:
+/// 1. Phase 4 pre-maps independent worker groups concurrently (`G0` and `G1` synchronize on a
+///    2-party barrier inside `StepChunkShortfalls`, which would deadlock if run serially).
+/// 2. When `G1` spans two peers where peer A has room and peer B reports a shortfall, ZERO
+///    `PreMapStepChunkIfRoom` is sent to EITHER peer of `G1` (no asymmetric wasted mapping), while
+///    `G0` maps chunk `[1]` cleanly.
+#[test]
+fn ready_promotion_premaps_groups_in_parallel_and_avoids_asymmetric_mapping() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::{Arc, Barrier, Mutex};
+
+    use storage::runtime::{self, Class, GroupId, Medium, Open, Region};
+    use testkit::LONG;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    use crate::executor::messages::{
+        DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
+    };
+    use crate::executor::peers::{Liveness, Remote, accept, register};
+    use crate::process::control::host::{ActiveEpochs, PrefixCompatibility};
+    use crate::process::topology::binding::{Target, WeightBinding};
+    use crate::storage::client::StorageClient;
+    use crate::storage::pool::info::{CacheSegment, CacheTable};
+
+    const G0: GroupId = GroupId(0);
+    const G1: GroupId = GroupId(1);
+    const GPU_G1_B: [u8; 16] = [0xB2; 16];
+
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let server = StorageServer::start();
+        let target = StorageClient::connect_head(
+            &server.socket,
+            DEPLOYMENT,
+            2,
+            2,
+            server.claim(2),
+            crate::storage::client::StorageContext::default(),
+        )
+        .expect("target head");
+        let open = Open {
+            oldest: runtime::VERSIONS.oldest(),
+            newest: Some(runtime::VERSIONS.newest()),
+            epoch: 2,
+            trial: false,
+            regions: vec![
+                Region {
+                    name: "kv_shared".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv".to_owned(),
+                    unit_bytes: 1024,
+                    part_bytes: 1024,
+                    reserved: 1,
+                    units: 15,
+                    limit: 16,
+                    segments: vec![(
+                        storage::Segment {
+                            epoch: 1,
+                            ordinal: 0,
+                        },
+                        0,
+                        16,
+                    )],
+                    memory: String::new(),
+                },
+                Region {
+                    name: "slots".to_owned(),
+                    tier: Medium::Device,
+                    space: "slots".to_owned(),
+                    unit_bytes: 256,
+                    part_bytes: 256,
+                    reserved: 1,
+                    units: 128,
+                    limit: 129,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ],
+            classes: vec![Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: None,
+                pages: Vec::new(),
+            }],
+            trajectory: 0,
+            groups: vec![
+                runtime::Group {
+                    id: G0,
+                    memory: "node-a/0".to_owned(),
+                    slots: 1,
+                    regions: vec![vec![0]],
+                    receives: Vec::new(),
+                    parts: Vec::new(),
+                },
+                runtime::Group {
+                    id: G1,
+                    memory: "node-b/0".to_owned(),
+                    slots: 1,
+                    regions: vec![vec![0]],
+                    receives: Vec::new(),
+                    parts: Vec::new(),
+                },
+            ],
+            schedulers: vec![vec![G0], vec![G1]],
+        };
+        let target_pairs = target.open(open).expect("open target");
+
+        let parallel_barrier = Arc::new(Barrier::new(2));
+        let spawn_peer = |first_rank: u32,
+                          barrier: Option<Arc<Barrier>>,
+                          shortfall_gpu: Option<[u8; 16]>| {
+            let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = listener.endpoint().to_string();
+            let premap_calls: Arc<Mutex<Vec<u32>>> = Arc::default();
+            let premap_calls_bg = Arc::clone(&premap_calls);
+            let mapped = Arc::new(Mutex::new(BTreeSet::from([0u32])));
+            let mapped_bg = Arc::clone(&mapped);
+            let thread = std::thread::spawn(move || {
+                let mut channel = register(&address, first_rank, 1, LONG).unwrap();
+                loop {
+                    let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                        continue;
+                    };
+                    match request {
+                        MainProcessRequest::Data { operation } => {
+                            let response = match operation {
+                                DataOperation::ReserveServing => MainProcessResponse::Operated {
+                                    reply: OperatedReply::Unit,
+                                },
+                                DataOperation::SegmentTables { .. } => {
+                                    MainProcessResponse::Operated {
+                                        reply: OperatedReply::Tables(vec![Some(CacheTable {
+                                            held: 1,
+                                            mapped: 1,
+                                            segments: vec![CacheSegment {
+                                                epoch: 1,
+                                                ordinal: 0,
+                                                units: 16,
+                                            }],
+                                        })]),
+                                    }
+                                }
+                                DataOperation::DualPoolUnits { .. } => {
+                                    MainProcessResponse::Operated {
+                                        reply: OperatedReply::DualPool(None),
+                                    }
+                                }
+                                DataOperation::DualLayout { .. } => MainProcessResponse::Operated {
+                                    reply: OperatedReply::DualLayout(None),
+                                },
+                                DataOperation::Places { .. } => MainProcessResponse::Operated {
+                                    reply: OperatedReply::Places(Vec::new()),
+                                },
+                                DataOperation::StepChunks { .. } => MainProcessResponse::Operated {
+                                    reply: OperatedReply::StepChunks(StepChunks {
+                                        slots_per_chunk: 8,
+                                        total: 16,
+                                        mapped: mapped_bg.lock().unwrap().clone(),
+                                    }),
+                                },
+                                DataOperation::StepChunkShortfalls { .. } => {
+                                    if let Some(b) = &barrier {
+                                        b.wait();
+                                    }
+                                    let mut room = BTreeMap::new();
+                                    if let Some(gpu) = shortfall_gpu {
+                                        room.insert(gpu, 4096);
+                                    }
+                                    MainProcessResponse::Operated {
+                                        reply: OperatedReply::Room(room),
+                                    }
+                                }
+                                DataOperation::PreMapStepChunkIfRoom { chunk, .. } => {
+                                    premap_calls_bg.lock().unwrap().push(chunk);
+                                    mapped_bg.lock().unwrap().insert(chunk);
+                                    MainProcessResponse::Operated {
+                                        reply: OperatedReply::Count(1),
+                                    }
+                                }
+                                other => panic!("unexpected peer op: {other:?}"),
+                            };
+                            channel.deliver(&FromPeer { id, response }).unwrap();
+                        }
+                        MainProcessRequest::Close => return,
+                        other => panic!("unexpected peer req: {other:?}"),
+                    }
+                }
+            });
+            let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+            let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+            (remote, thread, premap_calls, mapped)
+        };
+
+        // G0 peer has full room; G1 spans peer A (full room) + peer B (shortfall on GPU_G1_B).
+        let (remote_g0, thread_g0, calls_g0, mapped_g0) =
+            spawn_peer(1, Some(Arc::clone(&parallel_barrier)), None);
+        let (remote_g1_a, thread_g1_a, calls_g1_a, mapped_g1_a) =
+            spawn_peer(2, Some(Arc::clone(&parallel_barrier)), None);
+        let (remote_g1_b, thread_g1_b, calls_g1_b, mapped_g1_b) =
+            spawn_peer(3, None, Some(GPU_G1_B));
+
+        let config = crate::process::updates::program_occupancy_tests::test_engine_config();
+        let binding = WeightBinding::new(
+            Vec::new(),
+            Target::of(&config, BTreeMap::new()),
+            vec![
+                (vec![G0], Arc::clone(&remote_g0)),
+                (vec![G1], Arc::clone(&remote_g1_a)),
+                (vec![G1], Arc::clone(&remote_g1_b)),
+            ],
+        );
+
+        let (pred_tx, pred_rx) = crossbeam_channel::unbounded();
+        let pred_sched = std::thread::spawn(move || {
+            while let Ok(msg) = pred_rx.recv() {
+                if let Message::ActiveRequests(reply) = msg {
+                    // 32 active across 2 target schedulers -> 16 target_requests/group -> chunk [1].
+                    let _ = reply.send(32);
+                }
+            }
+        });
+
+        let spawn_target_sched = || {
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let thread = std::thread::spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    if let Message::Precopy(reply) = msg {
+                        let _ = reply.send(Vec::new());
+                    }
+                }
+            });
+            (tx, thread)
+        };
+        let (t0_tx, t0_thread) = spawn_target_sched();
+        let (t1_tx, t1_thread) = spawn_target_sched();
+
+        let active_epochs = Arc::new(ActiveEpochs::default());
+        let pred_key = (DEPLOYMENT.to_owned(), 1, 1);
+        let target_key = (DEPLOYMENT.to_owned(), 2, 2);
+        active_epochs.register(pred_key.clone(), PrefixCompatibility::of(&config));
+        active_epochs.publish_schedulers(&pred_key, vec![pred_tx.clone()]);
+        active_epochs.register(target_key.clone(), PrefixCompatibility::of(&config));
+
+        let mut ctx = EpochContext::default();
+        ctx.active_epochs = Some(Arc::clone(&active_epochs));
+        ctx.epoch_key = Some(target_key.clone());
+        let _entered = ctx.enter();
+
+        super::ready_promotion(
+            background,
+            &[t0_tx.clone(), t1_tx.clone()],
+            &target,
+            &binding,
+            2,
+        )
+        .expect("parallel multi-group ready_promotion succeeds");
+
+        assert_eq!(*calls_g0.lock().unwrap(), vec![1]);
+        assert_eq!(*mapped_g0.lock().unwrap(), BTreeSet::from([0, 1]));
+        assert!(
+            calls_g1_a.lock().unwrap().is_empty(),
+            "peer A of G1 must NOT map chunk 1 asymmetrically when peer B lacks room"
+        );
+        assert!(calls_g1_b.lock().unwrap().is_empty());
+        assert_eq!(*mapped_g1_a.lock().unwrap(), BTreeSet::from([0]));
+        assert_eq!(*mapped_g1_b.lock().unwrap(), BTreeSet::from([0]));
+
+        active_epochs.remove(&pred_key);
+        drop(_entered);
+        drop(active_epochs);
+        drop(pred_tx);
+        drop(t0_tx);
+        drop(t1_tx);
+        pred_sched.join().unwrap();
+        t0_thread.join().unwrap();
+        t1_thread.join().unwrap();
+        drop(binding);
+        remote_g0.close();
+        remote_g1_a.close();
+        remote_g1_b.close();
+        thread_g0.join().unwrap();
+        thread_g1_a.join().unwrap();
+        thread_g1_b.join().unwrap();
+        drop(target_pairs);
+        drop(target);
+        drop(server);
+    })
+}
+
+/// Verifies that `ActiveEpochs::clear_idle_tail_trimmer` waits until an in-flight voluntary trim
+/// finishes and drops its temporary `Arc` upgrade, guaranteeing `Arc::into_inner` succeeds cleanly.
+#[test]
+fn active_epochs_clear_idle_tail_trimmer_drains_in_flight_trim_before_teardown() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use crate::process::control::host::{
+        ActiveEpochs, IdleTailTrimmer, IdleTrimResult, PrefixCompatibility,
+    };
+
+    let config = crate::process::updates::program_occupancy_tests::test_engine_config();
+    let active = Arc::new(ActiveEpochs::default());
+    let pred_key = ("dep".to_owned(), 1, 1);
+    let target_key = ("dep".to_owned(), 2, 2);
+    active.register(pred_key.clone(), PrefixCompatibility::of(&config));
+    active.register(target_key.clone(), PrefixCompatibility::of(&config));
+
+    let resource = Arc::new(42u64);
+    let weak = Arc::downgrade(&resource);
+    let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+    let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+    let trimmer: IdleTailTrimmer = Arc::new(move |_bg, _needed| {
+        let held = weak.upgrade().expect("resource alive during trim");
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+        drop(held);
+        Ok(IdleTrimResult {
+            freed_bytes: 1024,
+            already_satisfied: false,
+        })
+    });
+    active.publish_idle_tail_trimmer(&pred_key, trimmer);
+
+    let active_trim = Arc::clone(&active);
+    let target_key_bg = target_key.clone();
+    let trim_thread = std::thread::spawn(move || {
+        platform::background::run(platform::Admission::Immediate, |bg| {
+            let mut needed = BTreeMap::new();
+            needed.insert([1u8; 16], 4096);
+            active_trim
+                .trim_latest_predecessor_idle_tail(&target_key_bg, bg, &needed)
+                .expect("trim succeeds")
+        })
+    });
+    entered_rx.recv().expect("trim entered");
+
+    let cleared = Arc::new(AtomicBool::new(false));
+    let cleared_bg = Arc::clone(&cleared);
+    let active_clear = Arc::clone(&active);
+    let pred_key_bg = pred_key.clone();
+    let clear_thread = std::thread::spawn(move || {
+        active_clear.clear_idle_tail_trimmer(&pred_key_bg);
+        cleared_bg.store(true, Ordering::Release);
+    });
+
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(
+        !cleared.load(Ordering::Acquire),
+        "clear_idle_tail_trimmer must block while a trim is in flight"
+    );
+
+    release_tx.send(()).unwrap();
+    clear_thread.join().unwrap();
+    assert!(cleared.load(Ordering::Acquire));
+    assert_eq!(
+        trim_thread.join().unwrap(),
+        IdleTrimResult {
+            freed_bytes: 1024,
+            already_satisfied: false
+        }
+    );
+    assert_eq!(
+        Arc::into_inner(resource),
+        Some(42),
+        "unique ownership must be restored once clear_idle_tail_trimmer returns"
+    );
 }

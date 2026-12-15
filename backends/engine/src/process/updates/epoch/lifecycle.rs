@@ -549,13 +549,13 @@ pub(crate) fn ready_promotion(
     }
 
     // Phase 4: when live predecessor requests or pre-copied holders will migrate across the
-    // switch, best-effort pre-map the exact missing leading step-page chunks required to back
+    // switch, non-disruptively pre-map the exact missing leading step-page chunks required to back
     // each target scheduler's share of `predecessor_active` (and `opening.precopied`) request
-    // rows before parking so `Promote` opens with enough mapped slots immediately (eliminating
-    // post-switch `MapStepChunks` stalls on same-layout and weight-incompatible switches where
-    // `opening.precopied.len()` is smaller than live concurrency, without over-mapping multi-DP
-    // targets). `slots` itself stays unsized during Phases 2-3 so `prefix_seed` and
-    // `precopy_beside` can attach all helper and pre-copy owners without hitting slot `Shortage`.
+    // rows before parking so `Promote` opens with enough mapped slots immediately. Each group runs
+    // concurrently under its own per-group structural lock, checking unreclaimed `cache_room` on
+    // every local and peer rank before calling `handle.map` (falling back at most once to a
+    // voluntary strictly-unheld predecessor tail trim) so pre-mapping never invokes Storage Server
+    // reclaim or `Event::Hand` against a live serving predecessor.
     let predecessor_active = predecessor_active_requests();
     let local_schedulers = schedulers.len().max(1);
     let total_target_schedulers = crate::process::control::host::target_epoch_engines()
@@ -567,15 +567,9 @@ pub(crate) fn ready_promotion(
         .div_ceil(local_schedulers)
         .max(predecessor_active.div_ceil(total_target_schedulers));
     if target_requests > 0 {
-        let _held = binding.restructuring();
-        let mut mapped = 0u32;
-        for (group, missing) in premap_step_chunks_plan(head, binding, target_requests)? {
-            mapped = mapped.saturating_add(
-                binding
-                    .premap_step_chunks(background, &[group], &missing)
-                    .context("pre-mapping handoff step-page chunks after pre-copy")?,
-            );
-        }
+        let plan = premap_step_chunks_plan(head, binding, target_requests)?;
+        let mapped = premap_step_chunks_parallel(background, binding, plan)
+            .context("pre-mapping handoff step-page chunks after pre-copy")?;
         if mapped > 0 {
             tracing::info!(
                 deployment = %deployment,
@@ -590,6 +584,596 @@ pub(crate) fn ready_promotion(
     }
     opening.precopy_ms = elapsed_ms(began);
     Ok(opening)
+}
+
+/// Runs [`WeightBinding::premap_step_chunks_if_room`] across all planned worker groups
+/// concurrently (each under its own per-group structural lock `binding.restructuring_groups`),
+/// inheriting the calling epoch's [`EpochContext`] on every scoped thread so multi-DP targets do
+/// not serialize across groups.
+fn premap_step_chunks_parallel(
+    background: &Background,
+    binding: &WeightBinding,
+    plan: Vec<(GroupId, Vec<u32>)>,
+) -> Result<u32> {
+    if plan.is_empty() {
+        return Ok(0);
+    }
+    if plan.len() == 1 {
+        let (group, missing) = &plan[0];
+        let _held = binding.restructuring_groups(std::slice::from_ref(group));
+        return binding
+            .premap_step_chunks_if_room(
+                background,
+                std::slice::from_ref(group),
+                missing,
+                |needed| {
+                    crate::process::control::host::trim_latest_predecessor_idle_tail(
+                        background, needed,
+                    )
+                },
+            )
+            .map_err(Into::into);
+    }
+
+    let slot_ctx = crate::process::control::host::EpochContext::current();
+    let mut total_mapped = 0u32;
+    let mut failure: Option<anyhow::Error> = None;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = plan
+            .into_iter()
+            .map(|(group, missing)| {
+                let slot_ctx = slot_ctx.clone();
+                background.spawn_in(scope, move |background| -> Result<u32> {
+                    let _ctx = slot_ctx.enter();
+                    let _held = binding.restructuring_groups(&[group]);
+                    binding
+                        .premap_step_chunks_if_room(background, &[group], &missing, |needed| {
+                            crate::process::control::host::trim_latest_predecessor_idle_tail(
+                                background, needed,
+                            )
+                        })
+                        .map_err(Into::into)
+                })
+            })
+            .collect();
+        for handle in handles {
+            let outcome = handle.join().unwrap_or_else(|_| {
+                Err(anyhow::anyhow!(
+                    "a step-page pre-mapping group thread panicked"
+                ))
+            });
+            match outcome {
+                Ok(mapped) => total_mapped = total_mapped.saturating_add(mapped),
+                Err(error) if failure.is_none() => failure = Some(error),
+                Err(_) => {}
+            }
+        }
+    });
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    Ok(total_mapped)
+}
+
+/// Voluntarily releases ONLY strictly-unheld, zero-holder KV tail segments (`past_running == 0`,
+/// `past_unowned == 0`, `pending_demand == 0`, `reach <= target`, `running_reach <= target`) or
+/// already-parked dual-arena free segments on this live serving epoch to cover GPU room deficits
+/// in `needed_by_gpu` (`gpu_uuid -> chunk_bytes_needed`).
+///
+/// Epoch-private unsegmented `kv_rw` regions are examined first; shared segmented regions
+/// (`sessions > 1`) and any region whose tail holds running or cached blocks are skipped without
+/// sending `Message::Resize`, `Message::DemoteUnheld`, `BoundMode::Compact`, or `Event::Hand`.
+pub(crate) fn trim_unheld_kv_tail(
+    background: &Background,
+    schedulers: &[Sender<Message>],
+    head: &StorageClient,
+    binding: &WeightBinding,
+    needed_by_gpu: &BTreeMap<[u8; 16], u64>,
+) -> Result<crate::process::control::host::IdleTrimResult> {
+    use crate::process::control::host::IdleTrimResult;
+
+    if needed_by_gpu.is_empty() {
+        return Ok(IdleTrimResult {
+            freed_bytes: 0,
+            already_satisfied: true,
+        });
+    }
+
+    struct TrimCandidate {
+        unsegmented: bool,
+        index: usize,
+        region: u8,
+        name: String,
+        reserved: u32,
+        part_bytes: u64,
+        scheduler: usize,
+        groups: Vec<GroupId>,
+    }
+
+    let mut candidates: Vec<TrimCandidate> = {
+        let (open, opened) = session(head)?;
+        let dual_mut = dual_mutable_regions(&open);
+        kv_regions(&open)
+            .into_iter()
+            .filter_map(|index| {
+                let stated = open.regions.get(index)?;
+                let &(region, _) = opened.regions.get(index)?;
+                let scheduler = scheduler_of(&open, &opened, region).ok()?;
+                Some(TrimCandidate {
+                    unsegmented: dual_mut.contains(&index),
+                    index,
+                    region,
+                    name: stated.name.clone(),
+                    reserved: stated.reserved,
+                    part_bytes: stated.part_bytes,
+                    scheduler,
+                    groups: groups_of(&open, index),
+                })
+            })
+            .collect()
+    };
+    // Prefer epoch-private `kv_rw` before any segmented region so same-layout shared prefixes stay
+    // untouched and only private free tail segments are released.
+    candidates.sort_by(|a, b| {
+        b.unsegmented
+            .cmp(&a.unsegmented)
+            .then(a.index.cmp(&b.index))
+    });
+
+    let mut unsatisfied = needed_by_gpu.clone();
+    let mut saw_live_room: BTreeSet<[u8; 16]> = BTreeSet::new();
+    let mut freed_bytes = 0u64;
+
+    for candidate in candidates {
+        if unsatisfied.is_empty() {
+            break;
+        }
+        let Some(inbox) = schedulers.get(candidate.scheduler) else {
+            continue;
+        };
+        if !candidate.unsegmented {
+            let single_session = head
+                .server_region_state(&candidate.name)
+                .ok()
+                .and_then(|(_, _, sessions)| sessions)
+                .is_some_and(|sessions| sessions <= 1);
+            if !single_session {
+                continue;
+            }
+        }
+
+        let held = binding.restructuring_groups(&candidate.groups);
+        let rooms = binding.device_rooms(&candidate.groups, candidate.region)?;
+        let mut overlaps_unsatisfied = false;
+        for &(gpu, room, _) in &rooms {
+            if let Some(&need) = unsatisfied.get(&gpu) {
+                saw_live_room.insert(gpu);
+                if room.shortfall(need) == 0 {
+                    unsatisfied.remove(&gpu);
+                } else {
+                    overlaps_unsatisfied = true;
+                }
+            }
+        }
+        if !overlaps_unsatisfied {
+            continue;
+        }
+
+        if let Some(info) = binding.dual_layout(&candidate.groups, candidate.region)? {
+            if info.seg_units == 0 || info.owned == 0 {
+                continue;
+            }
+            if !candidate.unsegmented && info.peer_borrowed > 0 {
+                continue;
+            }
+            let mut needed_segs = 0u32;
+            for &(gpu, room, unit_bytes) in &rooms {
+                let Some(&need) = unsatisfied.get(&gpu) else {
+                    continue;
+                };
+                let shortfall = room.shortfall(need);
+                if shortfall == 0 || unit_bytes == 0 {
+                    continue;
+                }
+                let seg_bytes = u64::from(info.seg_units).saturating_mul(unit_bytes);
+                if seg_bytes == 0 {
+                    continue;
+                }
+                let segs = u32::try_from(shortfall.div_ceil(seg_bytes)).unwrap_or(u32::MAX);
+                needed_segs = needed_segs.max(segs);
+            }
+            if needed_segs == 0 {
+                continue;
+            }
+
+            let desired_keep_owned = info.owned.saturating_sub(needed_segs);
+            let mut bounded_mapped = info.mapped;
+            let mut shrank_mapped = false;
+
+            if info.parked_owned < needed_segs && info.borrowed_tail == 0 && info.mapped > 1 {
+                let shrink_needed = needed_segs.saturating_sub(info.parked_owned);
+                let target_segs = info.mapped.saturating_sub(shrink_needed).max(1);
+                let kept_segs = shrink_strictly_unheld_uniform_tail(
+                    inbox,
+                    candidate.scheduler,
+                    candidate.region,
+                    candidate.reserved,
+                    info.seg_units,
+                    info.mapped,
+                    target_segs,
+                    |achievable| info.safe_keep_owned(desired_keep_owned, achievable) < info.owned,
+                )?;
+                if kept_segs < info.mapped {
+                    bounded_mapped = kept_segs;
+                    shrank_mapped = true;
+                }
+            }
+
+            let mut keep_owned = info.safe_keep_owned(desired_keep_owned, bounded_mapped);
+            if keep_owned >= info.owned {
+                if shrank_mapped {
+                    restore_region_size(
+                        inbox,
+                        candidate.scheduler,
+                        candidate.region,
+                        info.mapped
+                            .saturating_mul(info.seg_units)
+                            .saturating_sub(candidate.reserved),
+                    )?;
+                }
+                continue;
+            }
+            if !candidate.unsegmented {
+                let (from, withdrawn) = withdraw_from(head, candidate.index, keep_owned as usize);
+                if withdrawn.is_err() {
+                    if shrank_mapped {
+                        restore_region_size(
+                            inbox,
+                            candidate.scheduler,
+                            candidate.region,
+                            info.mapped
+                                .saturating_mul(info.seg_units)
+                                .saturating_sub(candidate.reserved),
+                        )?;
+                    }
+                    continue;
+                }
+                let from_u32 = u32::try_from(from).unwrap_or(u32::MAX);
+                keep_owned = info.safe_keep_owned(from_u32, bounded_mapped);
+                if keep_owned >= info.owned {
+                    if shrank_mapped {
+                        restore_region_size(
+                            inbox,
+                            candidate.scheduler,
+                            candidate.region,
+                            info.mapped
+                                .saturating_mul(info.seg_units)
+                                .saturating_sub(candidate.reserved),
+                        )?;
+                    }
+                    continue;
+                }
+            }
+
+            let (_devices, pending) = binding.release_segments_bounded_deferred(
+                background,
+                &candidate.groups,
+                candidate.region,
+                keep_owned,
+                bounded_mapped,
+            )?;
+            let released_segs = binding
+                .dual_layout(&candidate.groups, candidate.region)?
+                .map_or(0, |after| info.owned.saturating_sub(after.owned));
+            binding.place_peers(head, Some(&candidate.groups))?;
+            drop(held);
+            pending.finish()?;
+            let _ = platform::reclaim::flush(background);
+
+            if released_segs > 0 {
+                let released_units =
+                    u64::from(released_segs).saturating_mul(u64::from(info.seg_units));
+                let region_freed = released_units.saturating_mul(candidate.part_bytes);
+                freed_bytes = freed_bytes.saturating_add(region_freed);
+                for &(gpu, room, unit_bytes) in &rooms {
+                    if let Some(&need) = unsatisfied.get(&gpu)
+                        && room.shortfall(need) <= released_units.saturating_mul(unit_bytes)
+                    {
+                        unsatisfied.remove(&gpu);
+                    }
+                }
+                tracing::info!(
+                    region = candidate.region,
+                    name = %candidate.name,
+                    released_segs,
+                    released_bytes = region_freed,
+                    "voluntarily trimmed strictly-unheld predecessor KV tail for successor \
+                     step-page pre-mapping"
+                );
+            }
+            continue;
+        }
+
+        // Non-dual single-arena KV region: inspect and shrink strictly-empty tail segments only.
+        let table = {
+            let (open, opened) = session(head)?;
+            region_segment_table(
+                &open,
+                &opened,
+                binding,
+                candidate.index,
+                candidate.region,
+                &candidate.groups,
+            )?
+        };
+        if table.len() <= 1 {
+            continue;
+        }
+        let mut needed_segs = 0usize;
+        for &(gpu, room, unit_bytes) in &rooms {
+            let Some(&need) = unsatisfied.get(&gpu) else {
+                continue;
+            };
+            let shortfall = room.shortfall(need);
+            if shortfall == 0 || unit_bytes == 0 {
+                continue;
+            }
+            let mut covered = 0u64;
+            let mut count = 0usize;
+            for &(_, _, units) in table.iter().rev().take(table.len().saturating_sub(1)) {
+                covered = covered.saturating_add(u64::from(units).saturating_mul(unit_bytes));
+                count += 1;
+                if covered >= shortfall {
+                    break;
+                }
+            }
+            needed_segs = needed_segs.max(count);
+        }
+        if needed_segs == 0 {
+            continue;
+        }
+
+        let current_segs = table.len();
+        let target_segs = current_segs.saturating_sub(needed_segs).max(1);
+        let units_for = |segs: usize| -> u32 {
+            table[segs - 1]
+                .1
+                .saturating_add(table[segs - 1].2)
+                .saturating_sub(candidate.reserved)
+        };
+        let target_units = units_for(target_segs);
+        let tail = inspect_tail_once(inbox, candidate.scheduler, candidate.region, target_units)?;
+        if tail.pending_demand > 0 {
+            continue;
+        }
+        let occupied_units = tail.reach.max(tail.running_reach);
+        let occupied_segs = (1..=current_segs)
+            .find(|&k| units_for(k) >= occupied_units)
+            .unwrap_or(current_segs);
+        let achievable_segs = target_segs.max(occupied_segs).max(1).min(current_segs);
+        if achievable_segs >= current_segs {
+            continue;
+        }
+        let achievable_units = units_for(achievable_segs);
+        if achievable_segs == target_segs {
+            if tail.past_running > 0
+                || tail.past_unowned > 0
+                || tail.reach > achievable_units
+                || tail.running_reach > achievable_units
+            {
+                continue;
+            }
+        } else {
+            let confirm = inspect_tail_once(
+                inbox,
+                candidate.scheduler,
+                candidate.region,
+                achievable_units,
+            )?;
+            if confirm.pending_demand > 0
+                || confirm.past_running > 0
+                || confirm.past_unowned > 0
+                || confirm.reach > achievable_units
+                || confirm.running_reach > achievable_units
+            {
+                continue;
+            }
+        }
+
+        let (resize_tx, resize_rx) = crossbeam_channel::bounded(1);
+        inbox
+            .send(Message::Resize(
+                candidate.region,
+                achievable_units,
+                resize_tx,
+            ))
+            .map_err(|_| stopped(candidate.scheduler))?;
+        let reached = receive(resize_rx)?.ok_or_else(|| stopped(candidate.scheduler))?;
+        let kept_segs = (achievable_segs..=current_segs)
+            .find(|&k| units_for(k) >= reached)
+            .unwrap_or(current_segs);
+        if reached > achievable_units {
+            restore_region_size(
+                inbox,
+                candidate.scheduler,
+                candidate.region,
+                units_for(kept_segs),
+            )?;
+        }
+        if kept_segs >= current_segs {
+            continue;
+        }
+
+        let (from, withdrawn) = withdraw_from(head, candidate.index, kept_segs);
+        if withdrawn.is_err() || from >= current_segs {
+            restore_region_size(
+                inbox,
+                candidate.scheduler,
+                candidate.region,
+                units_for(current_segs),
+            )?;
+            continue;
+        }
+        let released_units: u64 = table
+            .iter()
+            .skip(from)
+            .map(|&(_, _, units)| u64::from(units))
+            .sum();
+        if released_units == 0 {
+            continue;
+        }
+        let from_u32 = u32::try_from(from).unwrap_or(u32::MAX);
+        let kept_u32 = u32::try_from(kept_segs).unwrap_or(u32::MAX);
+        let (_devices, pending) = binding.release_segments_bounded_deferred(
+            background,
+            &candidate.groups,
+            candidate.region,
+            from_u32,
+            kept_u32,
+        )?;
+        binding.place_peers(head, Some(&candidate.groups))?;
+        drop(held);
+        pending.finish()?;
+        let _ = platform::reclaim::flush(background);
+
+        let region_freed = released_units.saturating_mul(candidate.part_bytes);
+        freed_bytes = freed_bytes.saturating_add(region_freed);
+        for &(gpu, room, unit_bytes) in &rooms {
+            if let Some(&need) = unsatisfied.get(&gpu)
+                && room.shortfall(need) <= released_units.saturating_mul(unit_bytes)
+            {
+                unsatisfied.remove(&gpu);
+            }
+        }
+        tracing::info!(
+            region = candidate.region,
+            name = %candidate.name,
+            released_segs = current_segs.saturating_sub(from),
+            released_bytes = region_freed,
+            "voluntarily trimmed strictly-unheld predecessor KV tail for successor step-page \
+             pre-mapping"
+        );
+    }
+
+    let already_satisfied = freed_bytes == 0
+        && !saw_live_room.is_empty()
+        && saw_live_room
+            .iter()
+            .all(|gpu| !unsatisfied.contains_key(gpu));
+    Ok(IdleTrimResult {
+        freed_bytes,
+        already_satisfied,
+    })
+}
+
+/// Sends one `Message::InspectTail` query and awaits the scheduler's reply.
+fn inspect_tail_once(
+    inbox: &Sender<Message>,
+    scheduler: usize,
+    region: u8,
+    target_units: u32,
+) -> Result<crate::scheduler::TailState> {
+    let (inspect_tx, inspect_rx) = crossbeam_channel::bounded(1);
+    inbox
+        .send(Message::InspectTail(region, target_units, inspect_tx))
+        .map_err(|_| stopped(scheduler))?;
+    receive(inspect_rx)?.ok_or_else(|| stopped(scheduler))
+}
+
+/// Sends `Message::Resize(region, units)` and awaits completion so no stale `hold_shrink` remains
+/// after a concurrent allocation or refused withdrawal.
+fn restore_region_size(
+    inbox: &Sender<Message>,
+    scheduler: usize,
+    region: u8,
+    units: u32,
+) -> Result<()> {
+    let (resize_tx, resize_rx) = crossbeam_channel::bounded(1);
+    inbox
+        .send(Message::Resize(region, units, resize_tx))
+        .map_err(|_| stopped(scheduler))?;
+    let _ = receive(resize_rx)?.ok_or_else(|| stopped(scheduler))?;
+    Ok(())
+}
+
+/// Shrinks a uniform-segment region (`seg_units` per segment) toward `target_segs` ONLY across
+/// tail segments proven strictly empty (`pending_demand == 0`, `past_running == 0`,
+/// `past_unowned == 0`, `reach <= achievable_units`, `running_reach <= achievable_units`) and
+/// eligible for physical release (`can_release(achievable_segs)`). Returns the resulting mapped
+/// segment count (`current_segs` when nothing was shrunk).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper separating uniform-segment tail inspection from dual-arena release"
+)]
+fn shrink_strictly_unheld_uniform_tail(
+    inbox: &Sender<Message>,
+    scheduler: usize,
+    region: u8,
+    reserved: u32,
+    seg_units: u32,
+    current_segs: u32,
+    target_segs: u32,
+    can_release: impl Fn(u32) -> bool,
+) -> Result<u32> {
+    if seg_units == 0 || target_segs >= current_segs {
+        return Ok(current_segs);
+    }
+    let target_units = target_segs
+        .saturating_mul(seg_units)
+        .saturating_sub(reserved);
+    let tail = inspect_tail_once(inbox, scheduler, region, target_units)?;
+    if tail.pending_demand > 0 {
+        return Ok(current_segs);
+    }
+    let occupied_segs = reserved
+        .saturating_add(tail.reach.max(tail.running_reach))
+        .div_ceil(seg_units);
+    let achievable_segs = target_segs.max(occupied_segs).max(1).min(current_segs);
+    if achievable_segs >= current_segs || !can_release(achievable_segs) {
+        return Ok(current_segs);
+    }
+    let achievable_units = achievable_segs
+        .saturating_mul(seg_units)
+        .saturating_sub(reserved);
+    if achievable_segs == target_segs {
+        if tail.past_running > 0
+            || tail.past_unowned > 0
+            || tail.reach > achievable_units
+            || tail.running_reach > achievable_units
+        {
+            return Ok(current_segs);
+        }
+    } else {
+        let confirm = inspect_tail_once(inbox, scheduler, region, achievable_units)?;
+        if confirm.pending_demand > 0
+            || confirm.past_running > 0
+            || confirm.past_unowned > 0
+            || confirm.reach > achievable_units
+            || confirm.running_reach > achievable_units
+        {
+            return Ok(current_segs);
+        }
+    }
+
+    let (resize_tx, resize_rx) = crossbeam_channel::bounded(1);
+    inbox
+        .send(Message::Resize(region, achievable_units, resize_tx))
+        .map_err(|_| stopped(scheduler))?;
+    let reached = receive(resize_rx)?.ok_or_else(|| stopped(scheduler))?;
+    let kept_segs = reserved
+        .saturating_add(reached)
+        .div_ceil(seg_units)
+        .max(achievable_segs)
+        .min(current_segs);
+    if reached > achievable_units {
+        restore_region_size(
+            inbox,
+            scheduler,
+            region,
+            kept_segs.saturating_mul(seg_units).saturating_sub(reserved),
+        )?;
+    }
+    Ok(kept_segs)
 }
 
 /// Queries live in-process predecessor schedulers of the newest serving predecessor epoch for

@@ -1865,6 +1865,12 @@ impl WeightBinding {
                 self.map_step_chunks_here(background, &groups, &chunks)?;
                 OperatedReply::Unit
             }
+            Op::StepChunkShortfalls { groups, chunk } => {
+                OperatedReply::Room(self.step_chunk_shortfalls_here(&groups, chunk)?)
+            }
+            Op::PreMapStepChunkIfRoom { groups, chunk } => OperatedReply::Count(
+                self.premap_step_chunk_here_if_room(background, &groups, chunk)?,
+            ),
             Op::ReleaseStepChunks { groups, chunks } => {
                 let (devices, bytes) =
                     self.release_step_chunks_here(background, &groups, &chunks)?;

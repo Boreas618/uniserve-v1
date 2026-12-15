@@ -471,10 +471,39 @@ pub(crate) struct ServingOverlapSnapshot {
     pub(crate) peer_asks: Vec<(EpochKey, Option<Arc<SlotAsks>>)>,
 }
 
+/// Outcome of asking a live serving predecessor epoch to voluntarily release strictly-unheld
+/// (`past_running == 0 && past_unowned == 0 && pending_demand == 0`) KV tail segments so a
+/// preparing successor can pre-map a leading step-page chunk without entering Storage Server
+/// reclaim or request handover.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IdleTrimResult {
+    /// Total device bytes released across trimmed regions (`0` when nothing was released).
+    pub(crate) freed_bytes: u64,
+    /// Whether live GPU room already covers every requested GPU deficit without trimming further
+    /// (for example, after a sibling group's concurrent trim freed the same shared GPU).
+    pub(crate) already_satisfied: bool,
+}
+
+/// Voluntary predecessor callback invoked by a preparing successor when a leading step-page chunk
+/// does not fit in live unreclaimed GPU room. Holds only weak references to the predecessor's
+/// `WeightBinding` and handover/reclaim state and is drained before route teardown or epoch exit.
+pub(crate) type IdleTailTrimmer = Arc<
+    dyn Fn(&platform::Background, &BTreeMap<[u8; 16], u64>) -> anyhow::Result<IdleTrimResult>
+        + Send
+        + Sync,
+>;
+
+/// Published voluntary idle-tail trimmer and active-call counter for a live serving epoch.
+struct IdleTailTrimmerInfo {
+    trimmer: IdleTailTrimmer,
+    in_trim: Arc<(Mutex<usize>, Condvar)>,
+}
+
 struct ActiveEpochEntry {
     compatibility: PrefixCompatibility,
     schedulers: Vec<Sender<crate::scheduler::Message>>,
     serving_route: Option<ServingRouteInfo>,
+    idle_tail_trimmer: Option<IdleTailTrimmerInfo>,
     weights: BTreeMap<DeviceId, Weak<WeightStore>>,
 }
 
@@ -495,6 +524,7 @@ impl ActiveEpochs {
                 compatibility,
                 schedulers: Vec::new(),
                 serving_route: None,
+                idle_tail_trimmer: None,
                 weights: BTreeMap::new(),
             },
         );
@@ -507,6 +537,31 @@ impl ActiveEpochs {
     ) {
         if let Some(entry) = lock(&self.entries).get_mut(key) {
             entry.schedulers = schedulers;
+        }
+    }
+
+    /// Publishes `key`'s voluntary strictly-unheld KV tail trimmer once admission opens.
+    pub(crate) fn publish_idle_tail_trimmer(&self, key: &EpochKey, trimmer: IdleTailTrimmer) {
+        let previous = lock(&self.entries).get_mut(key).and_then(|entry| {
+            entry.idle_tail_trimmer.replace(IdleTailTrimmerInfo {
+                trimmer,
+                in_trim: Arc::new((Mutex::new(0), Condvar::new())),
+            })
+        });
+        if let Some(previous) = previous {
+            Self::drain_idle_tail_trimmer(&previous);
+        }
+    }
+
+    /// Clears `key`'s published voluntary idle-tail trimmer and waits until any in-flight call
+    /// drops its temporary upgrades, guaranteeing zero leaked `Arc<WeightBinding>` references on
+    /// drain or epoch exit.
+    pub(crate) fn clear_idle_tail_trimmer(&self, key: &EpochKey) {
+        let info = lock(&self.entries)
+            .get_mut(key)
+            .and_then(|entry| entry.idle_tail_trimmer.take());
+        if let Some(info) = info {
+            Self::drain_idle_tail_trimmer(&info);
         }
     }
 
@@ -551,24 +606,44 @@ impl ActiveEpochs {
     }
 
     /// Clears `key`'s published serving route, waits until any in-progress synchronous
-    /// `SanitizerSlot` dispatch drops its [`RouteDispatchLease`] (`< 50us`), and returns its
-    /// `route_id`.
+    /// `SanitizerSlot` dispatch drops its [`RouteDispatchLease`] (`< 50us`), drains any in-flight
+    /// voluntary idle-tail trim, and returns its `route_id`.
     pub(crate) fn clear_route(&self, key: &EpochKey) -> Option<u64> {
-        let info = lock(&self.entries)
-            .get_mut(key)
-            .and_then(|entry| entry.serving_route.take())?;
+        let (route, trimmer) = {
+            let mut guard = lock(&self.entries);
+            let entry = guard.get_mut(key)?;
+            (entry.serving_route.take(), entry.idle_tail_trimmer.take())
+        };
+        if let Some(trimmer) = trimmer {
+            Self::drain_idle_tail_trimmer(&trimmer);
+        }
+        let info = route?;
         Self::drain_route_dispatches(&info);
         Some(info.route_id)
     }
 
-    /// Removes `key` from the table, waits until any active dispatch lease drops, and returns the
-    /// `route_id` of any serving route still bound.
+    /// Removes `key` from the table, waits until any active dispatch or idle-tail trim lease
+    /// drops, and returns the `route_id` of any serving route still bound.
     pub(crate) fn remove(&self, key: &EpochKey) -> Option<u64> {
-        let info = lock(&self.entries)
-            .remove(key)
-            .and_then(|entry| entry.serving_route)?;
+        let entry = lock(&self.entries).remove(key)?;
+        if let Some(trimmer) = entry.idle_tail_trimmer {
+            Self::drain_idle_tail_trimmer(&trimmer);
+        }
+        let info = entry.serving_route?;
         Self::drain_route_dispatches(&info);
         Some(info.route_id)
+    }
+
+    /// Waits until every in-flight voluntary idle-tail trim on `info` finishes and drops its
+    /// temporary `WeightBinding` upgrade.
+    fn drain_idle_tail_trimmer(info: &IdleTailTrimmerInfo) {
+        let (counter, cv) = &*info.in_trim;
+        let mut count = lock(counter);
+        while *count > 0 {
+            count = cv
+                .wait(count)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
     }
 
     /// Waits until no sanitizer of this process dispatches a slot on the unpublished route, and
@@ -757,6 +832,85 @@ impl ActiveEpochs {
         latest
             .map(|(_, engines)| engines.into_values().flatten().collect())
             .unwrap_or_default()
+    }
+
+    /// Asks all live serving engines of the newest strictly-older predecessor epoch
+    /// (`pred_epoch < target_epoch`) for `target_key`'s deployment to voluntarily release
+    /// strictly-unheld KV tail segments covering `needed_by_gpu`.
+    ///
+    /// Strict epoch ordering (`pred_epoch < target_epoch`) keeps structural lock acquisition
+    /// acyclic (`newer_epoch -> older_epoch`), and each invocation holds an `in_trim` lease
+    /// outside `self.entries` so drain/exit cleanly awaits completion before `Arc::into_inner`.
+    pub(crate) fn trim_latest_predecessor_idle_tail(
+        &self,
+        target_key: &EpochKey,
+        background: &platform::Background,
+        needed_by_gpu: &BTreeMap<[u8; 16], u64>,
+    ) -> anyhow::Result<IdleTrimResult> {
+        if needed_by_gpu.is_empty() {
+            return Ok(IdleTrimResult {
+                freed_bytes: 0,
+                already_satisfied: true,
+            });
+        }
+        let leases: Vec<(IdleTailTrimmer, DispatchCounterGuard)> = {
+            type EngineTrimmers =
+                std::collections::BTreeMap<u64, (IdleTailTrimmer, Arc<(Mutex<usize>, Condvar)>)>;
+            let guard = lock(&self.entries);
+            let (target_deployment, target_epoch, _) = target_key;
+            let mut latest: Option<(u64, EngineTrimmers)> = None;
+            for ((deployment, pred_epoch, pred_engine), entry) in &*guard {
+                if deployment != target_deployment || *pred_epoch >= *target_epoch {
+                    continue;
+                }
+                let Some(info) = entry.idle_tail_trimmer.as_ref() else {
+                    continue;
+                };
+                match &mut latest {
+                    Some((best_epoch, _)) if *pred_epoch < *best_epoch => {}
+                    Some((best_epoch, engines)) if *pred_epoch == *best_epoch => {
+                        engines.insert(
+                            *pred_engine,
+                            (Arc::clone(&info.trimmer), Arc::clone(&info.in_trim)),
+                        );
+                    }
+                    _ => {
+                        let mut engines = std::collections::BTreeMap::new();
+                        engines.insert(
+                            *pred_engine,
+                            (Arc::clone(&info.trimmer), Arc::clone(&info.in_trim)),
+                        );
+                        latest = Some((*pred_epoch, engines));
+                    }
+                }
+            }
+            latest
+                .map(|(_, engines)| {
+                    engines
+                        .into_values()
+                        .map(|(trimmer, in_trim)| {
+                            *lock(&in_trim.0) += 1;
+                            (trimmer, DispatchCounterGuard(in_trim))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        if leases.is_empty() {
+            return Ok(IdleTrimResult::default());
+        }
+        let mut total_freed = 0u64;
+        let mut any_satisfied = false;
+        for (trimmer, _lease) in leases {
+            let outcome = trimmer(background, needed_by_gpu)?;
+            total_freed = total_freed.saturating_add(outcome.freed_bytes);
+            any_satisfied |= outcome.already_satisfied;
+        }
+        Ok(IdleTrimResult {
+            freed_bytes: total_freed,
+            already_satisfied: any_satisfied,
+        })
     }
 
     /// Counts how many live in-process engine instances are registered for `target_key`'s
@@ -1203,6 +1357,48 @@ pub(crate) fn publish_serving_schedulers(schedulers: &[Sender<crate::scheduler::
             active.publish_schedulers(key, schedulers.to_vec());
         }
     });
+}
+
+/// Publishes the calling serving epoch's voluntary strictly-unheld KV tail trimmer into its
+/// owning [`Process`]'s [`ActiveEpochs`] table once admission opens.
+pub(crate) fn publish_idle_tail_trimmer(trimmer: IdleTailTrimmer) {
+    CURRENT_CONTEXT.with(|cell| {
+        let ctx = cell.borrow();
+        if let (Some(active), Some(key)) = (&ctx.active_epochs, &ctx.epoch_key) {
+            active.publish_idle_tail_trimmer(key, trimmer);
+        }
+    });
+}
+
+/// Clears the calling epoch's published voluntary idle-tail trimmer and drains any in-flight call
+/// (called at drain start and before teardown).
+pub(crate) fn clear_idle_tail_trimmer() {
+    CURRENT_CONTEXT.with(|cell| {
+        let ctx = cell.borrow();
+        if let (Some(active), Some(key)) = (&ctx.active_epochs, &ctx.epoch_key) {
+            active.clear_idle_tail_trimmer(key);
+        }
+    });
+}
+
+/// Asks live serving engines of the newest strictly-older in-process predecessor epoch for the
+/// calling epoch's deployment to voluntarily release strictly-unheld KV tail segments covering
+/// `needed_by_gpu`.
+pub(crate) fn trim_latest_predecessor_idle_tail(
+    background: &platform::Background,
+    needed_by_gpu: &BTreeMap<[u8; 16], u64>,
+) -> anyhow::Result<IdleTrimResult> {
+    let target = CURRENT_CONTEXT.with(|cell| {
+        let ctx = cell.borrow();
+        match (&ctx.active_epochs, &ctx.epoch_key) {
+            (Some(active), Some(key)) => Some((Arc::clone(active), key.clone())),
+            _ => None,
+        }
+    });
+    let Some((active, key)) = target else {
+        return Ok(IdleTrimResult::default());
+    };
+    active.trim_latest_predecessor_idle_tail(&key, background, needed_by_gpu)
 }
 
 /// Returns compatible live serving predecessor schedulers for the calling epoch from its owning
