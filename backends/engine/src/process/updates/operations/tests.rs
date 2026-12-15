@@ -3842,10 +3842,11 @@ fn describe_release_and_release_reclaim_private_kv_rw_tail_when_kv_ro_is_fully_s
             !complete,
             "segment 1 of kv_rw still remains below the 2 planned segments"
         );
-        // Drain scheduler channel briefly via the subsequent release check; verify the final fence
-        // sent for `kv_rw` was NOT cleared by `unplanned` `kv_ro`.
-        let object_ids: Vec<u64> = steps.iter().map(|s| s.object).collect();
-        handover::release(&parts, gpu, 11, &object_ids).unwrap();
+        // Synchronize with the scheduler mailbox right after `describe_release` to verify the
+        // final fence installed for `kv_rw` was NOT cleared by `unplanned` `kv_ro`.
+        let (sync_tx, sync_rx) = crossbeam_channel::bounded(1);
+        tx.send(Message::Lends(sync_tx)).unwrap();
+        let _ = sync_rx.recv().unwrap();
         let rw_fence = last_rw_fence
             .lock()
             .unwrap()
@@ -3854,6 +3855,22 @@ fn describe_release_and_release_reclaim_private_kv_rw_tail_when_kv_ro_is_fully_s
         assert!(
             !rw_fence.is_empty(),
             "unplanned kv_ro must not clear kv_rw's own tail fence"
+        );
+        // Once `handover::release` releases all planned objects of `kv_rw`, the obsolete fence
+        // must be lifted immediately so `kv_rw` is not starved waiting for sibling GPUs to lift.
+        let object_ids: Vec<u64> = steps.iter().map(|s| s.object).collect();
+        handover::release(&parts, gpu, 11, &object_ids).unwrap();
+        let (sync_tx, sync_rx) = crossbeam_channel::bounded(1);
+        tx.send(Message::Lends(sync_tx)).unwrap();
+        let _ = sync_rx.recv().unwrap();
+        let rw_fence_after_release = last_rw_fence
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("kv_rw fence state present");
+        assert!(
+            rw_fence_after_release.is_empty(),
+            "releasing all planned kv_rw objects must lift its obsolete fence immediately"
         );
     });
 
