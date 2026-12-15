@@ -499,7 +499,14 @@ impl Server {
         // Multi-role / cross-role requests handled uniformly across caller roles.
         match request {
             Request::List => {
-                return Ok(Handling::ok(Response::Listing(Box::new(self.listing()))));
+                // Worker RPCs (`scope_bytes`, `release_untaken`, weight/sanitizer listings) read
+                // only ledger tensors, scope byte totals, and quotas; skipping `sessions.listing()`
+                // avoids synchronous full-pool scans on the single-threaded buffer-pool actor
+                // while preserving full operator and head listings.
+                let include_buffer_pools = !matches!(role, Role::Worker { .. });
+                return Ok(Handling::ok(Response::Listing(Box::new(
+                    self.listing(include_buffer_pools),
+                ))));
             }
             Request::Status => {
                 return match &self.readiness {

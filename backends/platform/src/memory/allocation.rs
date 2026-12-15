@@ -421,7 +421,17 @@ impl HostRegistration {
     ) -> Result<Self> {
         let flags = sys::CU_MEMHOSTREGISTER_PORTABLE;
         // SAFETY: forwarded from the caller.
-        unsafe { Self::register(background, device, Box::new(mapping), pointer, bytes, flags) }
+        unsafe {
+            Self::register(
+                background,
+                device,
+                Box::new(mapping),
+                pointer,
+                bytes,
+                flags,
+                true,
+            )
+        }
     }
 
     /// Registers `[pointer, pointer + bytes)` in `device`'s primary context
@@ -446,7 +456,61 @@ impl HostRegistration {
     ) -> Result<Self> {
         let flags = sys::CU_MEMHOSTREGISTER_PORTABLE | sys::CU_MEMHOSTREGISTER_READ_ONLY;
         // SAFETY: forwarded from the caller.
-        unsafe { Self::register(background, device, Box::new(mapping), pointer, bytes, flags) }
+        unsafe {
+            Self::register(
+                background,
+                device,
+                Box::new(mapping),
+                pointer,
+                bytes,
+                flags,
+                true,
+            )
+        }
+    }
+
+    /// Non-destructively prefaults host pages covering `[pointer, pointer + bytes)` so a caller
+    /// can fault sparse `memfd` mappings outside per-segment initialization locks before calling
+    /// [`HostRegistration::register_prefaulted`].
+    ///
+    /// # Safety
+    /// `[pointer, pointer + bytes)` must be a live mapping owned by the caller for the duration
+    /// of the call.
+    pub unsafe fn prefault_range(pointer: *mut u8, bytes: usize, read_only: bool) {
+        prefault_host_range(pointer, bytes, read_only);
+    }
+
+    /// Registers `[pointer, pointer + bytes)` whose pages were already prefaulted by
+    /// [`HostRegistration::prefault_range`], skipping the redundant `madvise` walk inside the
+    /// caller's registration lock.
+    ///
+    /// # Safety
+    /// As for [`HostRegistration::new`].
+    pub unsafe fn register_prefaulted(
+        background: &Background,
+        device: DeviceId,
+        mapping: impl Send + Sync + 'static,
+        pointer: *mut u8,
+        bytes: usize,
+        read_only: bool,
+    ) -> Result<Self> {
+        let flags = if read_only {
+            sys::CU_MEMHOSTREGISTER_PORTABLE | sys::CU_MEMHOSTREGISTER_READ_ONLY
+        } else {
+            sys::CU_MEMHOSTREGISTER_PORTABLE
+        };
+        // SAFETY: forwarded from the caller.
+        unsafe {
+            Self::register(
+                background,
+                device,
+                Box::new(mapping),
+                pointer,
+                bytes,
+                flags,
+                false,
+            )
+        }
     }
 
     /// Whether `device` supports read-only host memory registration
@@ -464,6 +528,7 @@ impl HostRegistration {
         pointer: *mut u8,
         bytes: usize,
         flags: u32,
+        prefault: bool,
     ) -> Result<Self> {
         require_bytes(bytes)?;
         let pointer = NonNull::new(pointer)
@@ -472,8 +537,10 @@ impl HostRegistration {
         let _guard = context.enter()?;
         let driver = driver()?;
 
-        let read_only = (flags & sys::CU_MEMHOSTREGISTER_READ_ONLY) != 0;
-        prefault_host_range(pointer.as_ptr(), bytes, read_only);
+        if prefault {
+            let read_only = (flags & sys::CU_MEMHOSTREGISTER_READ_ONLY) != 0;
+            prefault_host_range(pointer.as_ptr(), bytes, read_only);
+        }
 
         {
             let gate =

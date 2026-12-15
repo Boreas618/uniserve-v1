@@ -522,9 +522,20 @@ impl<R> HostSegmentTable<R> {
         self.slots.get(idx).and_then(|slot| slot.reg.get())
     }
 
-    fn ensure_segment<F>(&self, idx: usize, register: F) -> Result<&R>
+    /// Registers segment `idx` at most once, running `prefault` strictly outside `slot.init` so
+    /// kernel page-faulting and zero-fill of sparse `memfd` ranges never hold the per-segment
+    /// mutex. When another thread already holds `slot.init`, waits for it without running a
+    /// concurrent `madvise` against its in-flight `cuMemHostRegister_v2`, falling back to
+    /// prefault-and-register only if the prior holder failed to publish a registration.
+    fn ensure_segment_with_prefault<P, F>(
+        &self,
+        idx: usize,
+        mut prefault: P,
+        mut register: F,
+    ) -> Result<&R>
     where
-        F: FnOnce(usize, usize) -> Result<R>,
+        P: FnMut(usize, usize),
+        F: FnMut(usize, usize) -> Result<R>,
     {
         let slot = self.slots.get(idx).ok_or_else(|| {
             Error::Invalid(format!(
@@ -535,27 +546,90 @@ impl<R> HostSegmentTable<R> {
         if let Some(reg) = slot.reg.get() {
             return Ok(reg);
         }
-        let _guard = lock(&slot.init);
-        if let Some(reg) = slot.reg.get() {
-            return Ok(reg);
-        }
         let (start, end) = self.segment_bounds(idx);
-        let reg = register(start, end - start)?;
-        let _ = slot.reg.set(reg);
-        slot.reg.get().ok_or_else(|| {
-            Error::Invariant("host segment registration missing immediately after init".into())
-        })
+        let len = end - start;
+        loop {
+            if let Some(reg) = slot.reg.get() {
+                return Ok(reg);
+            }
+            // Probe `slot.init` without blocking: if another thread already holds it, that
+            // thread already prefaulted the range and is registering it, so wait for its
+            // publication instead of issuing a redundant concurrent `madvise`.
+            match slot.init.try_lock() {
+                Ok(probe) => {
+                    drop(probe);
+                    prefault(start, len);
+                }
+                Err(std::sync::TryLockError::Poisoned(poison)) => {
+                    drop(poison.into_inner());
+                    prefault(start, len);
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let _guard = lock(&slot.init);
+                    if let Some(reg) = slot.reg.get() {
+                        return Ok(reg);
+                    }
+                    // The previous holder released `slot.init` without publishing (e.g. a
+                    // transient driver error); drop `_guard` and prefault outside the lock.
+                    continue;
+                }
+            }
+            let _guard = lock(&slot.init);
+            if let Some(reg) = slot.reg.get() {
+                return Ok(reg);
+            }
+            let reg = register(start, len)?;
+            let _ = slot.reg.set(reg);
+            return slot.reg.get().ok_or_else(|| {
+                Error::Invariant("host segment registration missing immediately after init".into())
+            });
+        }
     }
 
-    fn ensure_units<F>(&self, active_units: u32, mut register: F) -> Result<()>
+    #[cfg(test)]
+    fn ensure_units<F>(&self, active_units: u32, register: F) -> Result<()>
     where
         F: FnMut(usize, usize) -> Result<R>,
     {
+        self.ensure_units_with_prefault(active_units, |_, _| {}, register)
+    }
+
+    /// Ensures every segment covering `0..active_units` is registered.
+    ///
+    /// Pass 1 skips any unregistered segment whose `slot.init` is currently held by a sibling
+    /// thread so concurrent ranks prefault and register distinct segments in parallel rather than
+    /// stampeding onto segment 0's mutex in lockstep; Pass 2 awaits any deferred segments.
+    fn ensure_units_with_prefault<P, F>(
+        &self,
+        active_units: u32,
+        mut prefault: P,
+        mut register: F,
+    ) -> Result<()>
+    where
+        P: FnMut(usize, usize),
+        F: FnMut(usize, usize) -> Result<R>,
+    {
         let target = active_units.min(self.limit_units);
-        let needed =
-            usize::try_from(target.div_ceil(self.segment_units)).unwrap_or(self.slots.len());
-        for idx in 0..needed.min(self.slots.len()) {
-            let _ = self.ensure_segment(idx, &mut register)?;
+        let needed = usize::try_from(target.div_ceil(self.segment_units))
+            .unwrap_or(self.slots.len())
+            .min(self.slots.len());
+        let mut deferred = Vec::new();
+        for idx in 0..needed {
+            let slot = &self.slots[idx];
+            if slot.reg.get().is_some() {
+                continue;
+            }
+            if matches!(
+                slot.init.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ) {
+                deferred.push(idx);
+                continue;
+            }
+            let _ = self.ensure_segment_with_prefault(idx, &mut prefault, &mut register)?;
+        }
+        for idx in deferred {
+            let _ = self.ensure_segment_with_prefault(idx, &mut prefault, &mut register)?;
         }
         Ok(())
     }
@@ -762,20 +836,30 @@ impl HostMapping {
             return Ok(());
         };
         let base = self._memory.address as *mut u8;
-        table.ensure_units(active_units, |offset, len| {
-            // SAFETY: `[base + offset, base + offset + len)` lies strictly within `self._memory`,
-            // which the registration keeps mapped, and fixed-stride slots never overlap.
-            unsafe {
-                register_host_slice(
-                    background,
-                    *device,
-                    *read_only,
-                    Arc::clone(&self._memory),
-                    base.add(offset),
-                    len,
-                )
-            }
-        })
+        table.ensure_units_with_prefault(
+            active_units,
+            |offset, len| {
+                // SAFETY: `[base + offset, base + offset + len)` lies strictly within
+                // `self._memory`, which stays mapped for the lifetime of `&self`.
+                unsafe { HostRegistration::prefault_range(base.add(offset), len, *read_only) };
+            },
+            |offset, len| {
+                // SAFETY: `[base + offset, base + offset + len)` lies strictly within
+                // `self._memory`, which the registration keeps mapped, fixed-stride slots never
+                // overlap, and `prefault_range` ran immediately before acquiring `slot.init`.
+                unsafe {
+                    HostRegistration::register_prefaulted(
+                        background,
+                        *device,
+                        Arc::clone(&self._memory),
+                        base.add(offset),
+                        len,
+                        *read_only,
+                    )
+                    .map_err(Into::into)
+                }
+            },
+        )
     }
 
     /// Resolves `[offset, offset + bytes)` within a single live CUDA host registration.
@@ -2559,5 +2643,164 @@ mod tests {
             .expect("retry succeeds");
         assert_eq!(retry_calls, vec![(4 * part_bytes, 4 * part_bytes)]);
         assert_eq!(table.registered_bytes(), 8 * part_bytes);
+    }
+
+    #[test]
+    fn host_segment_table_prefaults_outside_slot_mutex_and_skips_contended_slot_in_first_pass() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, mpsc};
+
+        let part_bytes = 4_096usize;
+        let table = Arc::new(
+            super::HostSegmentTable::<(usize, usize)>::new(8, part_bytes, 4)
+                .expect("valid segment table"),
+        );
+
+        let (entered_seg0_tx, entered_seg0_rx) = mpsc::channel();
+        let (release_seg0_tx, release_seg0_rx) = mpsc::channel();
+        let (seg1_done_tx, seg1_done_rx) = mpsc::channel();
+        let prefault_counts = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let register_counts = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+
+        let t1_table = Arc::clone(&table);
+        let t1_prefaults = Arc::clone(&prefault_counts);
+        let t1_registers = Arc::clone(&register_counts);
+        let t1 = std::thread::spawn(move || {
+            t1_table
+                .ensure_units_with_prefault(
+                    4,
+                    |off, _len| {
+                        let idx = off / (4 * part_bytes);
+                        // Prefault must run while `slot.init` is NOT held.
+                        assert!(
+                            t1_table.slots[idx].init.try_lock().is_ok(),
+                            "prefault must run outside slot.init for segment {idx}"
+                        );
+                        t1_prefaults[idx].fetch_add(1, Ordering::Relaxed);
+                    },
+                    |off, len| {
+                        let idx = off / (4 * part_bytes);
+                        t1_registers[idx].fetch_add(1, Ordering::Relaxed);
+                        entered_seg0_tx.send(()).expect("signal seg0 entered");
+                        release_seg0_rx.recv().expect("wait to release seg0");
+                        Ok((off, len))
+                    },
+                )
+                .expect("thread 1 registers segment 0");
+        });
+
+        // Wait until thread 1 holds `slot[0].init` inside `register`.
+        entered_seg0_rx.recv().expect("thread 1 entered seg0");
+
+        let t2_table = Arc::clone(&table);
+        let t2_prefaults = Arc::clone(&prefault_counts);
+        let t2_registers = Arc::clone(&register_counts);
+        let t2 = std::thread::spawn(move || {
+            t2_table
+                .ensure_units_with_prefault(
+                    8,
+                    |off, _len| {
+                        let idx = off / (4 * part_bytes);
+                        assert!(
+                            t2_table.slots[idx].init.try_lock().is_ok(),
+                            "sibling prefault must run outside slot.init for segment {idx}"
+                        );
+                        t2_prefaults[idx].fetch_add(1, Ordering::Relaxed);
+                    },
+                    |off, len| {
+                        let idx = off / (4 * part_bytes);
+                        t2_registers[idx].fetch_add(1, Ordering::Relaxed);
+                        if idx == 1 {
+                            seg1_done_tx.send(()).expect("signal seg1 registered");
+                        }
+                        Ok((off, len))
+                    },
+                )
+                .expect("thread 2 ensures both segments");
+        });
+
+        // Thread 2 must skip contended segment 0 on Pass 1 and complete segment 1 BEFORE thread 1
+        // ever releases `slot[0].init`.
+        seg1_done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("thread 2 must register segment 1 without blocking on segment 0");
+
+        release_seg0_tx.send(()).expect("release seg0");
+        t1.join().expect("thread 1 join");
+        t2.join().expect("thread 2 join");
+
+        // Segment 0 was prefaulted and registered once (thread 2 saw it in flight and did not run
+        // a redundant `madvise`), and segment 1 was prefaulted and registered once by thread 2.
+        assert_eq!(prefault_counts[0].load(Ordering::Relaxed), 1);
+        assert_eq!(prefault_counts[1].load(Ordering::Relaxed), 1);
+        assert_eq!(register_counts[0].load(Ordering::Relaxed), 1);
+        assert_eq!(register_counts[1].load(Ordering::Relaxed), 1);
+        assert_eq!(table.registered_bytes(), 8 * part_bytes);
+    }
+
+    #[test]
+    fn host_segment_table_retries_prefault_outside_lock_after_contended_holder_fails() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, mpsc};
+
+        let part_bytes = 4_096usize;
+        let table = Arc::new(
+            super::HostSegmentTable::<(usize, usize)>::new(4, part_bytes, 4)
+                .expect("valid segment table"),
+        );
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let prefault_calls = Arc::new(AtomicUsize::new(0));
+
+        let t1_table = Arc::clone(&table);
+        let t1_prefaults = Arc::clone(&prefault_calls);
+        let t1 = std::thread::spawn(move || {
+            let err = t1_table.ensure_units_with_prefault(
+                4,
+                |_, _| {
+                    assert!(t1_table.slots[0].init.try_lock().is_ok());
+                    t1_prefaults.fetch_add(1, Ordering::Relaxed);
+                },
+                |_, _| {
+                    entered_tx.send(()).expect("signal entered");
+                    release_rx.recv().expect("wait release");
+                    Err(super::Error::Resource("simulated failure"))
+                },
+            );
+            assert!(err.is_err());
+        });
+
+        entered_rx.recv().expect("t1 holds slot 0");
+
+        let t2_table = Arc::clone(&table);
+        let t2_prefaults = Arc::clone(&prefault_calls);
+        let t2 = std::thread::spawn(move || {
+            t2_table
+                .ensure_units_with_prefault(
+                    4,
+                    |_, _| {
+                        // After waking from thread 1's failed lock hold, thread 2 must drop
+                        // `slot.init` before running its own prefault.
+                        assert!(
+                            t2_table.slots[0].init.try_lock().is_ok(),
+                            "retry prefault after failed holder must run outside slot.init"
+                        );
+                        t2_prefaults.fetch_add(1, Ordering::Relaxed);
+                    },
+                    |off, len| Ok((off, len)),
+                )
+                .expect("thread 2 recovers and registers segment 0");
+        });
+
+        // Give thread 2 time to observe `WouldBlock` and park on `slot[0].init` before failing t1.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        release_tx.send(()).expect("fail t1");
+
+        t1.join().expect("t1 join");
+        t2.join().expect("t2 join");
+
+        assert_eq!(prefault_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(table.registered_bytes(), 4 * part_bytes);
     }
 }
