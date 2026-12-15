@@ -93,9 +93,21 @@ pub(crate) struct Parts<'a> {
 pub(crate) struct Plans {
     gpus: HashMap<[u8; 16], GpuPlan>,
     /// GPUs with an active or in-flight release plan (`describe_release` entered through `lift` /
-    /// `end_switch`). Checked alongside `ReclaimState::has_active_reclaim` so `GrowRound` and
-    /// `ExpandArena` never mutate segment tables behind an active release plan.
+    /// `end_switch`). Checked alongside `ReclaimState::has_active_reclaim` for whole-epoch gates
+    /// (`GrowRound`, `on_lift_reclaim` lift deferral).
     active: BTreeSet<[u8; 16]>,
+    /// GPUs currently inside `describe_release` (between entry and plan commit/cancel), mapped to
+    /// the exact KV region numbers touching that GPU (`None` only in rankless test harnesses where
+    /// `groups_on_gpu` is empty, acting as a conservative wildcard).
+    planning: HashMap<[u8; 16], Option<BTreeSet<u8>>>,
+    /// Per-region fences installed by handover planning: `fenced_region -> (scheduler_idx,
+    /// owner_regions)` where `owner_regions` are the planned region numbers whose active release
+    /// plan requires the fence (itself for a planned region, and/or its paired `kv_ro` for a
+    /// peer-borrowed `kv_rw` hole fence). Once every `owner_region` has zero unreleased planned
+    /// objects, zero in-flight `planning`, and zero active `tail_gate` work, the fence is lifted
+    /// immediately via `Message::Fence(fenced_region, Vec::new())` without waiting for unrelated
+    /// GPUs of the epoch to finish or lift.
+    fenced: BTreeMap<u8, (usize, BTreeSet<u8>)>,
     /// Per-group plan/release locks (`GroupId` -> `Arc<Mutex<()>>`), acquired in strict ascending
     /// `GroupId` order so GPUs belonging to disjoint worker groups (e.g. DP4 / DEP4) state and
     /// release their plans concurrently while GPUs sharing a region still serialize its bounds,
@@ -360,6 +372,19 @@ impl RegionTailGate {
         state.any_finishing(regions)
     }
 
+    /// Whether any region in `regions` currently has an active compaction/release op or an
+    /// in-flight deferred release batch.
+    fn is_busy_for(&self, regions: &[u8]) -> bool {
+        if regions.is_empty() {
+            return false;
+        }
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        regions.iter().any(|region| state.ops.contains_key(region)) || state.any_finishing(regions)
+    }
+
     /// Blocks until every region in `regions` has finished its in-flight deferred release RPCs,
     /// returning `false` immediately if orderly epoch shutdown begins.
     /// Must be called with no `RegionTailGuard`, `RegionFinishGuard`, or `_serial` held.
@@ -531,7 +556,115 @@ impl RegionTailGate {
 impl Plans {
     /// Whether any GPU on this epoch has an active or in-flight handover release plan.
     pub(crate) fn is_active(&self) -> bool {
-        !self.active.is_empty() || !self.gpus.is_empty()
+        !self.planning.is_empty() || !self.active.is_empty() || !self.gpus.is_empty()
+    }
+
+    /// Whether any region in `regions` is currently governed by an in-flight `describe_release`,
+    /// an unreleased planned object, an active `RegionTailGate` op/finishing batch, or an
+    /// unscoped active-plan marker.
+    ///
+    /// Scopes `ExpandArena` suppression strictly to regions actually under an active handover
+    /// plan so disjoint worker groups (e.g. DP4 / DEP4 decode GPUs) are never starved while
+    /// sibling GPUs finish their own tail offloads or releases.
+    pub(crate) fn is_active_for_regions(&self, regions: &[u8]) -> bool {
+        if regions.is_empty() {
+            return self.is_active();
+        }
+        if self.has_unscoped_active_gpu() {
+            return true;
+        }
+        if regions
+            .iter()
+            .any(|&region| self.region_has_active_plan(region))
+        {
+            return true;
+        }
+        for &region in regions {
+            if let Some((_, owners)) = self.fenced.get(&region)
+                && owners
+                    .iter()
+                    .any(|&owner| self.region_has_active_plan(owner))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether `self.active` holds a GPU that is tracked in neither `self.planning` nor
+    /// `self.gpus` (e.g. unit tests registering synthetic GPU plans via `insert_active_for_test`).
+    fn has_unscoped_active_gpu(&self) -> bool {
+        self.active
+            .iter()
+            .any(|gpu| !self.planning.contains_key(gpu) && !self.gpus.contains_key(gpu))
+    }
+
+    /// Whether `region` is covered by any in-flight `describe_release`, any unreleased object in
+    /// any GPU's committed `GpuPlan`, or any active `tail_gate` compaction/release/finishing op.
+    fn region_has_active_plan(&self, region: u8) -> bool {
+        if self.planning.values().any(|scope| {
+            scope
+                .as_ref()
+                .is_none_or(|regions| regions.contains(&region))
+        }) {
+            return true;
+        }
+        if self
+            .gpus
+            .values()
+            .any(|plan| plan.objects.iter().any(|object| object.region == region))
+        {
+            return true;
+        }
+        self.tail_gate.is_busy_for(&[region])
+    }
+
+    /// Records that `fenced_region` (owned by `scheduler`) currently carries a non-empty handover
+    /// fence required by planned region `owner_region`.
+    fn record_fence(&mut self, fenced_region: u8, scheduler: usize, owner_region: u8) {
+        let entry = self
+            .fenced
+            .entry(fenced_region)
+            .or_insert_with(|| (scheduler, BTreeSet::new()));
+        entry.0 = scheduler;
+        entry.1.insert(owner_region);
+    }
+
+    /// Replaces the tracked fence state for `fenced_region` (clearing it when `owners` is empty).
+    fn set_fence_owners(
+        &mut self,
+        fenced_region: u8,
+        scheduler: usize,
+        owners: impl IntoIterator<Item = u8>,
+    ) {
+        let set: BTreeSet<u8> = owners.into_iter().collect();
+        if set.is_empty() {
+            self.fenced.remove(&fenced_region);
+        } else {
+            self.fenced.insert(fenced_region, (scheduler, set));
+        }
+    }
+
+    /// Drains and returns `(scheduler, fenced_region)` for every tracked fence whose owning
+    /// planned region(s) now have zero in-flight `planning`, zero remaining planned objects, and
+    /// zero active `tail_gate` ops/finishing batches.
+    fn drain_cleared_fences(&mut self) -> Vec<(usize, u8)> {
+        if self.has_unscoped_active_gpu() {
+            return Vec::new();
+        }
+        let mut cleared = Vec::new();
+        let regions: Vec<u8> = self.fenced.keys().copied().collect();
+        for region in regions {
+            let still_needed = self.fenced.get(&region).is_some_and(|(_, owners)| {
+                owners
+                    .iter()
+                    .any(|&owner| self.region_has_active_plan(owner))
+            });
+            if !still_needed && let Some((scheduler, _)) = self.fenced.remove(&region) {
+                cleared.push((scheduler, region));
+            }
+        }
+        cleared
     }
 
     /// Stamps an arriving `Event::DescribeRelease` in per-GPU wire order so a wire-later
@@ -559,9 +692,8 @@ impl Plans {
     }
 }
 
-/// Keeps `gpu` registered in `Plans::active` while `describe_release` runs; if `describe_release`
-/// returns an error before installing a plan for `gpu`, removes `gpu` so `is_active()` does not
-/// stay stuck.
+/// Keeps `gpu` registered in `Plans::planning` (for the duration of `describe_release`) and in
+/// `Plans::active` (until committed into `Plans::gpus` or cancelled/errored out).
 struct ActivePlanGuard<'a> {
     plans: &'a Mutex<Plans>,
     gpu: [u8; 16],
@@ -569,8 +701,10 @@ struct ActivePlanGuard<'a> {
 }
 
 impl<'a> ActivePlanGuard<'a> {
-    fn enter(plans: &'a Mutex<Plans>, gpu: [u8; 16]) -> Self {
-        lock(plans).active.insert(gpu);
+    fn enter(plans: &'a Mutex<Plans>, gpu: [u8; 16], regions: Option<BTreeSet<u8>>) -> Self {
+        let mut guard = lock(plans);
+        guard.active.insert(gpu);
+        guard.planning.insert(gpu, regions);
         Self {
             plans,
             gpu,
@@ -585,11 +719,40 @@ impl<'a> ActivePlanGuard<'a> {
 
 impl Drop for ActivePlanGuard<'_> {
     fn drop(&mut self) {
-        if !self.committed {
-            let mut plans = lock(self.plans);
-            if !plans.gpus.contains_key(&self.gpu) {
-                plans.active.remove(&self.gpu);
-            }
+        let mut plans = lock(self.plans);
+        plans.planning.remove(&self.gpu);
+        if !self.committed && !plans.gpus.contains_key(&self.gpu) {
+            plans.active.remove(&self.gpu);
+        }
+    }
+}
+
+/// Computes the exact set of KV region numbers touching `gpu` from local session metadata
+/// (`None` only in rankless test harnesses where `groups_on_gpu` is empty).
+fn gpu_kv_regions(parts: &Parts<'_>, gpu: [u8; 16]) -> Option<BTreeSet<u8>> {
+    let gpu_groups = parts.binding.groups_on_gpu(gpu);
+    if gpu_groups.is_empty() {
+        return None;
+    }
+    let (open, opened) = epoch::session(parts.head).ok()?;
+    let mut regions = BTreeSet::new();
+    for index in epoch::kv_regions(&open) {
+        let Some(&(number, _)) = opened.regions.get(index) else {
+            continue;
+        };
+        let groups = epoch::groups_of(&open, index);
+        if groups.iter().any(|group| gpu_groups.contains(group)) {
+            regions.insert(number);
+        }
+    }
+    Some(regions)
+}
+
+/// Lifts every tracked per-region handover fence whose owning planned region(s) are now clear.
+fn lift_cleared_fences(schedulers: &[Sender<Message>], cleared: Vec<(usize, u8)>) {
+    for (scheduler, region) in cleared {
+        if let Some(inbox) = schedulers.get(scheduler) {
+            let _ = inbox.send(Message::Fence(region, Vec::new()));
         }
     }
 }
@@ -1152,6 +1315,7 @@ fn fence_writable(
             .inbox(parts)?
             .send(Message::Fence(writable.region, ranges))
             .map_err(|_| stopped(writable.scheduler))?;
+        lock(parts.plans).record_fence(writable.region, writable.scheduler, region.number);
         let writable_region = writable.region;
         (writable, Some((writable_region, fence_ranges)))
     };
@@ -1270,7 +1434,9 @@ fn fence(parts: &Parts<'_>, region: &Region, segment: usize) -> Result<()> {
             region.number,
             vec![(region.start_bytes(segment), u64::MAX)],
         ))
-        .map_err(|_| stopped(region.scheduler))
+        .map_err(|_| stopped(region.scheduler))?;
+    lock(parts.plans).record_fence(region.number, region.scheduler, region.number);
+    Ok(())
 }
 
 /// Answers `Event::DescribeRelease { gpu, need }`: states the epoch's release plan of `gpu`
@@ -1294,6 +1460,8 @@ pub(crate) fn describe_release(
             || describe_seq.is_some_and(|seq| tail_gate.is_lifted_after(gpu, seq))
     };
     let finish_cancelled = |stage: &str| -> Result<()> {
+        let cleared = lock(parts.plans).drain_cleared_fences();
+        lift_cleared_fences(parts.schedulers, cleared);
         if tail_gate.is_shutting_down() {
             tracing::info!(
                 gpu = %platform::DeviceUuid(gpu),
@@ -1319,9 +1487,9 @@ pub(crate) fn describe_release(
     let parked = parts
         .binding
         .release_free_slabs_for_gpu(parts.background, gpu, u64::MAX);
-    // Mark this GPU active before reading regions so concurrent `GrowRound` and `ExpandArena`
-    // jobs pause and never append segments behind the stated release plan.
-    let mut active_guard = ActivePlanGuard::enter(parts.plans, gpu);
+    // Mark this GPU active before reading regions so concurrent `GrowRound` and same-region
+    // `ExpandArena` jobs pause and never append segments behind the stated release plan.
+    let mut active_guard = ActivePlanGuard::enter(parts.plans, gpu, gpu_kv_regions(parts, gpu));
     let serial = releasing_locks(parts, gpu);
     // Track regions already compacted by this `describe_release` invocation so a pinned
     // (`Bounded::Held`) tail falls through cleanly to holder reporting without looping.
@@ -1724,6 +1892,7 @@ pub(crate) fn describe_release(
             inbox
                 .send(Message::Fence(region.number, ranges))
                 .map_err(|_| stopped(region.scheduler))?;
+            lock(parts.plans).record_fence(region.number, region.scheduler, region.number);
             let mut ascending = candidates.clone();
             ascending.reverse();
             for (segment, found) in ascending.iter().zip(holders_of(parts, region, &ascending)?) {
@@ -1886,7 +2055,8 @@ pub(crate) fn describe_release(
     // Compose each region's final fence after releasing `plans`: a dual writable half (`kv_rw`)
     // combines its own planned tail fence (if any) with the hole fence demanded by its planned
     // read-only peer (`kv_ro`, if any), so neither overwrites the other.
-    let mut peer_writable_fences: BTreeMap<u8, Vec<(u64, u64)>> = BTreeMap::new();
+    type PeerWritableFences = BTreeMap<u8, (Vec<(u64, u64)>, Vec<u8>)>;
+    let mut peer_writable_fences: PeerWritableFences = BTreeMap::new();
     for region in &regions {
         if lowest.contains_key(&region.number) {
             let writable = {
@@ -1894,10 +2064,9 @@ pub(crate) fn describe_release(
                 writable_of(parts, &held, region)?
             };
             if let Some(writable) = writable {
-                peer_writable_fences
-                    .entry(writable.region)
-                    .or_default()
-                    .extend(writable.fence_ranges());
+                let entry = peer_writable_fences.entry(writable.region).or_default();
+                entry.0.extend(writable.fence_ranges());
+                entry.1.push(region.number);
             }
         }
     }
@@ -1906,17 +2075,21 @@ pub(crate) fn describe_release(
             .schedulers
             .get(region.scheduler)
             .ok_or_else(|| stopped(region.scheduler))?;
+        let mut owners = Vec::new();
         let mut ranges = lowest
             .get(&region.number)
             .map_or_else(Vec::new, |&segment| {
+                owners.push(region.number);
                 vec![(region.start_bytes(segment), u64::MAX)]
             });
-        if let Some(extra) = peer_writable_fences.remove(&region.number) {
+        if let Some((extra, peer_owners)) = peer_writable_fences.remove(&region.number) {
             ranges.extend(extra);
+            owners.extend(peer_owners);
         }
         inbox
             .send(Message::Fence(region.number, ranges))
             .map_err(|_| stopped(region.scheduler))?;
+        lock(parts.plans).set_fence_owners(region.number, region.scheduler, owners);
     }
     for region in unplanned {
         let writable = {
@@ -1930,8 +2103,15 @@ pub(crate) fn describe_release(
                 .inbox(parts)?
                 .send(Message::Fence(writable.region, Vec::new()))
                 .map_err(|_| stopped(writable.scheduler))?;
+            lock(parts.plans).set_fence_owners(writable.region, writable.scheduler, []);
         }
     }
+    // Drop `active_guard` now so `plans.planning` no longer covers this GPU after plan commit
+    // (`plans.gpus` owns any remaining planned objects from here on), and lift any fence that no
+    // remaining planned object requires (e.g. an empty or chunk-only plan).
+    drop(active_guard);
+    let cleared = lock(parts.plans).drain_cleared_fences();
+    lift_cleared_fences(parts.schedulers, cleared);
     report_plan(parts, gpu, steps, complete, lends.into_iter().collect())
 }
 
@@ -2081,6 +2261,13 @@ pub(crate) fn release(
         );
         return Ok(());
     }
+
+    // Lift any region's handover fence immediately once its released tail has zero remaining
+    // planned objects, zero in-flight `describe_release`, and zero active `tail_gate` work across
+    // all GPUs of the epoch, so disjoint GPUs (e.g. DP4 / DEP4 decode workers) can immediately
+    // resume dual-arena `RoToRw` expansion without waiting for slower sibling GPUs to finish.
+    let cleared = lock(parts.plans).drain_cleared_fences();
+    lift_cleared_fences(parts.schedulers, cleared);
 
     tracing::info!(
         gpu = %platform::DeviceUuid(gpu),
@@ -2768,18 +2955,31 @@ pub(crate) fn report_failed(parts: &Parts<'_>, gpu: [u8; 16], error: &anyhow::Er
 }
 
 /// Answers `Event::LiftReclaim { gpu }` for the plans: the Storage Server ended the release
-/// plan of `gpu`. Once no GPU has a standing plan, arena fences are lifted (`Message::Unfence`),
-/// while handed requests' terminals stay held until the switch itself ends ([`end_switch`]) or
-/// this epoch drains. Returns `true` when every GPU's handover release plan is now cleared.
+/// plan of `gpu`. Any region whose planned objects and in-flight planning are now clear across
+/// all GPUs is unfenced immediately via `Message::Fence(region, Vec::new())`; once no GPU has a
+/// standing plan, global `Message::Unfence` clears any remaining fences while handed requests'
+/// terminals stay held until the switch itself ends ([`end_switch`]) or this epoch drains.
+/// Returns `true` when every GPU's handover release plan is now cleared.
 pub(crate) fn lift(schedulers: &[Sender<Message>], plans: &Mutex<Plans>, gpu: [u8; 16]) -> bool {
-    let mut plans = lock(plans);
-    plans.gpus.remove(&gpu);
-    plans.active.remove(&gpu);
-    let all_cleared = !plans.is_active();
+    let (all_cleared, cleared_fences) = {
+        let mut plans = lock(plans);
+        plans.gpus.remove(&gpu);
+        plans.planning.remove(&gpu);
+        plans.active.remove(&gpu);
+        let all_cleared = !plans.is_active();
+        if all_cleared {
+            plans.fenced.clear();
+            (true, Vec::new())
+        } else {
+            (false, plans.drain_cleared_fences())
+        }
+    };
     if all_cleared {
         for inbox in schedulers {
             let _ = inbox.send(Message::Unfence);
         }
+    } else {
+        lift_cleared_fences(schedulers, cleared_fences);
     }
     all_cleared
 }
@@ -2790,7 +2990,9 @@ pub(crate) fn lift(schedulers: &[Sender<Message>], plans: &Mutex<Plans>, gpu: [u
 pub(crate) fn end_switch(schedulers: &[Sender<Message>], plans: &Mutex<Plans>) {
     let mut plans = lock(plans);
     plans.gpus.clear();
+    plans.planning.clear();
     plans.active.clear();
+    plans.fenced.clear();
     plans.handed.clear();
     for inbox in schedulers {
         let _ = inbox.send(Message::ReleaseHanded);
@@ -3316,5 +3518,179 @@ mod tests {
         ));
         drop(finish_guard);
         drop(compact_guard);
+    }
+
+    /// Regression for `#1350` (Curve 3 S7 Spike #2A — per-region `Plans` scoping and immediate
+    /// per-region fence release on disjoint DP4 / DEP4 GPUs):
+    /// 1. While GPU B (`region 9/10`) is still mid-`describe_release` (`planning`) or holds
+    ///    unreleased planned objects, once GPU A (`region 3/4`) empties its planned objects,
+    ///    `is_active_for_regions(&[3, 4])` becomes `false` immediately while whole-epoch
+    ///    `is_active()` and `is_active_for_regions(&[9, 10])` remain `true`.
+    /// 2. `drain_cleared_fences` immediately returns GPU A's `kv_ro` (`4`) and peer-fenced `kv_rw`
+    ///    (`3`) without touching GPU B's fenced regions (`9`, `10`).
+    /// 3. Shared multi-GPU regions (TP4/TP8) stay active and fenced until EVERY GPU sharing the
+    ///    region clears its planned objects, `planning` scope, and `tail_gate`.
+    /// 4. `handover::lift(gpu_a)` immediately lifts ONLY `gpu_a`'s cleared fences via per-region
+    ///    `Message::Fence(region, Vec::new())` (never sending global `Message::Unfence` while
+    ///    sibling `gpu_b` remains active); lifting `gpu_b` then sends global `Message::Unfence`.
+    #[test]
+    fn plans_scopes_expand_blocking_and_unfencing_per_region_across_disjoint_and_shared_gpus() {
+        const GPU_A: [u8; 16] = [0xA1; 16];
+        const GPU_B: [u8; 16] = [0xB2; 16];
+
+        let plans = Mutex::new(Plans::default());
+
+        // 1. Disjoint DP4 GPUs: GPU_A owns `{3, 4}` (sched 0), GPU_B owns `{9, 10}` (sched 1).
+        let mut guard_a = ActivePlanGuard::enter(&plans, GPU_A, Some(BTreeSet::from([3, 4])));
+        let guard_b = ActivePlanGuard::enter(&plans, GPU_B, Some(BTreeSet::from([9, 10])));
+        {
+            let mut p = lock(&plans);
+            p.record_fence(4, 0, 4);
+            p.record_fence(3, 0, 4); // peer-borrowed kv_rw fence owned by planned kv_ro 4
+            p.record_fence(10, 1, 10);
+            assert!(p.is_active());
+            assert!(p.is_active_for_regions(&[3, 4]));
+            assert!(p.is_active_for_regions(&[9, 10]));
+            assert!(!p.is_active_for_regions(&[6, 7]));
+        }
+
+        // GPU_A commits plan with object on region 4, then drops its planning guard.
+        {
+            let mut p = lock(&plans);
+            let mut plan_a = GpuPlan::default();
+            plan_a.objects.push(segment(4, 189, &[]));
+            p.gpus.insert(GPU_A, plan_a);
+            guard_a.commit();
+        }
+        drop(guard_a);
+        {
+            let mut p = lock(&plans);
+            // Planned object still unreleased on region 4 -> `[3, 4]` stays blocked & fenced.
+            assert!(p.is_active_for_regions(&[3, 4]));
+            assert!(p.drain_cleared_fences().is_empty());
+        }
+
+        // GPU_A finishes releasing its planned object on region 4 while GPU_B is STILL planning!
+        {
+            let mut p = lock(&plans);
+            p.gpus.get_mut(&GPU_A).unwrap().objects.clear();
+            assert!(
+                p.is_active(),
+                "whole-epoch is_active must remain true until LiftReclaim"
+            );
+            assert!(
+                !p.is_active_for_regions(&[3, 4]),
+                "disjoint GPU_A regions [3, 4] must unblock ExpandArena immediately after release"
+            );
+            assert!(
+                p.is_active_for_regions(&[9, 10]),
+                "sibling GPU_B regions [9, 10] must stay blocked while GPU_B is planning"
+            );
+            assert_eq!(
+                p.drain_cleared_fences(),
+                vec![(0, 3), (0, 4)],
+                "both cleared kv_ro (4) and its peer-fenced kv_rw (3) must unfence immediately"
+            );
+            // GPU_B's fence on region 10 stays tracked.
+            assert!(p.fenced.contains_key(&10));
+        }
+
+        // 2. Shared multi-GPU region safety: GPU_A and GPU_B share region 1.
+        drop(guard_b);
+        {
+            let mut p = lock(&plans);
+            p.gpus.clear();
+            p.active.clear();
+            p.fenced.clear();
+
+            let mut plan_a = GpuPlan::default();
+            plan_a.objects.push(segment(1, 10, &[]));
+            let mut plan_b = GpuPlan::default();
+            plan_b.objects.push(segment(1, 10, &[]));
+            p.gpus.insert(GPU_A, plan_a);
+            p.gpus.insert(GPU_B, plan_b);
+            p.active.insert(GPU_A);
+            p.active.insert(GPU_B);
+            p.record_fence(1, 0, 1);
+
+            // GPU_A empties its copy of region 1 while GPU_B still holds segment 10.
+            p.gpus.get_mut(&GPU_A).unwrap().objects.clear();
+            assert!(
+                p.is_active_for_regions(&[0, 1]),
+                "shared TP region 1 must stay blocked while GPU_B still holds planned objects"
+            );
+            assert!(
+                p.drain_cleared_fences().is_empty(),
+                "shared TP region 1 must NOT unfence prematurely while GPU_B holds planned objects"
+            );
+
+            // Once GPU_B also empties region 1 (and tail_gate is idle), region 1 clears cleanly.
+            let tail_gate = Arc::clone(&p.tail_gate);
+            let busy = tail_gate.begin_releasing(&[1]).unwrap();
+            p.gpus.get_mut(&GPU_B).unwrap().objects.clear();
+            assert!(
+                p.is_active_for_regions(&[0, 1]),
+                "tail_gate busy on region 1 must still keep [0, 1] blocked"
+            );
+            assert!(p.drain_cleared_fences().is_empty());
+            drop(busy);
+            assert!(!p.is_active_for_regions(&[0, 1]));
+            assert_eq!(p.drain_cleared_fences(), vec![(0, 1)]);
+        }
+
+        // 3. Per-GPU `lift` unfences ONLY lifted GPU's regions while sibling GPU remains active.
+        let (s0_tx, s0_rx) = crossbeam_channel::unbounded();
+        let (s1_tx, s1_rx) = crossbeam_channel::unbounded();
+        let scheds = [s0_tx, s1_tx];
+        {
+            let mut p = lock(&plans);
+            p.gpus.clear();
+            p.active.clear();
+            p.fenced.clear();
+            let mut plan_a = GpuPlan::default();
+            plan_a.objects.push(segment(4, 189, &[]));
+            let mut plan_b = GpuPlan::default();
+            plan_b.objects.push(segment(10, 189, &[]));
+            p.gpus.insert(GPU_A, plan_a);
+            p.gpus.insert(GPU_B, plan_b);
+            p.active.insert(GPU_A);
+            p.active.insert(GPU_B);
+            p.record_fence(4, 0, 4);
+            p.record_fence(10, 1, 10);
+        }
+
+        assert!(
+            !lift(&scheds, &plans, GPU_A),
+            "lifting GPU_A while GPU_B is active must return all_cleared = false"
+        );
+        assert!(matches!(
+            s0_rx.try_recv(),
+            Ok(Message::Fence(4, ref ranges)) if ranges.is_empty()
+        ));
+        assert!(s0_rx.try_recv().is_err());
+        assert!(
+            s1_rx.try_recv().is_err(),
+            "sibling scheduler 1 must NOT be unfenced while GPU_B remains active"
+        );
+        {
+            let p = lock(&plans);
+            assert!(!p.is_active_for_regions(&[3, 4]));
+            assert!(p.is_active_for_regions(&[9, 10]));
+        }
+
+        assert!(
+            lift(&scheds, &plans, GPU_B),
+            "lifting final GPU_B must return all_cleared = true"
+        );
+        assert!(matches!(s0_rx.try_recv(), Ok(Message::Unfence)));
+        assert!(matches!(s1_rx.try_recv(), Ok(Message::Unfence)));
+
+        // 4. Synthetic `insert_active_for_test` remains conservatively active for all regions.
+        {
+            let mut p = lock(&plans);
+            p.insert_active_for_test(GPU_A);
+            assert!(p.is_active_for_regions(&[3, 4]));
+            assert!(p.is_active_for_regions(&[9, 10]));
+        }
     }
 }

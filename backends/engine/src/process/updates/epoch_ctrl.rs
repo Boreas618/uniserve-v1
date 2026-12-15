@@ -1229,12 +1229,13 @@ impl EpochLoop {
         self.dispatch(FnJob::new(
             Lane::Scheduler(scheduler),
             move |background| {
-                // While any handover release plan is active on this epoch, do not mutate dual-arena
-                // segment tables (neither `try_grow_private_rw` nor cross-frontier `RoToRw`/
-                // `RwToRo` migration), preventing segment-table growth behind a stated release plan
-                // and avoiding lock contention with `handover::release`. `Message::Unfence` clears
-                // `donor_pinned` once the release plan lifts or the switch rolls back.
-                if lock(&plans).is_active() {
+                // While a handover release plan is active on `target` or `donor`, do not mutate
+                // their dual-arena segment tables (neither `try_grow_private_rw` nor cross-frontier
+                // `RoToRw`/`RwToRo` migration), preventing segment-table growth behind a stated
+                // release plan and avoiding lock contention with `handover::release`. Disjoint
+                // worker groups / GPUs (e.g. DP4 / DEP4 decode GPUs whose own plan has finished
+                // releasing) remain unblocked while sibling GPUs complete their own releases.
+                if lock(&plans).is_active_for_regions(&[target, donor]) {
                     let _ = inbox.send(crate::scheduler::Message::CancelExpand {
                         target,
                         flight_id,
