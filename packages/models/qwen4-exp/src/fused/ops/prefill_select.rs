@@ -33,7 +33,7 @@ layers::operator! {
         mrope_half_1: integer,
         mrope_half_2: integer,
         mrope_half_3: integer,
-        index_query: write,
+        index_query: output,
     }
 }
 
@@ -43,7 +43,7 @@ layers::operator! {
     /// I32, trailing rows past `row_end - row_start` filled with `-1`).
     PrefillIndexTopK, PrefillIndexTopKArgs = "qwen4_prefill_index_topk" {
         index_query: read,
-        kv_present: read,
+        kv_present: write,
         position: read,
         entry: read,
         live: read,
@@ -51,7 +51,7 @@ layers::operator! {
         row_start: integer,
         row_end: integer,
         local_rows: integer,
-        best_out: write,
+        best_out: output,
     }
 }
 
@@ -62,6 +62,6 @@ layers::operator! {
         best: read,
         position: read,
         live: read,
-        selection: write,
+        selection: output,
     }
 }
