@@ -1259,6 +1259,7 @@ impl Thread {
             } => {
                 // The runner's lander observed the step's end before it resumed this job: the
                 // rank launches its next step now.
+                let step_issued = step.issued_at();
                 drop(step);
 
                 let index = self.runner_of(&batch.function)?;
@@ -1269,12 +1270,14 @@ impl Thread {
                 if !launch_to_landing.is_zero() {
                     self.step_times
                         .insert(step_shape(index, &batch), launch_to_landing);
-                    if let Some(device) = self.device
-                        && let Some(slots) =
-                            crate::process::control::host::current_sanitizer_slots()
-                    {
-                        slots.record_serving_step(device, launch_to_landing);
-                    }
+                }
+                let serving_gpu_exec = ended.value.0.timing.serving_gpu_exec();
+                if !serving_gpu_exec.is_zero()
+                    && let Some(device) = self.device
+                    && let Some(slots) = crate::process::control::host::current_sanitizer_slots()
+                {
+                    let completed_at = (step_issued + launch_to_landing).min(Instant::now());
+                    slots.record_serving_step_at(device, serving_gpu_exec, completed_at);
                 }
                 Ok(ControlFlow::Break(ended))
             }

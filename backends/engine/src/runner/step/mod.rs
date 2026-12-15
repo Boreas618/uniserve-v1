@@ -608,6 +608,13 @@ fn land(
     let gpu_timing = timing.and_then(|(start_ev, end_ev, launch_done)| {
         Readback::complete_timing(readback, start_ev, end_ev, launch_done, landed)
     });
+    let gpu_exec_us = gpu_timing.map_or(0, |(_, gpu_exec_s, _)| {
+        if gpu_exec_s.is_finite() && gpu_exec_s > 0.0 {
+            (gpu_exec_s * 1_000_000.0).round() as u64
+        } else {
+            0
+        }
+    });
     if let Some((queue_delay_s, gpu_exec_s, inter_step_gap_s)) = gpu_timing {
         store.record_gpu_step(queue_delay_s, gpu_exec_s, inter_step_gap_s);
     }
@@ -624,6 +631,7 @@ fn land(
             // The worker states the wait it saw before it called the runner.
             queued_us: 0,
             device_us: landed.duration_since(launched).as_micros() as u64,
+            gpu_exec_us,
             // Nothing is transferred for a completion: the scheduler reads it here.
             copy_us: 0,
             host_us: host.as_micros() as u64,
@@ -1730,6 +1738,7 @@ impl ModelRunner {
                 timing: TimingCounters {
                     queued_us: 0,
                     device_us: launched.elapsed().as_micros() as u64,
+                    gpu_exec_us: 0,
                     copy_us: 0,
                     host_us: launched.duration_since(started).as_micros() as u64,
                 },

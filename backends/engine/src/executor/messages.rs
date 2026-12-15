@@ -1858,6 +1858,7 @@ mod link_tests {
                     timing: TimingCounters {
                         queued_us: 3,
                         device_us: 40,
+                        gpu_exec_us: 20,
                         copy_us: 0,
                         host_us: 2,
                     },

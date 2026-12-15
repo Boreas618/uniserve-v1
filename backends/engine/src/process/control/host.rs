@@ -2322,11 +2322,13 @@ impl Process {
         ctx.epoch_key = Some((launch.deployment.clone(), launch.epoch, engine));
         ctx.cancel = Some(Arc::clone(&epoch_cancel));
         // An update's target loads, maps and captures beside the predecessor that still
-        // serves from this process: its driver calls yield to the predecessor's steps.
-        ctx.step_slack = launch
-            .predecessor
-            .is_some()
-            .then(platform::step_slack::StepSlack::new);
+        // serves from this process: its driver calls yield to the predecessor's steps and pace
+        // any slack-overrunning driver calls under the deployment's configured overlap budget.
+        ctx.step_slack = launch.predecessor.is_some().then(|| {
+            platform::step_slack::StepSlack::with_duty_fraction(
+                launch.engine_config.sanitizer.gpu_budget_fraction,
+            )
+        });
         let admission = ctx.admission();
         let thread = platform::background::spawn(
             std::thread::Builder::new().name(format!("epoch-{engine}")),

@@ -209,10 +209,10 @@ struct State {
     schedule: Schedule,
     /// The last duration each call site's admitted call held the gate for.
     costs: HashMap<Site, Duration>,
-    /// Unpaid `(accrued_at, debt, deadline)` serving-time debt per duty-budgeted `StepSlack` ID;
-    /// paid down only by completed online step time elapsed strictly after `accrued_at` in
-    /// [`Step::drop`], and bounded in wall-clock time by `deadline` so an idle launcher never
-    /// stalls a background thread indefinitely.
+    /// Unpaid `(credited_through, debt, deadline)` serving-time debt per duty-budgeted `StepSlack`
+    /// ID; paid down only by the non-overlapping wall-clock union of completed online step time
+    /// elapsed strictly after `credited_through` in [`Step::drop`], and bounded in wall-clock time
+    /// by `deadline` so an idle launcher never stalls a background thread indefinitely.
     debts: HashMap<u64, (Instant, Duration, Instant)>,
     /// Latest instant through which in-flight step predictions have already been shifted by a
     /// completed driver call, preventing concurrent calls from double-counting overlap.
@@ -327,6 +327,13 @@ pub struct Step {
     issued_at: Instant,
 }
 
+impl Step {
+    /// Host instant when this step was issued by its [`Launcher`].
+    pub fn issued_at(&self) -> Instant {
+        self.issued_at
+    }
+}
+
 impl Drop for Step {
     fn drop(&mut self) {
         IN_FLIGHT_STEPS.fetch_sub(1, Ordering::Release);
@@ -341,15 +348,19 @@ impl Drop for Step {
             // The launcher refills its pipeline now; with nothing left in flight it protects
             // nothing, and the calls enter freely.
             flights.refilling = !flights.steps.is_empty();
-            // Credit only the portion of this completed online step that executed after the debt
-            // was accrued so a step that was stalled by an over-budget call never cancels the debt
-            // that very call just created.
-            state.debts.retain(|_, (accrued_at, debt, deadline)| {
+            // Advance `credited_through` monotonically so concurrent TP ranks and pipelined steps
+            // landing over overlapping wall spans credit only the non-overlapping union of online
+            // step time strictly after debt accrual.
+            state.debts.retain(|_, (credited_through, debt, deadline)| {
                 if now >= *deadline {
                     return false;
                 }
-                let credit = now.saturating_duration_since(self.issued_at.max(*accrued_at));
-                *debt = debt.saturating_sub(credit);
+                let start = self.issued_at.max(*credited_through);
+                let credit = now.saturating_duration_since(start);
+                if !credit.is_zero() {
+                    *credited_through = now;
+                    *debt = debt.saturating_sub(credit);
+                }
                 !debt.is_zero()
             });
         });
@@ -856,6 +867,81 @@ mod tests {
         second_entered_rx
             .recv_timeout(Duration::from_secs(1))
             .expect("second call enters immediately once launcher exits");
+        caller.join().expect("caller ends");
+    }
+
+    #[test]
+    fn duty_budgeted_slack_credits_non_overlapping_union_across_tp_ranks_and_pipeline() {
+        let _serial = serial();
+        // Simulate TP4 (4 concurrent launchers), each running a depth-2 pipeline.
+        let launchers: Vec<Launcher> = (0..4).map(|_| Launcher::new()).collect();
+        let slack = StepSlack::with_duty_fraction(0.25);
+        let slack_bg = slack.clone();
+
+        // Put an initial long step on every rank before spawning `caller` so `_first` parks behind
+        // them, then open a tight 30ms slack window on all 4 ranks before releasing the initial
+        // steps so `_first` enters with `available_slack <= 30ms` and its 110ms hold accrues
+        // `>= 240ms` of serving-time debt (`80ms * (1 - 0.25) / 0.25`).
+        let mut prev_steps: Vec<Step> = launchers
+            .iter()
+            .map(|l| issue(l, Instant::now() + Duration::from_millis(200)))
+            .collect();
+
+        let (first_done_tx, first_done_rx) = mpsc::channel();
+        let (second_entered_tx, second_entered_rx) = mpsc::channel();
+        let caller = background::spawn(
+            thread::Builder::new(),
+            Admission::Slack(slack_bg),
+            move |background| {
+                let _first = call(background, Duration::from_millis(110));
+                let _ = first_done_tx.send(());
+                let second = call(background, Duration::ZERO);
+                let _ = second_entered_tx.send(second);
+            },
+        )
+        .expect("caller starts");
+
+        thread::sleep(Duration::from_millis(15));
+        let mut curr_steps: Vec<Step> = launchers
+            .iter()
+            .map(|l| issue(l, Instant::now() + Duration::from_millis(30)))
+            .collect();
+        drop(prev_steps);
+        first_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first call finishes");
+
+        // Now run 6 pipelined cycles of 15ms wall time (`~90ms` wall total) across all 4 TP ranks
+        // with depth-2 overlap (each step stays in flight for ~30ms across two cycles). Without
+        // monotonic `credited_through` union accounting, 4 ranks x 30ms = 120ms per cycle would
+        // wipe out >= 240ms debt in just 2 cycles (~30ms). With union accounting, 6 cycles credit
+        // only ~90ms total, so `second` MUST still be held back throughout all 6 cycles.
+        prev_steps = curr_steps;
+        curr_steps = launchers
+            .iter()
+            .map(|l| issue(l, Instant::now() + Duration::from_millis(30)))
+            .collect();
+        for _ in 0..6 {
+            thread::sleep(Duration::from_millis(15));
+            drop(prev_steps);
+            prev_steps = curr_steps;
+            curr_steps = launchers
+                .iter()
+                .map(|l| issue(l, Instant::now() + Duration::from_millis(30)))
+                .collect();
+            assert!(
+                second_entered_rx.try_recv().is_err(),
+                "multi-rank pipelined Step::drop must not multiply serving credit and break duty budget"
+            );
+        }
+
+        // Release all launchers so debt clears cleanly and the caller exits.
+        drop(prev_steps);
+        drop(curr_steps);
+        drop(launchers);
+        second_entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("second call enters once launchers exit");
         caller.join().expect("caller ends");
     }
 }

@@ -255,15 +255,18 @@ enum TokenHoldState {
 /// partial-overlap upgrade) and idle GPUs never accrue debt.
 struct DeviceDuty {
     debt: Duration,
+    accrued_at: Instant,
     deadline: Instant,
     serving_observed: bool,
 }
 
 impl Default for DeviceDuty {
     fn default() -> Self {
+        let now = Instant::now();
         Self {
             debt: Duration::ZERO,
-            deadline: Instant::now(),
+            accrued_at: now,
+            deadline: now,
             serving_observed: false,
         }
     }
@@ -1198,17 +1201,32 @@ impl SanitizerSlotRegistry {
         self.changed.notify_all();
     }
 
-    /// Credits a completed live serving step of duration `elapsed` on `device` against any pending
-    /// sanitizer duty-cycle debt. Performs only a single relaxed atomic load when no sanitizer
-    /// replay session is active.
+    /// Credits a completed live serving step of hardware GPU duration `elapsed` on `device`
+    /// against any pending sanitizer duty-cycle debt. Performs only a single relaxed atomic load
+    /// when no sanitizer replay session is active.
+    #[cfg(test)]
     pub(crate) fn record_serving_step(&self, device: DeviceId, elapsed: Duration) {
+        self.record_serving_step_at(device, elapsed, Instant::now());
+    }
+
+    /// Credits a completed live serving step of hardware GPU duration `elapsed` that finished on
+    /// `device` at `completed_at` against any pending sanitizer duty-cycle debt. Steps that
+    /// completed at or before the current debt's `accrued_at` timestamp (for example a pipelined
+    /// step whose host `Job::Resume` ran after a sanitizer step settled) still mark serving active
+    /// on `device` without erasing debt accrued after they finished.
+    pub(crate) fn record_serving_step_at(
+        &self,
+        device: DeviceId,
+        elapsed: Duration,
+        completed_at: Instant,
+    ) {
         if self.duty_sessions.load(Ordering::Relaxed) == 0 || elapsed.is_zero() {
             return;
         }
         let mut state = lock(&self.state);
         let duty = state.duty.entry(device).or_default();
         duty.serving_observed = true;
-        if !duty.debt.is_zero() {
+        if !duty.debt.is_zero() && completed_at > duty.accrued_at {
             duty.debt = duty.debt.saturating_sub(elapsed);
             if duty.debt.is_zero() {
                 self.changed.notify_all();
@@ -1274,6 +1292,7 @@ impl SanitizerSlotRegistry {
         };
         let total = remaining.saturating_add(added);
         duty.debt = total;
+        duty.accrued_at = duty.accrued_at.max(now);
         duty.deadline = now + total;
     }
 
@@ -1418,6 +1437,85 @@ mod tests {
             began.elapsed() < Duration::from_millis(50),
             "12 partial-overlap steps with zero debt on GPUs 2..3 must complete immediately, took {:?}",
             began.elapsed()
+        );
+
+        registry.leave_duty_tracking();
+    }
+
+    #[test]
+    fn duty_ledger_uses_hardware_gpu_exec_and_ignores_pre_accrual_completions() {
+        // Hardware CUDA event `gpu_exec_us` takes precedence over pipelined `device_us` (which
+        // includes stream queue delay and any sanitizer inter-step gap); zero `gpu_exec_us` falls
+        // back to `device_us` for non-CUDA test runners.
+        let pipelined = crate::batch::TimingCounters {
+            queued_us: 100,
+            device_us: 13_500,
+            gpu_exec_us: 6_000,
+            copy_us: 0,
+            host_us: 200,
+        };
+        assert_eq!(pipelined.serving_gpu_exec(), Duration::from_millis(6));
+        let cpu_runner = crate::batch::TimingCounters {
+            device_us: 5_000,
+            ..Default::default()
+        };
+        assert_eq!(cpu_runner.serving_gpu_exec(), Duration::from_millis(5));
+
+        let registry = Arc::new(SanitizerSlotRegistry::default());
+        let cancel = Arc::new(CancelSignal::default());
+        let device = DeviceId(0);
+        registry.enter_duty_tracking();
+
+        // Mark serving active, then accrue 90ms of serving debt (`10ms` sanitizer step at f=0.10).
+        let before_accrual = Instant::now();
+        registry.record_serving_step_at(device, pipelined.serving_gpu_exec(), before_accrual);
+        std::thread::sleep(Duration::from_millis(2));
+        registry.record_sanitizer_step(device, Duration::from_millis(10), 0.10);
+
+        // Stale pre-accrual completions (`completed_at <= accrued_at`) must never erase debt even
+        // if their host `Job::Resume` arrives after `record_sanitizer_step`.
+        for _ in 0..3 {
+            registry.record_serving_step_at(device, Duration::from_millis(50), before_accrual);
+        }
+
+        // Now pay down on another thread using true hardware `gpu_exec` (`6ms` per step). Seven
+        // steps (`42ms`, which would falsely exceed `90ms` if `13.5ms` `device_us` were credited)
+        // must NOT wake the waiter; the remaining eight steps (`15 * 6ms = 90ms`) must wake it
+        // promptly before the 90ms wall-clock deadline.
+        let payer = Arc::clone(&registry);
+        let step_gpu_exec = pipelined.serving_gpu_exec();
+        let (mid_tx, mid_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            let post_accrual = Instant::now();
+            for _ in 0..7 {
+                payer.record_serving_step_at(device, step_gpu_exec, post_accrual);
+            }
+            let _ = mid_tx.send(Instant::now());
+            std::thread::sleep(Duration::from_millis(20));
+            let later = Instant::now();
+            for _ in 0..8 {
+                payer.record_serving_step_at(device, step_gpu_exec, later);
+            }
+        });
+
+        let wait_began = Instant::now();
+        registry
+            .wait_duty_budget(&[device], &cancel)
+            .expect("duty wait must complete once full hardware gpu_exec debt is paid");
+        let woke_at = Instant::now();
+        let mid_at = mid_rx.recv().expect("midpoint timestamp");
+        handle.join().unwrap();
+
+        assert!(
+            woke_at >= mid_at + Duration::from_millis(15),
+            "duty waiter woke early after only 42ms hardware gpu_exec (elapsed={:?})",
+            woke_at.duration_since(wait_began)
+        );
+        assert!(
+            woke_at.duration_since(wait_began) < Duration::from_millis(75),
+            "duty waiter should wake on 90ms hardware gpu_exec paydown before 90ms wall deadline, took {:?}",
+            woke_at.duration_since(wait_began)
         );
 
         registry.leave_duty_tracking();

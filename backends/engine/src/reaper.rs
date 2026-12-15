@@ -23,7 +23,10 @@ fn worker() -> Option<&'static Sender<Task>> {
     WORKER
         .get_or_init(|| {
             let (tx, rx) = crossbeam_channel::unbounded::<Task>();
-            let admission = platform::Admission::Slack(platform::step_slack::StepSlack::new());
+            let admission =
+                platform::Admission::Slack(platform::step_slack::StepSlack::with_duty_fraction(
+                    proto::config::DEFAULT_SANITIZER_GPU_BUDGET_FRACTION,
+                ));
             match platform::background::spawn(
                 std::thread::Builder::new().name("reaper".to_owned()),
                 admission,
