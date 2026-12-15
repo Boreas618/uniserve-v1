@@ -439,16 +439,20 @@ impl Buckets {
 /// Foreground startup graph-warmup profile derived from launch context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WarmupProfile {
-    /// Cold start: warms latency-sensitive greedy decode/verify ladders (and all media / expert
-    /// join buckets) without pre-capturing prefill, scored, or sampled combinations.
+    /// Cold start: warms latency-sensitive greedy decode/verify ladders, the widest chunked
+    /// prefill (`PREFILL_WRITE` and `PREFILL_GREEDY`) buckets per family so any GPU assuming a
+    /// prefill role (including live `D -> P` or `Unified` switches) executes chunked prefill via
+    /// CUDA graphs on step 1, and all media / expert join buckets, without pre-capturing scored,
+    /// sampled, or intermediate prefill tiers.
     Cold,
     /// Co-resident epoch replacement succeeding a live predecessor: bounds warmed decode/verify
     /// rows to the smallest tier holding `active_rows` (all tiers when `0`), includes sampled
-    /// decode/verify tiers in that same active window when `warm_sampled` is true, and when
-    /// `active_rows > 0 && block_tokens > 1`, pre-captures the compact continuation-tail prefill
-    /// buckets (`tokens <= active_rows * (block_tokens - 1)`) at the active row tier so migrated
-    /// requests' uncheckpointed sub-block tails execute via CUDA graphs on step 1 instead of
-    /// falling back to eager + background capture during the switchover pause window.
+    /// decode/verify tiers (and the widest `PREFILL_OUTPUT` bucket) when `warm_sampled` is true,
+    /// warms the widest chunked prefill (`PREFILL_WRITE` and `PREFILL_GREEDY`) buckets per family,
+    /// and when `active_rows > 0 && block_tokens > 1`, pre-captures the compact continuation-tail
+    /// prefill buckets (`tokens <= active_rows * (block_tokens - 1)`) at the active row tier so
+    /// migrated requests' uncheckpointed sub-block tails execute via CUDA graphs on step 1 instead
+    /// of falling back to eager + background capture during the switchover pause window.
     Replace {
         warm_sampled: bool,
         active_rows: u32,
@@ -477,15 +481,17 @@ impl WarmupProfile {
 /// Picks the latency-sensitive active working set captured before an epoch starts serving:
 /// - All expert-join and media buckets.
 /// - Per `(function, capacity, microbatches, extent)` family:
-///   - If the family has decode/verify buckets: greedy decode/verify tiers (or all decode tiers
-///     when no greedy tier exists), capped to the smallest tier holding `active_rows` under
-///     [`WarmupProfile::Replace`] when `active_rows > 0`, plus sampled decode/verify tiers up to
-///     that same row bound when `warm_sampled` is true. Prefill and scored buckets are left out
-///     of synchronous foreground startup capture so startup and co-resident replacement cutover
-///     stay fast and VRAM-bounded; on first hit they execute immediately via non-blocking eager
-///     while asynchronously capturing and instantiating their CUDA graphs off the serving thread.
-///   - If a family has only prefill buckets (e.g. a prefill-only or encoder runner): the widest
-///     greedy prefill bucket (or widest prefill bucket).
+///   - Decode/verify buckets: greedy decode/verify tiers (or all decode tiers when no greedy tier
+///     exists), capped to the smallest tier holding `active_rows` under [`WarmupProfile::Replace`]
+///     when `active_rows > 0`, plus sampled decode/verify tiers up to that same row bound when
+///     `warm_sampled` is true.
+///   - Prefill buckets: the widest `PREFILL_WRITE` and widest `PREFILL_GREEDY` bucket per function
+///     (plus widest `PREFILL_OUTPUT` when `warm_sampled` is true, or the widest prefill bucket as
+///     fallback for prefill-only families without write/greedy modes). Because `capture_order`
+///     captures largest-first, warming these two chunked-prefill buckets adds zero peak VRAM while
+///     preventing eager fallback and contended background instantiation whenever a replica takes
+///     prefill traffic for the first time (cold start or live `D -> P` / `Unified` role switch).
+///     Intermediate prefill tiers and `PREFILL_SCORED` remain lazy-captured on demand.
 ///
 /// Preserves the relative order of `buckets`.
 pub(crate) fn hot_startup_buckets(buckets: &[Bucket], profile: WarmupProfile) -> Vec<Bucket> {
@@ -515,59 +521,77 @@ pub(crate) fn hot_startup_buckets(buckets: &[Bucket], profile: WarmupProfile) ->
     for family in families.into_values() {
         let mut decode_by_fn: std::collections::BTreeMap<&str, Vec<&Bucket>> =
             std::collections::BTreeMap::new();
+        let mut prefill_by_fn: std::collections::BTreeMap<&str, Vec<&Bucket>> =
+            std::collections::BTreeMap::new();
         for &bucket in &family {
             if bucket.is_decode() {
                 decode_by_fn
                     .entry(bucket.function.as_ref())
                     .or_default()
                     .push(bucket);
+            } else if bucket.is_prefill() {
+                prefill_by_fn
+                    .entry(bucket.function.as_ref())
+                    .or_default()
+                    .push(bucket);
             }
         }
-        if !decode_by_fn.is_empty() {
-            for decode_any in decode_by_fn.into_values() {
-                let decode_greedy: Vec<&Bucket> = decode_any
-                    .iter()
-                    .copied()
-                    .filter(|b| b.mode.is_greedy())
-                    .collect();
-                let primary = if decode_greedy.is_empty() {
-                    &decode_any
-                } else {
-                    &decode_greedy
-                };
-                select_rows_up_to(primary, active_rows, &mut selected);
-
-                if warm_sampled {
-                    let decode_sampled: Vec<&Bucket> = decode_any
-                        .iter()
-                        .copied()
-                        .filter(|b| !b.mode.is_greedy())
-                        .collect();
-                    select_rows_up_to(&decode_sampled, active_rows, &mut selected);
-                }
-            }
-            continue;
-        }
-
-        // Prefill-only families (no decode/progress ladder) warm their widest greedy/fallback
-        // bucket per function.
-        let mut prefill_by_fn: std::collections::BTreeMap<&str, Vec<&Bucket>> =
-            std::collections::BTreeMap::new();
-        for &bucket in &family {
-            prefill_by_fn
-                .entry(bucket.function.as_ref())
-                .or_default()
-                .push(bucket);
-        }
-        for group in prefill_by_fn.into_values() {
-            let prefill_widest = group
+        let has_decode = !decode_by_fn.is_empty();
+        for decode_any in decode_by_fn.into_values() {
+            let decode_greedy: Vec<&Bucket> = decode_any
                 .iter()
                 .copied()
-                .filter(|b| b.mode == StepMode::PREFILL_GREEDY)
-                .max_by_key(|b| (b.tokens, b.rows))
-                .or_else(|| group.iter().copied().max_by_key(|b| (b.tokens, b.rows)));
-            if let Some(bucket) = prefill_widest {
-                selected.insert(bucket.clone());
+                .filter(|b| b.mode.is_greedy())
+                .collect();
+            let primary = if decode_greedy.is_empty() {
+                &decode_any
+            } else {
+                &decode_greedy
+            };
+            select_rows_up_to(primary, active_rows, &mut selected);
+
+            if warm_sampled {
+                let decode_sampled: Vec<&Bucket> = decode_any
+                    .iter()
+                    .copied()
+                    .filter(|b| !b.mode.is_greedy())
+                    .collect();
+                select_rows_up_to(&decode_sampled, active_rows, &mut selected);
+            }
+        }
+
+        // Warm the widest chunked-prefill (`PREFILL_WRITE` and `PREFILL_GREEDY`, plus
+        // `PREFILL_OUTPUT` when sampled traffic is active) per function in every family so
+        // replicas switching from Decode to Prefill or Unified never hit cold graph capture +
+        // eager fallback on their first prefill steps.
+        for group in prefill_by_fn.into_values() {
+            let mut matched = false;
+            for mode in [StepMode::PREFILL_WRITE, StepMode::PREFILL_GREEDY] {
+                if let Some(widest) = group
+                    .iter()
+                    .copied()
+                    .filter(|b| b.mode == mode)
+                    .max_by_key(|b| (b.tokens, b.rows))
+                {
+                    selected.insert(widest.clone());
+                    matched = true;
+                }
+            }
+            if warm_sampled
+                && let Some(widest) = group
+                    .iter()
+                    .copied()
+                    .filter(|b| b.mode == StepMode::PREFILL_OUTPUT)
+                    .max_by_key(|b| (b.tokens, b.rows))
+            {
+                selected.insert(widest.clone());
+                matched = true;
+            }
+            if !matched
+                && !has_decode
+                && let Some(fallback) = group.iter().copied().max_by_key(|b| (b.tokens, b.rows))
+            {
+                selected.insert(fallback.clone());
             }
         }
     }
@@ -1375,21 +1399,30 @@ mod tests {
         assert!(all.len() > 200);
 
         let cold_hot = hot_startup_buckets(&all, WarmupProfile::Cold);
-        // Cold start warms the greedy decode ladder only; prefill, sampled, and scored buckets
-        // are not pre-captured at startup.
-        assert_eq!(cold_hot.len(), 5);
+        // Cold start warms the greedy decode ladder plus the widest chunked prefill
+        // (`PREFILL_WRITE` and `PREFILL_GREEDY`) buckets so any replica assuming a prefill role
+        // runs graphed prefill immediately; sampled, scored, and intermediate prefill tiers remain
+        // lazy.
+        assert_eq!(cold_hot.len(), 7);
         for rows in [1, 8, 16, 32, 64] {
             assert!(cold_hot.contains(&Bucket::decode(rows, true)));
         }
+        assert!(cold_hot.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_WRITE)));
+        assert!(cold_hot.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_GREEDY)));
         assert!(
             !cold_hot
                 .iter()
                 .any(|b| b.is_decode() && !b.mode.is_greedy())
         );
-        assert!(!cold_hot.iter().any(Bucket::is_prefill));
+        assert!(
+            !cold_hot
+                .iter()
+                .any(|b| b.mode == StepMode::PREFILL_OUTPUT || b.mode == StepMode::PREFILL_SCORED)
+        );
+        assert!(!cold_hot.contains(&Bucket::prefill(16, 512, StepMode::PREFILL_GREEDY)));
 
         // Co-resident greedy replacement at concurrency 16 with `block_tokens = 0` bounds decode
-        // tiers to <= 16 without prefill.
+        // tiers to <= 16 plus the widest `PREFILL_WRITE` and `PREFILL_GREEDY` buckets.
         let greedy_replace = hot_startup_buckets(
             &all,
             WarmupProfile::Replace {
@@ -1398,18 +1431,22 @@ mod tests {
                 block_tokens: 0,
             },
         );
-        assert_eq!(greedy_replace.len(), 3);
+        assert_eq!(greedy_replace.len(), 5);
         for rows in [1, 8, 16] {
             assert!(greedy_replace.contains(&Bucket::decode(rows, true)));
         }
         assert!(!greedy_replace.contains(&Bucket::decode(32, true)));
         assert!(!greedy_replace.contains(&Bucket::decode(64, true)));
-        assert!(!greedy_replace.iter().any(Bucket::is_prefill));
+        assert!(greedy_replace.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_WRITE)));
+        assert!(greedy_replace.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_GREEDY)));
+        assert!(!greedy_replace.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_OUTPUT)));
+        assert!(!greedy_replace.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_SCORED)));
 
         // Co-resident greedy replacement at concurrency 16 with `block_tokens = 16` warms the same
-        // decode tiers plus compact continuation-tail prefill buckets across all row tiers up to 16
-        // (`rows <= 16`, `tokens <= rows * 15`, `PREFILL_WRITE` and `PREFILL_GREEDY` only),
-        // covering partial-wave landing steps without cold captures.
+        // decode tiers + widest chunked prefill buckets plus compact continuation-tail prefill
+        // buckets across all row tiers up to 16 (`rows <= 16`, `tokens <= rows * 15`,
+        // `PREFILL_WRITE` and `PREFILL_GREEDY` only), covering partial-wave landing steps without
+        // cold captures.
         let tail_replace = hot_startup_buckets(
             &all,
             WarmupProfile::Replace {
@@ -1421,6 +1458,8 @@ mod tests {
         for rows in [1, 8, 16] {
             assert!(tail_replace.contains(&Bucket::decode(rows, true)));
         }
+        assert!(tail_replace.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_WRITE)));
+        assert!(tail_replace.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_GREEDY)));
         assert!(tail_replace.contains(&Bucket::prefill(1, 32, StepMode::PREFILL_GREEDY)));
         assert!(tail_replace.contains(&Bucket::prefill(8, 32, StepMode::PREFILL_GREEDY)));
         assert!(tail_replace.contains(&Bucket::prefill(8, 64, StepMode::PREFILL_GREEDY)));
@@ -1434,7 +1473,8 @@ mod tests {
         assert!(!tail_replace.contains(&Bucket::prefill(16, 64, StepMode::PREFILL_OUTPUT)));
         assert!(!tail_replace.contains(&Bucket::prefill(16, 64, StepMode::PREFILL_SCORED)));
 
-        // Idle sampled replacement warms both greedy and sampled decode tiers without prefill.
+        // Idle sampled replacement warms both greedy and sampled decode tiers plus widest
+        // `PREFILL_WRITE`, `PREFILL_GREEDY`, and `PREFILL_OUTPUT` (excluding `PREFILL_SCORED`).
         let hot = hot_startup_buckets(
             &all,
             WarmupProfile::Replace {
@@ -1443,12 +1483,15 @@ mod tests {
                 block_tokens: 16,
             },
         );
-        assert_eq!(hot.len(), 10);
+        assert_eq!(hot.len(), 13);
         for rows in [1, 8, 16, 32, 64] {
             assert!(hot.contains(&Bucket::decode(rows, true)));
             assert!(hot.contains(&Bucket::decode(rows, false)));
         }
-        assert!(!hot.iter().any(Bucket::is_prefill));
+        assert!(hot.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_WRITE)));
+        assert!(hot.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_GREEDY)));
+        assert!(hot.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_OUTPUT)));
+        assert!(!hot.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_SCORED)));
 
         // `load_plan_buckets` plans the startup decode set plus every independent
         // `(mode, stride, tokens, logits, is_greedy)` native-plan tier without inflating
@@ -1563,15 +1606,23 @@ mod tests {
             microbatches: 1,
         };
 
-        // Cold start warms all 9 verify_greedy tiers and leaves prefills/sampled out of startup.
+        // Cold start warms all 9 verify_greedy tiers plus the widest `PREFILL_WRITE` and
+        // `PREFILL_GREEDY` buckets, leaving sampled, scored, and smaller prefill tiers out.
         let cold_hot = hot_startup_buckets(&all, WarmupProfile::Cold);
-        assert_eq!(cold_hot.len(), 9);
+        assert_eq!(cold_hot.len(), 11);
         for rows in [1, 2, 4, 8, 16, 24, 32, 48, 64] {
             assert!(cold_hot.contains(&verify(rows, true)));
         }
-        assert!(!cold_hot.iter().any(Bucket::is_prefill));
+        assert!(cold_hot.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_WRITE)));
+        assert!(cold_hot.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_GREEDY)));
+        assert!(
+            !cold_hot
+                .iter()
+                .any(|b| b.mode == StepMode::PREFILL_OUTPUT || b.mode == StepMode::PREFILL_SCORED)
+        );
 
-        // Co-resident greedy replacement at active_rows=16 with block_tokens=0 warms [1, 2, 4, 8, 16] only.
+        // Co-resident greedy replacement at active_rows=16 with block_tokens=0 warms
+        // [1, 2, 4, 8, 16] plus the widest `PREFILL_WRITE` and `PREFILL_GREEDY` buckets.
         let greedy_c16 = hot_startup_buckets(
             &all,
             WarmupProfile::Replace {
@@ -1580,15 +1631,18 @@ mod tests {
                 block_tokens: 0,
             },
         );
-        assert_eq!(greedy_c16.len(), 5);
+        assert_eq!(greedy_c16.len(), 7);
         for rows in [1, 2, 4, 8, 16] {
             assert!(greedy_c16.contains(&verify(rows, true)));
         }
         for rows in [24, 32, 48, 64] {
             assert!(!greedy_c16.contains(&verify(rows, true)));
         }
+        assert!(greedy_c16.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_WRITE)));
+        assert!(greedy_c16.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_GREEDY)));
 
-        // Co-resident sampled replacement at active_rows=8 with block_tokens=0 warms both greedy and sampled <= 8.
+        // Co-resident sampled replacement at active_rows=8 with block_tokens=0 warms greedy and
+        // sampled <= 8 plus widest `PREFILL_WRITE`, `PREFILL_GREEDY`, and `PREFILL_OUTPUT`.
         let sampled_c8 = hot_startup_buckets(
             &all,
             WarmupProfile::Replace {
@@ -1597,13 +1651,16 @@ mod tests {
                 block_tokens: 0,
             },
         );
-        assert_eq!(sampled_c8.len(), 8);
+        assert_eq!(sampled_c8.len(), 11);
         for rows in [1, 2, 4, 8] {
             assert!(sampled_c8.contains(&verify(rows, true)));
             assert!(sampled_c8.contains(&verify(rows, false)));
         }
         assert!(!sampled_c8.contains(&verify(16, false)));
-        assert!(!sampled_c8.iter().any(Bucket::is_prefill));
+        assert!(sampled_c8.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_WRITE)));
+        assert!(sampled_c8.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_GREEDY)));
+        assert!(sampled_c8.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_OUTPUT)));
+        assert!(!sampled_c8.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_SCORED)));
 
         // `load_plan_buckets` covers every independent `(mode, stride, tokens, logits, is_greedy)`
         // native-plan tier (all 9 verify greedy + all 9 verify sampled tiers, all 16 prefill token
