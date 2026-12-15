@@ -65,6 +65,16 @@ const ROUTED_MOE: Source = Source::Cuda {
     module: "routed_moe_build",
 };
 
+/// Blackwell `sm_100a` zero-SMEM PDL helpers for `TEP` and `DEP` (`ExpertUnion`) MoE routing,
+/// slot permutation, masked local-shard combine, and post-combine shared-expert addition.
+const MOE_EXCHANGE_SM100: Source = Source::Cuda {
+    files: &[
+        hlse::kernel_file!("moe_exchange_build.py", "moe_exchange_build.py"),
+        hlse::kernel_file!("moe_exchange_sm100.cu", "moe_exchange_sm100.cu"),
+    ],
+    module: "moe_exchange_build",
+};
+
 /// Compiles and launches one cubin from [`MOE_SM100`] over `grid`.
 fn launch_moe_cuda(
     constants: &[Constant],
@@ -588,6 +598,11 @@ fn launch_sm100_expert_down(
     let sms = device_sms()?;
     let max_ctas = expert_down_max_ctas(grouping, sms);
     let grid_blocks = (grouping.tiles * (width / 256)).clamp(1, max_ctas);
+    let mode = if out.dtype() == DType::F32 {
+        3i64
+    } else {
+        0i64
+    };
     let module = compute::module(MOE_SM100, &[("kernel", Value::Text("expert_dn_native"))])?;
     let mut args = [
         Arg::Read(h_codes),
@@ -606,7 +621,7 @@ fn launch_sm100_expert_down(
         Arg::from(grid_blocks),
         Arg::from(0i64),
         Arg::from(0i64),
-        Arg::from(0i64),
+        Arg::from(mode),
     ];
     compute::launch(&module, Grid::linear(1), &mut args)
 }
@@ -1219,6 +1234,196 @@ impl Kernel<Combine> for CombineKernel {
             [tokens, width.div_ceil(1024), 1],
         )
     }
+}
+
+/// Unpacks `routes [tokens, 2*top]` I32 (applying optional `slots [experts]` U32 permutation)
+/// into `ids [tokens, top]` U32 and `weights [tokens, top]` F32 for
+/// `collective::dispatch(Axis::Experts, ...)`.
+pub fn launch_unpack_routes(
+    routes: &Tensor,
+    slots: Option<&Tensor>,
+    ids: &mut Tensor,
+    weights: &mut Tensor,
+) -> Result<()> {
+    let tokens = routes.len();
+    let top = ids.width();
+    if tokens == 0 {
+        return Ok(());
+    }
+    let experts = slots.map_or(0, Tensor::len);
+    let module = compute::module(MOE_EXCHANGE_SM100, &[])?;
+    let mut args = [
+        Arg::Read(routes),
+        match slots {
+            Some(s) => Arg::Read(s),
+            None => Arg::from(0usize),
+        },
+        Arg::Write(ids),
+        Arg::Write(weights),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(tokens),
+        Arg::from(0usize),
+        Arg::from(top),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(experts),
+        Arg::from(0usize),
+    ];
+    compute::launch(&module, Grid::linear(1), &mut args)
+}
+
+/// Packs `dispatched.{ids, weights}` respecting `live [1]` U32 into `routes [received, 2*top]`
+/// I32 (writing `-1` expert ids for padding rows `>= live` so `Align` skips them).
+pub fn launch_pack_dispatched_routes(
+    ids: &Tensor,
+    weights: &Tensor,
+    live: Option<&Tensor>,
+    routes: &mut Tensor,
+) -> Result<()> {
+    let tokens = ids.len();
+    let top = ids.width();
+    if tokens == 0 {
+        return Ok(());
+    }
+    let module = compute::module(MOE_EXCHANGE_SM100, &[])?;
+    let mut args = [
+        Arg::Write(routes),
+        Arg::from(0usize),
+        Arg::Read(ids),
+        Arg::Read(weights),
+        match live {
+            Some(l) => Arg::Read(l),
+            None => Arg::from(0usize),
+        },
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(tokens),
+        Arg::from(0usize),
+        Arg::from(top),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(1usize),
+    ];
+    compute::launch(&module, Grid::linear(1), &mut args)
+}
+
+/// Remaps `routes[:, 0..top]` in place through `slots [experts]` U32 when `expert_order`
+/// permutes checkpoint expert ids.
+pub fn launch_remap_routes(routes: &mut Tensor, slots: &Tensor) -> Result<()> {
+    let tokens = routes.len();
+    let top = routes.width() / 2;
+    if tokens == 0 {
+        return Ok(());
+    }
+    let module = compute::module(MOE_EXCHANGE_SM100, &[])?;
+    let mut args = [
+        Arg::Write(routes),
+        Arg::Read(slots),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(tokens),
+        Arg::from(0usize),
+        Arg::from(top),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(slots.len()),
+        Arg::from(4usize),
+    ];
+    compute::launch(&module, Grid::linear(1), &mut args)
+}
+
+/// Native Blackwell PDL masked combine: sums `products [tokens * top, hidden]` (FP32 or BF16)
+/// in exact route order `k = 0..top-1` where `first <= routes[t, k] < first + held`, adds optional
+/// FP32 `shared [tokens, hidden]`, zeroes padding rows past optional `live [1]` U32, and writes
+/// `out [tokens, hidden]` (FP32 or BF16).
+pub fn launch_combine_masked(
+    products: &Tensor,
+    routes: &Tensor,
+    shared: Option<&Tensor>,
+    live: Option<&Tensor>,
+    first: usize,
+    held: usize,
+    out: &mut Tensor,
+) -> Result<()> {
+    let (tokens, hidden) = (out.len(), out.width());
+    let top = routes.width() / 2;
+    if tokens == 0 {
+        return Ok(());
+    }
+    let op = match (products.dtype(), out.dtype()) {
+        (DType::Bf16, DType::Bf16) => 2usize,
+        (DType::F32, DType::F32) => 5usize,
+        (DType::F32, DType::Bf16) => 6usize,
+        (p, o) => {
+            return Err(Error::new(format!(
+                "combine_masked: unsupported dtype pair ({}, {})",
+                p.name(),
+                o.name()
+            )));
+        }
+    };
+    let module = compute::module(MOE_EXCHANGE_SM100, &[])?;
+    let mut args = [
+        Arg::Read(routes),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        match live {
+            Some(l) => Arg::Read(l),
+            None => Arg::from(0usize),
+        },
+        Arg::Read(products),
+        match shared {
+            Some(s) => Arg::Read(s),
+            None => Arg::from(0usize),
+        },
+        Arg::Write(out),
+        Arg::from(tokens),
+        Arg::from(hidden),
+        Arg::from(top),
+        Arg::from(first),
+        Arg::from(held),
+        Arg::from(0usize),
+        Arg::from(op),
+    ];
+    compute::launch(&module, Grid::linear(1), &mut args)
+}
+
+/// Native Blackwell PDL single-rounding addition `out = bf16(float(routed) + shared)` after
+/// `collective::combine` under `DEP`.
+pub fn launch_add_bf16_f32(routed: &Tensor, shared: &Tensor, out: &mut Tensor) -> Result<()> {
+    let (tokens, hidden) = (out.len(), out.width());
+    if tokens == 0 {
+        return Ok(());
+    }
+    let module = compute::module(MOE_EXCHANGE_SM100, &[])?;
+    let mut args = [
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::Read(routed),
+        Arg::Read(shared),
+        Arg::Write(out),
+        Arg::from(tokens),
+        Arg::from(hidden),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(3usize),
+    ];
+    compute::launch(&module, Grid::linear(1), &mut args)
 }
 
 pub(super) fn register() {

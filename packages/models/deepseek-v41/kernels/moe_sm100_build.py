@@ -120,7 +120,7 @@ def compile(request):
                 "w_ptr": "*u8",
                 "ws_raw_ptr": "*u8",
                 "accum_ptr": "*fp32",
-                "out_ptr": "*bf16",
+                "out_ptr": "*u8",
                 "width": "i64",
                 "depth": "i64",
                 "held": "i64",

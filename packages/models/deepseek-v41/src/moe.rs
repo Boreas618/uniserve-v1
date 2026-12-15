@@ -18,7 +18,7 @@
 use std::ops::Range;
 
 use hlse::checkpoint::{AxisRuns, Layout, Rows, Tiles};
-use hlse::compute::Started;
+use hlse::compute::{Started, collective};
 use layers::ops::{Gemm, GemmArgs};
 use layers::prelude::*;
 
@@ -31,12 +31,186 @@ use crate::kernels::{
     RoutedExperts, RoutedExpertsArgs, RouterOverlap, RouterOverlapArgs, RouterPhase,
     SHARED_OVERLAP_MAX_TOKENS, SharedDownCombine, SharedDownCombineArgs, SharedOverlapArgs,
     SharedOverlapCombine, SharedOverlapCombineArgs, SharedUpSwigluQuant, SharedUpSwigluQuantArgs,
-    SwigluQuant, SwigluQuantArgs, device_sms, expert_down_joins_before, routed_record_len,
-    router_is_overlapped, router_records, router_route_align_is_overlapped, router_scratch,
-    shared_down_is_overlapped, shared_is_overlapped, start_router, start_shared_down,
-    start_shared_expert, supports_down_accum, supports_routed_experts, supports_sm100_moe,
+    SwigluQuant, SwigluQuantArgs, device_sms, expert_down_joins_before, is_sm10x,
+    launch_add_bf16_f32, launch_combine_masked, launch_pack_dispatched_routes, launch_remap_routes,
+    launch_unpack_routes, routed_record_len, router_is_overlapped, router_records,
+    router_route_align_is_overlapped, router_scratch, shared_down_is_overlapped,
+    shared_is_overlapped, start_router, start_shared_down, start_shared_expert,
+    supports_down_accum, supports_routed_experts, supports_sm100_moe,
 };
-use crate::linear::BlockScaled;
+use crate::linear::{BlockScaled, quantize};
+
+/// Resolved sharding and execution mode for one MoE block on one rank.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MoePlacement {
+    /// Physical slot range this rank holds (`0..experts` when `all_local`).
+    pub(crate) held: Range<usize>,
+    /// Per-rank intermediate width (`576` on TP4, `2304` on TEP4/DEP4/TP1).
+    pub(crate) inter_local: usize,
+    /// Intermediate-dimension split when sharding each expert's width (`TP2`/`TP4`), `None` when
+    /// holding whole experts (`TEP4`/`DEP4`/`TP1`/fallback).
+    pub(crate) inter_split: Option<Split>,
+    /// Whether this rank holds every logical expert (`TP4`/`TP2`/`TP1`, or DSpark under `DEP`).
+    pub(crate) all_local: bool,
+    /// Whether routed tokens are exchanged across `Axis::Experts` (`DEP` `ExpertUnion`).
+    pub(crate) exchanges: bool,
+    /// Whether the final block output is a partial sum requiring `Axis::Tensor` all-reduce.
+    pub(crate) reduces: bool,
+    /// Whether the shared expert's output is a partial sum requiring `Axis::Tensor` all-reduce.
+    pub(crate) shared_reduces: bool,
+}
+
+impl MoePlacement {
+    /// Resolves expert and intermediate sharding from `mesh`:
+    /// - `TP4` (`tensor=4, experts=1, exchange=false`): every rank holds all experts sliced to
+    ///   `inter / 4 = 576` (`all_local = true`, `reduces = true`).
+    /// - `TEP4` / `DP2xTEP4` (`tensor=4, experts=4, exchange=false`): each rank holds `1/4` of
+    ///   whole experts (`96 x 2304` target, `32 x 2304` DSpark) and reduces over `Axis::Tensor`.
+    /// - `DEP4` (`tensor=1, experts=4, exchange=true`): target layers hold `1/4` of whole experts
+    ///   (`96 x 2304`) and exchange tokens via `collective::dispatch`/`combine`; DSpark's 3
+    ///   lightweight `128/3` layers replicate locally (`128 x 2304`, `+5.0 GiB/GPU`) to avoid
+    ///   single-`meta.routed` conflicts, `live_tokens < 3 * rows` truncation on short prefills,
+    ///   and 3 extra cross-GPU roundtrips per step.
+    pub(crate) fn resolve(
+        mesh: &DeviceMesh,
+        experts: usize,
+        intermediate: usize,
+        is_drafter: bool,
+    ) -> Result<Self> {
+        let tensor_parts = mesh.tensor.parts as usize;
+        let expert_parts = mesh.experts.parts as usize;
+
+        if is_drafter && mesh.exchanges_experts() {
+            let expert_tensor = mesh.tensor;
+            let tp_inter = tensor_parts > 1
+                && intermediate.is_multiple_of(tensor_parts)
+                && (intermediate / tensor_parts).is_multiple_of(64);
+            let (inter_local, inter_split) = if tp_inter {
+                (intermediate / tensor_parts, Some(expert_tensor))
+            } else {
+                (intermediate, None)
+            };
+            return Ok(Self {
+                held: 0..experts,
+                inter_local,
+                inter_split,
+                all_local: true,
+                exchanges: false,
+                reduces: tensor_parts > 1,
+                shared_reduces: tensor_parts > 1,
+            });
+        }
+
+        let expert_tensor = mesh.expert_tensor();
+        let et_parts = expert_tensor.parts as usize;
+        let tp_intermediate = expert_parts == 1
+            && et_parts > 1
+            && intermediate.is_multiple_of(et_parts)
+            && (intermediate / et_parts).is_multiple_of(64);
+
+        if expert_parts > 1 {
+            if !experts.is_multiple_of(expert_parts) {
+                return Err(Error::new(format!(
+                    "{experts} experts cannot shard evenly across {expert_parts} expert ranks"
+                )));
+            }
+            if et_parts > 1
+                && (!intermediate.is_multiple_of(et_parts)
+                    || !(intermediate / et_parts).is_multiple_of(64))
+            {
+                return Err(Error::new(format!(
+                    "expert intermediate {intermediate} over {et_parts} expert-tensor ranks must \
+                     divide into multiples of 64"
+                )));
+            }
+            let exchanges = mesh.exchanges_experts();
+            return Ok(Self {
+                held: mesh.experts.range(experts),
+                inter_local: intermediate / et_parts,
+                inter_split: (et_parts > 1).then_some(expert_tensor),
+                all_local: false,
+                exchanges,
+                reduces: !exchanges && tensor_parts > 1,
+                shared_reduces: tensor_parts > 1,
+            });
+        }
+
+        if tp_intermediate {
+            return Ok(Self {
+                held: 0..experts,
+                inter_local: intermediate / et_parts,
+                inter_split: Some(expert_tensor),
+                all_local: true,
+                exchanges: false,
+                reduces: tensor_parts > 1,
+                shared_reduces: tensor_parts > 1,
+            });
+        }
+
+        if !experts.is_multiple_of(tensor_parts) {
+            return Err(Error::new(format!(
+                "{experts} experts over {tensor_parts} ranks"
+            )));
+        }
+
+        Ok(Self {
+            held: mesh.tensor.range(experts),
+            inter_local: intermediate,
+            inter_split: None,
+            all_local: tensor_parts == 1,
+            exchanges: false,
+            reduces: tensor_parts > 1,
+            shared_reduces: tensor_parts > 1,
+        })
+    }
+}
+
+/// Resolves an optional `moe_config.expert_order` permutation for `block` into the checkpoint
+/// expert ids held in `window`, the `expert -> physical slot` map (`slots`), and whether the
+/// mapping is identity (`0..experts`).
+pub(crate) fn resolve_expert_order(
+    block: &str,
+    experts: usize,
+    window: &Range<usize>,
+    order: &[u32],
+) -> Result<(Vec<usize>, Vec<u32>, bool)> {
+    if order.is_empty() {
+        return Ok((
+            window.clone().collect(),
+            (0..experts as u32).collect(),
+            true,
+        ));
+    }
+    if order.len() != experts {
+        return Err(Error::new(format!(
+            "the order of {block} names {} of its {experts} experts",
+            order.len()
+        )));
+    }
+    let mut slots = vec![u32::MAX; experts];
+    let mut identity = true;
+    for (slot, &expert) in order.iter().enumerate() {
+        let Some(entry) = slots.get_mut(expert as usize) else {
+            return Err(Error::new(format!(
+                "the order of {block} names expert {expert} out of {experts}"
+            )));
+        };
+        if *entry != u32::MAX {
+            return Err(Error::new(format!(
+                "the order of {block} repeats expert {expert}"
+            )));
+        }
+        *entry = slot as u32;
+        if expert as usize != slot {
+            identity = false;
+        }
+    }
+    let held_experts = order[window.clone()]
+        .iter()
+        .map(|&expert| expert as usize)
+        .collect();
+    Ok((held_experts, slots, identity))
+}
 
 /// A layer's routed experts and its shared expert, on one rank.
 pub struct Experts {
@@ -52,30 +226,39 @@ pub struct Experts {
     up_gate: (Tensor, Tensor),
     /// `[held, hidden, inter_local / 2]` I8 and `[held, hidden, inter_local / 32]`.
     down: (Tensor, Tensor),
-    /// The shared expert's `[w1 | w3]` and `w2`, sharded identically to the routed experts.
+    /// The shared expert's `[w1 | w3]` and `w2`, sharded across `mesh.tensor`.
     shared_up_gate: BlockScaled,
     shared_down: BlockScaled,
+    /// `[experts]` U32 on the device: checkpoint expert id -> physical slot id.
+    slots: Tensor,
+    /// Whether `slots` is identity (`0..experts`).
+    identity_slots: bool,
+    /// Physical slot window this rank holds (`first .. first + count`).
     held: Range<usize>,
-    /// Whether this rank holds all `experts` (TP intermediate-sharding or TP=1).
+    /// Whether this rank holds all `experts` (TP intermediate-sharding, TP=1, or DEP DSpark).
     all_local: bool,
+    /// Whether routed tokens exchange across `Axis::Experts` (`DEP` `ExpertUnion`).
+    exchanges: bool,
     top: usize,
     scale: f32,
     limit: f32,
     reduces: bool,
+    shared_reduces: bool,
 }
 
-/// StackedExpertWeights `names` (`w1`, `w2`, `w3` and their `scale`) over `held` experts with per-tensor slice
-/// `selection` into one tensor of `shape`.
+/// StackedExpertWeights `names` (`w1`, `w2`, `w3` and their `scale`) over `held` expert ids with
+/// per-tensor slice `selection` into one tensor of `shape`.
 fn stack_selected(
     experts: &Weights<'_>,
-    held: &Range<usize>,
+    held: &[usize],
     names: &[&str],
     tensor: &str,
     selection: AxisRuns<'_>,
     shape: &[usize],
 ) -> Result<Tensor> {
     let parts: Vec<(Weights<'_>, AxisRuns<'_>)> = held
-        .clone()
+        .iter()
+        .copied()
         .flat_map(|expert| {
             names
                 .iter()
@@ -103,7 +286,7 @@ fn stack_selected(
 /// `[held, 2 · rows, hidden / 32]`, as the portable expert GEMM reads them.
 fn up_gate_scales(
     experts: &Weights<'_>,
-    held: &Range<usize>,
+    held: &[usize],
     rows: Range<usize>,
     hidden: usize,
 ) -> Result<Tensor> {
@@ -141,7 +324,8 @@ fn up_gate_scales(
 
     let slabs = Layout::new(Rows::Stored, Tiles::Swizzled);
     let parts: Vec<(Weights<'_>, AxisRuns<'_>)> = held
-        .clone()
+        .iter()
+        .copied()
         .flat_map(|expert| {
             order.iter().map(move |&(selection, name)| {
                 let at = experts.at(expert).at(name).at("scale").layout(slabs);
@@ -158,12 +342,13 @@ fn up_gate_scales(
 }
 
 impl Experts {
-    /// The block at `weights` (`layers.<layer>.ffn`), at the rank `mesh` places.
+    /// The target decoder block at `weights` (`layers.<layer>.ffn`), at the rank `mesh` places.
     pub fn new(
         hidden: usize,
         moe: &MoeConfig,
         weights: Weights<'_>,
         mesh: &DeviceMesh,
+        block: &str,
     ) -> Result<Self> {
         Self::new_with(
             hidden,
@@ -172,11 +357,14 @@ impl Experts {
             mesh,
             moe.routed.num_experts,
             moe.routed.num_experts_per_tok,
+            block,
+            false,
         )
     }
 
     /// An MoE block with explicit routed expert count `experts` and top-k `top` (shared between
     /// the 384/6 target layers and the 128/3 DSpark draft layers).
+    #[allow(clippy::too_many_arguments)]
     pub fn new_with(
         hidden: usize,
         moe: &MoeConfig,
@@ -184,6 +372,8 @@ impl Experts {
         mesh: &DeviceMesh,
         experts: usize,
         top: usize,
+        block: &str,
+        is_drafter: bool,
     ) -> Result<Self> {
         let split = mesh.tensor;
         let parts = split.parts as usize;
@@ -195,25 +385,16 @@ impl Experts {
             )));
         }
 
-        // Prefer TP intermediate-sharding whenever each rank's intermediate slice is a multiple of
-        // 64 (TP2: 1152, TP4: 576): every rank holds all experts and processes the exact same
-        // routed tokens, eliminating cross-rank straggler skew inside `all_reduce`.
-        let tp_intermediate = parts > 1
-            && intermediate.is_multiple_of(parts)
-            && (intermediate / parts).is_multiple_of(64);
-        if !tp_intermediate && !experts.is_multiple_of(parts) {
-            return Err(Error::new(format!(
-                "{experts} experts over {parts} ranks, {} shared",
-                moe.n_shared_experts
-            )));
-        }
-
-        let (held, inter_local, all_local) = if tp_intermediate {
-            (0..experts, intermediate / parts, true)
+        let placement = MoePlacement::resolve(mesh, experts, intermediate, is_drafter)?;
+        let order = if !is_drafter {
+            hlse::base::routed(block, experts, top, placement.inter_local, hidden)?
         } else {
-            (split.range(experts), intermediate, parts == 1)
+            Vec::new()
         };
-        let count = held.len();
+        let (held_experts, slot_vec, identity_slots) =
+            resolve_expert_order(block, experts, &placement.held, &order)?;
+        let count = held_experts.len();
+        let inter_local = placement.inter_local;
 
         let gate = weights.at("gate");
         let gate_weight = gate
@@ -223,16 +404,17 @@ impl Experts {
             .with_dtype(DType::F32)
             .at("bias")
             .tensor(&[experts], Parallel::None)?;
+        let slots = Tensor::host(&slot_vec, &[slot_vec.len()])?.to_device(&gate_weight)?;
 
         // The routed experts' weights are FP4 E2M1 pairs the checkpoint stores as I8
         // (`quantization_config.expert_dtype`, which `Config` requires to be `fp4`), each block of
         // 32 scaled by an E8M0 exponent.
         let routed = weights.with_dtype(DType::I8).at("experts");
         let routed_scales = weights.with_dtype(DType::E8m0).at("experts");
-        let (up_gate, down) = if tp_intermediate {
-            let row_slice = split.range(intermediate);
-            let col_w_slice = split.range(intermediate / 2);
-            let col_s_slice = split.range(intermediate / 32);
+        let (up_gate, down) = if let Some(inter_split) = placement.inter_split {
+            let row_slice = inter_split.range(intermediate);
+            let col_w_slice = inter_split.range(intermediate / 2);
+            let col_s_slice = inter_split.range(intermediate / 32);
             let row_sel: [(usize, &[Range<usize>]); 1] = [(0, std::slice::from_ref(&row_slice))];
             let col_w_sel: [(usize, &[Range<usize>]); 1] =
                 [(1, std::slice::from_ref(&col_w_slice))];
@@ -242,19 +424,19 @@ impl Experts {
                 (
                     stack_selected(
                         &routed,
-                        &held,
+                        &held_experts,
                         &["w1", "w3"],
                         "weight",
                         row_sel.as_slice(),
                         &[count * 2 * inter_local, hidden / 2],
                     )?
                     .reshape(&[count, 2 * inter_local, hidden / 2])?,
-                    up_gate_scales(&routed_scales, &held, row_slice.clone(), hidden)?,
+                    up_gate_scales(&routed_scales, &held_experts, row_slice.clone(), hidden)?,
                 ),
                 (
                     stack_selected(
                         &routed,
-                        &held,
+                        &held_experts,
                         &["w2"],
                         "weight",
                         col_w_sel.as_slice(),
@@ -263,7 +445,7 @@ impl Experts {
                     .reshape(&[count, hidden, inter_local / 2])?,
                     stack_selected(
                         &routed_scales,
-                        &held,
+                        &held_experts,
                         &["w2"],
                         "scale",
                         col_s_sel.as_slice(),
@@ -278,19 +460,19 @@ impl Experts {
                 (
                     stack_selected(
                         &routed,
-                        &held,
+                        &held_experts,
                         &["w1", "w3"],
                         "weight",
                         whole,
                         &[count * 2 * inter_local, hidden / 2],
                     )?
                     .reshape(&[count, 2 * inter_local, hidden / 2])?,
-                    up_gate_scales(&routed_scales, &held, 0..inter_local, hidden)?,
+                    up_gate_scales(&routed_scales, &held_experts, 0..inter_local, hidden)?,
                 ),
                 (
                     stack_selected(
                         &routed,
-                        &held,
+                        &held_experts,
                         &["w2"],
                         "weight",
                         whole,
@@ -299,7 +481,7 @@ impl Experts {
                     .reshape(&[count, hidden, inter_local / 2])?,
                     stack_selected(
                         &routed_scales,
-                        &held,
+                        &held_experts,
                         &["w2"],
                         "scale",
                         whole,
@@ -312,7 +494,8 @@ impl Experts {
 
         // The shared expert is sharded across the tensor-parallel group (column-parallel up/gate,
         // row-parallel down) so its partial sum adds locally to the routed partial before the
-        // single all-reduce per layer.
+        // single all-reduce per layer (or adds locally with zero all-reduce under DEP where
+        // `mesh.tensor.parts == 1`).
         let shared = weights.at("shared_experts");
         let shared_fp8 = shared.with_dtype(DType::Fp8);
         let shared_scale_weights = shared.with_dtype(DType::E8m0);
@@ -358,12 +541,16 @@ impl Experts {
             down,
             shared_up_gate: BlockScaled::from_parts(shared_up_weight, Some(shared_up_scale))?,
             shared_down: BlockScaled::new(shared_fp8.at("w2"), intermediate, hidden, row)?,
-            held,
-            all_local,
+            slots,
+            identity_slots,
+            held: placement.held,
+            all_local: placement.all_local,
+            exchanges: placement.exchanges,
             top,
             scale: moe.routed_scaling_factor,
             limit: moe.swiglu_limit,
-            reduces: split.parts > 1,
+            reduces: placement.reduces,
+            shared_reduces: placement.shared_reduces,
         })
     }
 
@@ -390,6 +577,10 @@ impl Experts {
     where
         F: FnOnce() -> Result<()>,
     {
+        if self.exchanges {
+            return self.forward_exchanged(x, x_codes, x_scales, before_combine);
+        }
+
         let tokens = x.len();
         let hidden = x.width();
         let (top, held) = (self.top, self.held.len());
@@ -398,8 +589,7 @@ impl Experts {
         let intermediate = self.down.0.width() * 2;
         let shared_inter = self.shared_up_gate.features() / 2;
 
-        let shared_fused = if self.all_local
-            && matches!(top, 3 | 6)
+        let shared_fused = if matches!(top, 3 | 6)
             && hidden.is_multiple_of(128)
             && shared_inter.is_multiple_of(64)
             && let (Some((su_w, su_s)), Some((sd_w, sd_s))) = (
@@ -425,7 +615,8 @@ impl Experts {
         let mut down_started: Option<Started<'_>> = None;
         let mut before_combine = Some(before_combine);
 
-        let overlap_router = shared_fused.is_some()
+        let overlap_router = self.identity_slots
+            && shared_fused.is_some()
             && router_is_overlapped(
                 tokens,
                 hidden,
@@ -437,6 +628,7 @@ impl Experts {
             )?;
 
         let overlap_route_align = !overlap_router
+            && self.identity_slots
             && shared_fused.is_some()
             && router_route_align_is_overlapped(
                 tokens,
@@ -469,11 +661,12 @@ impl Experts {
         // `SharedDown -> accum_f32` runs concurrently with `ExpertUp` (`start_shared_down`);
         // otherwise `sh_scales` is pre-swizzled into 1D `128x4 VEC32_UE8M0` for cuBLASLt
         // `Mxfp8Gemm`.
-        let use_down_accum = !overlap_shared
+        let use_down_accum = self.all_local
+            && !overlap_shared
             && x.dtype() == DType::Bf16
             && shared_fused.is_some()
             && supports_down_accum(held, hidden, intermediate, top, grouping.tile);
-        let overlap_shared_down = use_down_accum
+        let overlap_shared_down = (use_down_accum || (!self.all_local && !overlap_shared))
             && (overlap_router || overlap_route_align)
             && match shared_fused {
                 Some((_, _, sd_w, sd_s)) => {
@@ -482,7 +675,7 @@ impl Experts {
                 None => false,
             };
         let alloc_sh_scales = || {
-            if use_down_accum && !overlap_shared_down {
+            if (use_down_accum || !self.all_local) && !overlap_shared_down {
                 Tensor::temporary(
                     &[tokens.next_multiple_of(128) * (shared_inter / 32).next_multiple_of(4)],
                     DType::E8m0,
@@ -496,7 +689,9 @@ impl Experts {
         // run upstream's 8-row chain ([`RoutedExperts`]), which groups the rows by expert itself
         // from `routes`: the router then builds no `Grouping` tile layout (`phase = 6`, or no
         // `Align` after the fallback route).
-        let routed_chain = overlap_shared
+        let routed_chain = self.all_local
+            && self.identity_slots
+            && overlap_shared
             && x.dtype() == DType::Bf16
             && supports_routed_experts(
                 tokens,
@@ -573,6 +768,9 @@ impl Experts {
                             out: routes,
                         })?;
                         drop(logits);
+                        if !self.identity_slots {
+                            launch_remap_routes(routes, &self.slots)?;
+                        }
                         if !routed_chain {
                             call::<Align>(AlignArgs {
                                 routes,
@@ -720,6 +918,9 @@ impl Experts {
                 out: &mut routes,
             })?;
             drop(logits);
+            if !self.identity_slots {
+                launch_remap_routes(&mut routes, &self.slots)?;
+            }
             call::<Align>(AlignArgs {
                 routes: &routes,
                 first: self.held.start,
@@ -863,7 +1064,8 @@ impl Experts {
             // `ExpertDownAccum` serves this expert layout, sum the routed experts' FP32 rows onto
             // it in route order ([`Self::down_onto_shared`]), eliminating `[tokens * top, hidden]`
             // BF16 `products`, `SharedOverlapCombine`, and both intermediate BF16 roundings.
-            if x.dtype() == DType::Bf16
+            if self.all_local
+                && x.dtype() == DType::Bf16
                 && supports_down_accum(held, hidden, intermediate, top, grouping.tile)
             {
                 if let Some(wait_spread) = before_combine.take() {
@@ -881,9 +1083,29 @@ impl Experts {
             {
                 wait_spread()?;
             }
+        } else if !use_down_accum && down_started.map(Started::wait).transpose()?.is_some() {
+            let Some((sh_codes, sh_scales, shared_out)) = down_buffers.take() else {
+                return Err(Error::new(
+                    "a started shared down projection holds no buffers",
+                ));
+            };
+            drop((sh_codes, sh_scales));
+            shared_out_ready = Some(shared_out);
+            if expert_down_joins_before(grouping, device_sms()?)
+                && let Some(wait_spread) = before_combine.take()
+            {
+                wait_spread()?;
+            }
         }
 
-        let mut products = Tensor::temporary(&[tokens * top, hidden], DType::Bf16);
+        let mut products = Tensor::temporary(
+            &[tokens * top, hidden],
+            if self.all_local {
+                DType::Bf16
+            } else {
+                DType::F32
+            },
+        );
         call::<ExpertDown>(ExpertDownArgs {
             h_codes: &h_codes,
             h_scales: &h_scales,
@@ -897,8 +1119,54 @@ impl Experts {
             wait_spread()?;
         }
 
-        let mut out = x.like();
-        if let Some(shared_out) = shared_out_ready {
+        let mut out = if !self.all_local && self.reduces {
+            Tensor::temporary(&[tokens, hidden], DType::F32)
+        } else {
+            x.like()
+        };
+        if !self.all_local {
+            // TEP / expert-sharded path: only routes belonging to `self.held` were computed into
+            // FP32 `products`; sum strictly those local routes plus this rank's shared-expert FP32
+            // output in FP32 so cross-rank reduction (`Axis::Tensor`) completes before the single
+            // BF16 rounding (preventing BF16 catastrophic cancellation across opposite-sign
+            // expert partials).
+            let shared_out = if let Some(shared_out) = shared_out_ready {
+                shared_out
+            } else if let Some((sh_codes, sh_scales)) = shared_ready {
+                let s =
+                    self.shared_down
+                        .local_quantized_input(&sh_codes, &sh_scales, 1, DType::F32)?;
+                drop((sh_codes, sh_scales));
+                s
+            } else {
+                self.shared(x_codes, x_scales)?
+            };
+            if is_sm10x()?
+                && matches!(top, 3 | 6)
+                && hidden.is_multiple_of(8)
+                && matches!(out.dtype(), DType::Bf16 | DType::F32)
+            {
+                launch_combine_masked(
+                    &products,
+                    &routes,
+                    Some(&shared_out),
+                    None,
+                    self.held.start,
+                    held,
+                    &mut out,
+                )?;
+            } else {
+                call::<Combine>(CombineArgs {
+                    products: &products,
+                    routes: &routes,
+                    shared: &shared_out,
+                    first: self.held.start,
+                    held,
+                    out: &mut out,
+                })?;
+            }
+            drop((products, routes, shared_out));
+        } else if let Some(shared_out) = shared_out_ready {
             call::<SharedOverlapCombine>(SharedOverlapCombineArgs {
                 shared_out: &shared_out,
                 products: &products,
@@ -947,6 +1215,229 @@ impl Experts {
             })?;
             drop((products, routes, shared));
         }
+        Ok(Partial::Rows(out))
+    }
+
+    /// `DEP` (`ExpertUnion`) MoE path: routes local tokens, exchanges tokens across
+    /// `Axis::Experts` via `collective::dispatch`/`combine`, runs native `sm_100a` `Align` +
+    /// `ExpertUp(2304)` + `ExpertDown(2304)` + masked combine respecting `dispatched.live`, and
+    /// adds the local shared expert (with zero `Axis::Tensor` all-reduce when `tensor == 1`).
+    fn forward_exchanged<F>(
+        &self,
+        x: &Tensor,
+        x_codes: &Tensor,
+        x_scales: &Tensor,
+        before_combine: F,
+    ) -> Result<Partial>
+    where
+        F: FnOnce() -> Result<()>,
+    {
+        let tokens = x.len();
+        let hidden = x.width();
+        let (top, held) = (self.top, self.held.len());
+        let experts = self.gate.len();
+        let intermediate = self.down.0.width() * 2;
+        let shared_inter = self.shared_up_gate.features() / 2;
+
+        let shared_fused = if matches!(top, 3 | 6)
+            && hidden.is_multiple_of(128)
+            && shared_inter.is_multiple_of(64)
+            && let (Some((su_w, su_s)), Some((sd_w, sd_s))) = (
+                self.shared_up_gate.quantized_parts(),
+                self.shared_down.quantized_parts(),
+            ) {
+            Some((su_w, su_s, sd_w, sd_s))
+        } else {
+            None
+        };
+
+        let overlap_shared = match shared_fused {
+            Some((su_w, su_s, sd_w, sd_s)) => shared_is_overlapped(
+                tokens,
+                hidden,
+                shared_inter,
+                top,
+                (x_codes, x_scales),
+                (su_w, su_s),
+                (sd_w, sd_s),
+            )?,
+            None => false,
+        };
+
+        let mut shared_buffers: Option<(Tensor, Tensor, Tensor)> = None;
+        let mut shared_started: Option<Started<'_>> = None;
+        if let (true, Some((su_w, su_s, sd_w, sd_s))) = (overlap_shared, shared_fused) {
+            let (sh_codes, sh_scales, shared_out) = shared_buffers.insert((
+                Tensor::temporary(&[tokens, shared_inter], DType::Fp8),
+                Tensor::temporary(&[tokens, shared_inter / 32], DType::E8m0),
+                Tensor::temporary(&[tokens, hidden], DType::F32),
+            ));
+            shared_started = Some(start_shared_expert(SharedOverlapArgs {
+                x_codes,
+                x_scales,
+                up_weight: su_w,
+                up_scale: su_s,
+                down_weight: sd_w,
+                down_scale: sd_s,
+                sh_codes,
+                sh_scales,
+                shared_out,
+                top,
+                limit: self.limit,
+            })?);
+        }
+
+        // 1. Local routing -> unpack to `(ids: [tokens, top] U32, weights: [tokens, top] F32)`.
+        let mut routes = Tensor::temporary(&[tokens, 2 * top], DType::I32);
+        let use_router_overlap = router_is_overlapped(
+            tokens,
+            hidden,
+            experts,
+            top,
+            self.held.clone(),
+            x,
+            (&self.gate, &self.bias),
+        )? || (x.dtype() == DType::Bf16
+            && self.gate.dtype() == DType::Bf16
+            && router_route_align_is_overlapped(
+                tokens,
+                hidden,
+                experts,
+                top,
+                self.held.start,
+                held,
+                &self.bias,
+            )?);
+        if use_router_overlap {
+            let grouping = Grouping::new(tokens * top, held);
+            let mut dummy_aligned = Tensor::temporary(&[grouping.elements()], DType::I32);
+            let mut logits = Tensor::temporary(&[tokens, experts], DType::F32);
+            let (mut partials, mut counters) = router_scratch();
+            call::<RouterOverlap>(RouterOverlapArgs {
+                x,
+                weight: &self.gate,
+                bias: &self.bias,
+                logits: &mut logits,
+                routes: &mut routes,
+                aligned: &mut dummy_aligned,
+                partials: &mut partials,
+                counters: &mut counters,
+                first: self.held.start,
+                held,
+                scale: self.scale,
+                phase: RouterPhase::RoutesOnly,
+            })?;
+            drop((dummy_aligned, logits, partials, counters));
+        } else {
+            let mut logits = Tensor::temporary(&[tokens, experts], DType::F32);
+            call::<Gemm>(GemmArgs::nxk(x, &self.gate, &mut logits))?;
+            call::<Route>(RouteArgs {
+                logits: &logits,
+                bias: &self.bias,
+                scale: self.scale,
+                out: &mut routes,
+            })?;
+            drop(logits);
+        }
+
+        let mut ids = Tensor::temporary(&[tokens, top], DType::U32);
+        let mut weights = Tensor::temporary(&[tokens, top], DType::F32);
+        launch_unpack_routes(
+            &routes,
+            (!self.identity_slots).then_some(&self.slots),
+            &mut ids,
+            &mut weights,
+        )?;
+        drop(routes);
+
+        // 2. Cross-rank token exchange over `Axis::Experts`.
+        let mut dispatched = collective::dispatch(Axis::Experts, x, &ids, &weights)?;
+        drop((ids, weights));
+
+        // 3. Local routed experts on received rows (strictly respecting `dispatched.live`).
+        let received = dispatched.hidden.len();
+        if received > 0 {
+            let live_opt = dispatched.live.is_bound().then_some(&dispatched.live);
+            let mut d_routes = Tensor::temporary(&[received, 2 * top], DType::I32);
+            launch_pack_dispatched_routes(
+                &dispatched.ids,
+                &dispatched.weights,
+                live_opt,
+                &mut d_routes,
+            )?;
+            let (d_codes, d_scales) = quantize(&dispatched.hidden)?;
+            let d_grouping = Grouping::new(received * top, held);
+            let mut d_aligned = Tensor::temporary(&[d_grouping.elements()], DType::I32);
+            call::<Align>(AlignArgs {
+                routes: &d_routes,
+                first: self.held.start,
+                held,
+                out: &mut d_aligned,
+            })?;
+            let mut h_codes = Tensor::temporary(&[d_grouping.capacity, intermediate], DType::Fp8);
+            let mut h_scales =
+                Tensor::temporary(&[d_grouping.capacity, intermediate / 32], DType::E8m0);
+            let mut work_ctr = Tensor::temporary(&[1], DType::U32);
+            call::<ExpertUp>(ExpertUpArgs {
+                codes: &d_codes,
+                scales: &d_scales,
+                aligned: &d_aligned,
+                routes: &d_routes,
+                up_gate: &self.up_gate.0,
+                scale: &self.up_gate.1,
+                limit: self.limit,
+                h_codes: &mut h_codes,
+                h_scales: &mut h_scales,
+                work_ctr: &mut work_ctr,
+            })?;
+            drop((d_codes, d_scales, work_ctr));
+
+            let mut products = Tensor::temporary(&[received * top, hidden], DType::F32);
+            call::<ExpertDown>(ExpertDownArgs {
+                h_codes: &h_codes,
+                h_scales: &h_scales,
+                aligned: &d_aligned,
+                down: &self.down.0,
+                scale: &self.down.1,
+                out: &mut products,
+            })?;
+            drop((h_codes, h_scales, d_aligned));
+
+            launch_combine_masked(
+                &products,
+                &d_routes,
+                None,
+                live_opt,
+                self.held.start,
+                held,
+                &mut dispatched.sums,
+            )?;
+            drop((products, d_routes));
+        }
+
+        // 4. Return local partial sums to each row's originating rank.
+        let mut routed_out = x.like();
+        collective::combine(dispatched, &mut routed_out)?;
+
+        before_combine()?;
+
+        // 5. Join or compute the local shared expert and add once into BF16 `out`.
+        let mut shared_out = if shared_started.map(Started::wait).transpose()?.is_some() {
+            let Some((sh_codes, sh_scales, shared_out)) = shared_buffers.take() else {
+                return Err(Error::new("a started shared expert holds no buffers"));
+            };
+            drop((sh_codes, sh_scales));
+            shared_out
+        } else {
+            self.shared(x_codes, x_scales)?
+        };
+        if self.shared_reduces {
+            collective::all_reduce(Axis::Tensor, &mut shared_out)?;
+        }
+
+        let mut out = x.like();
+        launch_add_bf16_f32(&routed_out, &shared_out, &mut out)?;
+        drop((routed_out, shared_out));
         Ok(Partial::Rows(out))
     }
 
@@ -1013,5 +1504,123 @@ impl Experts {
         drop(up_gate);
         self.shared_down
             .local_quantized_input(&h_codes, &h_scales, 1, DType::F32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hlse::mesh::Projection;
+
+    fn mesh(tensor: Split, experts: Split, exchange: bool) -> DeviceMesh {
+        DeviceMesh {
+            tensor,
+            pipeline: Split::WHOLE,
+            sequence: Split::WHOLE,
+            gather: Split::WHOLE,
+            experts,
+            projection: Projection::Gather,
+            exchange,
+        }
+    }
+
+    #[test]
+    fn moe_placement_resolves_tp4_tep4_dep4_and_dspark() -> Result<()> {
+        let tp4 = mesh(Split::new(4, 2)?, Split::WHOLE, false);
+        let target_tp4 = MoePlacement::resolve(&tp4, 384, 2304, false)?;
+        assert_eq!(target_tp4.held, 0..384);
+        assert_eq!(target_tp4.inter_local, 576);
+        assert_eq!(target_tp4.inter_split, Some(Split::new(4, 2)?));
+        assert!(target_tp4.all_local);
+        assert!(!target_tp4.exchanges);
+        assert!(target_tp4.reduces);
+        assert!(target_tp4.shared_reduces);
+
+        let dspark_tp4 = MoePlacement::resolve(&tp4, 128, 2304, true)?;
+        assert_eq!(dspark_tp4.held, 0..128);
+        assert_eq!(dspark_tp4.inter_local, 576);
+        assert!(dspark_tp4.all_local);
+        assert!(!dspark_tp4.exchanges);
+        assert!(dspark_tp4.reduces);
+
+        // TEP4 & DP2xTEP4: `tensor == experts == (4, r)`, `exchange = false` -> whole experts!
+        let tep4 = mesh(Split::new(4, 1)?, Split::new(4, 1)?, false);
+        let target_tep4 = MoePlacement::resolve(&tep4, 384, 2304, false)?;
+        assert_eq!(target_tep4.held, 96..192);
+        assert_eq!(target_tep4.inter_local, 2304);
+        assert_eq!(target_tep4.inter_split, None);
+        assert!(!target_tep4.all_local);
+        assert!(!target_tep4.exchanges);
+        assert!(target_tep4.reduces);
+        assert!(target_tep4.shared_reduces);
+
+        let dspark_tep4 = MoePlacement::resolve(&tep4, 128, 2304, true)?;
+        assert_eq!(dspark_tep4.held, 32..64);
+        assert_eq!(dspark_tep4.inter_local, 2304);
+        assert_eq!(dspark_tep4.inter_split, None);
+        assert!(!dspark_tep4.all_local);
+        assert!(!dspark_tep4.exchanges);
+        assert!(dspark_tep4.reduces);
+
+        // DEP4 (`ExpertUnion`): `tensor = WHOLE`, `experts = (4, r)`, `exchange = true`.
+        let dep4 = mesh(Split::WHOLE, Split::new(4, 3)?, true);
+        let target_dep4 = MoePlacement::resolve(&dep4, 384, 2304, false)?;
+        assert_eq!(target_dep4.held, 288..384);
+        assert_eq!(target_dep4.inter_local, 2304);
+        assert_eq!(target_dep4.inter_split, None);
+        assert!(!target_dep4.all_local);
+        assert!(target_dep4.exchanges);
+        assert!(!target_dep4.reduces);
+        assert!(!target_dep4.shared_reduces);
+
+        // DSpark under DEP4 replicates locally (`128 x 2304`, zero exchange, zero all-reduce).
+        let dspark_dep4 = MoePlacement::resolve(&dep4, 128, 2304, true)?;
+        assert_eq!(dspark_dep4.held, 0..128);
+        assert_eq!(dspark_dep4.inter_local, 2304);
+        assert_eq!(dspark_dep4.inter_split, None);
+        assert!(dspark_dep4.all_local);
+        assert!(!dspark_dep4.exchanges);
+        assert!(!dspark_dep4.reduces);
+        assert!(!dspark_dep4.shared_reduces);
+
+        // TP1 keeps all experts whole without reduction or exchange.
+        let tp1 = mesh(Split::WHOLE, Split::WHOLE, false);
+        let target_tp1 = MoePlacement::resolve(&tp1, 384, 2304, false)?;
+        assert_eq!(target_tp1.held, 0..384);
+        assert_eq!(target_tp1.inter_local, 2304);
+        assert!(target_tp1.all_local);
+        assert!(!target_tp1.exchanges);
+        assert!(!target_tp1.reduces);
+
+        // TP8 (`2304 / 8 = 288`, not 64-aligned) falls back to contiguous expert sharding.
+        let tp8 = mesh(Split::new(8, 2)?, Split::WHOLE, false);
+        let target_tp8 = MoePlacement::resolve(&tp8, 384, 2304, false)?;
+        assert_eq!(target_tp8.held, 96..144);
+        assert_eq!(target_tp8.inter_local, 2304);
+        assert_eq!(target_tp8.inter_split, None);
+        assert!(!target_tp8.all_local);
+        assert!(!target_tp8.exchanges);
+        assert!(target_tp8.reduces);
+        Ok(())
+    }
+
+    #[test]
+    fn expert_order_maps_checkpoint_ids_to_physical_slots_and_rejects_bad_orders() -> Result<()> {
+        let (held, slots, identity) = resolve_expert_order("layers.0.ffn", 4, &(2..4), &[])?;
+        assert_eq!(held, vec![2, 3]);
+        assert_eq!(slots, vec![0, 1, 2, 3]);
+        assert!(identity);
+
+        // Physical slot 0 holds expert 3, slot 1 holds 1, slot 2 holds 0, slot 3 holds 2.
+        let (held, slots, identity) =
+            resolve_expert_order("layers.0.ffn", 4, &(2..4), &[3, 1, 0, 2])?;
+        assert_eq!(held, vec![0, 2]);
+        assert_eq!(slots, vec![2, 1, 3, 0]);
+        assert!(!identity);
+
+        assert!(resolve_expert_order("layers.0.ffn", 4, &(0..2), &[0, 1, 2]).is_err());
+        assert!(resolve_expert_order("layers.0.ffn", 4, &(0..2), &[0, 1, 1, 2]).is_err());
+        assert!(resolve_expert_order("layers.0.ffn", 4, &(0..2), &[0, 1, 2, 4]).is_err());
+        Ok(())
     }
 }

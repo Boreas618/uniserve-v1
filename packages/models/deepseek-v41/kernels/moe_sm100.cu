@@ -3575,7 +3575,7 @@ __device__ __forceinline__ int pick_dn_v3_n_chunk(int live_blocks, int n_tiles_1
 }
 #endif
 
-template <int BLOCK_M, int STAGES, int MIN_CTAS>
+template <int BLOCK_M, int STAGES, int MIN_CTAS, bool OUT_F32 = false>
 __global__ void __launch_bounds__(192, MIN_CTAS) expert_dn_kernel(
     const __grid_constant__ CUtensorMap w_tmap,
     const __grid_constant__ CUtensorMap w_tail_tmap,
@@ -3584,7 +3584,7 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_dn_kernel(
     const int32_t* __restrict__ aligned_ptr,
     const uint8_t* __restrict__ w_ptr,
     const uint8_t* __restrict__ ws_raw_ptr,
-    __nv_bfloat16* __restrict__ out_ptr,
+    void* __restrict__ out_ptr,
     int64_t width,
     int64_t depth,
     int64_t held,
@@ -4026,39 +4026,70 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_dn_kernel(
             if (nt == 1 && half == HALVES - 1 && lane == 0) {
               mbar_arrive(mb_ae + static_cast<uint32_t>(acc_buf) * 8u);
             }
-            uint32_t lo_mask = half_mask & 0xFFu;
-            if (lo_mask != 0u) {
+            if constexpr (OUT_F32) {
+              // Reuse the 2048 B `s_epi` buffer as 4 x 128 FP32 rows (4 sub-passes over 16 rows)
+              // so routed down-projection products remain exact FP32 before cross-route/cross-rank
+              // reduction with zero additional SMEM or register pressure.
+              float* s_epi_f = reinterpret_cast<float*>(s_epi);
+              float* out_f32 = static_cast<float*>(out_ptr);
+              const int row4 = tid >> 5;
+              const int col4 = (tid & 31) << 2;
 #pragma unroll
-              for (int m = 0; m < 8; ++m) {
-                if (((lo_mask >> m) & 1u) != 0u) {
-                  s_epi[m * 128 + tid] = __float2bfloat16(d[m]);
+              for (int sub = 0; sub < 4; ++sub) {
+                uint32_t sub_mask = (half_mask >> (sub * 4)) & 0xFu;
+                if (sub_mask != 0u) {
+#pragma unroll
+                  for (int m = 0; m < 4; ++m) {
+                    if (((sub_mask >> m) & 1u) != 0u) {
+                      s_epi_f[m * 128 + tid] = d[sub * 4 + m];
+                    }
+                  }
+                  asm volatile("bar.sync 1, 128;");
+                  int rt = __shfl_sync(0xFFFFFFFFu, rt_lane, half * 16 + sub * 4 + row4);
+                  if (rt >= 0) {
+                    *reinterpret_cast<float4*>(
+                        out_f32 + static_cast<int64_t>(rt) * width + col_base + col4) =
+                        *reinterpret_cast<const float4*>(&s_epi_f[row4 * 128 + col4]);
+                  }
+                  asm volatile("bar.sync 1, 128;");
                 }
               }
-              asm volatile("bar.sync 1, 128;");
-              int rt = __shfl_sync(0xFFFFFFFFu, rt_lane, half * 16 + row_g);
-              if (rt >= 0) {
-                *reinterpret_cast<uint4*>(
-                    out_ptr + static_cast<int64_t>(rt) * width + col_base + vec_c * 8) =
-                    *reinterpret_cast<const uint4*>(&s_epi[row_g * 128 + vec_c * 8]);
-              }
-              asm volatile("bar.sync 1, 128;");
-            }
-            uint32_t hi_mask = (half_mask >> 8) & 0xFFu;
-            if (hi_mask != 0u) {
+            } else {
+              __nv_bfloat16* out_bf16 = static_cast<__nv_bfloat16*>(out_ptr);
+              uint32_t lo_mask = half_mask & 0xFFu;
+              if (lo_mask != 0u) {
 #pragma unroll
-              for (int m = 0; m < 8; ++m) {
-                if (((hi_mask >> m) & 1u) != 0u) {
-                  s_epi[m * 128 + tid] = __float2bfloat16(d[8 + m]);
+                for (int m = 0; m < 8; ++m) {
+                  if (((lo_mask >> m) & 1u) != 0u) {
+                    s_epi[m * 128 + tid] = __float2bfloat16(d[m]);
+                  }
                 }
+                asm volatile("bar.sync 1, 128;");
+                int rt = __shfl_sync(0xFFFFFFFFu, rt_lane, half * 16 + row_g);
+                if (rt >= 0) {
+                  *reinterpret_cast<uint4*>(
+                      out_bf16 + static_cast<int64_t>(rt) * width + col_base + vec_c * 8) =
+                      *reinterpret_cast<const uint4*>(&s_epi[row_g * 128 + vec_c * 8]);
+                }
+                asm volatile("bar.sync 1, 128;");
               }
-              asm volatile("bar.sync 1, 128;");
-              int rt = __shfl_sync(0xFFFFFFFFu, rt_lane, half * 16 + 8 + row_g);
-              if (rt >= 0) {
-                *reinterpret_cast<uint4*>(
-                    out_ptr + static_cast<int64_t>(rt) * width + col_base + vec_c * 8) =
-                    *reinterpret_cast<const uint4*>(&s_epi[row_g * 128 + vec_c * 8]);
+              uint32_t hi_mask = (half_mask >> 8) & 0xFFu;
+              if (hi_mask != 0u) {
+#pragma unroll
+                for (int m = 0; m < 8; ++m) {
+                  if (((hi_mask >> m) & 1u) != 0u) {
+                    s_epi[m * 128 + tid] = __float2bfloat16(d[8 + m]);
+                  }
+                }
+                asm volatile("bar.sync 1, 128;");
+                int rt = __shfl_sync(0xFFFFFFFFu, rt_lane, half * 16 + 8 + row_g);
+                if (rt >= 0) {
+                  *reinterpret_cast<uint4*>(
+                      out_bf16 + static_cast<int64_t>(rt) * width + col_base + vec_c * 8) =
+                      *reinterpret_cast<const uint4*>(&s_epi[row_g * 128 + vec_c * 8]);
+                }
+                asm volatile("bar.sync 1, 128;");
               }
-              asm volatile("bar.sync 1, 128;");
             }
           }
         }
@@ -4539,7 +4570,7 @@ constexpr size_t expert_dn_accum_v3_smem_bytes() {
   return (raw + 127u) & ~static_cast<size_t>(127u);
 }
 
-template <Use U, int BLOCK_M, int STAGES, int MIN_CTAS>
+template <Use U, int BLOCK_M, int STAGES, int MIN_CTAS, bool OUT_F32 = false>
 cudaError_t launch_dn_variant(
     int device,
     int kid,
@@ -4549,7 +4580,7 @@ cudaError_t launch_dn_variant(
     const CUtensorMap& a_tmap,
     cudaStream_t stream) {
   constexpr size_t kSmem = expert_dn_smem_bytes<STAGES, BLOCK_M>();
-  auto kernel = expert_dn_kernel<BLOCK_M, STAGES, MIN_CTAS>;
+  auto kernel = expert_dn_kernel<BLOCK_M, STAGES, MIN_CTAS, OUT_F32>;
   const cudaError_t attr_err = ensure_smem(device, kid, kernel, kSmem);
   if (attr_err != cudaSuccess || U == Use::kPlan) {
     return attr_err;
@@ -4567,7 +4598,7 @@ cudaError_t launch_dn_variant(
       static_cast<const int32_t*>(call->aligned_ptr),
       static_cast<const uint8_t*>(call->w_ptr),
       static_cast<const uint8_t*>(call->ws_raw_ptr),
-      static_cast<__nv_bfloat16*>(call->out_ptr),
+      call->out_ptr,
       call->width,
       call->depth,
       call->held,
@@ -4654,9 +4685,11 @@ int32_t use_expert_dn(hlse_expert_dn_call* call, void* raw_stream) {
       (call->block_m != 16 && call->block_m != 32) || call->grid_blocks <= 0) {
     return fail_dn(call, "expert_dn_native: invalid shape or grid");
   }
-  if (call->mode == 0) {
-    if (call->out_ptr == nullptr || call->width < 256 || (call->width & 255) != 0) {
-      return fail_dn(call, "expert_dn_native: mode 0 requires out_ptr and width % 256 == 0");
+  if (call->mode == 0 || call->mode == 3) {
+    if (call->out_ptr == nullptr || call->width < 256 || (call->width & 255) != 0 ||
+        (reinterpret_cast<uintptr_t>(call->out_ptr) & 15u) != 0u) {
+      return fail_dn(
+          call, "expert_dn_native: mode 0/3 requires 16B-aligned out_ptr and width % 256 == 0");
     }
   } else if (call->mode == 1 || call->mode == 2) {
     if (call->accum_ptr == nullptr || (call->mode == 1 && call->out_ptr == nullptr)) {
@@ -4673,7 +4706,7 @@ int32_t use_expert_dn(hlse_expert_dn_call* call, void* raw_stream) {
       return fail_dn(call, "expert_dn_native: accum mode scale/accum alignment violation");
     }
   } else {
-    return fail_dn(call, "expert_dn_native: mode must be 0, 1, or 2");
+    return fail_dn(call, "expert_dn_native: mode must be 0, 1, 2, or 3");
   }
 
   const uint64_t total_w_rows = static_cast<uint64_t>(call->held * call->width);
@@ -4724,8 +4757,16 @@ int32_t use_expert_dn(hlse_expert_dn_call* call, void* raw_stream) {
   cudaError_t err = cudaSuccess;
   if (call->mode == 0) {
     err = (call->block_m == 16)
-              ? launch_dn_variant<U, 16, 3, 2>(device, 0, call, w_tmap, w_tail_tmap, a_tmap, stream)
-              : launch_dn_variant<U, 32, 4, 1>(device, 1, call, w_tmap, w_tail_tmap, a_tmap, stream);
+              ? launch_dn_variant<U, 16, 3, 2, false>(
+                    device, 0, call, w_tmap, w_tail_tmap, a_tmap, stream)
+              : launch_dn_variant<U, 32, 4, 1, false>(
+                    device, 1, call, w_tmap, w_tail_tmap, a_tmap, stream);
+  } else if (call->mode == 3) {
+    err = (call->block_m == 16)
+              ? launch_dn_variant<U, 16, 3, 2, true>(
+                    device, 4, call, w_tmap, w_tail_tmap, a_tmap, stream)
+              : launch_dn_variant<U, 32, 4, 1, true>(
+                    device, 5, call, w_tmap, w_tail_tmap, a_tmap, stream);
   } else {
     // The accumulating modes cast the FP32 sums back on a grid of 8 CTAs per multiprocessor.
     const int sms = hlse_device::sm_count(device);

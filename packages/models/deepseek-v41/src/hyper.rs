@@ -412,7 +412,7 @@ impl Streams {
         let (rows, routes, top) = f.operands(&none);
         if self.config.streams.streams == 4
             && width == 5120
-            && matches!(rows.dtype(), DType::Bf16 | DType::F32)
+            && (rows.dtype() == DType::Bf16 || routes.is_bound())
             && h.dtype() == DType::Bf16
             && lamport_hc_fits(Axis::Tensor, tokens, width)?
         {
@@ -451,13 +451,15 @@ impl Streams {
 
         let mut f = f.into_rows()?;
         if f.dtype() == DType::F32 {
-            let mut bf16 = f.to_dtype(DType::Bf16)?;
+            // Preserve full FP32 precision across the tensor-parallel sum (used by TEP4 where
+            // opposite-sign routed expert partials sit on different ranks) before the single BF16
+            // rounding in `write_and_read_norm_quant_opts`.
             call::<AllReduce>(AllReduceArgs {
                 axis: Axis::Tensor.code() as usize,
-                x: &mut bf16,
+                x: &mut f,
             })?;
             return self.write_and_read_norm_quant_opts(
-                &bf16,
+                &f,
                 h,
                 spread,
                 norm,
@@ -490,7 +492,7 @@ impl Streams {
         let (rows, routes, top) = f.operands(&none);
         if self.config.streams.streams == 4
             && width == 5120
-            && matches!(rows.dtype(), DType::Bf16 | DType::F32)
+            && (rows.dtype() == DType::Bf16 || routes.is_bound())
             && h.dtype() == DType::Bf16
             && lamport_hc_fits(Axis::Tensor, tokens, width)?
         {
@@ -509,9 +511,11 @@ impl Streams {
 
         let mut f = f.into_rows()?;
         if f.dtype() == DType::F32 {
-            let mut bf16 = f.to_dtype(DType::Bf16)?;
-            lamport_all_reduce(&mut bf16)?;
-            return self.write(&bf16, h, spread);
+            call::<AllReduce>(AllReduceArgs {
+                axis: Axis::Tensor.code() as usize,
+                x: &mut f,
+            })?;
+            return self.write(&f, h, spread);
         }
         lamport_all_reduce(&mut f)?;
         self.write(&f, h, spread)
@@ -538,7 +542,7 @@ impl Streams {
         let (rows, routes, top) = f.operands(&none);
         if self.config.streams.streams == 4
             && width == 5120
-            && matches!(rows.dtype(), DType::Bf16 | DType::F32)
+            && (rows.dtype() == DType::Bf16 || routes.is_bound())
             && h.dtype() == DType::Bf16
             && lamport_hc_fits(Axis::Tensor, tokens, width)?
         {
@@ -559,9 +563,11 @@ impl Streams {
 
         let mut f = f.into_rows()?;
         let h_out = if f.dtype() == DType::F32 {
-            let mut bf16 = f.to_dtype(DType::Bf16)?;
-            lamport_all_reduce(&mut bf16)?;
-            self.write(&bf16, h, spread)?
+            call::<AllReduce>(AllReduceArgs {
+                axis: Axis::Tensor.code() as usize,
+                x: &mut f,
+            })?;
+            self.write(&f, h, spread)?
         } else {
             lamport_all_reduce(&mut f)?;
             self.write(&f, h, spread)?

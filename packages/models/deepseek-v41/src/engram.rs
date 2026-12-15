@@ -27,6 +27,7 @@ use crate::kernels::{
     ENGRAM_SHARDED_MAX_ROWS, EngramGate, EngramGateArgs, EngramHash, EngramHashArgs, EngramLookup,
     EngramLookupArgs, EngramLookupSource, EngramStoreArgs, engram_buffer,
     launch_engram_collect_gate, launch_engram_publish_bf16, launch_engram_wkv_publish,
+    launch_extract_engram_rows, launch_lookup_dispatched_engram, launch_pack_engram_hashes,
     start_engram_hash_lookup, start_engram_wkv_publish,
 };
 use crate::linear::BlockScaled;
@@ -135,6 +136,46 @@ fn device<T: Element>(values: &[T], shape: &[usize]) -> Result<Tensor> {
     host.to_device(&host)
 }
 
+/// Resolved sharding axis for an Engram embedding table on one rank.
+///
+/// DeepSeek-V4.1's Engram tables total ~188.8 GiB (> 186 GiB per GB200 GPU):
+/// - Under tensor parallelism (`TP4`, `TEP4`, `DP2xTEP4`), tables shard along `mesh.tensor`
+///   (`reduces = true`, `exchanges = false`).
+/// - Under `DEP` (`mesh.tensor.parts == 1 && mesh.experts.parts > 1`), tables shard along
+///   `mesh.experts` (~47.2 GiB/GPU) and exchange lookups over `Axis::Experts` symmetric NVSwitch
+///   memory (`reduces = false`, `exchanges = true`).
+/// - On a single GPU (`TP1`), tables remain whole (`reduces = false`, `exchanges = false`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EngramSharding {
+    pub(crate) split: Split,
+    pub(crate) reduces: bool,
+    pub(crate) exchanges: bool,
+}
+
+impl EngramSharding {
+    pub(crate) fn resolve(mesh: &DeviceMesh) -> Self {
+        if mesh.tensor.parts > 1 {
+            Self {
+                split: mesh.tensor,
+                reduces: true,
+                exchanges: false,
+            }
+        } else if mesh.experts.parts > 1 {
+            Self {
+                split: mesh.experts,
+                reduces: false,
+                exchanges: true,
+            }
+        } else {
+            Self {
+                split: Split::WHOLE,
+                reduces: false,
+                exchanges: false,
+            }
+        }
+    }
+}
+
 /// One engram layer on one rank.
 pub struct Engram {
     /// `[rows, head_dim]` E4M3 and `[rows, head_dim / 32]` E8M0: this rank's rows of the
@@ -142,6 +183,12 @@ pub struct Engram {
     table: Tensor,
     scale: Tensor,
     first: usize,
+    /// Model hidden width, routed expert count, top-k, and `Axis::Experts` rank count for
+    /// `DEP` cross-rank Engram lookup via `collective::dispatch`/`combine`.
+    hidden: usize,
+    experts: usize,
+    top: usize,
+    expert_ranks: usize,
     /// `[(hc + 1) · hidden, (ngram - 1) · heads · head_dim]` E4M3: each stream's key, then the
     /// value.
     wkv: BlockScaled,
@@ -158,6 +205,7 @@ pub struct Engram {
     index: usize,
     eps: f32,
     reduces: bool,
+    exchanges: bool,
 }
 
 impl Engram {
@@ -171,8 +219,8 @@ impl Engram {
     ) -> Result<Self> {
         let engram = &config.engram;
         let rows = engram.engram_num_embeddings[index];
-        let split = mesh.tensor;
-        let held = split.range(rows);
+        let sharding = EngramSharding::resolve(mesh);
+        let held = sharding.split.range(rows);
         let embed = weights.at("embed");
         let head_dim = engram.engram_head_dim;
         let wkv_in = (engram.engram_max_ngram_size - 1) * engram.engram_n_heads * head_dim;
@@ -184,14 +232,15 @@ impl Engram {
             Parallel::None,
         )?;
 
-        let ranks = split.parts as usize;
-        let rank = split.index as usize;
-        let (wkv_quarter, wkv_start_col) = if ranks > 1
-            && wkv_out.is_multiple_of(ranks * 128)
+        let tp_ranks = mesh.tensor.parts as usize;
+        let tp_rank = mesh.tensor.index as usize;
+        let (wkv_quarter, wkv_start_col) = if sharding.reduces
+            && tp_ranks > 1
+            && wkv_out.is_multiple_of(tp_ranks * 128)
             && let Some((weight, scale)) = wkv.quantized_parts()
         {
-            let quarter_cols = wkv_out / ranks;
-            let start_col = rank * quarter_cols;
+            let quarter_cols = wkv_out / tp_ranks;
+            let start_col = tp_rank * quarter_cols;
             let w_slice = weight.narrow(0, start_col, quarter_cols)?;
             let sc_slice = scale.narrow(0, start_col / 32, quarter_cols / 32)?;
             (
@@ -212,6 +261,10 @@ impl Engram {
                 &[(0, std::slice::from_ref(&held))],
             )?,
             first: held.start,
+            hidden: config.hidden_size,
+            experts: config.moe.routed.num_experts,
+            top: config.moe.routed.num_experts_per_tok,
+            expert_ranks: mesh.experts.parts as usize,
             wkv,
             wkv_quarter,
             wkv_start_col,
@@ -225,8 +278,15 @@ impl Engram {
                 .tensor(&[config.hyper.hc_mult, config.hidden_size], Parallel::None)?,
             index,
             eps: config.rms_norm_eps,
-            reduces: split.parts > 1,
+            reduces: sharding.reduces,
+            exchanges: sharding.exchanges,
         })
+    }
+
+    /// Whether this Engram table is sharded across `Axis::Experts` (`DEP`) and requires
+    /// cross-rank lookup exchange before `wkv` + `EngramGate`.
+    pub fn exchanges(&self) -> bool {
+        self.exchanges
     }
 
     fn lookup_source(&self) -> EngramLookupSource<'_> {
@@ -241,9 +301,30 @@ impl Engram {
         self.wkv_quarter.as_ref()?.quantized_parts()
     }
 
+    /// Applies `wkv` projection and signed-sqrt stream gate over pre-looked-up `rows`
+    /// (`[tokens, wkv_in]` BF16).
+    pub fn forward_from_lookup(&self, h: &Tensor, rows: &Tensor) -> Result<Tensor> {
+        let kv = self.wkv.forward(rows, DType::Bf16)?;
+        let mut out = h.like();
+        call::<EngramGate>(EngramGateArgs {
+            h,
+            kv: &kv,
+            q_weight: &self.q_weight,
+            k_weight: &self.k_weight,
+            eps: self.eps,
+            out: &mut out,
+        })?;
+        Ok(out)
+    }
+
     /// The streams `h` `[tokens, hc, hidden]` BF16 with the n-grams of `hashes` ([`Hashing::hash`]'s
     /// output) written in.
     pub fn forward(&self, h: &Tensor, hashes: &Tensor) -> Result<Tensor> {
+        if self.exchanges {
+            return Err(Error::new(
+                "Axis::Experts-sharded Engram requires exchange_engram_lookups before forward",
+            ));
+        }
         let tokens = h.len();
         let cols = hashes.shape()[2];
         let mut rows = Tensor::temporary(&[tokens, cols * self.table.width()], DType::Bf16);
@@ -259,19 +340,108 @@ impl Engram {
             crate::hyper::lamport_all_reduce(&mut rows)?;
         }
 
-        let kv = self.wkv.forward(&rows, DType::Bf16)?;
-        drop(rows);
-        let mut out = h.like();
-        call::<EngramGate>(EngramGateArgs {
-            h,
-            kv: &kv,
-            q_weight: &self.q_weight,
-            k_weight: &self.k_weight,
-            eps: self.eps,
-            out: &mut out,
-        })?;
-        Ok(out)
+        self.forward_from_lookup(h, &rows)
     }
+}
+
+/// Runs cross-rank `Axis::Experts` Engram table lookups for all Engram layers in a `DEP` step
+/// over the engine's `ExpertExchange` transport (`collective::dispatch`/`combine`), returning
+/// `[num_layers * tokens, cols * head_dim]` BF16 with layer `order` occupying rows
+/// `order * tokens .. (order + 1) * tokens`.
+pub fn exchange_engram_lookups(layers: &[(usize, &Engram)], hashes: &Tensor) -> Result<Tensor> {
+    if layers.is_empty() || layers.len() > ENGRAM_MAX_LAYERS {
+        return Err(Error::new(format!(
+            "exchange_engram_lookups expects 1..={ENGRAM_MAX_LAYERS} layers, got {}",
+            layers.len()
+        )));
+    }
+    let shape = hashes.shape();
+    let (tokens, hash_layers, cols) = (shape[0], shape[1], shape[2]);
+    if hash_layers != layers.len() {
+        return Err(Error::new(format!(
+            "exchange_engram_lookups: {hash_layers} hash layers for {} Engram layers",
+            layers.len()
+        )));
+    }
+    let first_layer = layers[0].1;
+    let dim = first_layer.table.width();
+    let hidden = first_layer.hidden;
+    let experts = first_layer.experts;
+    let top = first_layer.top;
+    let ranks = first_layer.expert_ranks;
+    let max_cols_per_pass = hidden / dim;
+    if max_cols_per_pass == 0 || top == 0 || ranks == 0 {
+        return Err(Error::new(format!(
+            "exchange_engram_lookups: incompatible hidden={hidden}, dim={dim}, top={top}, \
+             ranks={ranks}"
+        )));
+    }
+
+    let lookup_all = Tensor::temporary(&[layers.len() * tokens, cols * dim], DType::Bf16);
+    if tokens == 0 {
+        return Ok(lookup_all);
+    }
+
+    let mut send_buf = Tensor::temporary(&[tokens, hidden], DType::Bf16);
+    let mut ids = Tensor::temporary(&[tokens, top], DType::U32);
+    let mut weights = Tensor::temporary(&[tokens, top], DType::F32);
+    let mut combined = Tensor::temporary(&[tokens, hidden], DType::Bf16);
+
+    for (order, &(_, engram)) in layers.iter().enumerate() {
+        let mut layer_out = lookup_all.narrow(0, order * tokens, tokens)?;
+        let mut col_start = 0usize;
+        while col_start < cols {
+            let col_count = (cols - col_start).min(max_cols_per_pass);
+            let mut rank_start = 0usize;
+            let mut first_round = true;
+            while rank_start < ranks {
+                let rank_end = (rank_start + top).min(ranks);
+                launch_pack_engram_hashes(
+                    hashes,
+                    &mut send_buf,
+                    &mut ids,
+                    &mut weights,
+                    experts,
+                    ranks,
+                    rank_start,
+                    rank_end,
+                    order,
+                    col_start,
+                    col_count,
+                )?;
+                let mut dispatched =
+                    collective::dispatch(Axis::Experts, &send_buf, &ids, &weights)?;
+                let live_opt = dispatched.live.is_bound().then_some(&dispatched.live);
+                launch_lookup_dispatched_engram(
+                    &dispatched.hidden,
+                    &dispatched.ids,
+                    live_opt,
+                    &engram.table,
+                    &engram.scale,
+                    engram.first,
+                    experts,
+                    col_count,
+                    &mut dispatched.sums,
+                )?;
+                collective::combine(dispatched, &mut combined)?;
+                launch_extract_engram_rows(
+                    &combined,
+                    col_start,
+                    col_count,
+                    cols,
+                    dim,
+                    !first_round,
+                    &mut layer_out,
+                )?;
+                first_round = false;
+                rank_start = rank_end;
+            }
+            col_start += col_count;
+        }
+    }
+
+    drop((send_buf, ids, weights, combined));
+    Ok(lookup_all)
 }
 
 /// Step-scoped Engram side-stream prefetch and TP-sharded NVSwitch mailbox plan:
@@ -498,5 +668,52 @@ impl EngramPlan {
             engram.eps,
         )?;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hlse::mesh::Projection;
+
+    fn mesh(tensor: Split, experts: Split, exchange: bool) -> DeviceMesh {
+        DeviceMesh {
+            tensor,
+            pipeline: Split::WHOLE,
+            sequence: Split::WHOLE,
+            gather: Split::WHOLE,
+            experts,
+            projection: Projection::Gather,
+            exchange,
+        }
+    }
+
+    #[test]
+    fn engram_sharding_uses_tensor_on_tp_tep_and_experts_on_dep() -> Result<()> {
+        // TP4 and TEP4/DP2xTEP4 shard Engram along `mesh.tensor` (reduces = true).
+        for m in [
+            mesh(Split::new(4, 1)?, Split::WHOLE, false),
+            mesh(Split::new(4, 1)?, Split::new(4, 1)?, false),
+        ] {
+            let s = EngramSharding::resolve(&m);
+            assert_eq!(s.split, Split::new(4, 1)?);
+            assert!(s.reduces);
+            assert!(!s.exchanges);
+        }
+
+        // DEP4 / DEP8 (`tensor = 1, experts = 4/8`) shard Engram along `mesh.experts` (~47 GiB/GPU).
+        let dep4 = mesh(Split::WHOLE, Split::new(4, 2)?, true);
+        let s_dep4 = EngramSharding::resolve(&dep4);
+        assert_eq!(s_dep4.split, Split::new(4, 2)?);
+        assert!(!s_dep4.reduces);
+        assert!(s_dep4.exchanges);
+
+        // TP1 keeps Engram whole locally.
+        let tp1 = mesh(Split::WHOLE, Split::WHOLE, false);
+        let s_tp1 = EngramSharding::resolve(&tp1);
+        assert_eq!(s_tp1.split, Split::WHOLE);
+        assert!(!s_tp1.reduces);
+        assert!(!s_tp1.exchanges);
+        Ok(())
     }
 }

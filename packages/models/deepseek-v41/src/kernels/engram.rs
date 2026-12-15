@@ -24,9 +24,181 @@ const ENGRAM_OVERLAP_SM100: Source = Source::Cuda {
     module: "engram_overlap_build",
 };
 
+/// Blackwell `sm_100a` native CUDA helpers for cross-rank Engram lookup over `Axis::Experts`
+/// `ExpertExchange` (`DEP`, where `mesh.tensor.parts == 1` and `mesh.experts.parts > 1`).
+const ENGRAM_EXCHANGE_SM100: Source = Source::Cuda {
+    files: &[
+        hlse::kernel_file!("engram_exchange_build.py", "engram_exchange_build.py"),
+        hlse::kernel_file!("engram_exchange_sm100.cu", "engram_exchange_sm100.cu"),
+    ],
+    module: "engram_exchange_build",
+};
+
 /// Dedicated zero-filled symmetric buffer holding the 2-stage tagged Engram WKV mailbox and
 /// per-layer device epoch counters.
 const ENGRAM_MAILBOX: &str = "deepseek-v41/engram_buffer";
+
+/// Packs `hashes [tokens, num_layers, cols]` for one Engram layer's column strip
+/// `col_start .. col_start + col_count` into the leading bytes of `send_buf [tokens, hidden]`
+/// BF16 and populates broadcast `ids [tokens, top]` U32 and unit `weights [tokens, top]` F32
+/// targeting `Axis::Experts` ranks `rank_start .. rank_end` (`op = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_pack_engram_hashes(
+    hashes: &Tensor,
+    send_buf: &mut Tensor,
+    ids: &mut Tensor,
+    weights: &mut Tensor,
+    experts: usize,
+    ranks: usize,
+    rank_start: usize,
+    rank_end: usize,
+    layer_idx: usize,
+    col_start: usize,
+    col_count: usize,
+) -> Result<()> {
+    let shape = hashes.shape();
+    let (tokens, num_layers, cols) = (shape[0], shape[1], shape[2]);
+    if tokens == 0 {
+        return Ok(());
+    }
+    let hidden = send_buf.width();
+    let top = ids.width();
+    let module = compute::module(ENGRAM_EXCHANGE_SM100, &[])?;
+    let mut args = [
+        Arg::Read(hashes),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::Write(ids),
+        Arg::Write(weights),
+        Arg::from(0usize),
+        Arg::Write(send_buf),
+        Arg::from(tokens),
+        Arg::from(hidden),
+        Arg::from(top),
+        Arg::from(experts),
+        Arg::from(ranks),
+        Arg::from(rank_start),
+        Arg::from(rank_end),
+        Arg::from(num_layers),
+        Arg::from(layer_idx),
+        Arg::from(col_start),
+        Arg::from(col_count),
+        Arg::from(cols),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
+    ];
+    compute::launch(&module, Grid::linear(1), &mut args)
+}
+
+/// Looks up hashes unpacked from `dispatched_states [received, hidden]` BF16 on live non-vacated
+/// rows against this rank's Engram table shard `(table, scale, first)` and writes dequantized
+/// BF16 embeddings (with zero for non-local hashes and padding) into `sums [received, hidden]`
+/// (`op = 1`).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_lookup_dispatched_engram(
+    dispatched_states: &Tensor,
+    dispatched_ids: &Tensor,
+    live: Option<&Tensor>,
+    table: &Tensor,
+    scale: &Tensor,
+    first: usize,
+    experts: usize,
+    col_count: usize,
+    sums: &mut Tensor,
+) -> Result<()> {
+    let received = dispatched_states.len();
+    if received == 0 {
+        return Ok(());
+    }
+    let hidden = dispatched_states.width();
+    let top = dispatched_ids.width();
+    let (rows, dim) = (table.len(), table.width());
+    let module = compute::module(ENGRAM_EXCHANGE_SM100, &[])?;
+    let mut args = [
+        Arg::from(0usize),
+        Arg::Read(table),
+        Arg::Read(scale),
+        Arg::Read(dispatched_states),
+        Arg::Read(dispatched_ids),
+        Arg::from(0usize),
+        match live {
+            Some(l) => Arg::Read(l),
+            None => Arg::from(0usize),
+        },
+        Arg::Write(sums),
+        Arg::from(received),
+        Arg::from(hidden),
+        Arg::from(top),
+        Arg::from(experts),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(col_count),
+        Arg::from(0usize),
+        Arg::from(dim),
+        Arg::from(first),
+        Arg::from(rows),
+        Arg::from(0usize),
+        Arg::from(1usize),
+    ];
+    compute::launch(&module, Grid::linear(1), &mut args)
+}
+
+/// Extracts (or accumulates when `accumulate == true`) `[tokens, col_count * dim]` BF16 from
+/// `combined [tokens, hidden]` into columns `col_start * dim .. (col_start + col_count) * dim`
+/// of `out [tokens, cols * dim]` (`op = 2`).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_extract_engram_rows(
+    combined: &Tensor,
+    col_start: usize,
+    col_count: usize,
+    cols: usize,
+    dim: usize,
+    accumulate: bool,
+    out: &mut Tensor,
+) -> Result<()> {
+    let tokens = combined.len();
+    if tokens == 0 {
+        return Ok(());
+    }
+    let hidden = combined.width();
+    let module = compute::module(ENGRAM_EXCHANGE_SM100, &[])?;
+    let mut args = [
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::Read(combined),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::Write(out),
+        Arg::from(tokens),
+        Arg::from(hidden),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(col_start),
+        Arg::from(col_count),
+        Arg::from(cols),
+        Arg::from(dim),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(usize::from(accumulate)),
+        Arg::from(2usize),
+    ];
+    compute::launch(&module, Grid::linear(1), &mut args)
+}
 
 /// Reserves the symmetric Engram mailbox on `axis` when Blackwell `sm_100+` symmetric memory over
 /// `2`, `4`, or `8` tensor-parallel ranks is available.

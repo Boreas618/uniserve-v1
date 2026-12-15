@@ -11,7 +11,7 @@ use layers::step::{VERIFY, greedy, next_step};
 use crate::attention::{Attention, AttentionMetadata, MARK, PLANE_FIELDS, PLANES, PlaneMap, Rope};
 use crate::config::Config;
 use crate::dspark::{Captures, Dspark, TARGET_LAYERS};
-use crate::engram::{Engram, EngramPlan, Hashing};
+use crate::engram::{Engram, EngramPlan, Hashing, exchange_engram_lookups};
 use crate::hyper::{Connection, HcMixes, NormQuant, Streams};
 use crate::kernels::{ENGRAM_LATE_LEAD, is_sm10x};
 use crate::linear::{BlockScaled, Head};
@@ -118,11 +118,13 @@ struct AttnOut {
     x_scales: Tensor,
 }
 
-/// Optional Engram input for a block: already collected from the symmetric mailbox, raw n-gram
-/// hashes for the inline fallback path, or none on non-Engram blocks.
+/// Optional Engram input for a block: already collected from the symmetric mailbox, pre-exchanged
+/// lookup rows (`DEP`), raw n-gram hashes for the inline fallback path, or none on non-Engram
+/// blocks.
 enum EngramInput<'a> {
     None,
     Ready(Tensor),
+    Lookup(&'a Tensor),
     Hashes(&'a Tensor),
 }
 
@@ -163,6 +165,7 @@ impl Block {
         let sm100 = is_sm10x().unwrap_or(false);
         let engram_h = match (engram, &self.engram) {
             (EngramInput::Ready(out), _) => Some(out),
+            (EngramInput::Lookup(rows), Some(engram)) => Some(engram.forward_from_lookup(h, rows)?),
             (EngramInput::Hashes(hashes), Some(engram)) => Some(engram.forward(h, hashes)?),
             _ => None,
         };
@@ -377,7 +380,13 @@ impl Model for DeepseekV41 {
                         hidden,
                     )?,
                     ffn_norm: RmsNorm::new(block.at("ffn_norm"), hidden, eps)?,
-                    ffn: Experts::new(hidden, &config.moe, block.at("ffn"), mesh)?,
+                    ffn: Experts::new(
+                        hidden,
+                        &config.moe,
+                        block.at("ffn"),
+                        mesh,
+                        &format!("layers.{index}.ffn"),
+                    )?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -486,8 +495,11 @@ impl Model for DeepseekV41 {
         };
         let mut captured = Captures::new(&held, main_input.as_mut());
 
+        let engram_exchanges = engram_layers.iter().any(|&(_, e)| e.exchanges());
         let carry = if let (Some(plan), Some(hashing)) = (engram_plan, &self.hashing) {
             self.forward_engram_planned(plan, &engram_layers, hashing, batch, &mut captured)?
+        } else if let (true, Some(hashing)) = (engram_exchanges, &self.hashing) {
+            self.forward_engram_exchanged(&engram_layers, hashing, batch, &mut captured)?
         } else {
             self.forward_plain(batch, &mut captured)?
         };
@@ -621,6 +633,47 @@ impl DeepseekV41 {
         for layer_id in next_layer..self.blocks.len() {
             self.run_block(layer_id, EngramInput::None, &mut carry, captured, &mut lent)?;
         }
+        Ok(carry)
+    }
+
+    /// Runs the `DEP` backbone schedule where Engram tables are sharded across `Axis::Experts`:
+    /// computes local hashes, exchanges all Engram layers' lookups in one NVSwitch strip-exchange
+    /// launch, and feeds each Engram block its pre-looked-up `[tokens, wkv_in]` BF16 slice.
+    fn forward_engram_exchanged(
+        &self,
+        engram_layers: &[(usize, &Engram)],
+        hashing: &Hashing,
+        batch: &mut Batch<DeepseekV41State>,
+        captured: &mut Captures<'_>,
+    ) -> Result<StreamCarry> {
+        let (ids, positions, offsets) = (batch.ids, batch.positions, batch.offsets);
+        let tokens = ids.len();
+        let (streams, mut lent) = self.begin(ids, positions, offsets, &mut batch.contexts.rows)?;
+        let mut carry = StreamCarry::new(streams);
+
+        let hashes = hashing.hash(ids, positions, offsets)?;
+        let lookup_all = exchange_engram_lookups(engram_layers, &hashes)?;
+        drop(hashes);
+
+        let mut next_order = 0usize;
+        for layer_id in 0..self.blocks.len() {
+            if let Some(&(target_id, _)) = engram_layers.get(next_order)
+                && target_id == layer_id
+            {
+                let rows = lookup_all.narrow(0, next_order * tokens, tokens)?;
+                self.run_block(
+                    layer_id,
+                    EngramInput::Lookup(&rows),
+                    &mut carry,
+                    captured,
+                    &mut lent,
+                )?;
+                next_order += 1;
+            } else {
+                self.run_block(layer_id, EngramInput::None, &mut carry, captured, &mut lent)?;
+            }
+        }
+        drop(lookup_all);
         Ok(carry)
     }
 

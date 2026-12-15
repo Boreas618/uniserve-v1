@@ -341,7 +341,16 @@ impl DraftBlock {
             )?,
             ffn_connection: Connection::new(&weights, "hc_ffn", config.hyper.hc_mult, hidden)?,
             ffn_norm: RmsNorm::new(weights.at("ffn_norm"), hidden, eps)?,
-            ffn: Experts::new_with(hidden, &config.moe, weights.at("ffn"), mesh, experts, top)?,
+            ffn: Experts::new_with(
+                hidden,
+                &config.moe,
+                weights.at("ffn"),
+                mesh,
+                experts,
+                top,
+                "",
+                true,
+            )?,
         })
     }
 

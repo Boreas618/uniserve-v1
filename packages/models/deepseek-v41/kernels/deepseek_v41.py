@@ -714,7 +714,7 @@ def expert_gemm(
             w, w_scale, "e2m1", tl.trans(a), a_scale, "e4m3", acc
         )
 
-    acc = tl.trans(acc).to(tl.bfloat16)
+    acc = tl.trans(acc).to(out_ptr.dtype.element_ty)
     if BY_TOKEN:
         out = out_ptr + slots[:, None].to(tl.int64) * width + offs_n[None, :]
         tl.store(out, acc)
