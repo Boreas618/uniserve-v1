@@ -1601,7 +1601,17 @@ pub(crate) fn describe_release(
         // unheld headroom segments).
         let mut returned = false;
         for region in &regions {
+            if is_cancelled() {
+                drop(_serial);
+                drop(active_guard);
+                return finish_cancelled("before provisioning writable");
+            }
             returned |= return_unheld(parts, region)?;
+            if is_cancelled() {
+                drop(_serial);
+                drop(active_guard);
+                return finish_cancelled("before provisioning writable");
+            }
             returned |= provision_dual_writable(parts, region)?;
         }
         let regions = if returned {
@@ -1696,6 +1706,11 @@ pub(crate) fn describe_release(
         }
         let mut compact_work: Option<(usize, u8, String, usize, u32)> = None;
         for (at, candidates) in &mut primary_queues {
+            if is_cancelled() {
+                drop(_serial);
+                drop(active_guard);
+                return finish_cancelled("before querying holders");
+            }
             let region = &regions[*at];
             let mut covered = listed;
             let mut take = 0;
@@ -1931,6 +1946,11 @@ pub(crate) fn describe_release(
     // holders of, and merge epoch-private `kv_rw` tails (composing with any Tier 1 writable fence).
     if listed < need && !private_rw_queues.is_empty() {
         for (at, candidates) in &mut private_rw_queues {
+            if is_cancelled() {
+                drop(_serial);
+                drop(active_guard);
+                return finish_cancelled("before querying private rw holders");
+            }
             let region = &regions[*at];
             let mut covered = listed;
             let mut take = 0;
@@ -2019,6 +2039,11 @@ pub(crate) fn describe_release(
     let named = plan.named();
     let mut lends: BTreeSet<RequestKey> = BTreeSet::new();
     for (scheduler, inbox) in parts.schedulers.iter().enumerate() {
+        if is_cancelled() {
+            drop(_serial);
+            drop(active_guard);
+            return finish_cancelled("before querying lends");
+        }
         for key in ask_one(inbox, scheduler, Message::Lends)? {
             if !named.contains(&key) {
                 lends.insert(key);

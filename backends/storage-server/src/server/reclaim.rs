@@ -1398,6 +1398,15 @@ impl Server {
         });
     }
 
+    /// Whether any live, non-exhausted engine reclaim demand currently stands on `location`.
+    pub(super) fn has_active_engine_demand(&self, location: LocationId) -> bool {
+        self.reclaim
+            .queue
+            .demands()
+            .iter()
+            .any(|demand| demand.gpu == location && !demand.exhausted)
+    }
+
     /// Sends an explicit memory-pressure [`Event::Reclaim`] to the Transfer Server on `location`
     /// when `TransferContext > 0` and no active `Hold` pins the GPU (deduplicated per GPU until
     /// `TransferContext` settles to `0`, becomes pinned, or the Transfer Server disconnects).
@@ -1902,13 +1911,7 @@ impl Server {
         if overrun == 0 {
             return;
         }
-        let has_engine_demand = self
-            .reclaim
-            .queue
-            .demands()
-            .iter()
-            .any(|demand| demand.gpu == location);
-        if !has_engine_demand {
+        if !self.has_active_engine_demand(location) {
             self.arm_transfer_context_release(location, overrun);
         }
     }
@@ -1969,13 +1972,15 @@ impl Server {
         if owner == WindowOwner::TransferServer {
             self.on_transfer_context_pinned_transient(location);
         }
-        let asked_transfer = if owner != WindowOwner::TransferServer {
-            self.request_transfer_context_release(location, bytes)
-        } else {
-            false
-        };
         let targets = self.reclaim_targets(location, caller, true);
         if targets.is_empty() {
+            let asked_transfer = if owner != WindowOwner::TransferServer
+                && !self.has_active_engine_demand(location)
+            {
+                self.request_transfer_context_release(location, bytes)
+            } else {
+                false
+            };
             if asked_transfer {
                 let baseline = self.device_total_usage(location);
                 let waiter = Waiter::Reclaim {
@@ -2201,11 +2206,14 @@ impl Server {
             return self.enqueue_pending((id, request_id), owner, caller, Vec::new(), 0, waiter);
         }
 
-        if owner != WindowOwner::TransferServer {
-            self.request_transfer_context_release(location, shortfall);
-        }
+        // Two-stage reclaim: reclaim engine KV/StepPages first; only request `TransferContext`
+        // teardown when no reclaimable engine targets exist (or later in Stage 2 after all engine
+        // targets exhaust) so live transfers never suffer 300-700ms primary-context thrash mid-switch.
         let targets = self.reclaim_targets(location, caller, false);
         if targets.is_empty() {
+            if owner != WindowOwner::TransferServer && !self.has_active_engine_demand(location) {
+                self.request_transfer_context_release(location, shortfall);
+            }
             // If a window, earlier waiter, overrun, or in-flight TransferContext release is active,
             // queue as a zero-shortfall FIFO waiter and re-check once it reaches the head.
             if window_busy
@@ -2325,11 +2333,11 @@ impl Server {
             if shortfall == 0 {
                 plan.push((loc, needed_bytes, 0, Vec::new()));
             } else {
-                if owner != WindowOwner::TransferServer {
-                    self.request_transfer_context_release(loc, shortfall);
-                }
                 let targets = self.reclaim_targets(loc, caller, false);
                 if targets.is_empty() {
+                    if owner != WindowOwner::TransferServer && !self.has_active_engine_demand(loc) {
+                        self.request_transfer_context_release(loc, shortfall);
+                    }
                     if window_busy
                         || pending_ahead
                         || overrun_ahead
@@ -3754,6 +3762,102 @@ impl Server {
         if matches!(reason, ReclaimRefusal::RequesterGone) {
             return;
         }
+        // Stage 2 fallback: once all engine reclaim targets on `failed_location` are exhausted,
+        // if an unpinned `StorageTag::TransferContext` can cover the remaining shortfall (or
+        // contribute to `Waiter::Reclaim`), arm `RequestTransferReclaim` and re-queue the waiter
+        // as a zero-shortfall FIFO entry so it succeeds once `TransferContext` releases instead of
+        // refusing prematurely.
+        if matches!(reason, ReclaimRefusal::Exhausted)
+            && !owner_entry.waiter.is_transfer_server()
+            && !self.has_active_engine_demand(failed_location)
+            && self.transfer_context_releasable_on(failed_location)
+        {
+            let owner = WindowOwner::Proc(owner_entry.client);
+            let caller = owner_entry.waiter.caller(self, owner_entry.client);
+            let remaining = match &owner_entry.waiter {
+                Waiter::Reclaim { bytes, .. } => *bytes,
+                other => other.remaining_shortfall(self, owner_entry.client, failed_location),
+            };
+            let ctx_bytes = self.transfer_context_bytes_on(failed_location);
+            let can_cover = remaining > 0
+                && !self.is_reclaim_target_on(failed_location, caller)
+                && (matches!(owner_entry.waiter, Waiter::Reclaim { .. }) || remaining <= ctx_bytes);
+            if can_cover && self.request_transfer_context_release(failed_location, remaining) {
+                match owner_entry.waiter {
+                    Waiter::Operation { operation, members } => {
+                        let per_gpu_bytes: BTreeMap<LocationId, u64> = members
+                            .iter()
+                            .map(|(&loc, &(_, needed))| (loc, needed))
+                            .collect();
+                        if self
+                            .try_enqueue_operation(
+                                (owner_entry.client, owner_entry.request_id),
+                                owner,
+                                caller,
+                                &per_gpu_bytes,
+                                operation,
+                            )
+                            .is_some()
+                        {
+                            return;
+                        }
+                        let reply = (
+                            ErrorKind::Quota,
+                            format!(
+                                "GPU operation on {} could not wait for TransferContext release \
+                                 ({reason_str})",
+                                self.store.names.gpu(failed_location).map_or_else(
+                                    || format!("location {failed_location}"),
+                                    |gpu| platform::DeviceUuid(gpu).to_string()
+                                ),
+                            ),
+                        );
+                        self.clear_client_held(owner_entry.client);
+                        self.respond(
+                            owner_entry.client,
+                            owner_entry.request_id,
+                            Response::Error {
+                                kind: reply.0,
+                                message: reply.1,
+                            },
+                            &[],
+                        );
+                        self.serve_queue(owner_entry.client);
+                        return;
+                    }
+                    single_waiter => {
+                        let fallback_reply = single_waiter.refuse_response(
+                            self,
+                            owner_entry.client,
+                            failed_location,
+                            reason_str,
+                        );
+                        if self
+                            .enqueue_pending(
+                                (owner_entry.client, owner_entry.request_id),
+                                owner,
+                                caller,
+                                Vec::new(),
+                                0,
+                                single_waiter,
+                            )
+                            .is_some()
+                        {
+                            return;
+                        }
+                        self.clear_client_held(owner_entry.client);
+                        self.respond(
+                            owner_entry.client,
+                            owner_entry.request_id,
+                            fallback_reply,
+                            &[],
+                        );
+                        self.serve_queue(owner_entry.client);
+                        return;
+                    }
+                }
+            }
+        }
         let reply = match self.plan_refusal(&owner_entry, failed_location, reason) {
             Some(refused) => refused,
             None => owner_entry.waiter.refuse_response(
@@ -3792,12 +3896,14 @@ impl Server {
         if shortfall == 0 {
             return false;
         }
-        if owner != WindowOwner::TransferServer {
-            self.request_transfer_context_release(location, shortfall);
-        }
         let targets = self.reclaim_targets(location, caller, false);
-        if targets.is_empty() && self.can_wait_for_transfer_context(location, owner, shortfall) {
-            return false;
+        if targets.is_empty() {
+            if owner != WindowOwner::TransferServer && !self.has_active_engine_demand(location) {
+                self.request_transfer_context_release(location, shortfall);
+            }
+            if self.can_wait_for_transfer_context(location, owner, shortfall) {
+                return false;
+            }
         }
         self.step_reclaim(ReclaimInput::Promote {
             id: head_id,
@@ -3856,9 +3962,6 @@ impl Server {
         if shortfall == 0 {
             return;
         }
-        if allow_transfer_ctx {
-            self.request_transfer_context_release(location, shortfall);
-        }
         if self.store.names.gpu(location).is_none() {
             return;
         }
@@ -3879,6 +3982,9 @@ impl Server {
             }
         }
         if eligible_heads.is_empty() {
+            if allow_transfer_ctx {
+                self.request_transfer_context_release(location, shortfall);
+            }
             return;
         }
         self.step_coordinator(ReclaimStep::NotifyShortfall {

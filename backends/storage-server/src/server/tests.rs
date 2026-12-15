@@ -3060,3 +3060,359 @@ fn fabric_watcher_gates_storage_release_until_peer_evicted_or_disconnected() {
             .is_empty()
     );
 }
+
+/// Regression for E06 (`#1601`): two-stage GPU reclaim must reclaim engine targets first and MUST
+/// NOT emit `Event::Reclaim` to tear down `TransferServer`'s `StorageTag::TransferContext` while
+/// reclaimable engine targets exist; once all engine targets report `exhausted = true` and a
+/// shortfall coverable by `TransferContext` remains, Stage 2 immediately requests
+/// `TransferContext` release and satisfies the waiting reservation instead of refusing prematurely.
+#[test]
+fn two_stage_reclaim_defers_transfer_context_until_engine_targets_exhaust() {
+    use ::storage::protocol::{
+        Bandwidths, ContextBytes, Event, Link, LinkBandwidth, LinkEnd, Request, Response,
+        ServerMessage, StorageTag,
+    };
+
+    use super::ledger::Input;
+
+    const GPU: [u8; 16] = [0xE6; 16];
+
+    let dir = tempfile::tempdir().unwrap();
+    let (listener, _lock) = bound(&dir.path().join("storage-two-stage-reclaim.sock"));
+    let mut server = server_on(listener);
+    let dep = server.store.names.deployment_id("model");
+    let scope = Scope {
+        deployment: "model".into(),
+        group: "text".into(),
+        rank: 0,
+    };
+    let scope_id = server.store.names.scope_id(&scope);
+
+    // Claim epochs 1 and 2 for "model".
+    let _ = server.take(Input::HeadConnect {
+        head: 1,
+        deployment: dep,
+    });
+    let _ = server.take(Input::Claim {
+        head: 1,
+        claimant: 0,
+        scopes: vec![scope_id],
+        epoch: 1,
+        retire: Vec::new(),
+        secret: 701,
+    });
+    let _ = server.take(Input::Claim {
+        head: 1,
+        claimant: 0,
+        scopes: vec![scope_id],
+        epoch: 2,
+        retire: Vec::new(),
+        secret: 701,
+    });
+    let claim_1 = Claim(701_u128.to_le_bytes());
+    let claim_2 = Claim(701_u128.to_le_bytes());
+
+    let own_pid = rustix::process::getpid();
+    let pid = own_pid.as_raw_nonzero().get();
+    let pidfd = Arc::new(
+        rustix::process::pidfd_open(own_pid, rustix::process::PidfdFlags::empty()).unwrap(),
+    );
+
+    let step = |server: &mut Server| {
+        let _ = server.serve_queues();
+        server.drain_freed_gpus();
+        server.send_events();
+        server.flush_and_reap();
+    };
+    let drain_all = |conn: &mut service::Connection| -> Vec<ServerMessage> {
+        let mut out = Vec::new();
+        while let Some((msg, _)) = conn.try_recv_with::<ServerMessage>().unwrap() {
+            out.push(msg);
+        }
+        out
+    };
+
+    // Connect Epoch 1 head (id=2) and worker (id=3), Epoch 2 head (id=4) and worker (id=5),
+    // and Transfer Server (id=10).
+    let mut admit = |id: u64, role: Role, child: Option<::storage::protocol::Child>| {
+        let (srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut client = super::connections::admit_unix(srv).unwrap();
+        client.version = ::storage::protocol::VERSIONS.newest();
+        client.role = Some(role.clone());
+        client.child = child;
+        client.pid = pid;
+        client.pidfd = Some(Arc::clone(&pidfd));
+        server.connections.clients.insert(id, client);
+        if matches!(role, Role::Head { .. } | Role::Worker { .. }) {
+            server.enter_ledger(id, &role, (pid, Arc::clone(&pidfd)));
+        }
+        service::Connection::new(cli).unwrap()
+    };
+
+    let mut head1_conn = admit(
+        2,
+        Role::Head {
+            deployment: "model".into(),
+            epoch: 1,
+            generation: 1,
+            claim: Some(claim_1),
+        },
+        None,
+    );
+    let mut worker1_conn = admit(
+        3,
+        Role::Worker {
+            scope: scope.clone(),
+            generation: 1,
+            claim: claim_1,
+            epoch: 1,
+        },
+        None,
+    );
+    let _head2_conn = admit(
+        4,
+        Role::Head {
+            deployment: "model".into(),
+            epoch: 2,
+            generation: 2,
+            claim: Some(claim_2),
+        },
+        None,
+    );
+    let mut worker2_conn = admit(
+        5,
+        Role::Worker {
+            scope,
+            generation: 2,
+            claim: claim_2,
+            epoch: 2,
+        },
+        None,
+    );
+    let mut tx_conn = admit(
+        10,
+        Role::Transfer,
+        Some(::storage::protocol::Child::TransferServer),
+    );
+    server.transfers.persistent.client = Some(10);
+
+    // Calibrate Transfer Server on GPU.
+    server
+        .connections
+        .clients
+        .get_mut(&10)
+        .unwrap()
+        .push_request(
+            1,
+            Request::Measured {
+                bandwidths: Bandwidths {
+                    links: vec![LinkBandwidth {
+                        link: Link {
+                            source: LinkEnd::Device { gpu: GPU },
+                            destination: LinkEnd::Device { gpu: GPU },
+                        },
+                        bytes_per_second: 100_000_000_000,
+                    }],
+                    ..Bandwidths::default()
+                },
+                contexts: vec![ContextBytes {
+                    gpu: GPU,
+                    bytes: 400,
+                }],
+                platform: None,
+                granularities: vec![(GPU, 2 << 20)],
+            },
+            Vec::new(),
+        );
+    step(&mut server);
+    let _ = drain_all(&mut tx_conn);
+
+    // Epoch 1 reserves 400 / 1000 bytes on GPU.
+    server
+        .connections
+        .clients
+        .get_mut(&3)
+        .unwrap()
+        .push_request(
+            1,
+            Request::Quota {
+                gpu: GPU,
+                total: 4000,
+                limit: Some(1000),
+                outside_limit: None,
+                reservations: vec![(StorageTag::Private, 400)],
+            },
+            Vec::new(),
+        );
+    step(&mut server);
+    assert!(matches!(
+        drain_all(&mut worker1_conn).as_slice(),
+        [ServerMessage::Response {
+            id: 1,
+            response: Response::Usage(_)
+        }]
+    ));
+
+    // Transfer Server retains an unpinned 400-byte TransferContext (total used = 800 / 1000).
+    server
+        .connections
+        .clients
+        .get_mut(&10)
+        .unwrap()
+        .push_request(2, Request::WindowBegin { gpu: GPU }, Vec::new());
+    step(&mut server);
+    server
+        .connections
+        .clients
+        .get_mut(&10)
+        .unwrap()
+        .push_request(
+            3,
+            Request::WindowEnd {
+                gpu: GPU,
+                total: 4000,
+                tag: StorageTag::TransferContext,
+                bytes: 400,
+            },
+            Vec::new(),
+        );
+    step(&mut server);
+    let _ = drain_all(&mut tx_conn);
+
+    // Stage 1: Successor Epoch 2 requests 500 bytes (shortfall = 300 > 0).
+    // Engine Epoch 1 MUST receive Event::Reclaim(300) while TransferContext MUST NOT receive
+    // Event::Reclaim yet.
+    server
+        .connections
+        .clients
+        .get_mut(&5)
+        .unwrap()
+        .push_request(
+            1,
+            Request::Quota {
+                gpu: GPU,
+                total: 4000,
+                limit: None,
+                outside_limit: None,
+                reservations: vec![(StorageTag::Private, 500)],
+            },
+            Vec::new(),
+        );
+    step(&mut server);
+
+    let head1_msgs = drain_all(&mut head1_conn);
+    assert!(
+        matches!(
+            head1_msgs.as_slice(),
+            [ServerMessage::Event(Event::Reclaim { gpu, bytes: 300 })] if *gpu == GPU
+        ),
+        "Stage 1 must reclaim engine epoch 1 first, got {head1_msgs:?}"
+    );
+    let tx_stage1 = drain_all(&mut tx_conn);
+    assert!(
+        tx_stage1
+            .iter()
+            .all(|msg| !matches!(msg, ServerMessage::Event(Event::Reclaim { .. }))),
+        "Stage 1 must NOT tear down TransferContext while engine reclaim targets exist: {tx_stage1:?}"
+    );
+    assert!(
+        drain_all(&mut worker2_conn).is_empty(),
+        "successor epoch 2 must remain held waiting on Stage 1"
+    );
+
+    // Stage 2: Epoch 1 frees 50 bytes (400 -> 350, remaining shortfall = 250 <= 400 TransferContext)
+    // and reports `exhausted = true`. Successor MUST NOT be refused; Transfer Server MUST now
+    // receive `Event::Reclaim(250)`.
+    server
+        .connections
+        .clients
+        .get_mut(&3)
+        .unwrap()
+        .push_request(
+            2,
+            Request::Quota {
+                gpu: GPU,
+                total: 4000,
+                limit: None,
+                outside_limit: None,
+                reservations: vec![(StorageTag::Private, 350)],
+            },
+            Vec::new(),
+        );
+    step(&mut server);
+    let _ = drain_all(&mut worker1_conn);
+    let _ = drain_all(&mut head1_conn);
+    assert!(
+        drain_all(&mut tx_conn)
+            .iter()
+            .all(|msg| !matches!(msg, ServerMessage::Event(Event::Reclaim { .. }))),
+        "partial engine progress before exhaustion must still keep TransferContext intact"
+    );
+
+    server
+        .connections
+        .clients
+        .get_mut(&2)
+        .unwrap()
+        .push_request(
+            1,
+            Request::Reclaimed {
+                gpu: GPU,
+                exhausted: true,
+            },
+            Vec::new(),
+        );
+    step(&mut server);
+    let _ = drain_all(&mut head1_conn);
+    let worker2_after_exhaust = drain_all(&mut worker2_conn);
+    assert!(
+        worker2_after_exhaust.is_empty(),
+        "Stage 2 must keep successor held for TransferContext release instead of refusing prematurely: {worker2_after_exhaust:?}"
+    );
+    let tx_stage2 = drain_all(&mut tx_conn);
+    assert!(
+        matches!(
+            tx_stage2.as_slice(),
+            [ServerMessage::Event(Event::Reclaim { gpu, bytes: 250 })] if *gpu == GPU
+        ),
+        "Stage 2 must immediately request TransferContext release for remaining 250 bytes once engine targets exhaust, got {tx_stage2:?}"
+    );
+
+    // Transfer Server releases its context (bytes = 0) -> successor Epoch 2 is immediately granted!
+    server
+        .connections
+        .clients
+        .get_mut(&10)
+        .unwrap()
+        .push_request(4, Request::WindowBegin { gpu: GPU }, Vec::new());
+    step(&mut server);
+    server
+        .connections
+        .clients
+        .get_mut(&10)
+        .unwrap()
+        .push_request(
+            5,
+            Request::WindowEnd {
+                gpu: GPU,
+                total: 4000,
+                tag: StorageTag::TransferContext,
+                bytes: 0,
+            },
+            Vec::new(),
+        );
+    step(&mut server);
+    let _ = drain_all(&mut tx_conn);
+
+    let worker2_msgs = drain_all(&mut worker2_conn);
+    assert!(
+        matches!(
+            worker2_msgs.as_slice(),
+            [ServerMessage::Response {
+                id: 1,
+                response: Response::Usage(_)
+            }]
+        ),
+        "successor epoch 2 must be granted once Stage 2 TransferContext release completes, got {worker2_msgs:?}"
+    );
+}

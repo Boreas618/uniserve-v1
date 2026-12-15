@@ -1035,7 +1035,7 @@ impl Server {
                 if shortfall > 0
                     || (!self.must_queue_on(location_id, owner) && physical_shortfall == 0)
                 {
-                    if shortfall > 0 {
+                    if shortfall > 0 && !self.has_active_engine_demand(location_id) {
                         self.request_transfer_context_release(location_id, shortfall);
                     }
                     return self.try_allocate_immediate(
@@ -1242,7 +1242,7 @@ impl Server {
                 if shortfall > 0
                     || (!self.must_queue_on(location_id, owner) && physical_shortfall == 0)
                 {
-                    if shortfall > 0 {
+                    if shortfall > 0 && !self.has_active_engine_demand(location_id) {
                         self.request_transfer_context_release(location_id, shortfall);
                     }
                     return self.try_allocate_batch_immediate(
