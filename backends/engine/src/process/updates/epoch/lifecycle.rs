@@ -548,52 +548,97 @@ pub(crate) fn ready_promotion(
         );
     }
 
-    // Phase 4: when pre-copy holds requests across a switch and GPU quota permits, best-effort
-    // pre-map only the additional leading step-page chunks required to back those pre-copied
-    // request rows before parking so `Promote` batches them immediately without a post-switch
-    // `MapStepChunks` stall. `slots` itself stays unsized during Phases 2-3 so `prefix_seed` and
+    // Phase 4: when live predecessor requests or pre-copied holders will migrate across the
+    // switch, best-effort pre-map the exact missing leading step-page chunks required to back
+    // each target scheduler's share of `predecessor_active` (and `opening.precopied`) request
+    // rows before parking so `Promote` opens with enough mapped slots immediately (eliminating
+    // post-switch `MapStepChunks` stalls on same-layout and weight-incompatible switches where
+    // `opening.precopied.len()` is smaller than live concurrency, without over-mapping multi-DP
+    // targets). `slots` itself stays unsized during Phases 2-3 so `prefix_seed` and
     // `precopy_beside` can attach all helper and pre-copy owners without hitting slot `Shortage`.
-    if !opening.precopied.is_empty() {
+    let predecessor_active = predecessor_active_requests();
+    let local_schedulers = schedulers.len().max(1);
+    let total_target_schedulers = crate::process::control::host::target_epoch_engines()
+        .saturating_mul(local_schedulers)
+        .max(1);
+    let target_requests = opening
+        .precopied
+        .len()
+        .div_ceil(local_schedulers)
+        .max(predecessor_active.div_ceil(total_target_schedulers));
+    if target_requests > 0 {
         let _held = binding.restructuring();
-        let needed_extra = premap_step_chunks_needed(head, binding, opening.precopied.len())?;
-        if needed_extra > 0 {
-            binding
-                .grow_step_pages_bounded(background, Some(needed_extra))
-                .context("pre-mapping handoff step-page chunks after pre-copy")?;
+        let mut mapped = 0u32;
+        for (group, missing) in premap_step_chunks_plan(head, binding, target_requests)? {
+            mapped = mapped.saturating_add(
+                binding
+                    .premap_step_chunks(background, &[group], &missing)
+                    .context("pre-mapping handoff step-page chunks after pre-copy")?,
+            );
+        }
+        if mapped > 0 {
+            tracing::info!(
+                deployment = %deployment,
+                epoch,
+                target_requests,
+                precopied = opening.precopied.len(),
+                predecessor_active,
+                mapped,
+                "pre-mapped leading step-page chunks before parking"
+            );
         }
     }
     opening.precopy_ms = elapsed_ms(began);
     Ok(opening)
 }
 
-/// Computes the maximum number of additional leading step-page chunks any worker group needs
-/// mapped to back `precopied_requests` slots (returning `0` when every group already backs them
-/// or uses unchunked step pages).
-fn premap_step_chunks_needed(
+/// Queries live in-process predecessor schedulers of the newest serving predecessor epoch for
+/// their total active (running + waiting) request count.
+fn predecessor_active_requests() -> usize {
+    let predecessors = crate::process::control::host::latest_predecessor_schedulers();
+    let mut replies = Vec::with_capacity(predecessors.len());
+    for inbox in predecessors {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        if inbox.send(Message::ActiveRequests(tx)).is_ok() {
+            replies.push(rx);
+        }
+    }
+    replies
+        .into_iter()
+        .filter_map(|rx| rx.recv().ok())
+        .fold(0usize, usize::saturating_add)
+}
+
+/// Computes, for each worker group whose leading mapped step-page slots fall short of
+/// `target_requests`, the ascending list of unmapped leading chunk indices needed to back
+/// `target_requests` slots (skipping groups that already back them or use unchunked step pages).
+fn premap_step_chunks_plan(
     head: &StorageClient,
     binding: &WeightBinding,
-    precopied_requests: usize,
-) -> Result<usize> {
-    let needed_slots = u32::try_from(precopied_requests).unwrap_or(u32::MAX);
+    target_requests: usize,
+) -> Result<Vec<(GroupId, Vec<u32>)>> {
+    let needed_slots = u32::try_from(target_requests).unwrap_or(u32::MAX);
     let (open, _) = session(head)?;
-    let mut max_extra = 0usize;
+    let mut plan = Vec::new();
     for group in &open.groups {
         let chunks = binding.step_chunks(&[group.id])?;
         if chunks.slots_per_chunk == 0 {
             continue;
         }
-        let leading = chunks.leading_slots();
-        if leading >= needed_slots {
+        if chunks.leading_slots() >= needed_slots {
             continue;
         }
         let target_chunks = needed_slots
             .div_ceil(chunks.slots_per_chunk)
             .min(chunks.total);
-        let mapped_leading = leading / chunks.slots_per_chunk;
-        let extra = usize::try_from(target_chunks.saturating_sub(mapped_leading)).unwrap_or(0);
-        max_extra = max_extra.max(extra);
+        let missing: Vec<u32> = (0..target_chunks)
+            .filter(|chunk| !chunks.mapped.contains(chunk))
+            .collect();
+        if !missing.is_empty() {
+            plan.push((group.id, missing));
+        }
     }
-    Ok(max_extra)
+    Ok(plan)
 }
 
 /// Unshared target `kv_rw` dual-arena descriptor collected during [`resize_unshared_initial`].

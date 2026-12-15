@@ -12564,3 +12564,39 @@ fn fenced_kv_ro_bound_compact_evacuates_tail_pages_below_floor_and_keeps_fence()
         "completing BoundMode::Compact must leave the handover fence standing until Message::Unfence"
     );
 }
+
+#[test]
+fn active_requests_reports_running_plus_waiting_requests() {
+    let (mut sched, mut pool, _outputs, stamped) = make_slot_region_scheduler(8);
+    let group = sched.groups[0].id();
+    assert_eq!(state_slot_rows(&mut sched, &mut pool, &stamped, 2, 2), 2);
+    sched.apply(Message::StepChunks(
+        group,
+        StepChunks {
+            slots_per_chunk: 2,
+            total: 4,
+            mapped: [0].into_iter().collect(),
+        },
+    ));
+
+    let query_active = |sched: &mut Scheduler| {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::ActiveRequests(tx));
+        rx.try_recv().expect("ActiveRequests replies immediately")
+    };
+    assert_eq!(query_active(&mut sched), 0);
+
+    // Queue 4 requests when only 2 slots are backed: 2 admit into `serving` and 2 stay in
+    // `requests.waiting`, so `ActiveRequests` must report all 4.
+    for id in 0..4_u64 {
+        sched.apply(Message::AddRequest(
+            slot_test_request(200 + id, vec![id as u32 + 1; 16], None),
+            std::num::NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+    }
+    let mut seen = Admissions::default();
+    pump_admissions(&mut sched, &mut pool, &stamped, &mut seen, 10);
+    assert_eq!(seen.attached.len(), 2);
+    assert_eq!(query_active(&mut sched), 4);
+}

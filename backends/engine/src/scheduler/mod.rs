@@ -256,6 +256,11 @@ pub enum Message {
     PrecopyDemand(Sender<Vec<(u8, u64)>>),
     /// Follow this scheduler's assigned sources and reply with the ones it actually holds.
     Precopy(Sender<Vec<proto::request::wire::PrecopySource>>),
+    /// Replies immediately with the scheduler's live active request count (running + waiting) so
+    /// a successor's `ready_promotion` can size pre-mapped leading step-page chunks for all
+    /// migrating requests, including same-layout and weight-incompatible switches whose
+    /// `Precopy` holds fewer sources than live requests.
+    ActiveRequests(Sender<usize>),
     /// Inspects occupancy past `units` on device region `region` (by number) using the
     /// scheduler's own allocator and published block catalogue.
     InspectTail(u8, u32, Sender<TailState>),
@@ -466,6 +471,7 @@ impl Message {
             Self::Demote(..) => "Demote",
             Self::PrecopyDemand(..) => "PrecopyDemand",
             Self::Precopy(..) => "Precopy",
+            Self::ActiveRequests(..) => "ActiveRequests",
             Self::InspectTail(..) => "InspectTail",
             Self::TailPages(..) => "TailPages",
             Self::TailDemand(..) => "TailDemand",
@@ -1332,6 +1338,14 @@ impl Scheduler {
             Message::Demote(region, units, reply) => self.demote(region, units, reply),
             Message::PrecopyDemand(reply) => self.start_precopy_demand(reply),
             Message::Precopy(reply) => self.start_precopy(reply),
+            Message::ActiveRequests(reply) => {
+                let active = self
+                    .serving
+                    .held()
+                    .len()
+                    .saturating_add(self.requests.waiting.len());
+                let _ = reply.send(active);
+            }
             Message::PinSharedPrefixes(reply) => self.start_pin_shared_prefixes(reply),
             Message::UnpinSharedPrefixes(owners) => self.unpin_shared_prefixes(owners),
             Message::SeedSharedPrefixes(prefixes, reply) => {

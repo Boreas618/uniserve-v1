@@ -1307,20 +1307,28 @@ impl PageTable {
             let key = (slot, class, position);
             for page in &pages {
                 let holders = self.named.entry(place(page)).or_default();
+                let had_len = holders.len();
                 holders.insert(key);
                 if holders.len() > 1 {
                     // A physical page referenced by more than one table position is shared
                     // (`Held::Shared` in `BufferPool`, e.g. `imported_sources` dedup inside
                     // `MutableArena`) and must never remain writable for any holder.
+                    //
+                    // Invariant: once a page has >= 2 holders, every existing holder already had
+                    // `writable = false` and `reset = false` cleared (and no operation ever
+                    // restores `writable`/`reset` on a shared page), so only the 1 -> 2
+                    // transition needs to clear the sole previous holder.
                     writable = false;
-                    for &other in holders.iter() {
-                        if other != key
-                            && let Some(existing) = self.entries.get_mut(&other)
-                            && (existing.writable || existing.reset)
-                        {
-                            existing.writable = false;
-                            existing.reset = false;
-                            self.dirty.insert(other);
+                    if had_len == 1 {
+                        for &other in holders.iter() {
+                            if other != key
+                                && let Some(existing) = self.entries.get_mut(&other)
+                                && (existing.writable || existing.reset)
+                            {
+                                existing.writable = false;
+                                existing.reset = false;
+                                self.dirty.insert(other);
+                            }
                         }
                     }
                 }

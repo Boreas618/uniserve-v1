@@ -2743,3 +2743,331 @@ fn create_fitting_startup_settle_skips_shared_dual_kv_ro() {
         drop(server);
     })
 }
+
+/// Regression test for same-layout and weight-incompatible switch step-page pre-mapping:
+///
+/// 1. Same-layout switch: `Message::Precopy` returns fewer sources than `slots_per_chunk` (e.g.
+///    4 <= 8 because blocks readable in place are omitted), while the serving predecessor reports
+///    16 active requests via `Message::ActiveRequests`. `ready_promotion` must pre-map exact
+///    missing chunk `[1]` (not 0 chunks, and not chunk `2`).
+/// 2. Weight-incompatible switch: `predecessor_kv_compatible()` is `false`, so `Message::Precopy`
+///    is skipped (`opening.precopied.is_empty()`), yet `ready_promotion` still pre-maps chunk
+///    `[1]` for the predecessor's 16 active requests.
+/// 3. Idle switch: predecessor reports 0 active requests and `Precopy` is empty -> zero
+///    `MapStepChunks` operations are sent.
+/// 4. Quota deferral: when a peer refuses chunk `1` with typed `quota: true` while chunks `[1, 2]`
+///    are needed for 24 active requests, `ready_promotion` succeeds cleanly and stops before
+///    asking for chunk `2`.
+#[test]
+fn ready_promotion_premaps_leading_step_chunks_for_predecessor_active_requests() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use storage::runtime::{self, Class, GroupId, Medium, Open, Region};
+    use testkit::LONG;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    use crate::executor::messages::{
+        DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, MainProcessResponseError,
+        OperatedReply, ToPeer,
+    };
+    use crate::executor::peers::{Liveness, Remote, accept, register};
+    use crate::process::control::host::{ActiveEpochs, PrefixCompatibility};
+    use crate::process::topology::binding::{Target, WeightBinding};
+    use crate::storage::client::StorageClient;
+    use crate::storage::pool::info::{CacheSegment, CacheTable};
+
+    const G_REMOTE: GroupId = GroupId(0);
+
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let server = StorageServer::start();
+        let connect = |epoch: u64| {
+            StorageClient::connect_head(
+                &server.socket,
+                DEPLOYMENT,
+                epoch,
+                epoch,
+                server.claim(epoch),
+                crate::storage::client::StorageContext::default(),
+            )
+            .expect("head")
+        };
+        let make_open = |epoch: u64| Open {
+            oldest: runtime::VERSIONS.oldest(),
+            newest: Some(runtime::VERSIONS.newest()),
+            epoch,
+            trial: false,
+            regions: vec![
+                Region {
+                    name: "kv_shared".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv".to_owned(),
+                    unit_bytes: 1024,
+                    part_bytes: 1024,
+                    reserved: 1,
+                    units: 15,
+                    limit: 16,
+                    segments: if epoch == 1 {
+                        vec![(
+                            storage::Segment {
+                                epoch: 1,
+                                ordinal: 0,
+                            },
+                            0,
+                            16,
+                        )]
+                    } else {
+                        Vec::new()
+                    },
+                    memory: String::new(),
+                },
+                Region {
+                    name: "slots".to_owned(),
+                    tier: Medium::Device,
+                    space: "slots".to_owned(),
+                    unit_bytes: 256,
+                    part_bytes: 256,
+                    reserved: 1,
+                    units: 128,
+                    limit: 129,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ],
+            classes: vec![Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: None,
+                pages: Vec::new(),
+            }],
+            trajectory: 0,
+            groups: vec![runtime::Group {
+                id: G_REMOTE,
+                memory: "node-b/0".to_owned(),
+                slots: 1,
+                regions: vec![vec![0]],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            }],
+            schedulers: vec![vec![G_REMOTE]],
+        };
+
+        let pred = connect(1);
+        let pred_pairs = pred.open(make_open(1)).expect("open predecessor session");
+        let target = connect(2);
+        let target_pairs = target.open(make_open(2)).expect("open target session");
+
+        let mapped_chunks = Arc::new(Mutex::new(BTreeSet::from([0u32])));
+        let asked_chunks: Arc<Mutex<Vec<Vec<u32>>>> = Arc::default();
+        let quota_refuse = Arc::new(AtomicBool::new(false));
+
+        let mapped_chunks_bg = Arc::clone(&mapped_chunks);
+        let asked_chunks_bg = Arc::clone(&asked_chunks);
+        let quota_refuse_bg = Arc::clone(&quota_refuse);
+
+        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = listener.endpoint().to_string();
+        let peer_thread = std::thread::spawn(move || {
+            let mut channel = register(&address, 1, 1, LONG).unwrap();
+            loop {
+                let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                    continue;
+                };
+                match request {
+                    MainProcessRequest::Data { operation } => {
+                        let response = match operation {
+                            DataOperation::ReserveServing => MainProcessResponse::Operated {
+                                reply: OperatedReply::Unit,
+                            },
+                            DataOperation::SegmentTables { .. } => MainProcessResponse::Operated {
+                                reply: OperatedReply::Tables(vec![Some(CacheTable {
+                                    held: 1,
+                                    mapped: 1,
+                                    segments: vec![CacheSegment {
+                                        epoch: 1,
+                                        ordinal: 0,
+                                        units: 16,
+                                    }],
+                                })]),
+                            },
+                            DataOperation::DualPoolUnits { .. } => MainProcessResponse::Operated {
+                                reply: OperatedReply::DualPool(None),
+                            },
+                            DataOperation::DualLayout { .. } => MainProcessResponse::Operated {
+                                reply: OperatedReply::DualLayout(None),
+                            },
+                            DataOperation::Places { .. } => MainProcessResponse::Operated {
+                                reply: OperatedReply::Places(Vec::new()),
+                            },
+                            DataOperation::StepChunks { .. } => MainProcessResponse::Operated {
+                                reply: OperatedReply::StepChunks(StepChunks {
+                                    slots_per_chunk: 8,
+                                    total: 16,
+                                    mapped: mapped_chunks_bg.lock().unwrap().clone(),
+                                }),
+                            },
+                            DataOperation::MapStepChunks { chunks, .. } => {
+                                asked_chunks_bg.lock().unwrap().push(chunks.clone());
+                                if quota_refuse_bg.load(Ordering::Acquire) {
+                                    MainProcessResponse::failed_error(
+                                        MainProcessResponseError::quota("simulated GPU quota full"),
+                                        &[],
+                                        0,
+                                    )
+                                } else {
+                                    let mut mapped = mapped_chunks_bg.lock().unwrap();
+                                    for chunk in chunks {
+                                        mapped.insert(chunk);
+                                    }
+                                    MainProcessResponse::Operated {
+                                        reply: OperatedReply::Unit,
+                                    }
+                                }
+                            }
+                            other => panic!("unexpected peer operation: {other:?}"),
+                        };
+                        channel.deliver(&FromPeer { id, response }).unwrap();
+                    }
+                    MainProcessRequest::Close => return,
+                    other => panic!("unexpected peer request: {other:?}"),
+                }
+            }
+        });
+
+        let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+        let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+        let config = crate::process::updates::program_occupancy_tests::test_engine_config();
+        let binding = WeightBinding::new(
+            Vec::new(),
+            Target::of(&config, BTreeMap::new()),
+            vec![(vec![G_REMOTE], Arc::clone(&remote))],
+        );
+
+        let pred_active = Arc::new(AtomicUsize::new(16));
+        let pred_active_bg = Arc::clone(&pred_active);
+        let (pred_tx, pred_rx) = crossbeam_channel::unbounded();
+        let pred_sched = std::thread::spawn(move || {
+            while let Ok(msg) = pred_rx.recv() {
+                if let Message::ActiveRequests(reply) = msg {
+                    let _ = reply.send(pred_active_bg.load(Ordering::Acquire));
+                }
+            }
+        });
+
+        let precopy_count = Arc::new(AtomicUsize::new(4));
+        let precopy_calls = Arc::new(AtomicUsize::new(0));
+        let precopy_count_bg = Arc::clone(&precopy_count);
+        let precopy_calls_bg = Arc::clone(&precopy_calls);
+        let (target_tx, target_rx) = crossbeam_channel::unbounded();
+        let target_sched = std::thread::spawn(move || {
+            while let Ok(msg) = target_rx.recv() {
+                if let Message::Precopy(reply) = msg {
+                    precopy_calls_bg.fetch_add(1, Ordering::AcqRel);
+                    let sources = (0..precopy_count_bg.load(Ordering::Acquire))
+                        .map(|i| proto::request::wire::PrecopySource {
+                            session: 1,
+                            owner: i as u64 + 1,
+                        })
+                        .collect();
+                    let _ = reply.send(sources);
+                }
+            }
+        });
+
+        let active_epochs = Arc::new(ActiveEpochs::default());
+        let pred_key = (DEPLOYMENT.to_owned(), 1, 1);
+        let target_key = (DEPLOYMENT.to_owned(), 2, 2);
+        active_epochs.register(pred_key.clone(), PrefixCompatibility::of(&config));
+        active_epochs.publish_schedulers(&pred_key, vec![pred_tx.clone()]);
+        active_epochs.register(target_key.clone(), PrefixCompatibility::of(&config));
+
+        let mut ctx = EpochContext::default();
+        ctx.active_epochs = Some(Arc::clone(&active_epochs));
+        ctx.epoch_key = Some(target_key.clone());
+        let _entered = ctx.enter();
+
+        // Pass 1: same-layout U2 case (`precopied = 4 <= slots_per_chunk = 8`, `pred_active = 16`).
+        let opening = super::ready_promotion(
+            background,
+            std::slice::from_ref(&target_tx),
+            &target,
+            &binding,
+            2,
+        )
+        .expect("same-layout ready_promotion succeeds");
+        assert_eq!(opening.precopied.len(), 4);
+        assert_eq!(*asked_chunks.lock().unwrap(), vec![vec![1]]);
+        assert_eq!(*mapped_chunks.lock().unwrap(), BTreeSet::from([0, 1]));
+
+        // Pass 2: weight-incompatible predecessor (`Precopy` skipped, `pred_active = 16`).
+        *mapped_chunks.lock().unwrap() = BTreeSet::from([0]);
+        asked_chunks.lock().unwrap().clear();
+        precopy_calls.store(0, Ordering::Release);
+        let mut diff_cfg = config.clone();
+        diff_cfg.model.model = "/models/updated-rl-weights".to_owned();
+        active_epochs.register(target_key.clone(), PrefixCompatibility::of(&diff_cfg));
+        let opening_incompat = super::ready_promotion(
+            background,
+            std::slice::from_ref(&target_tx),
+            &target,
+            &binding,
+            2,
+        )
+        .expect("weight-incompatible ready_promotion succeeds");
+        assert!(opening_incompat.precopied.is_empty());
+        assert_eq!(precopy_calls.load(Ordering::Acquire), 0);
+        assert_eq!(*asked_chunks.lock().unwrap(), vec![vec![1]]);
+        assert_eq!(*mapped_chunks.lock().unwrap(), BTreeSet::from([0, 1]));
+
+        // Pass 3: idle switch (`pred_active = 0`, `precopied = 0`) sends zero MapStepChunks.
+        *mapped_chunks.lock().unwrap() = BTreeSet::from([0]);
+        asked_chunks.lock().unwrap().clear();
+        pred_active.store(0, Ordering::Release);
+        precopy_count.store(0, Ordering::Release);
+        super::ready_promotion(
+            background,
+            std::slice::from_ref(&target_tx),
+            &target,
+            &binding,
+            2,
+        )
+        .expect("idle ready_promotion succeeds");
+        assert!(asked_chunks.lock().unwrap().is_empty());
+        assert_eq!(*mapped_chunks.lock().unwrap(), BTreeSet::from([0]));
+
+        // Pass 4: quota deferral stops cleanly at chunk 1 without asking for chunk 2 or failing.
+        *mapped_chunks.lock().unwrap() = BTreeSet::from([0]);
+        asked_chunks.lock().unwrap().clear();
+        pred_active.store(24, Ordering::Release);
+        quota_refuse.store(true, Ordering::Release);
+        super::ready_promotion(
+            background,
+            std::slice::from_ref(&target_tx),
+            &target,
+            &binding,
+            2,
+        )
+        .expect("quota deferral during step-chunk pre-mapping must not fail ready_promotion");
+        assert_eq!(*asked_chunks.lock().unwrap(), vec![vec![1]]);
+        assert_eq!(*mapped_chunks.lock().unwrap(), BTreeSet::from([0]));
+
+        active_epochs.remove(&pred_key);
+        drop(_entered);
+        drop(active_epochs);
+        drop(pred_tx);
+        drop(target_tx);
+        pred_sched.join().unwrap();
+        target_sched.join().unwrap();
+        drop(binding);
+        remote.close();
+        peer_thread.join().unwrap();
+        drop(target_pairs);
+        drop(target);
+        drop(pred_pairs);
+        drop(pred);
+        drop(server);
+    })
+}
