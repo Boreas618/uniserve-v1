@@ -217,6 +217,11 @@ pub enum Message {
     /// `Resize { region, units }` at the buffer pool, the region by its number; the reply, sent at
     /// its `Resized`, is the units the region reached, which a shrink and a grow may stop short of.
     Resize(u8, u32, Sender<u32>),
+    /// Dual-arena `ExpandArena` resize for `region` to `units`: linearized on the scheduler thread
+    /// against active handover `Fence`s and `BoundMode::Wait`/`BoundMode::Compact` bounds. When a
+    /// handover fence or bound is active on `region`, replies `None` without disturbing the bound;
+    /// otherwise performs the resize and replies `Some(reached_units)`.
+    ExpandResize(u8, u32, Sender<Option<u32>>),
     /// The region (by number) has growth outstanding toward `Some(units)`.
     Growing(u8, Option<u32>),
     /// The engine head's answer to the scheduler's `Output::Demand` for device region `region`
@@ -466,6 +471,7 @@ impl Message {
             Self::Retune => "Retune",
             Self::Flush(..) => "Flush",
             Self::Resize(..) => "Resize",
+            Self::ExpandResize(..) => "ExpandResize",
             Self::Growing(..) => "Growing",
             Self::Answered { .. } => "Answered",
             Self::PoolCapacity(..) => "PoolCapacity",
@@ -1291,6 +1297,9 @@ impl Scheduler {
             Message::Resize(region, units, reply) => {
                 self.end_bounds(Some(u32::from(region)));
                 self.resize(region, units, reply);
+            }
+            Message::ExpandResize(region, units, reply) => {
+                self.expand_resize(region, units, reply);
             }
             Message::Bound(region, units, deadline, mode, reply) => {
                 self.bound(region, units, deadline, mode, reply);

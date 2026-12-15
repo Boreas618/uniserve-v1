@@ -119,6 +119,15 @@ impl Scheduler {
                 mappers.entry(block).or_default().push((key, false));
             }
         }
+        // Include blocks whose `Request::Commit` batch is still in flight in `blocks.publishes`:
+        // the buffer pool may already have published and pinned the block under the committing
+        // owner (`refs == 2`) before the enclosing `Publish` batch completes `publish.learned()`
+        // and updates `entry.binding.shared`.
+        for (owner, block) in self.blocks.publishes.in_flight_owner_keys() {
+            if let Some(key) = running.get(&owner).and_then(|&id| self.request_key(id)) {
+                mappers.entry(block).or_default().push((key, false));
+            }
+        }
         for (&owner, meta) in &self.handoff.lent_meta {
             let Some(key) = self.handoff.handover.lent_key(owner.0) else {
                 continue;
@@ -401,6 +410,15 @@ impl Scheduler {
                 continue;
             };
             for (_, &block) in entry.binding.shared.iter() {
+                mappers.entry(block).or_default().push((key, false));
+            }
+        }
+        // Include blocks whose `Request::Commit` batch is still in flight in `blocks.publishes`:
+        // the buffer pool may already have published and pinned the block under the committing
+        // owner (`refs == 2`) before the enclosing `Publish` batch completes `publish.learned()`
+        // and updates `entry.binding.shared`.
+        for (owner, block) in self.blocks.publishes.in_flight_owner_keys() {
+            if let Some(key) = running.get(&owner).and_then(|&id| self.request_key(id)) {
                 mappers.entry(block).or_default().push((key, false));
             }
         }
@@ -1012,6 +1030,7 @@ impl Scheduler {
                 )),
             ),
         };
+        let swapped_done = matches!(outcome, SwapOutcome::Done);
         self.drive_handover(
             RequestHandoverInput::SwapAnswered {
                 owner: owner.0,
@@ -1023,6 +1042,12 @@ impl Scheduler {
             None,
             false,
         );
+        // Swapping a lent owner out to the host drops its device reference on shared cached blocks
+        // (`refs: 2 -> 1`) without emitting `Completion::Freed` for those blocks; wake non-reclaim
+        // bounds (`BoundMode::Wait`, `BoundMode::Compact`, `hold_shrink`) to re-probe `SetTarget`.
+        if swapped_done {
+            self.wake_non_reclaim_bounds();
+        }
     }
 
     /// Follows a swap-out: the pool answers `Request::SwapOut` with the copy of the lent owner's

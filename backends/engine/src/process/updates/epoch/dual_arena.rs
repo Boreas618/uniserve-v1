@@ -498,6 +498,7 @@ pub(crate) fn expand_arena(
         binding,
         reclaim_active,
         false,
+        None,
         request,
     )
 }
@@ -506,6 +507,11 @@ pub(crate) fn expand_arena(
 /// plan currently owns `donor`: `target` (`kv_rw`) may still map its own already-parked
 /// `Mutable` free-pool segments without touching `donor`, and cancels cleanly before any
 /// cross-frontier or donor-table operation if no `Mutable`-owned free segments remain.
+///
+/// When `is_region_fenced` is provided, re-checks handover plan ownership on `target`/`donor`
+/// before mutating segment tables or resizing `target`, preventing an already-in-flight
+/// expansion from fighting or aborting a newly arrived handover release plan.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn expand_arena_with_fence(
     background: &Background,
     inbox: &Sender<Message>,
@@ -513,6 +519,7 @@ pub(crate) fn expand_arena_with_fence(
     binding: &WeightBinding,
     reclaim_active: bool,
     donor_fenced: bool,
+    is_region_fenced: Option<&dyn Fn(u8) -> bool>,
     request: ExpandRequest,
 ) -> Result<()> {
     let ExpandRequest {
@@ -521,6 +528,7 @@ pub(crate) fn expand_arena_with_fence(
         units,
         flight_id,
     } = request;
+    let region_fenced = |region: u8| is_region_fenced.is_some_and(|check| check(region));
     let cancel_local = |free_units: Option<(u32, u64)>, donor_pinned: bool| {
         let _ = inbox.send(Message::CancelExpand {
             target,
@@ -613,6 +621,13 @@ pub(crate) fn expand_arena_with_fence(
             .map_err(|_| anyhow!("scheduler stopped during dual-arena expand"))?;
         receive(replied)?.context("scheduler dropped Resize reply during dual-arena expand")
     };
+    let send_expand_resize = |region: u8, new_units: u32| -> Result<Option<u32>> {
+        let (reply, replied) = crossbeam_channel::bounded(1);
+        inbox
+            .send(Message::ExpandResize(region, new_units, reply))
+            .map_err(|_| anyhow!("scheduler stopped during dual-arena expand"))?;
+        receive(replied)?.context("scheduler dropped ExpandResize reply during dual-arena expand")
+    };
 
     let ((rw_sessions, ro_sessions), sessions_version) =
         match dual_pair_sessions(head, rw_num, ro_num) {
@@ -684,13 +699,16 @@ pub(crate) fn expand_arena_with_fence(
         // `Mutable` immediately so `peer_borrowed(Immutable)` returns to `0`.
         if !target_is_ro
             && !donor_fenced
+            && !region_fenced(ro_num)
             && ro_sessions <= 1
             && let Some(ro_index) = ro_idx
             && let Some(ro_info) = binding.dual_layout(&groups, ro_num)?
             && ro_info.peer_borrowed > 0
         {
-            let _ = held.unlocked(|| send_resize(ro_num, new_ro.saturating_sub(ro_reserved)))?;
-            if let Some(ro_info_after) = binding.dual_layout(&groups, ro_num)?
+            if held
+                .unlocked(|| send_expand_resize(ro_num, new_ro.saturating_sub(ro_reserved)))?
+                .is_some()
+                && let Some(ro_info_after) = binding.dual_layout(&groups, ro_num)?
                 && ro_info_after.peer_borrowed > 0
             {
                 let (w_from, w_res) = withdraw_from(head, ro_index, ro_info_after.mapped as usize);
@@ -729,7 +747,15 @@ pub(crate) fn expand_arena_with_fence(
         // scheduler `Resize` reply.
         let _ = inbox.send(Message::PoolFree(rw_num, new_free, mapped_version));
         drop(held);
-        let reached = send_resize(target, new_target_usable)?;
+        let reached = if region_fenced(target) {
+            None
+        } else {
+            send_expand_resize(target, new_target_usable)?
+        };
+        let Some(reached) = reached else {
+            cancel_local(Some((new_free, mapped_version)), true);
+            return Ok(());
+        };
         let _ = inbox.send(Message::PoolFree(rw_num, new_free, mapped_version));
         tracing::info!(
             target,
@@ -821,12 +847,20 @@ pub(crate) fn expand_arena_with_fence(
                 let _ = inbox.send(Message::PoolCapacity(rw_num, total_units, grown_version));
                 let _ = inbox.send(Message::PoolFree(rw_num, new_free, grown_version));
                 drop(held);
-                let reached = match send_resize(rw_num, new_rw.saturating_sub(rw_reserved)) {
-                    Ok(reached) => reached,
-                    Err(error) => {
-                        cancel_local(Some((new_free, grown_version)), false);
-                        return Err(error);
+                let reached = if region_fenced(rw_num) {
+                    None
+                } else {
+                    match send_expand_resize(rw_num, new_rw.saturating_sub(rw_reserved)) {
+                        Ok(reached) => reached,
+                        Err(error) => {
+                            cancel_local(Some((new_free, grown_version)), false);
+                            return Err(error);
+                        }
                     }
+                };
+                let Some(reached) = reached else {
+                    cancel_local(Some((new_free, grown_version)), true);
+                    return Ok(());
                 };
                 let _ = inbox.send(Message::PoolFree(rw_num, new_free, grown_version));
                 tracing::info!(
@@ -967,7 +1001,7 @@ pub(crate) fn expand_arena_with_fence(
             };
             drop(held);
             if matches!(outcome, TailBound::Reached { .. }) {
-                let _ = send_resize(donor, after_donor.saturating_sub(donor_reserved))?;
+                let _ = send_expand_resize(donor, after_donor.saturating_sub(donor_reserved))?;
             }
             cancel_local(Some((after.free_units, after.version)), false);
             return Ok(());
@@ -1008,7 +1042,7 @@ pub(crate) fn expand_arena_with_fence(
                         after.ro_units
                     };
                     drop(held);
-                    let _ = send_resize(donor, after_donor.saturating_sub(donor_reserved))?;
+                    let _ = send_expand_resize(donor, after_donor.saturating_sub(donor_reserved))?;
                     cancel_local(Some((after.free_units, after.version)), false);
                     return Ok(());
                 }
@@ -1027,6 +1061,14 @@ pub(crate) fn expand_arena_with_fence(
     };
 
     let freed_segs = cur_donor_segs.saturating_sub(keep_donor_segs);
+    if freed_segs > 0 && (region_fenced(target) || region_fenced(donor)) {
+        drop(held);
+        if donor_resized && new_donor_units != cur_donor {
+            let _ = send_expand_resize(donor, cur_donor.saturating_sub(donor_reserved))?;
+        }
+        cancel_local(Some((free_units, init_pool_version)), true);
+        return Ok(());
+    }
     if freed_segs > 0 && ro_convert_via_release {
         // Full-pool `RwToRo` conversion: shrink `kv_rw`, release idle `Mutable` (`column = 3`)
         // tail segments back to GPU quota, then create/grant/map real `Immutable` (`column = 0`)
@@ -1044,7 +1086,7 @@ pub(crate) fn expand_arena_with_fence(
         };
         if after.ro_units != ro_units || after.rw_units != rw_units {
             drop(held);
-            let _ = send_resize(donor, after.rw_units.saturating_sub(donor_reserved))?;
+            let _ = send_expand_resize(donor, after.rw_units.saturating_sub(donor_reserved))?;
             cancel_local(Some((after.free_units, after.version)), false);
             return Ok(());
         }
@@ -1067,40 +1109,47 @@ pub(crate) fn expand_arena_with_fence(
                 binding.place_peers(head, Some(&groups))?;
             }
         }
-        let target_ro_owned = ro_before_owned.saturating_add(released_rw_segs.max(freed_segs));
-        let created_tables =
-            match binding.create_segments(background, &groups, ro_num, Some(target_ro_owned)) {
-                Ok(tables) => Some(tables),
-                Err(error)
-                    if error.is_quota() && target_ro_owned > ro_before_owned.saturating_add(1) =>
-                {
-                    let one = ro_before_owned.saturating_add(1);
-                    match binding.create_segments(background, &groups, ro_num, Some(one)) {
-                        Ok(tables) => Some(tables),
-                        Err(single_err) if single_err.is_quota() => None,
-                        Err(single_err) => return Err(single_err.into()),
+        if !region_fenced(ro_num) {
+            let target_ro_owned = ro_before_owned.saturating_add(released_rw_segs.max(freed_segs));
+            let created_tables =
+                match binding.create_segments(background, &groups, ro_num, Some(target_ro_owned)) {
+                    Ok(tables) => Some(tables),
+                    Err(error)
+                        if error.is_quota()
+                            && target_ro_owned > ro_before_owned.saturating_add(1) =>
+                    {
+                        let one = ro_before_owned.saturating_add(1);
+                        match binding.create_segments(background, &groups, ro_num, Some(one)) {
+                            Ok(tables) => Some(tables),
+                            Err(single_err) if single_err.is_quota() => None,
+                            Err(single_err) => return Err(single_err.into()),
+                        }
                     }
+                    Err(error) if error.is_quota() => None,
+                    Err(error) => return Err(error.into()),
+                };
+            if let Some(tables) = created_tables {
+                binding.place_peers(head, Some(&groups))?;
+                if let Some(ro_index) = ro_idx {
+                    let mut blocked = BTreeSet::new();
+                    let _ = grant_held_with_blocked(head, ro_index, &tables, &mut blocked)?;
                 }
-                Err(error) if error.is_quota() => None,
-                Err(error) => return Err(error.into()),
-            };
-        if let Some(tables) = created_tables {
-            binding.place_peers(head, Some(&groups))?;
-            if let Some(ro_index) = ro_idx {
-                let mut blocked = BTreeSet::new();
-                let _ = grant_held_with_blocked(head, ro_index, &tables, &mut blocked)?;
             }
-        }
-        if let Some(after_ro) = binding.dual_layout(&groups, ro_num)?
-            && after_ro.parked_owned > 0
-        {
-            let _ =
-                binding.map_free_segments(background, &groups, ro_num, after_ro.parked_owned)?;
-            binding.place_peers(head, Some(&groups))?;
-            if let Some(ro_index) = ro_idx {
-                let tables = binding.segment_tables(&groups, ro_num)?;
-                let mut blocked = BTreeSet::new();
-                let _ = grant_held_with_blocked(head, ro_index, &tables, &mut blocked)?;
+            if let Some(after_ro) = binding.dual_layout(&groups, ro_num)?
+                && after_ro.parked_owned > 0
+            {
+                let _ = binding.map_free_segments(
+                    background,
+                    &groups,
+                    ro_num,
+                    after_ro.parked_owned,
+                )?;
+                binding.place_peers(head, Some(&groups))?;
+                if let Some(ro_index) = ro_idx {
+                    let tables = binding.segment_tables(&groups, ro_num)?;
+                    let mut blocked = BTreeSet::new();
+                    let _ = grant_held_with_blocked(head, ro_index, &tables, &mut blocked)?;
+                }
             }
         }
         let Some(DualPoolSnapshot {
@@ -1123,17 +1172,15 @@ pub(crate) fn expand_arena_with_fence(
         let prev_ro_usable = ro_units.saturating_sub(target_reserved);
         let post_sessions = dual_pair_sessions(head, rw_num, ro_num).ok();
         let peer_joined = post_sessions.is_some_and(|((rw_s, ro_s), _)| rw_s > 1 || ro_s > 1);
-        if (peer_joined || ro_usable <= prev_ro_usable) && new_ro > ro_units {
-            // A concurrent peer epoch joined `kv_ro` mid-flight without mapping the newly created
-            // immutable segments, so `SetTarget(ro, ro_usable)` would be clamped by
-            // `BufferPool::active_peer_cap` back to `prev_ro_usable`. `kv_rw` cleanly released its
-            // segment and is NOT pinned: settle locally with `donor_pinned = false` (syncing
-            // `PoolFree` before `RegionSessions` clears `in_flight`) instead of issuing a
-            // peer-clamped `Resize(ro)` (which would falsely mark `rw_donor_pinned = true` and
-            // override `SharedSession` eviction deferral) or advertising unmapped `new_ro` in
-            // `PoolCapacity` (which would fabricate phantom `free_units`).
-            cancel_local(Some((new_free, converted_version)), false);
-            if let Some(((rw_s, ro_s), sess_ver)) = post_sessions {
+        let target_fenced = region_fenced(target);
+        if target_fenced || peer_joined || ro_usable <= prev_ro_usable {
+            // Never issue a no-op/clamped `Resize(kv_ro)` when quota rollback left `new_ro ==
+            // ro_units` (`converted_segs == 0`), when a concurrent peer epoch shares `kv_ro`, or
+            // when a handover release plan now owns `kv_ro`. Settle locally via `CancelExpand`
+            // (syncing `PoolFree` before `RegionSessions`) so neither a handover `Bound` nor
+            // `SharedSession` eviction deferral is disturbed.
+            cancel_local(Some((new_free, converted_version)), target_fenced);
+            if peer_joined && let Some(((rw_s, ro_s), sess_ver)) = post_sessions {
                 let _ = inbox.send(Message::RegionSessions(rw_num, rw_s, sess_ver));
                 let _ = inbox.send(Message::RegionSessions(ro_num, ro_s, sess_ver));
             }
@@ -1146,8 +1193,9 @@ pub(crate) fn expand_arena_with_fence(
                 new_ro,
                 new_rw,
                 new_free,
-                "converted idle Mutable segments into Immutable kv_ro segments; deferred resize \
-                 while peer session shares dual-arena pair"
+                target_fenced,
+                peer_joined,
+                "converted idle Mutable segments; skipped no-op or fenced kv_ro resize"
             );
         } else {
             // Sync exact `new_free` via `PoolFree` (never unmapped `new_ro` via `PoolCapacity` +
@@ -1155,7 +1203,10 @@ pub(crate) fn expand_arena_with_fence(
             // phantom `free_units` if `SetTarget` is peer-capped).
             let _ = inbox.send(Message::PoolFree(rw_num, new_free, converted_version));
             drop(held);
-            let reached = send_resize(target, ro_usable)?;
+            let Some(reached) = send_expand_resize(target, ro_usable)? else {
+                cancel_local(Some((new_free, converted_version)), true);
+                return Ok(());
+            };
             if reached < ro_usable
                 && let Ok(((rw_s, ro_s), sess_ver)) = dual_pair_sessions(head, rw_num, ro_num)
             {
@@ -1233,7 +1284,7 @@ pub(crate) fn expand_arena_with_fence(
                 let restore_target = donor_resize_target(cur_donor)?;
                 drop(held);
                 if let Some(usable) = restore_target {
-                    send_resize(donor, usable)?;
+                    let _ = send_expand_resize(donor, usable)?;
                 }
                 cancel_local(Some((free_units, init_pool_version)), true);
                 return Ok(());
@@ -1246,7 +1297,7 @@ pub(crate) fn expand_arena_with_fence(
                     .with_context(|| format!("restoring the donor after {error:#}"))?;
                 drop(held);
                 if let Some(usable) = restore_target {
-                    send_resize(donor, usable)
+                    let _ = send_expand_resize(donor, usable)
                         .with_context(|| format!("restoring the donor after {error:#}"))?;
                 }
                 cancel_local(None, false);
@@ -1283,12 +1334,10 @@ pub(crate) fn expand_arena_with_fence(
             None
         };
         let peer_joined = post_sessions.is_some_and(|((rw_s, ro_s), _)| rw_s > 1 || ro_s > 1);
-        if target_is_ro
-            && (peer_joined || target_usable <= prev_ro_usable)
-            && new_target_exact > ro_units
-        {
-            cancel_local(Some((new_free, migrated_version)), false);
-            if let Some(((rw_s, ro_s), sess_ver)) = post_sessions {
+        let target_fenced = region_fenced(target);
+        if target_fenced || (target_is_ro && (peer_joined || target_usable <= prev_ro_usable)) {
+            cancel_local(Some((new_free, migrated_version)), target_fenced);
+            if peer_joined && let Some(((rw_s, ro_s), sess_ver)) = post_sessions {
                 let _ = inbox.send(Message::RegionSessions(rw_num, rw_s, sess_ver));
                 let _ = inbox.send(Message::RegionSessions(ro_num, ro_s, sess_ver));
             }
@@ -1300,13 +1349,18 @@ pub(crate) fn expand_arena_with_fence(
                 new_ro,
                 new_rw,
                 new_free,
-                "migrated physical segments across dual-arena frontier; deferred resize while \
-                 peer session shares dual-arena pair"
+                target_fenced,
+                peer_joined,
+                "migrated physical segments across dual-arena frontier; skipped no-op or fenced \
+                 target resize"
             );
         } else {
             let _ = inbox.send(Message::PoolFree(rw_num, new_free, migrated_version));
             drop(held);
-            let reached = send_resize(target, target_usable)?;
+            let Some(reached) = send_expand_resize(target, target_usable)? else {
+                cancel_local(Some((new_free, migrated_version)), true);
+                return Ok(());
+            };
             if target_is_ro
                 && reached < target_usable
                 && let Ok(((rw_s, ro_s), sess_ver)) = dual_pair_sessions(head, rw_num, ro_num)
@@ -1330,7 +1384,7 @@ pub(crate) fn expand_arena_with_fence(
         // `DonorFreed`. Drop `held` before awaiting scheduler `Resize` reply.
         drop(held);
         if donor_resized && new_donor_units != cur_donor {
-            let _ = send_resize(donor, cur_donor.saturating_sub(donor_reserved))?;
+            let _ = send_expand_resize(donor, cur_donor.saturating_sub(donor_reserved))?;
         }
         cancel_local(Some((free_units, init_pool_version)), true);
         tracing::debug!(
@@ -2946,6 +3000,10 @@ mod tests {
                             resized_bg.lock().unwrap().push((region, units));
                             let _ = reply.send(units);
                         }
+                        Message::ExpandResize(region, units, reply) => {
+                            resized_bg.lock().unwrap().push((region, units));
+                            let _ = reply.send(Some(units));
+                        }
                         Message::CancelExpand {
                             target,
                             donor_pinned,
@@ -3216,9 +3274,16 @@ mod tests {
             let resized_bg = Arc::clone(&resized);
             let scheduler_thread = std::thread::spawn(move || {
                 while let Ok(msg) = rx.recv() {
-                    if let Message::Resize(region, units, reply) = msg {
-                        resized_bg.lock().unwrap().push((region, units));
-                        let _ = reply.send(units);
+                    match msg {
+                        Message::Resize(region, units, reply) => {
+                            resized_bg.lock().unwrap().push((region, units));
+                            let _ = reply.send(units);
+                        }
+                        Message::ExpandResize(region, units, reply) => {
+                            resized_bg.lock().unwrap().push((region, units));
+                            let _ = reply.send(Some(units));
+                        }
+                        _ => {}
                     }
                 }
             });
@@ -3480,6 +3545,10 @@ mod tests {
                         Message::Resize(region, units, reply) => {
                             resizes_bg.lock().unwrap().push((region, units));
                             let _ = reply.send(units);
+                        }
+                        Message::ExpandResize(region, units, reply) => {
+                            resizes_bg.lock().unwrap().push((region, units));
+                            let _ = reply.send(Some(units));
                         }
                         Message::CancelExpand { .. } => {
                             cancels_bg.fetch_add(1, Ordering::AcqRel);
@@ -3985,6 +4054,10 @@ mod tests {
                             resized_bg.lock().unwrap().push((region, units));
                             let _ = reply.send(units);
                         }
+                        Message::ExpandResize(region, units, reply) => {
+                            resized_bg.lock().unwrap().push((region, units));
+                            let _ = reply.send(Some(units));
+                        }
                         Message::CancelExpand {
                             target,
                             donor_pinned,
@@ -4317,6 +4390,10 @@ mod tests {
                         Message::Resize(region, units, reply) => {
                             resized_bg.lock().unwrap().push((region, units));
                             let _ = reply.send(units);
+                        }
+                        Message::ExpandResize(region, units, reply) => {
+                            resized_bg.lock().unwrap().push((region, units));
+                            let _ = reply.send(Some(units));
                         }
                         Message::PoolCapacity(region, total, _) => {
                             pool_caps_bg.lock().unwrap().push((region, total));
@@ -4730,6 +4807,22 @@ mod tests {
                             while pol.next().is_some() {}
                             let _ = reply.send(units);
                         }
+                        Message::ExpandResize(region, units, reply) => {
+                            resized_bg.lock().unwrap().push((region, units));
+                            let given = if region == rw_num { cur_rw } else { cur_ro };
+                            if region == rw_num {
+                                cur_rw = units;
+                            } else {
+                                cur_ro = units;
+                            }
+                            pol.take(ExpandInput::Resized {
+                                arena: u32::from(region),
+                                units,
+                                given_units: given,
+                            });
+                            while pol.next().is_some() {}
+                            let _ = reply.send(Some(units));
+                        }
                         Message::RegionSessions(region, sessions, version) => {
                             pol.take(ExpandInput::SetSessions {
                                 arena: u32::from(region),
@@ -4844,5 +4937,393 @@ mod tests {
             drop(head1);
             drop(server);
         })
+    }
+
+    /// Regression for `#1480` / `#1483` Bug 1a & 1b (`daemon-rank-1.log:2082` `Ended(128)`):
+    /// 1. When full-pool `RwToRo` releases idle `kv_rw` segments and `create_segments(kv_ro)`
+    ///    hits `Quota` (`converted_segs == 0`, `new_ro == ro_units`, `ro_usable == prev_ro_usable`),
+    ///    `expand_arena_with_fence` MUST NOT emit a no-op `Resize`/`ExpandResize(kv_ro, 128)`
+    ///    that would destroy a concurrent `handover::release` `Message::Bound`; it must settle
+    ///    cleanly via `CancelExpand`.
+    /// 2. When `is_region_fenced(kv_ro)` flips `true` mid-flight (a handover release plan started
+    ///    while `RwToRo` was releasing `kv_rw`), `expand_arena_with_fence` must skip
+    ///    `create_segments(kv_ro)` and settle cleanly via `CancelExpand` with zero `kv_ro` resize.
+    #[test]
+    fn rw_to_ro_quota_rollback_and_midflight_fence_skip_noop_ro_resize() {
+        use std::sync::atomic::AtomicBool;
+
+        use crate::scheduler::TailState;
+        use hlse_core::dual_pool::{DualExpandPolicy, ExpandInput, ExpandOutput};
+        use hlse_core::machine::Machine;
+
+        const SEG_UNITS: u32 = 16;
+        const UNIT_BYTES: u64 = 4096;
+        const MAX_SEGS: u32 = 12;
+        const G0: GroupId = GroupId(0);
+
+        for midflight_fence in [false, true] {
+            platform::background::run(platform::Admission::Immediate, |background| {
+                let server = StorageServer::start();
+                let seg0 = vec![(
+                    hlse_core::storage::Segment {
+                        epoch: 1,
+                        ordinal: 0,
+                    },
+                    0,
+                    SEG_UNITS,
+                )];
+                let open = Open {
+                    oldest: runtime::VERSIONS.oldest(),
+                    newest: Some(runtime::VERSIONS.newest()),
+                    epoch: 1,
+                    trial: false,
+                    regions: vec![
+                        Region {
+                            name: "kv-rw-rollback".to_owned(),
+                            tier: Medium::Device,
+                            space: "kv-rw-rollback".to_owned(),
+                            unit_bytes: UNIT_BYTES,
+                            part_bytes: UNIT_BYTES,
+                            reserved: 0,
+                            units: MAX_SEGS * SEG_UNITS,
+                            limit: MAX_SEGS * SEG_UNITS,
+                            segments: Vec::new(),
+                            memory: String::new(),
+                        },
+                        Region {
+                            name: "kv-ro-rollback".to_owned(),
+                            tier: Medium::Device,
+                            space: "kv-ro-rollback".to_owned(),
+                            unit_bytes: UNIT_BYTES,
+                            part_bytes: UNIT_BYTES,
+                            reserved: 0,
+                            units: MAX_SEGS * SEG_UNITS,
+                            limit: MAX_SEGS * SEG_UNITS,
+                            segments: seg0,
+                            memory: String::new(),
+                        },
+                        Region {
+                            name: "slots-rollback".to_owned(),
+                            tier: Medium::Device,
+                            space: "slots-rollback".to_owned(),
+                            unit_bytes: 256,
+                            part_bytes: 256,
+                            reserved: 0,
+                            units: 4,
+                            limit: 4,
+                            segments: Vec::new(),
+                            memory: String::new(),
+                        },
+                    ],
+                    classes: vec![
+                        Class {
+                            units: 1,
+                            host: None,
+                            tensors: [0; 32],
+                            encoding: [0; 32],
+                            context: None,
+                            pages: Vec::new(),
+                        },
+                        Class {
+                            units: 0,
+                            host: None,
+                            tensors: [0; 32],
+                            encoding: [0; 32],
+                            context: None,
+                            pages: Vec::new(),
+                        },
+                    ],
+                    trajectory: 1,
+                    groups: vec![runtime::Group {
+                        id: G0,
+                        memory: "m0".to_owned(),
+                        slots: 2,
+                        regions: vec![vec![0, 1], Vec::new()],
+                        receives: Vec::new(),
+                        parts: Vec::new(),
+                    }],
+                    schedulers: vec![vec![G0]],
+                };
+
+                let head = StorageClient::connect_head(
+                    &server.socket,
+                    DEPLOYMENT,
+                    1,
+                    1,
+                    server.claim(1),
+                    crate::storage::client::StorageContext::default(),
+                )
+                .expect("head");
+                let _pairs = head.open(open).expect("open");
+                let (_, opened) = head.session().expect("session");
+                let rw_num = opened.regions[0].0;
+                let ro_num = opened.regions[1].0;
+
+                let rw_owned = Arc::new(AtomicU32::new(11));
+                let ro_owned = Arc::new(AtomicU32::new(1));
+                let ro_fenced = Arc::new(AtomicBool::new(false));
+                let create_calls = Arc::new(AtomicU32::new(0));
+
+                let rw_owned_bg = Arc::clone(&rw_owned);
+                let ro_owned_bg = Arc::clone(&ro_owned);
+                let ro_fenced_bg = Arc::clone(&ro_fenced);
+                let create_calls_bg = Arc::clone(&create_calls);
+
+                let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+                let address = listener.endpoint().to_string();
+                let peer_thread = std::thread::spawn(move || {
+                    let mut channel = register(&address, 1, 1, LONG).expect("register peer");
+                    loop {
+                        let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap()
+                        else {
+                            continue;
+                        };
+                        match request {
+                            MainProcessRequest::Data { operation } => {
+                                let response = match &operation {
+                                    DataOperation::DualPoolUnits { .. } => {
+                                        MainProcessResponse::Operated {
+                                            reply: OperatedReply::DualPool(Some((
+                                                ro_owned_bg.load(Ordering::Acquire) * SEG_UNITS,
+                                                rw_owned_bg.load(Ordering::Acquire) * SEG_UNITS,
+                                                0,
+                                                SEG_UNITS,
+                                            ))),
+                                        }
+                                    }
+                                    DataOperation::DualLayout { region, .. } => {
+                                        let (owned, peer_owned, peer_region) = if *region == rw_num
+                                        {
+                                            (
+                                                rw_owned_bg.load(Ordering::Acquire),
+                                                ro_owned_bg.load(Ordering::Acquire),
+                                                ro_num,
+                                            )
+                                        } else {
+                                            (
+                                                ro_owned_bg.load(Ordering::Acquire),
+                                                rw_owned_bg.load(Ordering::Acquire),
+                                                rw_num,
+                                            )
+                                        };
+                                        MainProcessResponse::Operated {
+                                            reply: OperatedReply::DualLayout(Some(DualLayout {
+                                                peer_region,
+                                                mapped: owned,
+                                                peer_mapped: peer_owned,
+                                                peer_borrowed: 0,
+                                                peer_borrowed_floor: 0,
+                                                peer_borrowed_slots: Vec::new(),
+                                                peer_relocation_aliases: Vec::new(),
+                                                parked_owned: 0,
+                                                peer_parked_owned: 0,
+                                                borrowed_tail: 0,
+                                                owned,
+                                                seg_units: SEG_UNITS,
+                                            })),
+                                        }
+                                    }
+                                    DataOperation::SetDualRwDemand { .. } => {
+                                        MainProcessResponse::Operated {
+                                            reply: OperatedReply::Unit,
+                                        }
+                                    }
+                                    DataOperation::ReleaseSegments { from, .. } => {
+                                        rw_owned_bg.store(*from, Ordering::Release);
+                                        if midflight_fence {
+                                            ro_fenced_bg.store(true, Ordering::Release);
+                                        }
+                                        MainProcessResponse::Operated {
+                                            reply: OperatedReply::Devices(vec![0]),
+                                        }
+                                    }
+                                    DataOperation::CreateSegments { .. } => {
+                                        create_calls_bg.fetch_add(1, Ordering::AcqRel);
+                                        let mut error = MainProcessResponseError::non_fatal(
+                                            "simulated quota rollback during RwToRo",
+                                        );
+                                        error.quota = true;
+                                        MainProcessResponse::Error {
+                                            error,
+                                            requests: Vec::new(),
+                                            ended: 0,
+                                        }
+                                    }
+                                    DataOperation::Places { .. } => MainProcessResponse::Operated {
+                                        reply: OperatedReply::Places(Vec::new()),
+                                    },
+                                    other => panic!("unexpected peer op: {other:?}"),
+                                };
+                                channel
+                                    .deliver(&FromPeer { id, response })
+                                    .expect("deliver reply");
+                            }
+                            MainProcessRequest::Close => return,
+                            other => panic!("unexpected peer req: {other:?}"),
+                        }
+                    }
+                });
+
+                let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+                let remote =
+                    Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+                let config = testkit::serving::launch().engine_config;
+                let binding = WeightBinding::new(
+                    Vec::new(),
+                    Target::of(&config, BTreeMap::new()),
+                    vec![(vec![G0], Arc::clone(&remote))],
+                );
+
+                let mut policy = DualExpandPolicy::new();
+                policy.take(ExpandInput::RegisterPair {
+                    rw_arena: u32::from(rw_num),
+                    ro_arena: u32::from(ro_num),
+                    rw_mapped: 11 * SEG_UNITS,
+                    ro_mapped: SEG_UNITS,
+                    pool_units: MAX_SEGS * SEG_UNITS,
+                    pool_ceiling_units: MAX_SEGS * SEG_UNITS,
+                    quantum_units: SEG_UNITS,
+                });
+                assert!(policy.next().is_none());
+                policy.take(ExpandInput::RequestExpand {
+                    target_arena: u32::from(ro_num),
+                    missing_units: 1,
+                    rw_held_units: SEG_UNITS,
+                    rw_reserve_units: SEG_UNITS,
+                });
+                let flight_id = match policy.next() {
+                    Some(ExpandOutput::Expand {
+                        flight_id,
+                        from_free: false,
+                        ..
+                    }) => flight_id,
+                    other => panic!("expected cross-frontier RwToRo Expand, got {other:?}"),
+                };
+
+                let (tx, rx) = crossbeam_channel::unbounded();
+                let resized: Arc<Mutex<Vec<(u8, u32)>>> = Arc::new(Mutex::new(Vec::new()));
+                let resized_bg = Arc::clone(&resized);
+                let cancelled: Arc<Mutex<Vec<(u8, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+                let cancelled_bg = Arc::clone(&cancelled);
+                let policy_bg = Arc::new(Mutex::new(policy));
+                let policy_run = Arc::clone(&policy_bg);
+                let sched_thread = std::thread::spawn(move || {
+                    let mut cur_rw = 11 * SEG_UNITS;
+                    let cur_ro = SEG_UNITS;
+                    while let Ok(msg) = rx.recv() {
+                        let mut pol = policy_run.lock().unwrap();
+                        match msg {
+                            Message::InspectTail(_, _, reply) => {
+                                let _ = reply.send(TailState {
+                                    reach: SEG_UNITS,
+                                    running_reach: SEG_UNITS,
+                                    past_unowned: 0,
+                                    past_running: 0,
+                                    pending_demand: 0,
+                                });
+                            }
+                            Message::Resize(region, units, reply) => {
+                                resized_bg.lock().unwrap().push((region, units));
+                                let given = if region == rw_num { cur_rw } else { cur_ro };
+                                if region == rw_num {
+                                    cur_rw = units;
+                                }
+                                pol.take(ExpandInput::Resized {
+                                    arena: u32::from(region),
+                                    units,
+                                    given_units: given,
+                                });
+                                while pol.next().is_some() {}
+                                let _ = reply.send(units);
+                            }
+                            Message::ExpandResize(region, units, reply) => {
+                                resized_bg.lock().unwrap().push((region, units));
+                                let _ = reply.send(Some(units));
+                            }
+                            Message::CancelExpand {
+                                target,
+                                flight_id: crate::scheduler::ExpandFlightId::Policy(id),
+                                donor_pinned,
+                                ..
+                            } => {
+                                cancelled_bg.lock().unwrap().push((target, donor_pinned));
+                                pol.take(ExpandInput::CancelInFlight {
+                                    arena: u32::from(target),
+                                    flight_id: id,
+                                    donor_pinned,
+                                });
+                                while pol.next().is_some() {}
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+
+                let fence_check =
+                    |region: u8| region == ro_num && ro_fenced.load(Ordering::Acquire);
+                super::expand_arena_with_fence(
+                    background,
+                    &tx,
+                    &head,
+                    &binding,
+                    false,
+                    false,
+                    Some(&fence_check),
+                    ExpandRequest {
+                        target: ro_num,
+                        donor: rw_num,
+                        units: SEG_UNITS,
+                        flight_id: crate::scheduler::ExpandFlightId::Policy(flight_id),
+                    },
+                )
+                .unwrap();
+
+                drop(tx);
+                sched_thread.join().unwrap();
+
+                let resizes = resized.lock().unwrap();
+                assert!(
+                    resizes.contains(&(rw_num, 10 * SEG_UNITS)),
+                    "kv_rw donor must shrink cleanly to 10 segments (midflight_fence={midflight_fence}): {resizes:?}"
+                );
+                assert!(
+                    !resizes.iter().any(|&(r, _)| r == ro_num),
+                    "RwToRo must never emit Resize/ExpandResize(ro) after quota rollback or mid-flight fence \
+                     (midflight_fence={midflight_fence}): {resizes:?}"
+                );
+                assert_eq!(
+                    *cancelled.lock().unwrap(),
+                    vec![(ro_num, midflight_fence)],
+                    "RwToRo must settle via CancelExpand with donor_pinned={midflight_fence}"
+                );
+                if midflight_fence {
+                    assert_eq!(
+                        create_calls.load(Ordering::Acquire),
+                        0,
+                        "mid-flight handover fence on kv_ro must skip create_segments(kv_ro)"
+                    );
+                } else {
+                    assert_eq!(
+                        create_calls.load(Ordering::Acquire),
+                        1,
+                        "quota-rollback case must exercise create_segments(kv_ro) returning Quota"
+                    );
+                }
+                assert!(
+                    policy_bg
+                        .lock()
+                        .unwrap()
+                        .active_flight(u32::from(ro_num))
+                        .is_none(),
+                    "in-flight RwToRo flight must be cleared"
+                );
+
+                drop(binding);
+                remote.close();
+                peer_thread.join().unwrap();
+                drop(head);
+                drop(server);
+            });
+        }
     }
 }

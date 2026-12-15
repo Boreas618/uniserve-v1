@@ -140,6 +140,18 @@ impl PublishTable {
         self.committing_keys.keys().copied()
     }
 
+    /// Iterates over every `(owner, key)` belonging to an in-flight `Publish` batch (including
+    /// commits already answered in the pool whose enclosing `Publish` batch has not yet completed
+    /// `publish.learned()` into `entry.binding.shared`).
+    pub(super) fn in_flight_owner_keys(&self) -> impl Iterator<Item = (OwnerId, Key)> + '_ {
+        self.entries.values().flat_map(|publishing| {
+            publishing
+                .blocks
+                .iter()
+                .map(|block| (block.owner, block.key))
+        })
+    }
+
     /// Whether `owner` has any unanswered commits in flight.
     pub(super) fn owner_has_pending(&self, owner: OwnerId) -> bool {
         self.by_owner.contains_key(&owner)

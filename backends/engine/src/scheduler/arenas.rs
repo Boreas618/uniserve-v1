@@ -14,13 +14,34 @@ use super::serving::Bound;
 use super::types::{Error, ExpandFlightId, Output};
 use super::{Scheduler, WorkerGroup};
 
+/// Reply channel for an unanswered `Request::SetTarget` submitted by `Message::Resize` or
+/// `Message::ExpandResize`.
+pub(super) enum ResizeReply {
+    Direct(Sender<u32>),
+    Expand(Sender<Option<u32>>),
+}
+
+impl ResizeReply {
+    pub(super) fn send(self, units: u32) {
+        match self {
+            Self::Direct(tx) => {
+                let _ = tx.send(units);
+            }
+            Self::Expand(tx) => {
+                let _ = tx.send(Some(units));
+            }
+        }
+    }
+}
+
 /// An unanswered declarative `Request::SetTarget` submitted to the buffer pool, tracked in
 /// submission FIFO order.
 pub(super) struct PendingTarget {
     pub(super) arena: u32,
     pub(super) asked: u64,
-    /// Present only for an explicit `Message::Resize` whose caller waits for the reached units.
-    pub(super) reply: Option<Sender<u32>>,
+    /// Present only for an explicit `Message::Resize` or `Message::ExpandResize` whose caller
+    /// waits for the reached units.
+    pub(super) reply: Option<ResizeReply>,
     /// Ensures at most one automatic `Request::Lease` re-acquisition on `Cause::Class` refusal.
     pub(super) lease_retried: bool,
 }
@@ -1124,6 +1145,30 @@ impl Scheduler {
     /// `Resize`: the region's arena takes `units` of its part bytes; the reply is the units it
     /// reached, at its `Resized`.
     pub(super) fn resize(&mut self, region: u8, units: u32, reply: Sender<u32>) {
+        self.resize_with(region, units, ResizeReply::Direct(reply));
+    }
+
+    /// `ExpandResize`: dual-arena expansion resize linearized against active handover `Fence`s and
+    /// `BoundMode::Wait`/`BoundMode::Compact` bounds on `region`. Rejects with `None` without
+    /// cancelling the bound when handover owns the arena; otherwise performs the resize and
+    /// replies `Some(reached_units)`.
+    pub(super) fn expand_resize(&mut self, region: u8, units: u32, reply: Sender<Option<u32>>) {
+        let arena = u32::from(region);
+        let handover_active = self.arenas.fences.contains_key(&arena)
+            || self
+                .arenas
+                .bounds
+                .iter()
+                .any(|bound| bound.arena == arena && bound.is_handover_bound());
+        if handover_active {
+            let _ = reply.send(None);
+            return;
+        }
+        self.end_bounds(Some(arena));
+        self.resize_with(region, units, ResizeReply::Expand(reply));
+    }
+
+    fn resize_with(&mut self, region: u8, units: u32, reply: ResizeReply) {
         let arena = u32::from(region);
         let part = match self.arenas.part_bytes_of(arena) {
             Ok(part) => part,
@@ -1177,7 +1222,7 @@ impl Scheduler {
     }
 
     /// Submits declarative `SetTarget { arena, bytes }` to the pool.
-    pub(super) fn submit_target(&mut self, arena: u32, bytes: u64, reply: Option<Sender<u32>>) {
+    pub(super) fn submit_target(&mut self, arena: u32, bytes: u64, reply: Option<ResizeReply>) {
         self.pair
             .submit(runtime::Request::SetTarget { arena, bytes });
         self.arenas.resizing.push(PendingTarget {
@@ -1296,7 +1341,7 @@ impl Scheduler {
             self.take(hlse_core::serving::Input::WakeShortage { group: None });
         }
         if let Some(reply) = pending.reply {
-            let _ = reply.send(cur_units);
+            reply.send(cur_units);
         }
         if self.control.is_shrinking_drain() {
             self.control
@@ -1420,7 +1465,7 @@ impl Scheduler {
         let asked = pending.as_ref().map_or(bytes, |entry| entry.asked);
         let is_reply = pending.as_ref().is_some_and(|entry| entry.reply.is_some());
         if let Some(reply) = pending.and_then(|entry| entry.reply) {
-            let _ = reply.send(units);
+            reply.send(units);
         }
 
         // Any shrinking `SetTarget` (`asked < given`) may have evicted unheld cached blocks past
