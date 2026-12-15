@@ -279,28 +279,83 @@ fn request_mentions_owner(req: &Request, target: OwnerId) -> bool {
     }
 }
 
+fn grow_mentions_owner_class(
+    items: &Vec<(OwnerId, Vec<(u8, u32)>)>,
+    target: OwnerId,
+    class: u8,
+) -> bool {
+    let mut i: usize = 0;
+    while i < items.len()
+        invariant
+            0 <= i <= items@.len(),
+        decreases items@.len() - i,
+    {
+        if items[i].0.0 == target.0 {
+            let reaches = &items[i].1;
+            let mut j: usize = 0;
+            while j < reaches.len()
+                invariant
+                    0 <= i < items@.len(),
+                    reaches == &items@[i as int].1,
+                    0 <= j <= reaches@.len(),
+                decreases reaches@.len() - j,
+            {
+                if reaches[j].0 == class {
+                    return true;
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    false
+}
+
 fn owners_conflict(earlier: &Request, later: &Request) -> bool {
     match earlier {
-        Request::Commit { owner, class, .. } => match later {
+        Request::Commit {
+            owner,
+            class,
+            at: c_at,
+            ..
+        } => match later {
             // An earlier `Commit` publishes an already-placed block `< reach` (in `kv_ro` when
             // dual-arena), whereas a later `Grow` only allocates new positions `>= reach` (in
             // `kv_rw`). When their arenas are disjoint (`arenas_conflict == false`), they operate
             // on disjoint blocks and arenas so one owner's deferred `kv_ro` commit never stalls an
             // entire batched `kv_rw` decode step.
             Request::Grow { .. } => false,
-            // A `Commit` and a later `Release` on distinct context classes (e.g. attention vs.
-            // overwritten GDN checkpoints) operate on disjoint per-class block tables.
+            // `BufferPool::committed` touches only the single position `c_at` of `(owner, class)`,
+            // whereas `BufferPool::release` / `withdraws_followed` operate only on `[r_at,
+            // r_at + r_count)` of `(r_owner, r_class)`. When either their classes or position
+            // intervals are disjoint (e.g. overwritten GDN `land_snapshot` publishing `idx + 1`
+            // and releasing `prev + 1` with `prev != idx`, or sliding-window attention releasing
+            // an older block), they commute on disjoint table entries so a deferred `kv_ro` commit
+            // never traps `Release(kv_rw)` and transitively stalls a batched `kv_rw` decode `Grow`.
             Request::Release {
                 owner: r_owner,
                 class: r_class,
+                at: r_at,
+                count: r_count,
                 ..
-            } => owner.0 == r_owner.0 && *class == *r_class,
+            } => {
+                owner.0 == r_owner.0
+                    && *class == *r_class
+                    && *r_at <= *c_at
+                    && (*c_at - *r_at) < *r_count
+            }
+            _ => request_mentions_owner(later, *owner),
+        },
+        Request::Release { owner, class, .. } => match later {
+            // `BufferPool::grow_item` neither reads nor writes `owner.tables[class]` when `owner`'s
+            // reaches omit `class`, so a deferred `Release` on `class` never stalls a batched
+            // `Grow` that does not touch `class` for `owner`.
+            Request::Grow { items, .. } => grow_mentions_owner_class(items, *owner, *class),
             _ => request_mentions_owner(later, *owner),
         },
         Request::Attach { owner, .. }
         | Request::Detach { owner, .. }
         | Request::Pin { owner, .. }
-        | Request::Release { owner, .. }
         | Request::Clone { owner, .. }
         | Request::Lend { owner, .. }
         | Request::Load { owner, .. }
@@ -3831,6 +3886,223 @@ mod tests {
         });
         let _ = drain(&mut gate);
         for expected_id in [2u64, 5, 6] {
+            assert!(gate.has_ready_online(q));
+            gate.take(PoolGateInput::ReleaseDeferred {
+                queue: q,
+                import: false,
+            });
+            assert!(matches!(
+                drain(&mut gate).as_slice(),
+                [PoolGateOutput::Admit {
+                    engine_id,
+                    ..
+                }] if *engine_id == RequestId(expected_id)
+            ));
+        }
+        assert!(!gate.has_deferred(q));
+    }
+
+    #[test]
+    fn commit_release_position_disjointness_and_release_grow_class_isolation() {
+        let mut gate = PoolGate::new();
+        let q = (1u32, 0u16);
+        gate.take(PoolGateInput::OpenQueue { queue: q });
+        let _ = drain(&mut gate);
+
+        // 1. Shrinking `SetTarget` on `kv_ro` (arena 4) enters in-flight.
+        gate.take(PoolGateInput::Submit {
+            queue: q,
+            lane: QueueLane::Hot,
+            engine_id: RequestId(1),
+            request: Request::SetTarget {
+                arena: 4,
+                bytes: 64,
+            },
+            arenas: RequestArenas::Only(vec![4]),
+            shrinking_set_target: true,
+        });
+        assert!(matches!(
+            drain(&mut gate).as_slice(),
+            [PoolGateOutput::Admit {
+                engine_id: RequestId(1),
+                ..
+            }]
+        ));
+
+        // 2. Owner 10 submits `Commit(class 1, at = 2)` targeting `kv_ro` (arena 4) -> deferred.
+        gate.take(PoolGateInput::Submit {
+            queue: q,
+            lane: QueueLane::Hot,
+            engine_id: RequestId(2),
+            request: Request::Commit {
+                owner: OwnerId(10),
+                class: 1,
+                at: 2,
+                key: crate::key::Key([2u8; 32]),
+                tokens: 0,
+                after: Vec::new(),
+            },
+            arenas: RequestArenas::Only(vec![4]),
+            shrinking_set_target: false,
+        });
+        assert!(drain(&mut gate).is_empty());
+
+        // 3. Same-class disjoint `Release(Owner 10, class 1, at = 1, count = 1)` (GDN previous
+        //    snapshot `prev_snap = 1 != new_snap = 2`) targeting `kv_rw` (arena 3) MUST admit
+        //    immediately without trapping subsequent batched `Grow` behind `SetTarget(kv_ro)`.
+        gate.take(PoolGateInput::Submit {
+            queue: q,
+            lane: QueueLane::Hot,
+            engine_id: RequestId(3),
+            request: Request::Release {
+                owner: OwnerId(10),
+                class: 1,
+                at: 1,
+                count: 1,
+                after: Vec::new(),
+            },
+            arenas: RequestArenas::Only(vec![3]),
+            shrinking_set_target: false,
+        });
+        assert!(matches!(
+            drain(&mut gate).as_slice(),
+            [PoolGateOutput::Admit {
+                engine_id: RequestId(3),
+                ..
+            }]
+        ));
+
+        // 4. Batched `Grow([Owner 10 (class 0 & 1), Owner 11 (class 0)])` on `kv_rw` MUST admit
+        //    immediately since the disjoint `Release` never entered `deferred_hot`.
+        gate.take(PoolGateInput::Submit {
+            queue: q,
+            lane: QueueLane::Hot,
+            engine_id: RequestId(4),
+            request: Request::Grow {
+                group: GroupId(0),
+                stamp: 1,
+                items: vec![
+                    (OwnerId(10), vec![(0, 64), (1, 3)]),
+                    (OwnerId(11), vec![(0, 64)]),
+                ],
+            },
+            arenas: RequestArenas::Only(vec![3]),
+            shrinking_set_target: false,
+        });
+        assert!(matches!(
+            drain(&mut gate).as_slice(),
+            [PoolGateOutput::Admit {
+                engine_id: RequestId(4),
+                ..
+            }]
+        ));
+
+        // 5. Same-class overlapping `Release(Owner 10, class 1, at = 2, count = 1)` MUST defer
+        //    behind `Commit(Owner 10, class 1, at = 2)`.
+        gate.take(PoolGateInput::Submit {
+            queue: q,
+            lane: QueueLane::Hot,
+            engine_id: RequestId(5),
+            request: Request::Release {
+                owner: OwnerId(10),
+                class: 1,
+                at: 2,
+                count: 1,
+                after: Vec::new(),
+            },
+            arenas: RequestArenas::Only(vec![3]),
+            shrinking_set_target: false,
+        });
+        assert!(drain(&mut gate).is_empty());
+
+        // 6. While `Release(Owner 10, class 1)` is deferred, a `Grow` for Owner 10 naming ONLY
+        //    class 0 MUST admit immediately, whereas a `Grow` naming class 1 for Owner 10 MUST
+        //    defer behind `Release(Owner 10, class 1)`.
+        gate.take(PoolGateInput::Submit {
+            queue: q,
+            lane: QueueLane::Hot,
+            engine_id: RequestId(6),
+            request: Request::Grow {
+                group: GroupId(0),
+                stamp: 2,
+                items: vec![(OwnerId(10), vec![(0, 128)])],
+            },
+            arenas: RequestArenas::Only(vec![3]),
+            shrinking_set_target: false,
+        });
+        assert!(matches!(
+            drain(&mut gate).as_slice(),
+            [PoolGateOutput::Admit {
+                engine_id: RequestId(6),
+                ..
+            }]
+        ));
+
+        gate.take(PoolGateInput::Submit {
+            queue: q,
+            lane: QueueLane::Hot,
+            engine_id: RequestId(7),
+            request: Request::Grow {
+                group: GroupId(0),
+                stamp: 3,
+                items: vec![(OwnerId(10), vec![(1, 4)])],
+            },
+            arenas: RequestArenas::Only(vec![3]),
+            shrinking_set_target: false,
+        });
+        assert!(drain(&mut gate).is_empty());
+
+        // 7. Boundary checks on `u32::MAX` and `count == 0` never overflow.
+        let commit_max = Request::Commit {
+            owner: OwnerId(20),
+            class: 0,
+            at: u32::MAX,
+            key: crate::key::Key([3u8; 32]),
+            tokens: 16,
+            after: Vec::new(),
+        };
+        assert!(owners_conflict(
+            &commit_max,
+            &Request::Release {
+                owner: OwnerId(20),
+                class: 0,
+                at: u32::MAX,
+                count: 1,
+                after: Vec::new(),
+            },
+        ));
+        assert!(!owners_conflict(
+            &commit_max,
+            &Request::Release {
+                owner: OwnerId(20),
+                class: 0,
+                at: u32::MAX,
+                count: 0,
+                after: Vec::new(),
+            },
+        ));
+        assert!(!owners_conflict(
+            &commit_max,
+            &Request::Release {
+                owner: OwnerId(20),
+                class: 0,
+                at: u32::MAX - 1,
+                count: 1,
+                after: Vec::new(),
+            },
+        ));
+
+        // 8. Completing `SetTarget(4)` drains `Commit(2) -> Release(5) -> Grow(7)` in FIFO order.
+        gate.take(PoolGateInput::Complete {
+            queue: q,
+            pool_id: RequestId(1),
+            is_refused: false,
+            is_intermediate_follow: false,
+            is_copy: false,
+            default_lane: QueueLane::Hot,
+        });
+        let _ = drain(&mut gate);
+        for expected_id in [2u64, 5, 7] {
             assert!(gate.has_ready_online(q));
             gate.take(PoolGateInput::ReleaseDeferred {
                 queue: q,
