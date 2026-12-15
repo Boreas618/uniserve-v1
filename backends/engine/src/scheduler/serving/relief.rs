@@ -720,7 +720,21 @@ impl Scheduler {
                 .get(&req)
                 .is_some_and(|entry| entry.input.lend.is_some())
         };
-        let import_deadlock = self.serving.has_pending_imports();
+        // Only signal `import_deadlock` when group `index` has a pending handoff/move import
+        // actually parked waiting for room (`shortage_wait` or unsubmitted) and no in-flight
+        // dual-arena expansion is already growing its target arena. A normal already-submitted
+        // `LocalCopy` in flight is not deadlocked and must not trip `yield_fresh_for_imports` to
+        // self-preempt local running decode requests while `kv_rw` expands.
+        let import_deadlock = self.handoff.imports.values().any(|pending| {
+            pending.home == index
+                && pending.transfer().is_some_and(|transfer| {
+                    (transfer.shortage_wait || transfer.submitted_at.is_none())
+                        && !transfer
+                            .needs
+                            .keys()
+                            .any(|&arena| self.arenas.is_pair_expanding(arena))
+                })
+        });
 
         // Classify the shortage arena role (`Mutable` unless every lacking page targets `ro`) and
         // each context class's authoritative cached-block arena role.

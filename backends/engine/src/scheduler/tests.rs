@@ -12600,3 +12600,341 @@ fn active_requests_reports_running_plus_waiting_requests() {
     assert_eq!(seen.attached.len(), 2);
     assert_eq!(query_active(&mut sched), 4);
 }
+
+/// Regression for `#1305` Problem A(i): in a hybrid model with `K` distinct writable page sizes
+/// mapped onto `kv_rw` (`128 KiB`, `1.25 MiB`, `64 MiB` in `256 MiB` slab cells),
+/// `dual_rw_reserve_bytes` must round each distinct writable size class up to whole `part(rw)`
+/// slab cells rather than summing raw bytes (`65.8 MiB -> 1 cell`), so `RwToRo` never strips
+/// `kv_rw` below its multi-size-class slab floor and oscillates `3 <-> 4`.
+#[test]
+fn dual_rw_reserve_bytes_rounds_each_writable_size_class_to_whole_slab_cells() {
+    const SEG: u64 = 256 * 1024 * 1024;
+    const SMALL_PAGE: u64 = 128 * 1024;
+    const KV_PAGE: u64 = 1_310_720;
+    const STATE_PAGE: u64 = 64_389_120;
+
+    let mut pool = QueuePair::create(1 << 20, 1).unwrap();
+    let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
+    let mut scratch = Vec::new();
+    while pool.next_request(&mut scratch).unwrap() {}
+    let group_id = GroupId(0);
+    let layout = Open {
+        oldest: runtime::VERSIONS.oldest(),
+        newest: Some(runtime::VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: vec![
+            Region {
+                name: "kv-rw".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: SEG,
+                part_bytes: SEG,
+                reserved: 0,
+                units: 4,
+                limit: 250,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "kv-ro".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: SEG,
+                part_bytes: SEG,
+                reserved: 0,
+                units: 246,
+                limit: 250,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "slots 1".to_owned(),
+                tier: Medium::Device,
+                space: "slots 1".to_owned(),
+                unit_bytes: 256,
+                part_bytes: 256,
+                reserved: 0,
+                units: 4,
+                limit: 4,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![
+            Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: Some(Context::Appended { positions: 64 }),
+                pages: vec![(SMALL_PAGE, 64), (KV_PAGE, 64)],
+            },
+            Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: Some(Context::Overwritten),
+                pages: vec![(STATE_PAGE, 64)],
+            },
+            Class {
+                units: 0,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: None,
+                pages: Vec::new(),
+            },
+        ],
+        trajectory: 1,
+        groups: vec![Group {
+            id: group_id,
+            memory: "memory".to_owned(),
+            slots: 16,
+            regions: vec![vec![0, 1], vec![0, 1], Vec::new()],
+            receives: Vec::new(),
+            parts: Vec::new(),
+        }],
+        schedulers: vec![vec![group_id]],
+    };
+    let opened = Opened {
+        regions: vec![(0, 4), (1, 246), (2, 4)],
+        segments: vec![
+            Segments::default(),
+            Segments::default(),
+            Segments::default(),
+        ],
+        limits: vec![250, 250, 4],
+        registers: vec![Registers { completed: vec![0] }],
+        session: 1,
+        version: Some(runtime::VERSIONS.newest()),
+        transports: Vec::new(),
+    };
+    let mut cap = capacity();
+    cap.functions.insert("prefill".to_owned(), 16);
+    cap.buckets = CapturedShapes::from(vec![Shape {
+        function: Cow::Borrowed("prefill"),
+        mode: StepMode::default(),
+        rows: 16,
+        tokens: 64,
+        extent: BatchExtent::None,
+    }]);
+    let group_cfg = WorkerGroupConfig::data_parallel(
+        &["localhost".to_owned()],
+        DeviceKind::Cpu,
+        1,
+        1,
+        2,
+        BTreeMap::new(),
+    )
+    .remove(0);
+    let (out_tx, _out_rx) = crossbeam_channel::unbounded();
+    let sched = Scheduler::new(
+        SchedulerConfig::default(),
+        GenerationLimits::default(),
+        &layout,
+        &opened,
+        0,
+        engine,
+        vec![(group_cfg, cap)],
+        built_in(),
+        Box::new(RecordingExecutor::default()),
+        out_tx,
+        Arc::new(Generations::new(1, 1)),
+        tuned(),
+    )
+    .expect("hybrid dual-arena scheduler builds on CPU");
+
+    // Raw bytes of 1 page per size class sum to ~65.8 MiB (< 1 segment), but the 3 distinct slab
+    // size classes physically occupy 3 whole 256 MiB slab cells (`rw_reserve_units = 3`,
+    // `rw_high >= 5`), refusing `RwToRo` shrinkage from 4 -> 3.
+    assert_eq!(sched.dual_rw_reserve_bytes(0), 3 * SEG);
+
+    // Single-size-class dual-arena scheduler remains at exactly 1 slab cell.
+    let (single_sched, _single_pool, _single_out) = make_dual_scheduler(4, 16);
+    assert_eq!(single_sched.dual_rw_reserve_bytes(0), PAGE);
+}
+
+/// Regression for `#1305` Problem B (`S6` `L34479..L34480` `req=371` false self-preemption):
+/// when `kv_rw` is actively expanding (`RoToRw` in flight) and a normal PD handoff import is
+/// already submitted and copying cleanly (`submitted_at.is_some() && !shortage_wait`), a local
+/// non-continuation decode request hitting a `kv_rw` shortage must defer for the in-flight
+/// expansion rather than tripping `yield_fresh_for_imports` and self-preempting.
+#[test]
+fn in_flight_submitted_handoff_import_does_not_preempt_local_decode_while_dual_expanding() {
+    let DualSchedulerFixture {
+        mut sched,
+        mut pool,
+        outputs: out_rx,
+        stamped,
+        submitted,
+        ..
+    } = transfer_scheduler(true);
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    // Admit local non-continuation request 1 (`16` prompt tokens -> 1 full page) and complete its
+    // prefill batch so it advances into decode (`computed == 16`, holding writable pages in
+    // `kv_rw` and preemptible) and submits its decode `Request::Grow` for page 2.
+    let req1 = proto::request::RequestId(1);
+    let req2 = proto::request::RequestId(2);
+    sched.apply(Message::AddRequest(
+        gen_req(1, 16, false),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
+    let prefill_batch = submitted
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("req1 prefill batch must be submitted");
+    let req1_owner = sched.requests.get(&req1).unwrap().owner.unwrap().0;
+
+    // Pause before finishing prefill so `Commit` settles cleanly, then resume to capture req1's
+    // decode `Request::Grow` id for page 2 before completing it.
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
+    sched.apply(complete_batch_with_token(prefill_batch, 16, 42));
+    pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 4);
+    assert_eq!(sched.serving.view(req1).unwrap().generated, 1);
+
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
+    let mut decode_grow_id = None;
+    for _ in 0..4 {
+        sched.step();
+        flush_stamped(&mut sched, &stamped);
+        for (id, req) in drain_requests(&mut pool) {
+            if let Request::Grow { items, .. } = req
+                && items.iter().any(|(owner, _)| *owner == req1_owner)
+            {
+                decode_grow_id = Some(id);
+            }
+        }
+        if decode_grow_id.is_some() {
+            break;
+        }
+    }
+    let decode_grow_id = decode_grow_id.expect("req1 decode step must submit Request::Grow");
+
+    // Arrive continuation request 2 whose handoff `Request::Import` is submitted and copying
+    // cleanly (`submitted_at.is_some()`, `shortage_wait == false`).
+    sched.apply(Message::AddRequest(
+        proto::request::Request::Generation(Box::new(proto::request::GenerationRequest {
+            request_id: req2,
+            trace: 0,
+            prompt_token_ids: vec![9; 32],
+            multimodal_inputs: proto::request::MultimodalInputs::default(),
+            sampling: proto::request::SamplingParams::default(),
+            max_und_tokens: 16,
+            priority: 0,
+            cache: proto::request::CachePolicy::default(),
+            generated_token_ids: Vec::new(),
+            adapter: 0,
+            transfer: false,
+            lend: Some(proto::request::Lend {
+                endpoint: None,
+                session: 3,
+                owner: 99,
+                tokens: 16,
+                root: None,
+            }),
+            extras: Default::default(),
+        })),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    let mut saw_submitted_import = false;
+    for _ in 0..4 {
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                Request::Attach { .. } => {
+                    push_completion(&mut pool, id, Completion::Attached { slot: 1 });
+                }
+                Request::Take { .. } => {
+                    push_completion(&mut pool, id, Completion::Taken { blocks: Vec::new() });
+                }
+                Request::Import { follow: false, .. } => {
+                    saw_submitted_import = true;
+                }
+                _ => {}
+            }
+        }
+        if saw_submitted_import {
+            break;
+        }
+    }
+    assert!(
+        saw_submitted_import,
+        "handoff import must be submitted in flight"
+    );
+    assert!(sched.serving.has_pending_imports());
+    assert!(
+        sched.handoff.imports.values().any(|p| p
+            .transfer()
+            .is_some_and(|t| t.submitted_at.is_some() && !t.shortage_wait)),
+        "expected an actively copying (non-shortage-waiting) handoff import"
+    );
+
+    // Start an in-flight `RoToRw` expansion on `kv_rw` (`arena 0`) so `below_reach(0) == true`.
+    assert!(sched.expand_arena(0, PAGE));
+    assert!(
+        out_rx.try_iter().any(|out| matches!(
+            out,
+            Output::ExpandArena {
+                target: 0,
+                donor: 1,
+                ..
+            }
+        )),
+        "expected ExpandArena(0 <- 1) in flight"
+    );
+
+    // Fill `kv_rw` (`arena 0`, 64 pages) via `Completion::Upcall` reconciliation so `room`
+    // genuinely has zero free pages and `relieve` executes `plan_shortage_relief` (`L728..L779`).
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Upcall {
+            question: 1,
+            migrate: false,
+            arena: Some(0),
+            demands: Vec::new(),
+            held: Some(
+                (0..64_u64)
+                    .map(|i| Page {
+                        arena: 0,
+                        offset: i * PAGE,
+                        bytes: PAGE,
+                    })
+                    .collect(),
+            ),
+        },
+    );
+    sched.step();
+    let _ = drain_requests(&mut pool);
+    assert_eq!(sched.allocator.usage(0), (64 * PAGE, 64 * PAGE));
+    assert!(sched.below_reach(0));
+
+    // Deliver a `kv_rw` shortage on local non-continuation `req1`'s decode `Grow`: with `kv_rw`
+    // actively expanding and `req2` merely copying in flight (not blocked on room), `req1` must
+    // defer in shortage wait rather than self-preempting via `yield_fresh_for_imports`.
+    push_completion(
+        &mut pool,
+        decode_grow_id,
+        Completion::Shortage {
+            owner: Some(req1_owner),
+            rollback_pages: Vec::new(),
+        },
+    );
+    sched.step();
+    assert!(
+        sched.serving.preempted().is_empty(),
+        "in-flight submitted LocalCopy must not falsely preempt local decode while kv_rw expands: {:?}",
+        sched.serving.preempted()
+    );
+    assert!(
+        sched.serving.is_shortage_waiting(req1),
+        "local decode req1 must defer for the in-flight dual-arena expansion"
+    );
+}

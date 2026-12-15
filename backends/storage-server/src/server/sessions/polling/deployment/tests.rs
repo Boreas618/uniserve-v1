@@ -4975,3 +4975,97 @@ fn urgent_set_target_preempts_peer_cold_list_and_unblocks_deferred_hot_grow() {
         "preempted cold List on engine_b must finish cleanly after urgent SetTarget: {engine_b_events:?}"
     );
 }
+
+/// Regression for `#1305` / `#1307` (`W2_3p1d` 207–546ms & `S7` 502–1,642ms decode freezes):
+/// when `engine_a` submits a shrinking `Request::SetTarget` that enters urgent
+/// `Maintenance::ConvergeTarget` (holding `engine_a`'s subsequent `Lane::Hot` `Request::Grow`
+/// in `PoolGate::deferred_hot`), `Turn::any_hot_signal` must exclude queues blocked on
+/// `has_pending_set_target` and urgent maintenance must run its configured `maintenance_slice`
+/// without yielding after 1 block to peer hot signals on `engine_b`.
+#[test]
+fn urgent_converge_target_completes_within_slice_despite_peer_and_blocked_hot_signals() {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::from_millis(5), None);
+    let layout = arena_layout(32);
+    let mut engine_a = open_with_layout(&mut hosted, &layout);
+    let mut engine_b = open_with_layout(&mut hosted, &layout);
+
+    // Populate 24 unheld tail blocks on `engine_a` past byte 64 so `SetTarget(64)` enters urgent
+    // `Maintenance::ConvergeTarget` (initial `SetTarget` budget = 1).
+    let mut next_a = populate_unheld_tail_blocks(&mut hosted, &mut engine_a, 24);
+    let attach_a = next_a;
+    next_a += 1;
+    engine_a.submit(
+        attach_a,
+        Request::Attach {
+            owner: OwnerId(2),
+            group: GroupId(0),
+        },
+    );
+    engine_b.submit(
+        1,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    settle(&mut hosted, 60);
+    let _ = drain_completions(&mut engine_a);
+    let _ = drain_completions(&mut engine_b);
+
+    // Queue shrinking `SetTarget(64)` + deferred `Grow` on `engine_a`, plus a hot request on peer
+    // `engine_b` so both `engine_a` (blocked) and `engine_b` (unblocked peer) have hot traffic.
+    let shrink_id = next_a;
+    next_a += 1;
+    engine_a.submit(
+        shrink_id,
+        Request::SetTarget {
+            arena: 0,
+            bytes: 64,
+        },
+    );
+    let grow_id = next_a;
+    engine_a.submit(
+        grow_id,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 2,
+            items: vec![(OwnerId(2), vec![(0, 64)])],
+        },
+    );
+    engine_b.submit(
+        2,
+        Request::Attach {
+            owner: OwnerId(2),
+            group: GroupId(0),
+        },
+    );
+
+    // With a 5 ms `maintenance_slice`, a single turn must converge all 24 tail blocks without
+    // aborting after 1 block on `any_hot_signal()` and must deliver `Completion::Resized(64)`.
+    let _ = hosted.turn(DEPLOYMENT, 80);
+    let events_a = drain_completions(&mut engine_a);
+    assert!(
+        events_a.iter().any(|(lane, (id, comp))| {
+            *lane == Lane::Hot
+                && *id == RequestId(shrink_id)
+                && *comp == Completion::Resized { bytes: 64 }
+        }),
+        "urgent ConvergeTarget must complete all 24 tail blocks within one 5ms maintenance_slice: {events_a:?}"
+    );
+    assert!(
+        !hosted.pool.has_urgent_maintenance(),
+        "urgent maintenance must be drained after completing within maintenance_slice"
+    );
+
+    // The next turn immediately admits `engine_a`'s deferred `Grow`.
+    let _ = hosted.turn(DEPLOYMENT, 90);
+    let events_a_next = drain_completions(&mut engine_a);
+    assert!(
+        events_a_next.iter().any(|(lane, (id, comp))| {
+            *lane == Lane::Hot
+                && *id == RequestId(0)
+                && matches!(comp, Completion::Upcall { migrate: false, .. })
+        }),
+        "deferred Grow on engine_a must unblock immediately on the turn after Resized: {events_a_next:?}"
+    );
+}
