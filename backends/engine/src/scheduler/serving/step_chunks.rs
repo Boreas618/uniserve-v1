@@ -38,9 +38,10 @@ impl Scheduler {
 
     /// When waiting request `id` cannot enter any valid home group solely because every candidate
     /// group's `mapped_slots` is full while `unbacked_rows == 0` and unmapped leading step-page
-    /// chunks remain below `capacity.slots.min(max_running_requests)`, asks the engine to map the
-    /// next leading chunk on one candidate group (`Output::MapStepChunks`) so its `slots` region
-    /// can grow and admit waiting requests (including continuations without pre-copy holders).
+    /// chunks remain below `capacity.slots.min(max_running_requests)`, asks the engine to map all
+    /// missing leading chunks needed for the currently waiting queue share on one candidate group
+    /// (`Output::MapStepChunks`) in a single batch so cutover bursts do not pay one roundtrip per
+    /// chunk.
     pub(super) fn ask_leading_step_chunk_for(
         &mut self,
         homes: &[usize],
@@ -48,26 +49,40 @@ impl Scheduler {
         id: proto::request::RequestId,
     ) {
         let running = u32::try_from(self.policy.config.max_running_requests).unwrap_or(u32::MAX);
-        let candidate = homes
+        let eligible: Vec<usize> = homes
             .iter()
             .copied()
             .filter(|&index| named.is_none_or(|named| named == index))
             .filter(|&index| self.hosts_images(index, id))
+            .filter(|&index| {
+                self.groups.get(index).is_some_and(|group| {
+                    let cap = group.capacity.slots.min(running);
+                    group.unbacked_rows == 0 && group.mapped_slots < cap
+                })
+            })
+            .collect();
+        if eligible.is_empty() {
+            return;
+        }
+        let waiting_share = u32::try_from(self.requests.waiting.len())
+            .unwrap_or(u32::MAX)
+            .max(1)
+            .div_ceil(u32::try_from(eligible.len()).unwrap_or(1));
+        let candidate = eligible
+            .into_iter()
             .filter_map(|index| {
                 let group = self.groups.get(index)?;
-                if group.unbacked_rows > 0 {
-                    return None;
-                }
                 let cap = group.capacity.slots.min(running);
-                if group.mapped_slots >= cap {
-                    return None;
-                }
-                let chunk = group.next_unmapped_leading_chunk(cap)?;
-                Some((index, group.mapped_slots, chunk))
+                let needed_slots = self
+                    .group_slot_demand(index)
+                    .saturating_add(waiting_share)
+                    .min(cap);
+                let chunks = group.unmapped_leading_chunks(needed_slots);
+                (!chunks.is_empty()).then_some((index, group.mapped_slots, chunks))
             })
             .min_by_key(|&(_, mapped_slots, _)| mapped_slots);
-        if let Some((home, _, chunk)) = candidate {
-            self.ask_step_chunk(home, chunk);
+        if let Some((home, _, chunks)) = candidate {
+            self.ask_step_chunks(home, chunks);
         }
     }
 

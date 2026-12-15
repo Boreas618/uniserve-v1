@@ -3267,3 +3267,45 @@ fn split_restore_parked_wrap_around_uses_unmapped_vmm_slots() {
     )
     .expect("background join");
 }
+
+/// Opportunistic `StepGrowHandle::map_try_skip` (used by background `grow_step_pages`) skips any
+/// chunk whose per-chunk mutex is already held by an in-flight `map_step_chunks` job instead of
+/// blocking `Lane::Serial` behind a Storage Server reclaim wait, while still mapping uncontended
+/// chunks.
+#[test]
+fn step_grow_handle_map_try_skip_skips_contended_chunk_without_blocking() {
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use super::StepLayout;
+
+        let chunk = super::super::layout::MAX_ALIGN;
+        let step_layout = StepLayout {
+            total_bytes: 4 * chunk,
+            chunk_lengths: vec![chunk; 4],
+            initial_chunks: Some(1),
+        };
+        let arena =
+            Arena::meta_with_step_layout(8, chunk, &step_layout, ArenaProtection::default())
+                .unwrap();
+        let handle = arena.step_grow_handle().expect("chunked step handle");
+        assert!(handle.is_mapped(0));
+        assert!(!handle.is_mapped(1));
+        assert!(!handle.is_mapped(2));
+
+        // Simulate an in-flight `map_step_chunks` holding chunk 1's mutex across a slow reclaim.
+        let _held_chunk_1 = handle.lock_chunk_for_test(1);
+        let mapped = handle
+            .map_try_skip(background, &[1, 2], None)
+            .expect("map_try_skip must not block on contended chunk 1");
+        assert_eq!(mapped, 1, "must skip contended chunk 1 and map chunk 2");
+        assert!(!handle.is_mapped(1));
+        assert!(handle.is_mapped(2));
+
+        // Once chunk 1's mutex is released, a subsequent call maps chunk 1 cleanly.
+        drop(_held_chunk_1);
+        let mapped_after = handle
+            .map_try_skip(background, &[1], None)
+            .expect("uncontended chunk 1 maps cleanly");
+        assert_eq!(mapped_after, 1);
+        assert!(handle.is_mapped(1));
+    });
+}

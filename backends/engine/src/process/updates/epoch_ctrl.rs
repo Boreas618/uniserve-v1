@@ -866,10 +866,22 @@ impl EpochLoop {
             let schedulers = engine.inboxes();
             let binding = Arc::clone(&engine.execution.binding);
             let epoch = self.launch.epoch;
+            let predecessor_active_rows = self
+                .launch
+                .predecessor
+                .as_ref()
+                .map_or(0, |source| source.active_rows);
             return self.dispatch(FnJob::new(
                 Lane::Serial,
                 move |background| {
-                    epoch::ready_promotion(background, &schedulers, &head, &binding, epoch)
+                    epoch::ready_promotion(
+                        background,
+                        &schedulers,
+                        &head,
+                        &binding,
+                        epoch,
+                        predecessor_active_rows,
+                    )
                 },
                 |readied, proc: &mut EpochLoop, _| proc.readied(readied),
             ));
@@ -2438,7 +2450,7 @@ mod tests {
                         mapped: std::collections::BTreeSet::new(),
                     }),
                     MainProcessRequest::Data {
-                        operation: DataOperation::GrowStepPages,
+                        operation: DataOperation::GrowStepPages { max_chunks: None },
                     } => {
                         grown_by_peer.fetch_add(1, Ordering::AcqRel);
                         OperatedReply::Count(1)

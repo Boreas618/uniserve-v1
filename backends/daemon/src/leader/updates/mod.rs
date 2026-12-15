@@ -1680,7 +1680,11 @@ impl Leader {
                         predecessor.active_rows(),
                     )
                 } else {
-                    (any_sampled, total_active)
+                    (
+                        any_sampled,
+                        total_active
+                            .div_ceil(u32::try_from(target_count.max(1)).unwrap_or(u32::MAX)),
+                    )
                 };
                 let mut source = predecessor_serving(
                     epoch,

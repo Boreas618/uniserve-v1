@@ -2179,7 +2179,7 @@ fn ask_resizes_bounds_a_remote_group_s_slots_by_the_chunks_its_peer_maps() {
                                 assert_eq!(groups, vec![G_REMOTE]);
                                 OperatedReply::StepChunks(stated(&peer_chunks_bg.lock().unwrap()))
                             }
-                            DataOperation::GrowStepPages => {
+                            DataOperation::GrowStepPages { .. } => {
                                 grow_calls_bg.fetch_add(1, Ordering::AcqRel);
                                 peer_chunks_bg.lock().unwrap().extend([0, 1]);
                                 OperatedReply::Count(2)
@@ -2401,7 +2401,7 @@ fn promote_unready_premaps_step_pages_on_control_thread_before_resuming_and_fail
                                     reply: OperatedReply::Unit,
                                 }
                             }
-                            DataOperation::GrowStepPages => {
+                            DataOperation::GrowStepPages { .. } => {
                                 op_order_bg.lock().unwrap().push("grow_step_pages");
                                 grow_calls_bg.fetch_add(1, Ordering::AcqRel);
                                 if fail_grow_bg.load(Ordering::Acquire) {
@@ -3172,6 +3172,7 @@ fn ready_promotion_premaps_leading_step_chunks_for_predecessor_active_requests()
             &target,
             &binding,
             2,
+            0,
         )
         .expect("same-layout ready_promotion succeeds");
         assert_eq!(opening.precopied.len(), 4);
@@ -3191,6 +3192,7 @@ fn ready_promotion_premaps_leading_step_chunks_for_predecessor_active_requests()
             &target,
             &binding,
             2,
+            0,
         )
         .expect("weight-incompatible ready_promotion succeeds");
         assert!(opening_incompat.precopied.is_empty());
@@ -3209,6 +3211,7 @@ fn ready_promotion_premaps_leading_step_chunks_for_predecessor_active_requests()
             &target,
             &binding,
             2,
+            0,
         )
         .expect("idle ready_promotion succeeds");
         assert!(asked_chunks.lock().unwrap().is_empty());
@@ -3225,6 +3228,7 @@ fn ready_promotion_premaps_leading_step_chunks_for_predecessor_active_requests()
             &target,
             &binding,
             2,
+            0,
         )
         .expect("quota deferral during step-chunk pre-mapping must not fail ready_promotion");
         assert_eq!(*asked_chunks.lock().unwrap(), vec![vec![1]]);
@@ -3532,6 +3536,14 @@ fn ready_promotion_voluntary_predecessor_trim_covers_u2_and_defers_e06_and_s7() 
                                     reply: OperatedReply::Count(1),
                                 }
                             }
+                            DataOperation::TrimPredecessorIdleTail { .. } => {
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::IdleTrim {
+                                        freed_bytes: 0,
+                                        already_satisfied: false,
+                                    },
+                                }
+                            }
                             other => panic!("unexpected target peer op: {other:?}"),
                         };
                         channel.deliver(&FromPeer { id, response }).unwrap();
@@ -3600,7 +3612,7 @@ fn ready_promotion_voluntary_predecessor_trim_covers_u2_and_defers_e06_and_s7() 
                         let _ = reply.send(units);
                     }
                     Message::PrecopyDemand(reply) => {
-                        let _ = reply.send(Vec::new());
+                        let _ = reply.send(crate::scheduler::PrecopyDemand::default());
                     }
                     _ => {}
                 }
@@ -3637,6 +3649,7 @@ fn ready_promotion_voluntary_predecessor_trim_covers_u2_and_defers_e06_and_s7() 
             &target,
             &target_binding,
             2,
+            0,
         )
         .expect("U2 ready_promotion succeeds after voluntary kv_rw tail trim");
         assert_eq!(*pred_resizes.lock().unwrap(), vec![(pred_rw_num, 15)]);
@@ -3667,6 +3680,7 @@ fn ready_promotion_voluntary_predecessor_trim_covers_u2_and_defers_e06_and_s7() 
             &target,
             &target_binding,
             2,
+            0,
         )
         .expect("E06 tight HBM must defer cleanly without reclaim or handover");
         assert!(pred_resizes.lock().unwrap().is_empty());
@@ -3690,6 +3704,7 @@ fn ready_promotion_voluntary_predecessor_trim_covers_u2_and_defers_e06_and_s7() 
             &target,
             &target_binding,
             2,
+            0,
         )
         .expect("S7 cached unowned tail must defer cleanly without eviction");
         assert!(pred_resizes.lock().unwrap().is_empty());
@@ -3902,6 +3917,14 @@ fn ready_promotion_premaps_groups_in_parallel_and_avoids_asymmetric_mapping() {
                                         reply: OperatedReply::Count(1),
                                     }
                                 }
+                                DataOperation::TrimPredecessorIdleTail { .. } => {
+                                    MainProcessResponse::Operated {
+                                        reply: OperatedReply::IdleTrim {
+                                            freed_bytes: 0,
+                                            already_satisfied: false,
+                                        },
+                                    }
+                                }
                                 other => panic!("unexpected peer op: {other:?}"),
                             };
                             channel.deliver(&FromPeer { id, response }).unwrap();
@@ -3977,6 +4000,7 @@ fn ready_promotion_premaps_groups_in_parallel_and_avoids_asymmetric_mapping() {
             &target,
             &binding,
             2,
+            0,
         )
         .expect("parallel multi-group ready_promotion succeeds");
 
@@ -4280,7 +4304,7 @@ fn restructuring_lock_is_not_held_across_scheduler_waits_in_lift_reclaim_grow_ro
                             DataOperation::StepChunks { .. } => {
                                 OperatedReply::StepChunks(StepChunks::unchunked())
                             }
-                            DataOperation::GrowStepPages => OperatedReply::Count(0),
+                            DataOperation::GrowStepPages { .. } => OperatedReply::Count(0),
                             DataOperation::SetDualRwDemand { .. } => OperatedReply::Unit,
                             DataOperation::Places { .. } => OperatedReply::Places(Vec::new()),
                             DataOperation::SegmentTables { .. } => {
@@ -4667,7 +4691,7 @@ fn grow_round_and_promote_restore_missing_reserved_segment_before_serving_or_rw_
                                     reply: OperatedReply::Unit,
                                 }
                             }
-                            DataOperation::GrowStepPages => {
+                            DataOperation::GrowStepPages { .. } => {
                                 promote_ops_bg.lock().unwrap().push("grow_step_pages");
                                 MainProcessResponse::Operated {
                                     reply: OperatedReply::Count(0),
@@ -4884,4 +4908,339 @@ fn grow_round_and_promote_restore_missing_reserved_segment_before_serving_or_rw_
         drop(head);
         drop(server);
     })
+}
+
+/// Regression for 2-host `DP8 -> TP8` pre-cutover preparation (`#1539` P0 #2):
+/// - Local in-process predecessors report only `32` active requests (host 0's 4 DP8 replicas) and
+///   `PrecopyDemand` observes only `32` local precopied owners (`4096 B` unseeded across 32 owners),
+///   while `predecessor_active_rows = 64` carries the cluster-wide active working set across both
+///   hosts.
+/// - `ready_promotion` must:
+///   1. scale unshared `kv_rw` growth proportionally from `32` observed owners to `64` expected
+///      requests (`8192 B` = 8 segments + verified `DualExpandPolicy` headroom),
+///   2. dispatch `DataOperation::TrimPredecessorIdleTail` to the peer host when the peer GPU
+///      reports a step-chunk shortfall that local in-process trimming cannot satisfy, and
+///   3. pre-map all missing leading step-page chunks `1..=7` (`64` slots total) before parking
+///      rather than stopping at `4` chunks (`32` slots).
+#[test]
+fn ready_promotion_sizes_step_chunks_and_kv_rw_to_cluster_active_rows_and_trims_peer_idle_tail() {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use storage::runtime::GroupId;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    use crate::executor::messages::{
+        DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
+    };
+    use crate::executor::peers::{Liveness, Remote, accept, register};
+    use crate::process::control::host::{ActiveEpochs, PrefixCompatibility};
+    use crate::process::topology::binding::{Target, WeightBinding};
+    use crate::storage::client::StorageClient;
+    use crate::storage::pool::info::{CacheSegment, CacheTable, DualLayout};
+
+    const G0: GroupId = crate::executor::tests::GROUP;
+    const GPU_PEER: [u8; 16] = [0xD8; 16];
+    const CHUNK_BYTES: u64 = 4096;
+
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let server = StorageServer::start();
+        let target = StorageClient::connect_head(
+            &server.socket,
+            DEPLOYMENT,
+            2,
+            2,
+            server.claim(2),
+            crate::storage::client::StorageContext::default(),
+        )
+        .expect("head");
+        let _pairs = target
+            .open(dual_open(2, "kv-rw-dp8-tp8", "kv-ro-dp8-tp8", false))
+            .expect("open target dual session");
+        let (_, opened) = super::session(&target).unwrap();
+        let rw_num = opened.regions[0].0;
+        let ro_num = opened.regions[1].0;
+
+        // 1 segment = `SEGMENT_UNITS * UNIT_BYTES`; 32 local precopied owners report 1 full
+        // segment of unseeded demand (`SEGMENT_UNITS * UNIT_BYTES`). Scaling to cluster-wide 64
+        // active requests doubles unseeded demand to `2 * SEGMENT_UNITS` units (+ `reserved = 1`
+        // -> `3` needed segments) + `DualExpandPolicy` headroom (`rw_headroom_units(0, 1) + 2`),
+        // capped by `max_segs = KV_UNITS / SEGMENT_UNITS`.
+        let local_unseeded_bytes = u64::from(SEGMENT_UNITS) * UNIT_BYTES;
+        let scaled_units = 2 * SEGMENT_UNITS;
+        let needed_total = scaled_units.saturating_add(1).div_ceil(SEGMENT_UNITS);
+        let headroom = hlse_core::dual_pool::expand::rw_headroom_units(0, 1).saturating_add(2);
+        let max_segs = KV_UNITS / SEGMENT_UNITS;
+        let expected_rw_segs = needed_total.saturating_add(headroom).min(max_segs);
+
+        let rw_owned = Arc::new(AtomicU32::new(1));
+        let rw_demand_seen: Arc<Mutex<Vec<u32>>> = Arc::default();
+        let rw_create_targets: Arc<Mutex<Vec<Option<u32>>>> = Arc::default();
+        type TrimLog = Arc<Mutex<Vec<BTreeMap<[u8; 16], u64>>>>;
+        let peer_trim_calls: TrimLog = Arc::default();
+        let peer_room_freed = Arc::new(AtomicBool::new(false));
+        let premap_chunks: Arc<Mutex<Vec<u32>>> = Arc::default();
+        let mapped_chunks: Arc<Mutex<BTreeSet<u32>>> = Arc::new(Mutex::new(BTreeSet::from([0u32])));
+
+        let rw_owned_bg = Arc::clone(&rw_owned);
+        let rw_demand_bg = Arc::clone(&rw_demand_seen);
+        let rw_create_bg = Arc::clone(&rw_create_targets);
+        let peer_trim_bg = Arc::clone(&peer_trim_calls);
+        let peer_room_bg = Arc::clone(&peer_room_freed);
+        let premap_bg = Arc::clone(&premap_chunks);
+        let mapped_bg = Arc::clone(&mapped_chunks);
+
+        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = listener.endpoint().to_string();
+        let peer_thread = std::thread::spawn(move || {
+            let mut channel = register(&address, 1, 1, LONG).unwrap();
+            loop {
+                let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                    continue;
+                };
+                match request {
+                    MainProcessRequest::Data { operation } => {
+                        let response = match operation {
+                            DataOperation::ReserveServing => MainProcessResponse::Operated {
+                                reply: OperatedReply::Unit,
+                            },
+                            DataOperation::SetDualRwDemand {
+                                demand_segments, ..
+                            } => {
+                                rw_demand_bg.lock().unwrap().push(demand_segments);
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::Unit,
+                                }
+                            }
+                            DataOperation::CreateSegments { to, .. } => {
+                                rw_create_bg.lock().unwrap().push(to);
+                                let next = to.unwrap_or(1);
+                                rw_owned_bg.store(next, Ordering::Release);
+                                let segments = (0..next)
+                                    .map(|ordinal| CacheSegment {
+                                        epoch: 2,
+                                        ordinal,
+                                        units: SEGMENT_UNITS,
+                                    })
+                                    .collect();
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::Tables(vec![Some(CacheTable {
+                                        held: next,
+                                        mapped: next,
+                                        segments,
+                                    })]),
+                                }
+                            }
+                            DataOperation::SegmentTables { .. } => {
+                                let owned = rw_owned_bg.load(Ordering::Acquire);
+                                let segments = (0..owned)
+                                    .map(|ordinal| CacheSegment {
+                                        epoch: 2,
+                                        ordinal,
+                                        units: SEGMENT_UNITS,
+                                    })
+                                    .collect();
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::Tables(vec![Some(CacheTable {
+                                        held: owned,
+                                        mapped: owned,
+                                        segments,
+                                    })]),
+                                }
+                            }
+                            DataOperation::DualPoolUnits { .. } => {
+                                let owned = rw_owned_bg.load(Ordering::Acquire);
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::DualPool(Some((
+                                        SEGMENT_UNITS,
+                                        owned * SEGMENT_UNITS,
+                                        0,
+                                        SEGMENT_UNITS,
+                                    ))),
+                                }
+                            }
+                            DataOperation::DualLayout { region, .. } => {
+                                let owned = rw_owned_bg.load(Ordering::Acquire);
+                                let layout = if region == rw_num {
+                                    Some(DualLayout {
+                                        owned,
+                                        mapped: owned,
+                                        peer_region: ro_num,
+                                        peer_mapped: 1,
+                                        peer_borrowed: 0,
+                                        peer_borrowed_floor: 1,
+                                        peer_borrowed_slots: Vec::new(),
+                                        peer_relocation_aliases: Vec::new(),
+                                        borrowed_tail: 0,
+                                        parked_owned: 0,
+                                        peer_parked_owned: 0,
+                                        seg_units: SEGMENT_UNITS,
+                                    })
+                                } else {
+                                    None
+                                };
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::DualLayout(layout),
+                                }
+                            }
+                            DataOperation::Places { .. } => MainProcessResponse::Operated {
+                                reply: OperatedReply::Places(Vec::new()),
+                            },
+                            DataOperation::DeviceRooms { .. } => MainProcessResponse::Operated {
+                                reply: OperatedReply::DeviceRooms(Vec::new()),
+                            },
+                            DataOperation::FittingSegments { .. } => {
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::Reach(None),
+                                }
+                            }
+                            DataOperation::StepChunks { .. } => MainProcessResponse::Operated {
+                                reply: OperatedReply::StepChunks(StepChunks {
+                                    slots_per_chunk: 8,
+                                    total: 16,
+                                    mapped: mapped_bg.lock().unwrap().clone(),
+                                }),
+                            },
+                            DataOperation::StepChunkShortfalls { .. } => {
+                                let mut room = BTreeMap::new();
+                                if !peer_room_bg.load(Ordering::Acquire) {
+                                    room.insert(GPU_PEER, CHUNK_BYTES);
+                                }
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::Room(room),
+                                }
+                            }
+                            DataOperation::TrimPredecessorIdleTail { needed_by_gpu } => {
+                                peer_trim_bg.lock().unwrap().push(needed_by_gpu);
+                                peer_room_bg.store(true, Ordering::Release);
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::IdleTrim {
+                                        freed_bytes: CHUNK_BYTES,
+                                        already_satisfied: false,
+                                    },
+                                }
+                            }
+                            DataOperation::PreMapStepChunkIfRoom { chunk, .. } => {
+                                assert!(
+                                    peer_room_bg.load(Ordering::Acquire),
+                                    "must not pre-map chunk {chunk} before peer idle-tail trim"
+                                );
+                                premap_bg.lock().unwrap().push(chunk);
+                                mapped_bg.lock().unwrap().insert(chunk);
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::Count(1),
+                                }
+                            }
+                            other => panic!("unexpected peer op: {other:?}"),
+                        };
+                        channel.deliver(&FromPeer { id, response }).unwrap();
+                    }
+                    MainProcessRequest::Close => return,
+                    other => panic!("unexpected peer req: {other:?}"),
+                }
+            }
+        });
+        let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+        let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+        let config = crate::process::updates::program_occupancy_tests::test_engine_config();
+        let binding = WeightBinding::new(
+            Vec::new(),
+            Target::of(&config, BTreeMap::new()),
+            vec![(vec![G0], Arc::clone(&remote))],
+        );
+
+        // Local host predecessor only holds 32 of the 64 cluster-wide active requests.
+        let (pred_tx, pred_rx) = crossbeam_channel::unbounded();
+        let pred_sched = std::thread::spawn(move || {
+            while let Ok(msg) = pred_rx.recv() {
+                if let Message::ActiveRequests(reply) = msg {
+                    let _ = reply.send(32);
+                }
+            }
+        });
+
+        let (target_tx, target_rx) = crossbeam_channel::unbounded();
+        let target_sched = std::thread::spawn(move || {
+            while let Ok(msg) = target_rx.recv() {
+                match msg {
+                    Message::Resize(_, units, reply) => {
+                        let _ = reply.send(units);
+                    }
+                    Message::PrecopyDemand(reply) => {
+                        let _ = reply.send(crate::scheduler::PrecopyDemand {
+                            owners: 32,
+                            regions: vec![(rw_num, local_unseeded_bytes)],
+                        });
+                    }
+                    Message::Precopy(reply) => {
+                        let sources = (1..=32u64)
+                            .map(|owner| proto::request::wire::PrecopySource { session: 1, owner })
+                            .collect();
+                        let _ = reply.send(sources);
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let active_epochs = Arc::new(ActiveEpochs::default());
+        let pred_key = (DEPLOYMENT.to_owned(), 1, 1);
+        let target_key = (DEPLOYMENT.to_owned(), 2, 2);
+        active_epochs.register(pred_key.clone(), PrefixCompatibility::of(&config));
+        active_epochs.publish_schedulers(&pred_key, vec![pred_tx.clone()]);
+        active_epochs.register(target_key.clone(), PrefixCompatibility::of(&config));
+
+        let mut ctx = EpochContext::default();
+        ctx.active_epochs = Some(Arc::clone(&active_epochs));
+        ctx.epoch_key = Some(target_key.clone());
+        let _entered = ctx.enter();
+
+        let opening = super::ready_promotion(
+            background,
+            std::slice::from_ref(&target_tx),
+            &target,
+            &binding,
+            2,
+            64,
+        )
+        .expect("2-host DP8 -> TP8 ready_promotion succeeds");
+        assert_eq!(opening.precopied.len(), 32);
+
+        // 1. `kv_rw` scaled proportionally from 32 observed local owners to 64 cluster-wide
+        //    requests + verified `DualExpandPolicy` headroom.
+        assert_eq!(
+            *rw_create_targets.lock().unwrap(),
+            vec![Some(expected_rw_segs)],
+            "kv_rw must scale proportionally from 32 local owners to 64 cluster active requests"
+        );
+        assert_eq!(*rw_demand_seen.lock().unwrap(), vec![expected_rw_segs]);
+
+        // 2. Peer host received `TrimPredecessorIdleTail` for `GPU_PEER` shortfall.
+        assert_eq!(peer_trim_calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            peer_trim_calls.lock().unwrap()[0].get(&GPU_PEER),
+            Some(&CHUNK_BYTES)
+        );
+
+        // 3. All 7 missing leading step-page chunks (`1..=7`, backing 64 slots) were pre-mapped.
+        assert_eq!(*premap_chunks.lock().unwrap(), vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(
+            *mapped_chunks.lock().unwrap(),
+            BTreeSet::from([0, 1, 2, 3, 4, 5, 6, 7])
+        );
+
+        active_epochs.remove(&pred_key);
+        drop(_entered);
+        drop(active_epochs);
+        drop(pred_tx);
+        drop(target_tx);
+        pred_sched.join().unwrap();
+        target_sched.join().unwrap();
+        drop(binding);
+        remote.close();
+        peer_thread.join().unwrap();
+        drop(target);
+        drop(server);
+    });
 }

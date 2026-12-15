@@ -552,10 +552,21 @@ pub(crate) enum DataOperation {
         region: u8,
         demand_segments: u32,
     },
-    /// Maps the lowest unmapped step-page chunks (`column = 1`) that fit in the live GPU room on
-    /// the peer's ranks, off the worker threads (`WeightBinding::grow_step_pages`). Responds with
-    /// the chunks newly mapped ([`OperatedReply::Count`]).
-    GrowStepPages,
+    /// Maps up to `max_chunks` lowest unmapped step-page chunks (`column = 1`) that fit in the
+    /// live GPU room on the peer's ranks (all fitting chunks when `None`), off the worker threads
+    /// (`WeightBinding::grow_step_pages_here_bounded`). Responds with the chunks newly mapped
+    /// ([`OperatedReply::Count`]).
+    GrowStepPages {
+        #[serde(default)]
+        max_chunks: Option<u32>,
+    },
+    /// Asks live serving engines of the newest strictly-older predecessor epoch on this peer host
+    /// to voluntarily release strictly-unheld (`past_running == 0 && past_unowned == 0`) KV tail
+    /// segments covering `needed_by_gpu`, without invoking Storage Server reclaim or `Event::Hand`.
+    /// Responds with [`OperatedReply::IdleTrim`].
+    TrimPredecessorIdleTail {
+        needed_by_gpu: BTreeMap<[u8; 16], u64>,
+    },
     /// Maps step-page chunks `chunks` (indices of a group's chunks of request slots) on the
     /// peer's ranks of `groups`, off the worker threads, each chunk an exact private reservation
     /// of its bytes (`WeightBinding::map_step_chunks_here`). Responds with
@@ -810,6 +821,12 @@ pub(crate) enum OperatedReply {
     Room(BTreeMap<[u8; 16], u64>),
     /// Unsigned count reply (`GrowStepPages`).
     Count(u32),
+    /// Outcome of a peer host's voluntary strictly-unheld predecessor KV tail trim
+    /// (`DataOperation::TrimPredecessorIdleTail`).
+    IdleTrim {
+        freed_bytes: u64,
+        already_satisfied: bool,
+    },
     /// Freed CUDA device ordinals and the most bytes freed on one of them (`ReleaseStepChunks`).
     StepReleased { devices: Vec<u32>, bytes: u64 },
     /// The step-page chunks every one of the peer's ranks of the groups asked maps (`StepChunks`).
@@ -864,6 +881,7 @@ impl OperatedReply {
             Self::Bool(_) => "bool",
             Self::Room(_) => "room",
             Self::Count(_) => "count",
+            Self::IdleTrim { .. } => "idle_trim",
             Self::StepReleased { .. } => "step_released",
             Self::StepChunks(_) => "step_chunks",
             Self::Devices(_) => "devices",
@@ -1634,7 +1652,12 @@ mod link_tests {
                 region: 6,
                 demand_segments: 4096,
             },
-            DataOperation::GrowStepPages,
+            DataOperation::GrowStepPages {
+                max_chunks: Some(2),
+            },
+            DataOperation::TrimPredecessorIdleTail {
+                needed_by_gpu: [([7u8; 16], 195_035_136)].into_iter().collect(),
+            },
             DataOperation::MapStepChunks {
                 groups: vec![GroupId(0)],
                 chunks: vec![0, 3],

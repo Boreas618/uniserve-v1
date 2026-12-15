@@ -1904,7 +1904,7 @@ mod tests {
                     DataOperation::AwaitModules { generation } => {
                         Ok(OperatedReply::Bool(generation % 2 == 1))
                     }
-                    DataOperation::GrowStepPages => Err(MainProcessResponseError::fatal(
+                    DataOperation::GrowStepPages { .. } => Err(MainProcessResponseError::fatal(
                         "partial VMM unmap divergence on peer",
                     )),
                     _ => Err(MainProcessResponseError::non_fatal(
@@ -1933,7 +1933,7 @@ mod tests {
             DataOperation::Sleep,
             DataOperation::AwaitModules { generation: 1 },
             DataOperation::AwaitModules { generation: 2 },
-            DataOperation::GrowStepPages,
+            DataOperation::GrowStepPages { max_chunks: None },
         ];
         let responses: Vec<PendingResponse> = sent
             .iter()

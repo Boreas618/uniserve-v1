@@ -68,8 +68,11 @@ impl PendingSegmentReleases {
                 .map(|items| {
                     // Each segment's unmap and release excludes graph launches while it runs:
                     // its driver calls enter in the slack of online steps in flight.
-                    let admission =
-                        platform::Admission::Slack(platform::step_slack::StepSlack::new());
+                    let admission = platform::Admission::Slack(
+                        platform::step_slack::StepSlack::with_duty_fraction(
+                            proto::config::DEFAULT_SANITIZER_GPU_BUDGET_FRACTION,
+                        ),
+                    );
                     slot_ctx.spawn_background_scoped(scope, admission, move |background| {
                         let mut rank_err = None;
                         for item in items {
@@ -408,8 +411,11 @@ impl WeightBinding {
             let handles: Vec<_> = pending
                 .into_iter()
                 .map(|(slot, client, cache, gauge, reported_region, work)| {
-                    let admission =
-                        platform::Admission::Slack(platform::step_slack::StepSlack::new());
+                    let admission = platform::Admission::Slack(
+                        platform::step_slack::StepSlack::with_duty_fraction(
+                            proto::config::DEFAULT_SANITIZER_GPU_BUDGET_FRACTION,
+                        ),
+                    );
                     let handle = slot_ctx.spawn_background_scoped(
                         scope,
                         admission,
@@ -460,6 +466,14 @@ impl WeightBinding {
                 results.push((slot, ended));
             }
         });
+
+        // Atomically update (or invalidate on error) the published multi-rank dual-pool snapshot
+        // while `vmm_guards` are still held so concurrent reads see only agreed post-commit state.
+        if results.iter().all(|(_, ended)| ended.is_ok()) {
+            self.publish_dual_pool_for_ranks(groups, region);
+        } else {
+            self.invalidate_dual_pool_for_ranks(groups, region);
+        }
 
         // Release every rank's `vmm_gate` BEFORE any deferred `cuMemUnmap` / `cuMemRelease` /
         // `Request::Retain` runs (including error-path teardown below).
@@ -923,6 +937,7 @@ impl WeightBinding {
                     }
                 }
             });
+            self.invalidate_dual_pool_for_ranks(groups, Some(region));
             return Err(primary);
         }
 
@@ -991,8 +1006,14 @@ impl WeightBinding {
         });
 
         match commit_failure {
-            Some(error) => Err(error),
-            None => Ok(tables),
+            Some(error) => {
+                self.invalidate_dual_pool_for_ranks(groups, Some(region));
+                Err(error)
+            }
+            None => {
+                self.publish_dual_pool_for_ranks(groups, Some(region));
+                Ok(tables)
+            }
         }
     }
 
@@ -1147,8 +1168,14 @@ impl WeightBinding {
         });
 
         match failure {
-            Some(error) => Err(error),
-            None => Ok(tables),
+            Some(error) => {
+                self.invalidate_dual_pool_for_ranks(groups, Some(region));
+                Err(error)
+            }
+            None => {
+                self.publish_dual_pool_for_ranks(groups, Some(region));
+                Ok(tables)
+            }
         }
     }
 
@@ -1695,11 +1722,143 @@ impl WeightBinding {
         mesh::agree_on("dual-arena pool state", here, peers)
     }
 
+    /// Publishes the agreed local multi-rank dual-pool unit snapshot for every dual-arena
+    /// `(GroupId, region)` matching `groups` and `region`.
+    ///
+    /// Callers MUST invoke this either during [`WeightBinding::new`] (before publication to other
+    /// threads) or while holding the affected ranks' `vmm_gates` so concurrent VMM writers never
+    /// race out-of-order updates into `self.published_dual_pool`.
+    pub(super) fn publish_dual_pool_for_ranks(
+        &self,
+        groups: Option<&[GroupId]>,
+        region: Option<u8>,
+    ) {
+        let mut per_group_pair: BTreeMap<(GroupId, u8, u8), Option<DualPoolUnits>> =
+            BTreeMap::new();
+        let mut disagreed: BTreeSet<(GroupId, u8, u8)> = BTreeSet::new();
+        for rank in &self.ranks {
+            let Some(group) = rank.group() else {
+                continue;
+            };
+            if let Some(filter) = groups
+                && !filter.contains(&group)
+            {
+                continue;
+            }
+            let Some((ro, rw)) = rank.dual_regions else {
+                continue;
+            };
+            if let Some(target) = region
+                && target != ro
+                && target != rw
+            {
+                continue;
+            }
+            let Some(cache) = rank.cache.as_ref() else {
+                continue;
+            };
+            let key = (group, ro, rw);
+            if disagreed.contains(&key) {
+                continue;
+            }
+            let pool = lock(cache).dual_pool_units();
+            match (per_group_pair.get(&key), pool) {
+                (_, None) => {
+                    disagreed.insert(key);
+                }
+                (None, Some(pool)) => {
+                    per_group_pair.insert(key, Some(pool));
+                }
+                (Some(Some(prev)), Some(pool)) if *prev == pool => {}
+                (Some(_), Some(_)) => {
+                    disagreed.insert(key);
+                }
+            }
+        }
+        if per_group_pair.is_empty() && disagreed.is_empty() {
+            return;
+        }
+        let mut published = lock(&self.published_dual_pool);
+        for (group, ro, rw) in disagreed {
+            published.remove(&(group, ro));
+            published.remove(&(group, rw));
+            per_group_pair.remove(&(group, ro, rw));
+        }
+        for ((group, ro, rw), pool) in per_group_pair {
+            if let Some(pool) = pool {
+                published.insert((group, ro), pool);
+                published.insert((group, rw), pool);
+            } else {
+                published.remove(&(group, ro));
+                published.remove(&(group, rw));
+            }
+        }
+    }
+
+    /// Invalidates cached dual-pool snapshots for affected local ranks after a failed or
+    /// potentially asymmetric VMM write so the next reader falls back to the `vmm_gates`-protected
+    /// live verification scan and surfaces any real `Error::Invariant` divergence.
+    fn invalidate_dual_pool_for_ranks(&self, groups: Option<&[GroupId]>, region: Option<u8>) {
+        let mut keys = Vec::new();
+        for rank in &self.ranks {
+            let Some(group) = rank.group() else {
+                continue;
+            };
+            if let Some(filter) = groups
+                && !filter.contains(&group)
+            {
+                continue;
+            }
+            let Some((ro, rw)) = rank.dual_regions else {
+                continue;
+            };
+            if let Some(target) = region
+                && target != ro
+                && target != rw
+            {
+                continue;
+            }
+            keys.push((group, ro));
+            keys.push((group, rw));
+        }
+        if keys.is_empty() {
+            return;
+        }
+        let mut published = lock(&self.published_dual_pool);
+        for key in keys {
+            published.remove(&key);
+        }
+    }
+
     fn dual_pool_units_here(
         &self,
         groups: &[GroupId],
         region: u8,
     ) -> Result<Option<(u32, u32, u32, u32)>> {
+        // Lock-free ownership check: collect the local worker groups owning dual-arena `region`.
+        let mut matching_groups = BTreeSet::new();
+        for rank in &self.ranks {
+            if let Some(group) = rank.group()
+                && groups.contains(&group)
+                && rank.owns_dual_region(region)
+            {
+                matching_groups.insert(group);
+            }
+        }
+        if matching_groups.is_empty() {
+            return Ok(None);
+        }
+
+        // Fast path: read the last agreed multi-rank snapshot under the leaf `published_dual_pool`
+        // lock (~50ns) without acquiring heavy per-rank `vmm_gates` or `Mutex<KvStorage>`.
+        if let Some(pool) =
+            read_published_dual_pool(&self.published_dual_pool, &matching_groups, region)?
+        {
+            return Ok(Some(pool));
+        }
+
+        // Slow fallback (only after an invalidated failed VMM write or unseeded disagreement):
+        // acquire `vmm_gates`, verify exact multi-rank agreement live, and re-seed on agreement.
         let vmm_gates = self.vmm_gates(Some(groups));
         let _vmm_guards: Vec<_> = vmm_gates.iter().map(|gate| lock(gate)).collect();
         let mut expected: Option<(u32, u32, u32, u32)> = None;
@@ -1725,6 +1884,9 @@ impl WeightBinding {
                 )));
             }
             expected = Some(pool);
+        }
+        if expected.is_some() {
+            self.publish_dual_pool_for_ranks(Some(groups), Some(region));
         }
         Ok(expected)
     }
@@ -1817,7 +1979,7 @@ impl WeightBinding {
         use hlse_core::dual_pool::Subregion;
 
         let selected = self.select_dual_ranks(groups)?;
-        self.run_dual_pool_op(background, selected, |background, rank| {
+        self.run_dual_pool_op(background, groups, region, selected, |background, rank| {
             let mut changed = false;
             for target in [Subregion::Mutable, Subregion::Immutable] {
                 let mapped = run_two_phase_dual_vmm(
@@ -1945,7 +2107,7 @@ impl WeightBinding {
         count: u32,
     ) -> Result<Option<MappedDualPool>> {
         let selected = self.select_dual_ranks(groups)?;
-        self.run_dual_pool_op_with(background, selected, |background, rank| {
+        self.run_dual_pool_op_with(background, groups, region, selected, |background, rank| {
             let mapped = run_two_phase_dual_vmm(
                 &rank.cache,
                 |guard| {
@@ -2082,28 +2244,34 @@ impl WeightBinding {
         use hlse_core::dual_pool::{MigrateDir, Subregion};
 
         let selected = self.select_dual_ranks(groups)?;
-        self.run_dual_pool_op(background, selected, |background, rank| {
-            let direction = {
-                let mut guard = lock(&rank.cache);
-                let Some(Some(target)) = guard.arena_subregion(target_region) else {
-                    return Ok(None);
+        self.run_dual_pool_op(
+            background,
+            groups,
+            target_region,
+            selected,
+            |background, rank| {
+                let direction = {
+                    let mut guard = lock(&rank.cache);
+                    let Some(Some(target)) = guard.arena_subregion(target_region) else {
+                        return Ok(None);
+                    };
+                    if guard.dual_pool_units().is_none() {
+                        return Ok(None);
+                    }
+                    let direction = match target {
+                        Subregion::Immutable => MigrateDir::RwToRo,
+                        Subregion::Mutable => MigrateDir::RoToRw,
+                    };
+                    guard.begin_migrate_segments(direction, count)?;
+                    direction
                 };
-                if guard.dual_pool_units().is_none() {
-                    return Ok(None);
-                }
-                let direction = match target {
-                    Subregion::Immutable => MigrateDir::RwToRo,
-                    Subregion::Mutable => MigrateDir::RoToRw,
-                };
-                guard.begin_migrate_segments(direction, count)?;
-                direction
-            };
-            finish_dual_retire(
-                background,
-                rank,
-                &format!("{direction:?} migration of {count} segments"),
-            )
-        })
+                finish_dual_retire(
+                    background,
+                    rank,
+                    &format!("{direction:?} migration of {count} segments"),
+                )
+            },
+        )
     }
 
     /// Authoritative dual-arena ownership/mapping snapshot for `region` across every rank of
@@ -2216,7 +2384,7 @@ impl WeightBinding {
         count: u32,
     ) -> Result<Option<(u32, u32, u32, u32)>> {
         let selected = self.select_dual_ranks(groups)?;
-        self.run_dual_pool_op(background, selected, |background, rank| {
+        self.run_dual_pool_op(background, groups, region, selected, |background, rank| {
             let unparked = run_two_phase_dual_vmm(
                 &rank.cache,
                 |guard| {
@@ -2264,7 +2432,7 @@ impl WeightBinding {
         count: u32,
     ) -> Result<Option<(u32, u32, u32, u32)>> {
         let selected = self.select_dual_ranks(groups)?;
-        self.run_dual_pool_op(background, selected, |background, rank| {
+        self.run_dual_pool_op(background, groups, region, selected, |background, rank| {
             {
                 let mut guard = lock(&rank.cache);
                 if guard.arena_subregion(region).is_none() || guard.dual_pool_units().is_none() {
@@ -2325,7 +2493,7 @@ impl WeightBinding {
         region: u8,
     ) -> Result<Option<(u32, u32, u32, u32)>> {
         let selected = self.select_dual_ranks(groups)?;
-        self.run_dual_pool_op(background, selected, |background, rank| {
+        self.run_dual_pool_op(background, groups, region, selected, |background, rank| {
             let relocated = run_two_phase_dual_vmm(
                 &rank.cache,
                 |guard| {
@@ -2412,7 +2580,7 @@ impl WeightBinding {
         region: u8,
     ) -> Result<Option<(u32, u32, u32, u32)>> {
         let selected = self.select_dual_ranks(groups)?;
-        self.run_dual_pool_op(background, selected, |background, rank| {
+        self.run_dual_pool_op(background, groups, region, selected, |background, rank| {
             {
                 let mut guard = lock(&rank.cache);
                 if guard.arena_subregion(region).is_none() || guard.dual_pool_units().is_none() {
@@ -2480,7 +2648,7 @@ impl WeightBinding {
         region: u8,
     ) -> Result<Option<(u32, u32, u32, u32)>> {
         let selected = self.select_dual_ranks(groups)?;
-        self.run_dual_pool_op(background, selected, |_, rank| {
+        self.run_dual_pool_op(background, groups, region, selected, |_, rank| {
             let mut guard = lock(&rank.cache);
             if guard.arena_subregion(region).is_none() || guard.dual_pool_units().is_none() {
                 return Ok(None);
@@ -2581,15 +2749,19 @@ impl WeightBinding {
         self.grow_step_pages_bounded(background, None)
     }
 
-    /// Like [`Self::grow_step_pages`], bounding each local rank to at most `max_chunks` newly
-    /// mapped leading chunks when `Some` so incremental live grow rounds ramp step pages alongside
-    /// `round` instead of mapping all remaining chunks in a single post-promotion burst.
+    /// Like [`Self::grow_step_pages`], bounding each local and peer rank to at most `max_chunks`
+    /// newly mapped leading chunks when `Some` so incremental live grow rounds ramp step pages
+    /// symmetrically across hosts alongside `round` instead of flooding peer ranks with all
+    /// remaining chunks during the post-promotion switch window.
     pub(crate) fn grow_step_pages_bounded(
         &self,
         background: &Background,
         max_chunks: Option<usize>,
     ) -> Result<u32> {
-        let responses = self.ask_peers(None, || DataOperation::GrowStepPages)?;
+        let peer_limit = max_chunks.map(|n| u32::try_from(n).unwrap_or(u32::MAX));
+        let responses = self.ask_peers(None, || DataOperation::GrowStepPages {
+            max_chunks: peer_limit,
+        })?;
         let here = self.grow_step_pages_here_bounded(background, max_chunks);
         let peers = collect_replies(responses, |reply| match reply {
             OperatedReply::Count(mapped) => Ok(mapped),
@@ -2599,14 +2771,10 @@ impl WeightBinding {
         Ok(peers.into_iter().fold(here, |acc, n| acc.saturating_add(n)))
     }
 
-    /// Local ranks' side of [`Self::grow_step_pages`]: queries each device's room outside all
-    /// cache mutexes (once per device), picks the lowest unmapped chunks that fit in it, and maps
-    /// them in parallel off the worker threads.
-    pub(super) fn grow_step_pages_here(&self, background: &Background) -> Result<u32> {
-        self.grow_step_pages_here_bounded(background, None)
-    }
-
-    /// Bounded local implementation of [`Self::grow_step_pages_here`].
+    /// Bounded local implementation of [`Self::grow_step_pages`]: queries each device's room
+    /// outside all cache mutexes (once per device), picks up to `max_chunks` lowest unmapped
+    /// chunks that fit in it, and maps them in parallel off the worker threads without blocking on
+    /// chunks currently being mapped by an in-flight `map_step_chunks` job.
     pub(super) fn grow_step_pages_here_bounded(
         &self,
         background: &Background,
@@ -2653,7 +2821,8 @@ impl WeightBinding {
             }
             tasks.push((index, handle, chunks));
         }
-        self.map_step_tasks(background, tasks, true)
+        self.map_step_tasks_with_quota(background, tasks, true, true)
+            .map(|(mapped, _)| mapped)
     }
 
     /// Maps step-page chunks `chunks` of the ranks of `groups`, here and on every peer, off the
@@ -2787,17 +2956,58 @@ impl WeightBinding {
         Ok(shortfalls)
     }
 
+    /// Asks peer hosts of `groups` to voluntarily trim strictly-unheld predecessor KV tail
+    /// segments covering `needed_by_gpu` (used when multi-host predecessors such as 2-host `DP8`
+    /// host independent serving engines on peer nodes).
+    fn trim_peer_predecessors_idle_tail(
+        &self,
+        groups: &[GroupId],
+        needed_by_gpu: &BTreeMap<[u8; 16], u64>,
+    ) -> Result<crate::process::control::host::IdleTrimResult> {
+        use crate::process::control::host::IdleTrimResult;
+
+        if self.mesh.is_empty() || needed_by_gpu.is_empty() {
+            return Ok(IdleTrimResult::default());
+        }
+        let responses =
+            self.ask_peers(Some(groups), || DataOperation::TrimPredecessorIdleTail {
+                needed_by_gpu: needed_by_gpu.clone(),
+            })?;
+        let peers = collect_replies(responses, |reply| match reply {
+            OperatedReply::IdleTrim {
+                freed_bytes,
+                already_satisfied,
+            } => Ok(IdleTrimResult {
+                freed_bytes,
+                already_satisfied,
+            }),
+            other => Err(other),
+        })?;
+        let mut total_freed = 0u64;
+        let mut any_satisfied = false;
+        for outcome in peers {
+            total_freed = total_freed.saturating_add(outcome.freed_bytes);
+            any_satisfied |= outcome.already_satisfied;
+        }
+        Ok(IdleTrimResult {
+            freed_bytes: total_freed,
+            already_satisfied: any_satisfied,
+        })
+    }
+
     /// Non-disruptive pre-mapping of the exact leading step-page chunks `chunks` for `groups`,
     /// here and on every peer, off the worker threads before parking (`ready_promotion`).
     ///
     /// Before mapping each chunk, verifies that EVERY local and peer rank of `groups` fits the
     /// chunk in its live unreclaimed `cache_room` (`step_chunk_shortfalls`). When any GPU has a
-    /// shortfall, invokes `try_make_room` once so an in-process serving predecessor can
-    /// voluntarily release strictly-unheld (`past_running == 0 && past_unowned == 0`) KV tail
-    /// segments, then re-checks `step_chunk_shortfalls`. If any rank still lacks room, stops
-    /// cleanly without ever calling `handle.map` — guaranteeing zero Storage Server `ReclaimQueue`
-    /// / `HandoverBook` / `Event::Hand` disruption to a serving predecessor before `Promote` and
-    /// zero asymmetric partial-rank mappings.
+    /// shortfall, invokes `try_make_room` once locally (and, if shortfalls remain on peer hosts,
+    /// `DataOperation::TrimPredecessorIdleTail` on peers of `groups`) so in-process serving
+    /// predecessors on every host can voluntarily release strictly-unheld
+    /// (`past_running == 0 && past_unowned == 0`) KV tail segments, then re-checks
+    /// `step_chunk_shortfalls`. If any rank still lacks room, stops cleanly without ever calling
+    /// `handle.map` — guaranteeing zero Storage Server `ReclaimQueue` / `HandoverBook` /
+    /// `Event::Hand` disruption to a serving predecessor before `Promote` and zero asymmetric
+    /// partial-rank mappings.
     pub(crate) fn premap_step_chunks_if_room(
         &self,
         background: &Background,
@@ -2830,6 +3040,26 @@ impl WeightBinding {
                 };
                 if trim.freed_bytes > 0 || trim.already_satisfied {
                     shortfalls = self.step_chunk_shortfalls(groups, chunk)?;
+                }
+                if !shortfalls.is_empty() && !self.mesh.is_empty() {
+                    let peer_trim = match self.trim_peer_predecessors_idle_tail(groups, &shortfalls)
+                    {
+                        Ok(outcome) => outcome,
+                        Err(error) if error.is_partial_unmap() => return Err(error),
+                        Err(error) => {
+                            tracing::warn!(
+                                ?groups,
+                                chunk,
+                                error = %error,
+                                "peer voluntary predecessor idle-tail trim did not complete; \
+                                 deferring step-chunk pre-mapping"
+                            );
+                            crate::process::control::host::IdleTrimResult::default()
+                        }
+                    };
+                    if peer_trim.freed_bytes > 0 || peer_trim.already_satisfied {
+                        shortfalls = self.step_chunk_shortfalls(groups, chunk)?;
+                    }
                 }
                 if !shortfalls.is_empty() {
                     let max_needed_bytes = shortfalls.values().copied().max().unwrap_or(0);
@@ -2933,7 +3163,7 @@ impl WeightBinding {
             let _worker = rank.worker()?;
             tasks.push((index, handle, vec![chunk_idx]));
         }
-        let (mapped, hit_quota) = self.map_step_tasks_with_quota(background, tasks, true)?;
+        let (mapped, hit_quota) = self.map_step_tasks_with_quota(background, tasks, true, false)?;
         if hit_quota {
             return Err(Error::Quota(format!(
                 "step-page chunk {chunk} deferred on local quota during mapping"
@@ -2951,17 +3181,19 @@ impl WeightBinding {
         tasks: Vec<(usize, crate::storage::pool::StepGrowHandle, Vec<usize>)>,
         best_effort: bool,
     ) -> Result<u32> {
-        self.map_step_tasks_with_quota(background, tasks, best_effort)
+        self.map_step_tasks_with_quota(background, tasks, best_effort, false)
             .map(|(mapped, _)| mapped)
     }
 
     /// Like [`Self::map_step_tasks`], also reporting whether any rank hit a best-effort quota
-    /// deferral.
+    /// deferral. When `skip_contended` is `true` (background `grow_step_pages`), skips any chunk
+    /// whose per-chunk mutex is already held by an in-flight `map_step_chunks` call.
     fn map_step_tasks_with_quota(
         &self,
         background: &Background,
         tasks: Vec<(usize, crate::storage::pool::StepGrowHandle, Vec<usize>)>,
         best_effort: bool,
+        skip_contended: bool,
     ) -> Result<(u32, bool)> {
         if tasks.is_empty() {
             return Ok((0, false));
@@ -2986,7 +3218,11 @@ impl WeightBinding {
                         let mut rank_quota = false;
                         for chunk in chunks {
                             let done = platform::reclaim::relaxed(|| {
-                                handle.map(background, &[chunk], Some(&stream))
+                                if skip_contended {
+                                    handle.map_try_skip(background, &[chunk], Some(&stream))
+                                } else {
+                                    handle.map(background, &[chunk], Some(&stream))
+                                }
                             });
                             match done {
                                 Ok(count) => mapped += count as u32,
@@ -3680,13 +3916,14 @@ impl WeightBinding {
     }
 
     /// Collects per-rank [`KvStorage::vmm_gate`] handles in strictly ascending rank-index order
-    /// so multi-rank VMM callers (`release_of`, `create_of`, `import_of`) acquire them outside
-    /// `Mutex<KvStorage>` without AB-BA deadlocks.
+    /// lock-free (from the immutable `Arc` cached on [`BoundRank`]) so multi-rank VMM callers
+    /// (`release_of`, `create_of`, `import_of`) acquire them outside `Mutex<KvStorage>` without
+    /// AB-BA deadlocks or cache-mutex contention.
     fn vmm_gates(&self, groups: Option<&[GroupId]>) -> Vec<Arc<Mutex<()>>> {
         self.ranks
             .iter()
             .filter(|rank| groups.is_none_or(|groups| rank.of(groups)))
-            .filter_map(|rank| rank.cache.as_ref().map(|cache| lock(cache).vmm_gate()))
+            .filter_map(|rank| rank.vmm_gate.as_ref().map(Arc::clone))
             .collect()
     }
 
@@ -3697,9 +3934,10 @@ impl WeightBinding {
                 continue;
             }
             let _worker = rank.worker()?;
-            if let Some(cache) = rank.cache.as_ref() {
+            if let (Some(cache), Some(vmm_gate)) = (rank.cache.as_ref(), rank.vmm_gate.as_ref()) {
                 selected.push(DualRankTarget {
                     cache: Arc::clone(cache),
+                    vmm_gate: Arc::clone(vmm_gate),
                     client: Arc::clone(&rank.client),
                     stream: rank.stream.clone(),
                     gauge: self.kv_gauge(index),
@@ -3712,18 +3950,22 @@ impl WeightBinding {
     fn run_dual_pool_op<F>(
         &self,
         background: &Background,
+        groups: &[GroupId],
+        region: u8,
         selected: Vec<DualRankTarget>,
         op: F,
     ) -> Result<Option<(u32, u32, u32, u32)>>
     where
         F: Fn(&Background, &DualRankTarget) -> Result<Option<(u32, u32, u32, u32)>> + Sync,
     {
-        self.run_dual_pool_op_with(background, selected, op)
+        self.run_dual_pool_op_with(background, groups, region, selected, op)
     }
 
     fn run_dual_pool_op_with<T, F>(
         &self,
         background: &Background,
+        groups: &[GroupId],
+        region: u8,
         selected: Vec<DualRankTarget>,
         op: F,
     ) -> Result<Option<T>>
@@ -3731,21 +3973,31 @@ impl WeightBinding {
         T: Copy + PartialEq + std::fmt::Debug + Send,
         F: Fn(&Background, &DualRankTarget) -> Result<Option<T>> + Sync,
     {
-        let results = run_serialized_rank_ops(
+        run_serialized_rank_ops_settled(
             background,
             selected,
-            |rank| lock(&rank.cache).vmm_gate(),
+            |rank| Arc::clone(&rank.vmm_gate),
             |background, rank| op(background, &rank),
-        )?;
-        let first = results.iter().flatten().copied().next();
-        if let Some(expected) = first
-            && results.iter().flatten().any(|&got| got != expected)
-        {
-            return Err(Error::Invariant(format!(
-                "ranks disagree on dual-arena pool state: {results:?}"
-            )));
-        }
-        Ok(first)
+            |outcome| match outcome {
+                Ok(results) => {
+                    let first = results.iter().flatten().copied().next();
+                    if let Some(expected) = first
+                        && results.iter().flatten().any(|&got| got != expected)
+                    {
+                        self.invalidate_dual_pool_for_ranks(Some(groups), Some(region));
+                        return Err(Error::Invariant(format!(
+                            "ranks disagree on dual-arena pool state: {results:?}"
+                        )));
+                    }
+                    self.publish_dual_pool_for_ranks(Some(groups), Some(region));
+                    Ok(first)
+                }
+                Err(error) => {
+                    self.invalidate_dual_pool_for_ranks(Some(groups), Some(region));
+                    Err(error)
+                }
+            },
+        )
     }
 }
 
@@ -3754,12 +4006,60 @@ impl WeightBinding {
 /// `vmm_gate[0] < ... < vmm_gate[N-1] < Worker/Extent/KvStorage`), executes `op` in parallel across
 /// all ranks inside `std::thread::scope`, and merges failures with fatal partial-unmap priority
 /// ([`crate::error::merge_error`]).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn run_serialized_rank_ops<T, R, F>(
     background: &Background,
     selected: Vec<T>,
     gate_of: impl Fn(&T) -> Arc<Mutex<()>>,
     op: F,
 ) -> Result<Vec<R>>
+where
+    T: Send,
+    R: Send,
+    F: Fn(&Background, T) -> Result<R> + Sync,
+{
+    run_serialized_rank_ops_settled(background, selected, gate_of, op, |outcome| outcome)
+}
+
+/// Reads the last agreed multi-rank dual-pool snapshot for `(matching_groups, region)` under the
+/// leaf `published_dual_pool` mutex without acquiring heavy per-rank `vmm_gates`.
+///
+/// Returns `Ok(Some(pool))` when every group in `matching_groups` has a published entry and they
+/// all agree, `Ok(None)` when any matching group is unseeded/invalidated (triggering the live
+/// `vmm_gates` fallback scan), or `Err(Error::Invariant)` when two matching groups disagree.
+pub(super) fn read_published_dual_pool(
+    published: &Mutex<PublishedDualPools>,
+    matching_groups: &BTreeSet<GroupId>,
+    region: u8,
+) -> Result<Option<DualPoolUnits>> {
+    let published = lock(published);
+    let mut expected: Option<(u32, u32, u32, u32)> = None;
+    for &group in matching_groups {
+        let Some(&pool) = published.get(&(group, region)) else {
+            return Ok(None);
+        };
+        if let Some(prev) = expected
+            && prev != pool
+        {
+            return Err(Error::Invariant(format!(
+                "ranks of dual-arena region {region} disagree on pool units: {prev:?} vs {pool:?}"
+            )));
+        }
+        expected = Some(pool);
+    }
+    Ok(expected)
+}
+
+/// Like [`run_serialized_rank_ops`], running `settle` while every selected rank's `vmm_gate` is
+/// still held so callers can atomically publish or invalidate cross-rank snapshots before another
+/// VMM writer can enter.
+pub(super) fn run_serialized_rank_ops_settled<T, R, U, F>(
+    background: &Background,
+    selected: Vec<T>,
+    gate_of: impl Fn(&T) -> Arc<Mutex<()>>,
+    op: F,
+    settle: impl FnOnce(Result<Vec<R>>) -> Result<U>,
+) -> Result<U>
 where
     T: Send,
     R: Send,
@@ -3798,10 +4098,11 @@ where
             }
         }
     });
-    if let Some(error) = failure {
-        return Err(error);
-    }
-    Ok(results)
+    let outcome = match failure {
+        Some(error) => Err(error),
+        None => Ok(results),
+    };
+    settle(outcome)
 }
 
 /// Releases parked free slabs across `devices` on `runtime`'s [`platform::runtime::SlabPool`]
@@ -4020,6 +4321,7 @@ fn finish_dual_retire(
 
 struct DualRankTarget {
     cache: Arc<Mutex<KvStorage>>,
+    vmm_gate: Arc<Mutex<()>>,
     client: Arc<StorageClient>,
     stream: Stream,
     gauge: Option<Arc<AtomicU64>>,

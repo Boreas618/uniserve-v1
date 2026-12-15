@@ -132,6 +132,17 @@ pub struct FollowRequest {
 /// The buffer pool's completions and capacity words are not messages: the thread reads them
 /// from its queue pair at every pass of its loop. Every operation at a batch boundary (a policy
 /// or kernel generation switch, sleep and wake, an expert commit, a cache flush) is the engine
+/// Exact unseeded pre-copy byte demand reported by a target scheduler (`Message::PrecopyDemand`)
+/// together with the distinct local predecessor owner count (`owners`) those bytes cover, so
+/// multi-host cross-layout switches (e.g. 2-host `DP8 -> TP8`) can scale unseeded per-request
+/// demand proportionally to cluster-wide active requests without multiplying deduplicated shared
+/// prefix bytes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrecopyDemand {
+    pub owners: usize,
+    pub regions: Vec<(u8, u64)>,
+}
+
 /// sending `Pause`, doing its work once the reply arrives, and sending `Resume`.
 #[derive(Debug)]
 #[expect(
@@ -257,8 +268,9 @@ pub enum Message {
     /// reply with the blocks demoted once every store issued ends.
     Demote(u8, u32, Sender<u32>),
     /// Queries the Storage Server's `Owners` listing and returns exact per-region KV byte
-    /// deficits needed above current allocator capacity for `precopy_beside`.
-    PrecopyDemand(Sender<Vec<(u8, u64)>>),
+    /// deficits needed above current allocator capacity for `precopy_beside`, paired with the
+    /// distinct predecessor owner count they cover.
+    PrecopyDemand(Sender<PrecopyDemand>),
     /// Follow this scheduler's assigned sources and reply with the ones it actually holds.
     Precopy(Sender<Vec<proto::request::wire::PrecopySource>>),
     /// Replies immediately with the scheduler's live active request count (running + waiting) so

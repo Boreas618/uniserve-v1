@@ -453,6 +453,7 @@ pub(crate) fn ready_promotion(
     head: &StorageClient,
     binding: &WeightBinding,
     epoch: u64,
+    predecessor_active_rows: u32,
 ) -> Result<Opening> {
     let mut opening = Opening::default();
 
@@ -526,6 +527,23 @@ pub(crate) fn ready_promotion(
         }
     }
 
+    // Determine each target scheduler's expected migrating working set BEFORE pre-copying so
+    // multi-host cross-layout switches (e.g. 2-host `DP8 -> TP8`, where local in-process
+    // predecessors hold only half of the cluster's active requests) size both `kv_rw` and
+    // pre-mapped leading step-page chunks for the full cluster-wide active working set rather than
+    // only the scheduler host's local half.
+    let local_predecessor_active = predecessor_active_requests();
+    let local_schedulers = schedulers.len().max(1);
+    let total_target_schedulers = crate::process::control::host::target_epoch_engines()
+        .saturating_mul(local_schedulers)
+        .max(1);
+    let cluster_active_per_scheduler = usize::try_from(predecessor_active_rows)
+        .unwrap_or(usize::MAX)
+        .div_ceil(local_schedulers);
+    let local_active_per_scheduler = local_predecessor_active.div_ceil(total_target_schedulers);
+    let expected_active_per_scheduler =
+        cluster_active_per_scheduler.max(local_active_per_scheduler);
+
     // Each scheduler requests its own deficit after accounting for the seeded pages, skipping
     // pre-copy when live in-process predecessors carry incompatible model weights or KV dtypes
     // (e.g. a model-file change whose blocks are numerically invalid for the target epoch).
@@ -537,6 +555,7 @@ pub(crate) fn ready_promotion(
             binding,
             &unshared_dual_rw,
             &seeded_bytes,
+            expected_active_per_scheduler,
         )
         .context("pre-copying the predecessor's running requests")?;
     } else {
@@ -549,22 +568,22 @@ pub(crate) fn ready_promotion(
 
     // Phase 4: when live predecessor requests or pre-copied holders will migrate across the
     // switch, non-disruptively pre-map the exact missing leading step-page chunks required to back
-    // each target scheduler's share of `predecessor_active` (and `opening.precopied`) request
-    // rows before parking so `Promote` opens with enough mapped slots immediately. Each group runs
-    // concurrently under its own per-group structural lock, checking unreclaimed `cache_room` on
-    // every local and peer rank before calling `handle.map` (falling back at most once to a
-    // voluntary strictly-unheld predecessor tail trim) so pre-mapping never invokes Storage Server
-    // reclaim or `Event::Hand` against a live serving predecessor.
-    let predecessor_active = predecessor_active_requests();
-    let local_schedulers = schedulers.len().max(1);
-    let total_target_schedulers = crate::process::control::host::target_epoch_engines()
-        .saturating_mul(local_schedulers)
-        .max(1);
+    // each target scheduler's share of cluster-wide active requests (re-polling local predecessors
+    // in case concurrency rose during pre-copy) and `opening.precopied` rows before parking so
+    // `Promote` opens with enough mapped slots immediately. Each group runs concurrently under its
+    // own per-group structural lock, checking unreclaimed `cache_room` on every local and peer
+    // rank before calling `handle.map` (falling back at most once per host to a voluntary
+    // strictly-unheld predecessor tail trim) so pre-mapping never invokes Storage Server reclaim
+    // or `Event::Hand` against a live serving predecessor.
+    let refreshed_local_active = predecessor_active_requests();
+    let predecessor_active = refreshed_local_active
+        .div_ceil(total_target_schedulers)
+        .max(expected_active_per_scheduler);
     let target_requests = opening
         .precopied
         .len()
         .div_ceil(local_schedulers)
-        .max(predecessor_active.div_ceil(total_target_schedulers));
+        .max(predecessor_active);
     if target_requests > 0 {
         let plan = premap_step_chunks_plan(head, binding, target_requests)?;
         let mapped = premap_step_chunks_parallel(background, binding, plan)
@@ -576,6 +595,8 @@ pub(crate) fn ready_promotion(
                 target_requests,
                 precopied = opening.precopied.len(),
                 predecessor_active,
+                predecessor_active_rows,
+                local_predecessor_active = refreshed_local_active,
                 mapped,
                 "pre-mapped leading step-page chunks before parking"
             );
@@ -1701,8 +1722,32 @@ fn grow_dual_rw_regions(
     Ok(())
 }
 
-/// Grows unshared target arenas to cover the assigned sources and returns the
-/// subset held after all local schedulers finish pre-copying.
+/// Scales observed per-owner unseeded KV demand (`unseeded_bytes` across `observed_owners` local
+/// precopied owners) proportionally to `expected_requests` when remote-host predecessor replicas
+/// will also hand off active requests to this scheduler at cutover (e.g. 2-host `DP8 -> TP8`),
+/// while keeping deduplicated shared-prefix bytes (`seeded_bytes`) counted once.
+fn scale_precopy_demand(
+    seeded_bytes: u64,
+    unseeded_bytes: u64,
+    observed_owners: usize,
+    expected_requests: usize,
+) -> u64 {
+    let scaled_unseeded = if observed_owners > 0 && expected_requests > observed_owners {
+        u64::try_from(
+            u128::from(unseeded_bytes)
+                .saturating_mul(u128::from(expected_requests as u64))
+                .div_ceil(u128::from(observed_owners as u64)),
+        )
+        .unwrap_or(u64::MAX)
+    } else {
+        unseeded_bytes
+    };
+    seeded_bytes.saturating_add(scaled_unseeded)
+}
+
+/// Grows unshared target arenas to cover the assigned sources (proportionally scaled to
+/// `expected_active_per_scheduler` when cluster-wide predecessor concurrency exceeds local
+/// pre-copy sources) and returns the subset held after all local schedulers finish pre-copying.
 fn precopy_beside(
     background: &Background,
     schedulers: &[Sender<Message>],
@@ -1710,6 +1755,7 @@ fn precopy_beside(
     binding: &WeightBinding,
     unshared_dual_rw: &[UnsharedDualRw],
     seeded_bytes: &BTreeMap<(usize, u8), u64>,
+    expected_active_per_scheduler: usize,
 ) -> Result<Vec<proto::request::wire::PrecopySource>> {
     if !unshared_dual_rw.is_empty() {
         let mut demand_replies = Vec::new();
@@ -1728,12 +1774,19 @@ fn precopy_beside(
         }
         let mut required = BTreeMap::new();
         for (scheduler, replied) in demand_replies {
-            for (region, bytes) in receive(replied)?.ok_or_else(|| stopped(scheduler))? {
+            let demand = receive(replied)?.ok_or_else(|| stopped(scheduler))?;
+            for (region, bytes) in demand.regions {
                 if bytes > 0 {
                     let key = (scheduler, region);
                     let held = seeded_bytes.get(&key).copied().unwrap_or(0);
-                    let total = required.entry(key).or_insert(held);
-                    *total = total.saturating_add(bytes);
+                    let scaled = scale_precopy_demand(
+                        held,
+                        bytes,
+                        demand.owners,
+                        expected_active_per_scheduler,
+                    );
+                    let total = required.entry(key).or_insert(0u64);
+                    *total = (*total).max(scaled);
                 }
             }
         }
@@ -1982,5 +2035,23 @@ mod tests {
             vec![30, 6],
             "early shutdown abort must reset rw_demand_segments to actual owned"
         );
+    }
+
+    #[test]
+    fn scale_precopy_demand_scales_unseeded_per_owner_bytes_without_multiplying_seeded_prefix() {
+        let gib = 1u64 << 30;
+        // 2-host DP8 -> TP8: 31 local precopied owners report 3.1 GiB unseeded delta beside
+        // 1 GiB deduplicated shared prefix; cluster-wide active working set is 64 requests.
+        // Shared prefix stays 1 GiB (not multiplied), while per-owner delta scales 64/31.
+        let unseeded = 3_100_000_000u64;
+        let scaled = scale_precopy_demand(gib, unseeded, 31, 64);
+        assert_eq!(scaled, gib + 6_400_000_000);
+
+        // Single-host switch where local precopy already sees all 64 owners: no scaling.
+        assert_eq!(scale_precopy_demand(gib, unseeded, 64, 64), gib + unseeded);
+        assert_eq!(scale_precopy_demand(gib, unseeded, 64, 32), gib + unseeded);
+
+        // Zero observed owners: never divides by zero or inflates demand.
+        assert_eq!(scale_precopy_demand(gib, unseeded, 0, 64), gib + unseeded);
     }
 }

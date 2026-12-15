@@ -66,8 +66,9 @@ enum PrecopyReply {
     /// Complete pre-copy once every listed owner's initial committed blocks have landed.
     Run(Sender<Vec<PrecopySource>>),
     /// Demand-only probe returning exact raw unseeded `(region_number, needed_bytes)` across all
-    /// listed predecessor owners (after deducting blocks already seeded in the target prefix cache).
-    Demand(Sender<Vec<(u8, u64)>>),
+    /// listed predecessor owners (after deducting blocks already seeded in the target prefix cache)
+    /// together with the distinct listed owner count.
+    Demand(Sender<super::super::PrecopyDemand>),
 }
 
 /// Pure I/O handle (reply channel + start timestamp) for an active epoch-update pre-copy; all
@@ -423,7 +424,7 @@ impl Scheduler {
                                 let _ = tx.send(self.precopied());
                             }
                             PrecopyReply::Demand(tx) => {
-                                let _ = tx.send(Vec::new());
+                                let _ = tx.send(super::super::PrecopyDemand::default());
                             }
                         }
                     }
@@ -497,9 +498,13 @@ impl Scheduler {
     /// The aggregate per-region page counts are rounded through the arena allocator's exact
     /// slab/cell geometry (`Allocator::minimum_bytes`) so cross-layout switches enter the switch
     /// instant without immediate `Shortage` / `Demand` bursts.
-    fn precopy_demand_bytes(&self, missing: &Missing, listed: &[OwnerRun]) -> Vec<(u8, u64)> {
+    fn precopy_demand_bytes(
+        &self,
+        missing: &Missing,
+        listed: &[OwnerRun],
+    ) -> super::super::PrecopyDemand {
         let Some(group) = self.groups.first() else {
-            return Vec::new();
+            return super::super::PrecopyDemand::default();
         };
 
         let mut class_blocks: BTreeMap<u8, u64> = BTreeMap::new();
@@ -566,7 +571,7 @@ impl Scheduler {
             }
         }
 
-        pages_by_region
+        let regions = pages_by_region
             .into_iter()
             .filter_map(|(region, pages)| {
                 let arena = self.arena(region);
@@ -579,7 +584,11 @@ impl Scheduler {
                     .unwrap_or(region);
                 (bytes > 0).then_some((region_num, bytes))
             })
-            .collect()
+            .collect();
+        super::super::PrecopyDemand {
+            owners: owners.len(),
+            regions,
+        }
     }
 
     /// Starts either a full streaming pre-copy (`PrecopyReply::Run`) or a demand-only probe
@@ -600,7 +609,10 @@ impl Scheduler {
 
     /// Reports the unseeded demand of the sources assigned to this scheduler. Growth
     /// and the subsequent streaming subscription use the same assignment.
-    pub(in crate::scheduler) fn start_precopy_demand(&mut self, reply: Sender<Vec<(u8, u64)>>) {
+    pub(in crate::scheduler) fn start_precopy_demand(
+        &mut self,
+        reply: Sender<super::super::PrecopyDemand>,
+    ) {
         self.begin_precopy(PrecopyReply::Demand(reply));
     }
 
@@ -1386,16 +1398,27 @@ impl Scheduler {
     /// (`Output::MapStepChunks`), once until a statement shows it mapped
     /// ([`WorkerGroup::asked_chunks`]): the row of a continuation's holder lies in it.
     pub(super) fn ask_step_chunk(&mut self, home: usize, chunk: u32) {
+        self.ask_step_chunks(home, vec![chunk]);
+    }
+
+    /// Asks the engine to map `chunks` of the step pages of group `home` in one batched
+    /// `Output::MapStepChunks`, filtering out chunks already in flight (`WorkerGroup::asked_chunks`)
+    /// so bursts of waiting requests at cutover avoid serial one-chunk-at-a-time roundtrips.
+    pub(super) fn ask_step_chunks(&mut self, home: usize, chunks: Vec<u32>) {
         let Some(group) = self.groups.get_mut(home) else {
             return;
         };
-        if !group.asked_chunks.insert(chunk) {
+        let to_ask: Vec<u32> = chunks
+            .into_iter()
+            .filter(|&chunk| group.asked_chunks.insert(chunk))
+            .collect();
+        if to_ask.is_empty() {
             return;
         }
         let group = group.id();
         self.emit(crate::scheduler::Output::MapStepChunks {
             group,
-            chunks: vec![chunk],
+            chunks: to_ask,
         });
     }
 

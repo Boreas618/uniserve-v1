@@ -318,6 +318,16 @@ impl KvStorage {
         }
     }
 
+    /// Returns `(ro_region, rw_region)` when this storage operates in `"always"` dual-arena mode,
+    /// or `None` for single-arena / unconfigured storages. Immutable for the lifetime of the arena.
+    pub(crate) fn dual_region_pair(&self) -> Option<(u8, u8)> {
+        if !self.arena.is_dual() {
+            return None;
+        }
+        let regions = self.regions.as_ref()?;
+        Some((regions.arena_ro?, regions.arena))
+    }
+
     /// Configured `(arena_rw, arena_ro)` region IDs for page-offset translation.
     pub(super) fn region_ids(&self) -> (Option<u32>, Option<u32>) {
         match &self.regions {

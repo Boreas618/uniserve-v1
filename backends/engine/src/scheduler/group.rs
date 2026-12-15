@@ -113,23 +113,25 @@ impl WorkerGroup {
             .filter(|chunk| !chunks.mapped.contains(chunk))
     }
 
-    /// The next unmapped leading step-page chunk required to grow `mapped_slots` toward `cap`,
-    /// or `None` when step pages are unchunked, `leading_slots >= cap`, or the next chunk is
-    /// already refused awaiting freed room.
-    pub(crate) fn next_unmapped_leading_chunk(&self, cap: u32) -> Option<u32> {
-        let chunks = self.step_chunks.as_ref()?;
-        if chunks.slots_per_chunk == 0 {
-            return None;
+    /// All unmapped, unasked, and unrefused leading step-page chunks required to grow
+    /// `leading_slots` up to `needed_slots`, in ascending chunk order.
+    pub(crate) fn unmapped_leading_chunks(&self, needed_slots: u32) -> Vec<u32> {
+        let Some(chunks) = self.step_chunks.as_ref() else {
+            return Vec::new();
+        };
+        if chunks.slots_per_chunk == 0 || chunks.leading_slots() >= needed_slots {
+            return Vec::new();
         }
-        let leading = chunks.leading_slots();
-        if leading >= cap {
-            return None;
-        }
-        let chunk = leading / chunks.slots_per_chunk;
-        (chunk < chunks.total
-            && !chunks.mapped.contains(&chunk)
-            && !self.refused_chunks.contains(&chunk))
-        .then_some(chunk)
+        let target_chunks = needed_slots
+            .div_ceil(chunks.slots_per_chunk)
+            .min(chunks.total);
+        (0..target_chunks)
+            .filter(|chunk| {
+                !chunks.mapped.contains(chunk)
+                    && !self.asked_chunks.contains(chunk)
+                    && !self.refused_chunks.contains(chunk)
+            })
+            .collect()
     }
 
     /// Takes the engine's statement of the step-page chunks every rank of the group maps

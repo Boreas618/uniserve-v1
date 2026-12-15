@@ -6305,13 +6305,10 @@ fn precopy_with_ten_concurrent_open_follows_never_deadlocks_hot_lane() {
     sched.step();
     // Ten assigned owners each hold 2 committed blocks plus 1 unfinalized active tail block
     // imported at switch instant -> 30 * PAGE total.
+    let demand = demand_rx.try_recv().unwrap();
+    assert_eq!(demand.owners, 10);
     assert_eq!(
-        demand_rx
-            .try_recv()
-            .unwrap()
-            .iter()
-            .map(|(_, bytes)| bytes)
-            .sum::<u64>(),
+        demand.regions.iter().map(|(_, bytes)| bytes).sum::<u64>(),
         30 * PAGE
     );
 
@@ -7673,12 +7670,9 @@ fn precopy_demand_sizes_hybrid_overwritten_and_slab_cells_for_switch_instant() {
     push_completion(&mut pool, listing, Completion::Owners { runs });
     sched.step();
 
-    let demanded: u64 = demand_rx
-        .try_recv()
-        .expect("PrecopyDemand replied")
-        .iter()
-        .map(|(_, bytes)| *bytes)
-        .sum();
+    let demand = demand_rx.try_recv().expect("PrecopyDemand replied");
+    assert_eq!(demand.owners, OWNERS as usize);
+    let demanded: u64 = demand.regions.iter().map(|(_, bytes)| *bytes).sum();
 
     // 4 owners * (3 committed + 1 active tail) = 16 SMALL pages (1 cell = 2 MiB)
     // + 4 owners * (1 live + 1 checkpoint) = 8 LARGE pages (8 cells = 16 MiB)
@@ -10696,6 +10690,47 @@ fn waiting_requests_past_mapped_slots_ask_next_leading_step_chunk_and_recover_fr
         "3rd waiting request must enter once chunk 1 maps and slots grows to 4"
     );
     assert!(sched.requests.waiting.is_empty());
+}
+
+/// When a cutover burst leaves many requests waiting past `mapped_slots`, the scheduler asks for
+/// all missing leading step-page chunks needed for the waiting queue in one batched
+/// `Output::MapStepChunks` instead of issuing one serial chunk roundtrip at a time.
+#[test]
+fn waiting_burst_past_mapped_slots_asks_all_needed_leading_chunks_in_one_batch() {
+    let (mut sched, mut pool, outputs, stamped) = make_slot_region_scheduler(16);
+    let group = sched.groups[0].id();
+
+    // Only chunk 0 (2 slots) is mapped out of 8 chunks (16 slots total).
+    assert_eq!(state_slot_rows(&mut sched, &mut pool, &stamped, 2, 2), 2);
+    let chunks = StepChunks {
+        slots_per_chunk: 2,
+        total: 8,
+        mapped: [0].into_iter().collect(),
+    };
+    sched.apply(Message::StepChunks(group, chunks));
+    let _ = asked_step_chunks(&outputs);
+
+    // Enqueue 8 requests: 2 fill chunk 0, 6 wait needing 6 more slots (chunks 1, 2, 3).
+    for id in 301u64..=308 {
+        sched.apply(Message::AddRequest(
+            slot_test_request(id, vec![id as u32; 16], None),
+            std::num::NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+    }
+    let mut seen = Admissions::default();
+    pump_admissions(&mut sched, &mut pool, &stamped, &mut seen, 10);
+    assert_eq!(sched.groups[0].held, 2);
+    assert_eq!(sched.requests.waiting.len(), 6);
+    assert_eq!(
+        asked_step_chunks(&outputs),
+        vec![(group, vec![1, 2, 3])],
+        "burst of 6 waiting requests past mapped_slots=2 must ask for chunks [1, 2, 3] in one batch"
+    );
+
+    // While [1, 2, 3] are in flight, repeated steps emit no duplicate MapStepChunks asks.
+    pump_admissions(&mut sched, &mut pool, &stamped, &mut seen, 5);
+    assert!(asked_step_chunks(&outputs).is_empty());
 }
 
 /// While a group's `slots` region holds rows past its step-page-backed slots, a row that comes

@@ -291,6 +291,12 @@ pub(super) struct BoundRank {
     pub(super) client: Arc<StorageClient>,
     pub(super) weights: Arc<WeightStore>,
     pub(super) cache: Option<Arc<Mutex<KvStorage>>>,
+    /// Immutable per-rank VMM serialization gate cached from `cache` at construction so
+    /// `WeightBinding::vmm_gates` never locks `Mutex<KvStorage>`.
+    pub(super) vmm_gate: Option<Arc<Mutex<()>>>,
+    /// Immutable `(ro_region, rw_region)` pair cached from `cache` at construction for `"always"`
+    /// dual-arena caches so read-only dual-pool snapshots check ownership lock-free.
+    pub(super) dual_regions: Option<(u8, u8)>,
     pub(super) graphs: Arc<Mutex<GraphPool>>,
     pub(super) stream: Stream,
     pub(super) _private: Option<Arc<crate::storage::client::AccountingGuard>>,
@@ -301,6 +307,14 @@ pub(super) struct BoundRank {
 
 impl BoundRank {
     fn from_rank(rank: Rank) -> Self {
+        let (vmm_gate, dual_regions) = rank
+            .cache
+            .as_ref()
+            .map(|cache| {
+                let guard = lock(cache);
+                (Some(guard.vmm_gate()), guard.dual_region_pair())
+            })
+            .unwrap_or((None, None));
         Self {
             rank: rank.rank,
             host: rank.host,
@@ -311,6 +325,8 @@ impl BoundRank {
             client: rank.client,
             weights: rank.weights,
             cache: rank.cache,
+            vmm_gate,
+            dual_regions,
             graphs: rank.graphs,
             stream: rank.stream,
             _private: rank._private,
@@ -318,6 +334,17 @@ impl BoundRank {
             serving: Mutex::new(rank.serving),
             encodes: rank.encodes,
         }
+    }
+
+    /// Returns this rank's worker group id while its worker is live.
+    pub(super) fn group(&self) -> Option<GroupId> {
+        self.worker.upgrade().map(|worker| worker.group())
+    }
+
+    /// Whether `region` is either subregion (`ro` or `rw`) of this rank's dual-arena cache.
+    pub(super) fn owns_dual_region(&self, region: u8) -> bool {
+        self.dual_regions
+            .is_some_and(|(ro, rw)| ro == region || rw == region)
     }
 
     /// The rank's worker, until the epoch closed it.
@@ -366,6 +393,12 @@ type FencedWork<T> =
 type QuiescedWork<T> = Box<
     dyn FnOnce(&Background, Option<&platform::Quiet>, &mut [Box<dyn Runner>]) -> Result<T> + Send,
 >;
+
+/// Agreed local dual-arena pool unit capacities `(ro_units, rw_units, free_units, seg_units)`.
+pub(super) type DualPoolUnits = (u32, u32, u32, u32);
+
+/// Published multi-rank dual-arena pool snapshots indexed by `(GroupId, region)`.
+pub(super) type PublishedDualPools = BTreeMap<(GroupId, u8), DualPoolUnits>;
 
 /// What a segment decision reads of one rank whose KV planes are split: its GPU's identity, its
 /// device's room, its segment table, and the device bytes one unit of its planes takes, which a
@@ -452,6 +485,15 @@ pub(crate) struct WeightBinding {
     /// `migrate_dual_segments_versioned`) so out-of-order messages cannot overwrite newer
     /// scheduler mirror state.
     dual_mirror_seq: Mutex<u64>,
+    /// Last agreed local multi-rank dual-arena pool snapshot `(ro_units, rw_units, free_units,
+    /// seg_units)` per `(GroupId, region)`.
+    ///
+    /// Leaf mutex strictly below `vmm_gates` and `Mutex<KvStorage>`, held only for O(1) map reads
+    /// or writes and never across VMM syscalls or peer RPCs. Published atomically while `vmm_gates`
+    /// are still held at the end of every local multi-rank VMM write (and invalidated on failure or
+    /// rank disagreement) so read-only `dual_pool_units_here` never stalls behind hundreds of
+    /// milliseconds of VMM work while still guaranteeing zero torn multi-rank reads.
+    published_dual_pool: Mutex<PublishedDualPools>,
     /// Per-group structural locks serializing dual-arena snapshots and mutations on each worker
     /// group independently ([`Self::restructuring_groups`], [`Self::restructuring`]). Stored in
     /// strictly ascending [`GroupId`] order and always acquired in that order so disjoint DP
@@ -725,7 +767,7 @@ impl WeightBinding {
             .into_iter()
             .map(|group| (group, Mutex::new(())))
             .collect();
-        Self {
+        let binding = Self {
             ranks: bound_ranks,
             mesh,
             models: ModelStore::new(target),
@@ -735,9 +777,12 @@ impl WeightBinding {
             switch_host_parts: crate::process::control::host::EpochContext::current()
                 .shared_host_parts(),
             dual_mirror_seq: Mutex::new(0),
+            published_dual_pool: Mutex::new(BTreeMap::new()),
             restructure,
             restructure_fallback: Mutex::new(()),
-        }
+        };
+        binding.publish_dual_pool_for_ranks(None, None);
+        binding
     }
 
     /// Takes the structural lock(s) for `groups` in strictly ascending [`GroupId`] order,
@@ -1865,7 +1910,26 @@ impl WeightBinding {
                 self.set_dual_rw_demand(&groups, region, demand_segments)?;
                 OperatedReply::Unit
             }
-            Op::GrowStepPages => OperatedReply::Count(self.grow_step_pages_here(background)?),
+            Op::GrowStepPages { max_chunks } => OperatedReply::Count(
+                self.grow_step_pages_here_bounded(background, max_chunks.map(|n| n as usize))?,
+            ),
+            Op::TrimPredecessorIdleTail { needed_by_gpu } => {
+                let outcome = crate::process::control::host::trim_latest_predecessor_idle_tail(
+                    background,
+                    &needed_by_gpu,
+                )
+                .map_err(|error| {
+                    if crate::error::has_partial_unmap(&error) {
+                        Error::Fatal(format!("{error:#}"))
+                    } else {
+                        Error::Invalid(format!("{error:#}"))
+                    }
+                })?;
+                OperatedReply::IdleTrim {
+                    freed_bytes: outcome.freed_bytes,
+                    already_satisfied: outcome.already_satisfied,
+                }
+            }
             Op::MapStepChunks { groups, chunks } => {
                 self.map_step_chunks_here(background, &groups, &chunks)?;
                 OperatedReply::Unit

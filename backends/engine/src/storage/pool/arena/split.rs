@@ -876,6 +876,11 @@ impl StepGrowHandle {
         self.chunk_lengths.len()
     }
 
+    #[cfg(test)]
+    pub(super) fn lock_chunk_for_test(&self, chunk: usize) -> std::sync::MutexGuard<'_, ()> {
+        lock(&self.state.chunks[chunk])
+    }
+
     /// Whether chunk `chunk` is mapped and zeroed; read on the worker thread before a row of the
     /// chunk is staged.
     pub(crate) fn is_mapped(&self, chunk: usize) -> bool {
@@ -937,12 +942,42 @@ impl StepGrowHandle {
         chunks: &[usize],
         stream: Option<&Stream>,
     ) -> Result<usize> {
+        self.map_inner(background, chunks, stream, false)
+    }
+
+    /// Opportunistic variant of [`Self::map`] for background `grow_step_pages`: skips any chunk
+    /// whose per-chunk mutex is already held by an in-flight `map_step_chunks` or `release` call
+    /// instead of stalling `Lane::Serial` behind a 100ms+ Storage Server reclaim wait.
+    pub(crate) fn map_try_skip(
+        &self,
+        background: &Background,
+        chunks: &[usize],
+        stream: Option<&Stream>,
+    ) -> Result<usize> {
+        self.map_inner(background, chunks, stream, true)
+    }
+
+    fn map_inner(
+        &self,
+        background: &Background,
+        chunks: &[usize],
+        stream: Option<&Stream>,
+        skip_contended: bool,
+    ) -> Result<usize> {
         let mut mapped_now = 0usize;
         for &chunk in chunks {
             if chunk >= self.chunk_lengths.len() || self.state.is_mapped(chunk) {
                 continue;
             }
-            let _chunk = lock(&self.state.chunks[chunk]);
+            let _chunk = if skip_contended {
+                match self.state.chunks[chunk].try_lock() {
+                    Ok(guard) => guard,
+                    Err(std::sync::TryLockError::WouldBlock) => continue,
+                    Err(std::sync::TryLockError::Poisoned(poison)) => poison.into_inner(),
+                }
+            } else {
+                lock(&self.state.chunks[chunk])
+            };
             if self.state.is_mapped(chunk) {
                 continue;
             }

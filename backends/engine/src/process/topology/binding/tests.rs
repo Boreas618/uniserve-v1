@@ -2132,3 +2132,151 @@ fn a_split_operation_without_an_inverse_is_fatal() {
         split(|background, binding| binding.sleep(background).map(drop));
     });
 }
+
+/// Read-only `dual_pool_units_here` reads the leaf `published_dual_pool` snapshot without ever
+/// blocking on heavy per-rank `vmm_gates` while a multi-rank VMM op is in flight, sees zero torn
+/// mid-VMM state across ranks, atomically observes the new agreed snapshot once `settle` commits
+/// under `vmm_gates`, falls back (`Ok(None)`) on invalidation after failure, and reports
+/// `Error::Invariant` on cross-group disagreement.
+#[test]
+fn published_dual_pool_decouples_reads_from_vmm_gates_with_atomic_multi_rank_publication() {
+    platform::background::run(platform::Admission::Immediate, |background| {
+        const G0: GroupId = GroupId(0);
+        const G1: GroupId = GroupId(1);
+        const RO: u8 = 5;
+        const RW: u8 = 6;
+        let initial = (64, 32, 16, 16);
+        let after = (48, 48, 16, 16);
+
+        let published: Arc<Mutex<PublishedDualPools>> = Arc::new(Mutex::new(BTreeMap::from([
+            ((G0, RO), initial),
+            ((G0, RW), initial),
+        ])));
+        let gates = [Arc::new(Mutex::new(())), Arc::new(Mutex::new(()))];
+        let rank_pools = [Arc::new(Mutex::new(initial)), Arc::new(Mutex::new(initial))];
+
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(2);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+        let published_bg = Arc::clone(&published);
+        let selected: Vec<_> = gates
+            .iter()
+            .cloned()
+            .zip(rank_pools.iter().cloned())
+            .enumerate()
+            .collect();
+
+        std::thread::scope(|scope| {
+            let writer = background.spawn_in(scope, |background| {
+                segments::run_serialized_rank_ops_settled(
+                    background,
+                    selected,
+                    |(_, (gate, _))| Arc::clone(gate),
+                    |_, (idx, (_, pool))| {
+                        // Rank 0 mutates immediately while rank 1 blocks on `release_rx`: if a
+                        // reader bypassed `published_dual_pool` without `vmm_gates`, it would
+                        // observe a torn state (`after` vs `initial`).
+                        if idx == 0 {
+                            *lock(&pool) = after;
+                            entered_tx.send(()).unwrap();
+                        } else {
+                            entered_tx.send(()).unwrap();
+                            release_rx.recv().unwrap();
+                            *lock(&pool) = after;
+                        }
+                        Ok(after)
+                    },
+                    |outcome| {
+                        let results = outcome?;
+                        assert_eq!(results, vec![after, after]);
+                        // `vmm_gates` are STILL held inside `settle`.
+                        assert!(gates[0].try_lock().is_err());
+                        assert!(gates[1].try_lock().is_err());
+                        let mut map = lock(&published_bg);
+                        map.insert((G0, RO), after);
+                        map.insert((G0, RW), after);
+                        Ok(())
+                    },
+                )
+            });
+
+            // Wait until both ranks are inside the VMM op (holding BOTH `vmm_gates`, rank 0
+            // already mutated to `after`, rank 1 still at `initial`).
+            entered_rx.recv_timeout(LONG).unwrap();
+            entered_rx.recv_timeout(LONG).unwrap();
+            assert!(
+                gates[0].try_lock().is_err() && gates[1].try_lock().is_err(),
+                "both vmm_gates must be held during VMM work"
+            );
+
+            // Reader completes immediately without touching `vmm_gates` and observes the clean
+            // pre-commit agreed snapshot (zero blocking, zero torn multi-rank read).
+            let g0_only = BTreeSet::from([G0]);
+            assert_eq!(
+                segments::read_published_dual_pool(&published, &g0_only, RW).unwrap(),
+                Some(initial)
+            );
+            assert_eq!(
+                segments::read_published_dual_pool(&published, &g0_only, RO).unwrap(),
+                Some(initial)
+            );
+
+            // Release rank 1 so VMM commits and publishes `after` atomically under `vmm_gates`.
+            release_tx.send(()).unwrap();
+            writer.join().unwrap().unwrap();
+            assert_eq!(
+                segments::read_published_dual_pool(&published, &g0_only, RW).unwrap(),
+                Some(after)
+            );
+
+            // Invalidation returns `Ok(None)` so `dual_pool_units_here` falls back to live scan.
+            lock(&published).remove(&(G0, RW));
+            assert_eq!(
+                segments::read_published_dual_pool(&published, &g0_only, RW).unwrap(),
+                None
+            );
+
+            // Cross-group disagreement surfaces `Error::Invariant`.
+            lock(&published).insert((G0, RW), after);
+            lock(&published).insert((G1, RW), initial);
+            let both_groups = BTreeSet::from([G0, G1]);
+            let err = segments::read_published_dual_pool(&published, &both_groups, RW)
+                .expect_err("disagreeing groups must surface Error::Invariant");
+            assert!(matches!(err, Error::Invariant(_)), "{err:?}");
+        });
+    });
+}
+
+/// `grow_step_pages_bounded` propagates `max_chunks` to every peer host so multi-host `grow_round`
+/// ramps step pages symmetrically across hosts instead of flooding peers with all remaining chunks.
+#[test]
+fn grow_step_pages_bounded_propagates_max_chunks_to_peers() {
+    platform::background::run(platform::Admission::Immediate, |background| {
+        const GROUP: GroupId = GroupId(0);
+        let operated = over(
+            vec![peer(1, vec![GROUP], |op| match op {
+                DataOperation::GrowStepPages { max_chunks } => {
+                    OperatedReply::Count(max_chunks.unwrap_or(16))
+                }
+                other => panic!("unexpected peer op: {other:?}"),
+            })],
+            |binding| {
+                assert_eq!(
+                    binding
+                        .grow_step_pages_bounded(background, Some(2))
+                        .unwrap(),
+                    2
+                );
+                assert_eq!(binding.grow_step_pages(background).unwrap(), 16);
+            },
+        );
+        assert_eq!(
+            operated[0],
+            vec![
+                DataOperation::GrowStepPages {
+                    max_chunks: Some(2)
+                },
+                DataOperation::GrowStepPages { max_chunks: None },
+            ]
+        );
+    });
+}

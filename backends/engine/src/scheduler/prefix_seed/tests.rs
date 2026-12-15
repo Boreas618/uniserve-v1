@@ -2611,8 +2611,9 @@ fn prefix_seed_deducts_precopy_demand_zero_copy_pins_and_falls_back_on_short_pin
     // Class 0 block = 64B (2 unseeded + 1 active tail = 192B), Class 2 block = 64B (2 unseeded +
     // 1 active tail = 192B), Class 1 overwritten = 128B (live + checkpoint = 256B) -> 640B total,
     // strictly deducting all 4 seeded prefix blocks per appended class (512B).
+    assert_eq!(demand.owners, 1);
     assert_eq!(
-        demand,
+        demand.regions,
         vec![(0u8, 640u64)],
         "PrecopyDemand must deduct all 4 seeded prefix blocks per class while reserving active \
          tail blocks and overwritten live+checkpoint state for switch instant"
