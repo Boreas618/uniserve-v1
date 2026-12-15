@@ -311,23 +311,39 @@ pub struct CachedBlock {
     pub offset: u64,
 }
 
-impl TailPages {
-    /// Resolve each cached key once, preserving the first readable
-    /// source group in the caller's tail-first page order.
-    pub fn resolve(
-        self,
+/// Incremental resolver for [`TailPages`], allowing the Storage Server buffer-pool thread to
+/// resolve large multi-segment tail scans across bounded `maintenance_slice` turns interleaved
+/// with live ring serving (`Pools::turn`).
+#[derive(Debug)]
+pub struct TailPagesCursor {
+    pages: TailPages,
+    index: usize,
+    seen: std::collections::HashSet<hlse_core::key::Key>,
+    blocks: Vec<CachedBlock>,
+}
+
+impl TailPagesCursor {
+    /// Advances at most `budget` offsets against `pool` for `client`, returning `true` once every
+    /// requested offset has been resolved.
+    pub fn step(
+        &mut self,
         pool: &hlse_core::buffer_pool::BufferPool,
         client: hlse_core::buffer_pool::ClientId,
-    ) -> Vec<CachedBlock> {
-        let mut seen = std::collections::HashSet::new();
-        let mut blocks = Vec::new();
-        for offset in self.offsets {
-            for &group in &self.groups {
+        budget: usize,
+    ) -> bool {
+        let end = self
+            .index
+            .saturating_add(budget)
+            .min(self.pages.offsets.len());
+        while self.index < end {
+            let offset = self.pages.offsets[self.index];
+            self.index += 1;
+            for &group in &self.pages.groups {
                 if let Some((key, class, hosted)) =
-                    pool.cached_page(client, group, self.arena, offset)
+                    pool.cached_page(client, group, self.pages.arena, offset)
                 {
-                    if seen.insert(key) {
-                        blocks.push(CachedBlock {
+                    if self.seen.insert(key) {
+                        self.blocks.push(CachedBlock {
                             group,
                             key,
                             class,
@@ -339,7 +355,36 @@ impl TailPages {
                 }
             }
         }
-        blocks
+        self.index >= self.pages.offsets.len()
+    }
+
+    /// Returns the resolved blocks accumulated so far, consuming the cursor.
+    pub fn finish(self) -> Vec<CachedBlock> {
+        self.blocks
+    }
+}
+
+impl TailPages {
+    /// Begins incremental resolution of these tail pages.
+    pub fn into_cursor(self) -> TailPagesCursor {
+        TailPagesCursor {
+            pages: self,
+            index: 0,
+            seen: std::collections::HashSet::new(),
+            blocks: Vec::new(),
+        }
+    }
+
+    /// Resolve each cached key once, preserving the first readable
+    /// source group in the caller's tail-first page order.
+    pub fn resolve(
+        self,
+        pool: &hlse_core::buffer_pool::BufferPool,
+        client: hlse_core::buffer_pool::ClientId,
+    ) -> Vec<CachedBlock> {
+        let mut cursor = self.into_cursor();
+        cursor.step(pool, client, usize::MAX);
+        cursor.finish()
     }
 }
 

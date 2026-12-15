@@ -1229,13 +1229,18 @@ impl EpochLoop {
         self.dispatch(FnJob::new(
             Lane::Scheduler(scheduler),
             move |background| {
-                // While a handover release plan is active on `target` or `donor`, do not mutate
-                // their dual-arena segment tables (neither `try_grow_private_rw` nor cross-frontier
-                // `RoToRw`/`RwToRo` migration), preventing segment-table growth behind a stated
-                // release plan and avoiding lock contention with `handover::release`. Disjoint
-                // worker groups / GPUs (e.g. DP4 / DEP4 decode GPUs whose own plan has finished
-                // releasing) remain unblocked while sibling GPUs complete their own releases.
-                if lock(&plans).is_active_for_regions(&[target, donor]) {
+                // Never mutate a `target` region under an active handover release plan. When only
+                // `donor` is under a handover release plan, pass `donor_fenced = true` so `kv_rw`
+                // may still map its own parked `Mutable` free-pool segments while refusing any
+                // cross-frontier migration or mutation of `donor`'s segment table.
+                let (target_fenced, donor_fenced) = {
+                    let guard = lock(&plans);
+                    (
+                        guard.is_active_for_regions(&[target]),
+                        guard.is_active_for_regions(&[donor]),
+                    )
+                };
+                if target_fenced {
                     let _ = inbox.send(crate::scheduler::Message::CancelExpand {
                         target,
                         flight_id,
@@ -1245,12 +1250,13 @@ impl EpochLoop {
                     return Ok(());
                 }
                 let reclaim_active = lock(&switch_host).has_active_reclaim();
-                epoch::expand_arena(
+                epoch::expand_arena_with_fence(
                     background,
                     &inbox,
                     &head,
                     &binding,
                     reclaim_active,
+                    donor_fenced,
                     epoch::ExpandRequest {
                         target,
                         donor,

@@ -1615,8 +1615,9 @@ impl Sessions {
         })
     }
 
-    /// Only the session's own head may resolve its device pages. Dispatched asynchronously onto
-    /// the buffer-pool thread so long pool turns never stall the main loop.
+    /// Only the session's own head may resolve its device pages. Enqueued in O(1) onto the
+    /// buffer-pool thread and advanced in `maintenance_slice`-bounded quanta interleaved with live
+    /// ring turns so multi-GPU handover tail queries never starve hot `Grow`/`Commit`/`Release`.
     pub(super) fn cached_blocks(
         &mut self,
         (id, request_id): (ClientId, u64),
@@ -1631,15 +1632,14 @@ impl Sessions {
             .ok_or_else(|| invalid("the engine holds no open session"))?
             .pool;
         let named = deployment.to_owned();
-        self.dispatch_pool_rpc((id, request_id), move |pools| {
-            match pools.cached_blocks(&named, session, pages) {
-                Ok(blocks) => Response::Cached { blocks },
-                Err(reason) => {
-                    let (kind, message) = invalid(&reason);
-                    Response::Error { kind, message }
-                }
-            }
-        })
+        let notifier = self.thread.notifier();
+        self.thread
+            .try_send(move |pools| {
+                pools.enqueue_cached_blocks(named, session, (id, request_id), pages, notifier);
+            })
+            .map_err(resource)?;
+        self.in_flight.pool_queries += 1;
+        Ok(Handling::Held)
     }
 
     /// See [`Request::Segments`], from the local head `id` of `epoch` of `deployment`. Dispatched

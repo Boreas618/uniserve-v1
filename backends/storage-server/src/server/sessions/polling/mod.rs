@@ -74,13 +74,13 @@
 
 mod deployment;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use service::{Wake, Waker};
 use storage::protocol::{BufferPoolListing, ErrorKind, RetainedWeights, Segment};
@@ -227,6 +227,7 @@ impl Thread {
                     notifier: thread_notifier,
                     trace: None,
                     quiet_watch: None,
+                    pending_cached_blocks: VecDeque::new(),
                 };
                 serve(&jobs, waker, pools);
             })?;
@@ -329,16 +330,19 @@ pub(in crate::server) type Boundaries = (Vec<(String, Boundary)>, Vec<OwnedFd>);
 /// Identifies one transferred lend by deployment, lending session and lent owner.
 pub(in crate::server) type TransferKey = (String, ClientId, u64);
 
-/// The thread's loop: work first, then a turn; after a turn that found
-/// nothing, the sleep ([`Pools::sleep`]), which `waker` ends when the main
-/// loop sends work. A thread stopped at a handover's boundary turns no more
-/// and waits for work alone.
+/// The thread's loop: serves at most one main-loop job per ring turn (so bursts of concurrent
+/// RPCs such as 4-GPU handover `cached_blocks` queries never starve live ring turns), turns every
+/// pool, advances one `maintenance_slice`-bounded slice of any queued incremental `cached_blocks`
+/// scan, and sleeps ([`Pools::sleep`]) only once no ring work, queued jobs, or incremental scans
+/// remain. A thread stopped at a handover's boundary drains main-loop jobs and waits for work
+/// alone.
 fn serve(jobs: &mpsc::Receiver<Work>, mut waker: Waker, mut pools: Pools) {
     loop {
+        let mut ran_job = false;
         loop {
             match jobs.try_recv() {
                 Ok((caller, work)) => {
-                    let wall_start = std::time::Instant::now();
+                    let wall_start = Instant::now();
                     let cpu_start = ::service::thread_cpu_us();
                     work(&mut pools);
                     let wall_us =
@@ -353,6 +357,12 @@ fn serve(jobs: &mpsc::Receiver<Work>, mut waker: Waker, mut pools: Pools) {
                             format_args!("caller={caller} deployments={}", pools.deployments.len()),
                         );
                     }
+                    ran_job = true;
+                    // Interleave every main-loop job with a live `pools.turn()` while serving so
+                    // back-to-back control RPCs cannot starve hot `Grow`/`Commit`/`Release` rings.
+                    if !pools.stopped {
+                        break;
+                    }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => return,
@@ -363,7 +373,7 @@ fn serve(jobs: &mpsc::Receiver<Work>, mut waker: Waker, mut pools: Pools) {
             let _ = ::service::wait_ready(&mut descriptors, None);
             waker.drain();
         } else {
-            let wall_start = std::time::Instant::now();
+            let wall_start = Instant::now();
             let cpu_start = ::service::thread_cpu_us();
             let busy = pools.turn();
             let wall_us = u64::try_from(wall_start.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -377,7 +387,8 @@ fn serve(jobs: &mpsc::Receiver<Work>, mut waker: Waker, mut pools: Pools) {
                     format_args!("deployments={} busy={busy}", pools.deployments.len()),
                 );
             }
-            if !busy {
+            let cached_busy = pools.step_cached_blocks();
+            if !busy && !ran_job && !cached_busy {
                 pools.sleep(&mut waker);
             }
         }
@@ -394,6 +405,17 @@ struct Carrying {
     waiting: BTreeSet<String>,
     /// Why an image that waited could not be made, which refuses the boundary.
     failure: Option<String>,
+}
+
+/// An in-flight `Request::CachedBlocks` tail scan advanced in `maintenance_slice`-bounded slices
+/// interleaved with [`Pools::turn`].
+struct PendingCachedBlocks {
+    deployment: String,
+    session: ClientId,
+    client: super::ClientId,
+    request: u64,
+    cursor: storage::protocol::TailPagesCursor,
+    notifier: Notifier,
 }
 
 /// The thread's state: the buffer pool of each deployment with its queue
@@ -421,6 +443,9 @@ pub(super) struct Pools {
     /// this quarantine set, [`Self::turn`] clears the watch and wakes the main loop's `poll(2)`
     /// via `notifier.wake()`.
     quiet_watch: Option<BTreeSet<(String, (QueueId, RequestId))>>,
+    /// Queued incremental `cached_blocks` scans advanced in `maintenance_slice`-bounded quanta so
+    /// multi-GPU handover tail queries never starve [`Self::turn`].
+    pending_cached_blocks: VecDeque<PendingCachedBlocks>,
 }
 
 impl Pools {
@@ -580,17 +605,89 @@ impl Pools {
         hosted.segments(deployment, region, caller, caller_epoch)
     }
 
-    pub(super) fn cached_blocks(
-        &self,
-        deployment: &str,
-        client: ClientId,
+    /// Enqueues a `Request::CachedBlocks` tail scan in O(1) so [`Self::step_cached_blocks`]
+    /// resolves it across `maintenance_slice`-bounded turns interleaved with [`Self::turn`].
+    pub(super) fn enqueue_cached_blocks(
+        &mut self,
+        deployment: String,
+        session: ClientId,
+        (client, request): (super::ClientId, u64),
         pages: storage::protocol::TailPages,
-    ) -> Result<Vec<storage::protocol::CachedBlock>, String> {
-        let hosted = self
-            .deployments
-            .get(deployment)
-            .ok_or_else(|| format!("{deployment} has no buffer pool"))?;
-        Ok(hosted.cached_blocks(client, pages))
+        notifier: Notifier,
+    ) {
+        if !self.deployments.contains_key(&deployment) {
+            notifier.send(Notice::PoolReply {
+                client,
+                request,
+                response: storage::protocol::Response::Error {
+                    kind: ErrorKind::Invalid,
+                    message: format!("{deployment} has no buffer pool"),
+                },
+            });
+            return;
+        }
+        self.pending_cached_blocks.push_back(PendingCachedBlocks {
+            deployment,
+            session,
+            client,
+            request,
+            cursor: pages.into_cursor(),
+            notifier,
+        });
+    }
+
+    /// Advances queued `cached_blocks` scans within one `self.maintenance_slice` budget, replying
+    /// with [`Notice::PoolReply`] as each scan finishes. Returns `true` when more scan work
+    /// remains for the next turn.
+    fn step_cached_blocks(&mut self) -> bool {
+        if self.pending_cached_blocks.is_empty() {
+            return false;
+        }
+        let slice = self.maintenance_slice;
+        let deadline = Instant::now() + slice;
+        let mut quantum: usize = 1;
+        while let Some(front) = self.pending_cached_blocks.front_mut() {
+            let Some(hosted) = self.deployments.get(&front.deployment) else {
+                if let Some(missing) = self.pending_cached_blocks.pop_front() {
+                    missing.notifier.send(Notice::PoolReply {
+                        client: missing.client,
+                        request: missing.request,
+                        response: storage::protocol::Response::Error {
+                            kind: ErrorKind::Invalid,
+                            message: format!("{} has no buffer pool", missing.deployment),
+                        },
+                    });
+                }
+                quantum = 1;
+                if slice.is_zero() || Instant::now() >= deadline {
+                    break;
+                }
+                continue;
+            };
+            let step_start = Instant::now();
+            let done = hosted.step_cached_blocks(front.session, &mut front.cursor, quantum);
+            let step_elapsed = step_start.elapsed();
+            if done && let Some(finished) = self.pending_cached_blocks.pop_front() {
+                finished.notifier.send(Notice::PoolReply {
+                    client: finished.client,
+                    request: finished.request,
+                    response: storage::protocol::Response::Cached {
+                        blocks: finished.cursor.finish(),
+                    },
+                });
+            }
+            let now = Instant::now();
+            if slice.is_zero() || now >= deadline {
+                break;
+            }
+            quantum = deployment::next_maintenance_quantum(
+                quantum,
+                step_elapsed,
+                deadline.saturating_duration_since(now),
+                done,
+            );
+        }
+        !self.pending_cached_blocks.is_empty()
     }
 
     /// See [`Deployment::reclaim`], for the pool of `deployment`.
@@ -1220,5 +1317,170 @@ impl Pools {
         }
         self.deployments = deployments;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use storage::protocol::{Response, TailPages};
+    use storage::runtime::{Class, Context, GroupId, Medium, Region, Request};
+    use storage::{QueueDescriptors, QueuePair};
+
+    /// Regression for S7 `07:24:16` 288ms all-lane stall:
+    /// 1. `enqueue_cached_blocks` registers a `Request::CachedBlocks` scan in O(1) and resolves
+    ///    it incrementally across `maintenance_slice`-bounded `step_cached_blocks` turns
+    ///    interleaved with live `Pools::turn` ring serving, preserving exact tail-first
+    ///    deduplicated results.
+    /// 2. `serve()` processes at most one main-loop job per ring turn so bursts of concurrent
+    ///    control RPCs never starve hot ring requests.
+    #[test]
+    fn cached_blocks_resolves_in_bounded_slices_interleaved_with_ring_turns() {
+        let thread = Thread::start((1_000_000_000, 1_000_000_000), Duration::ZERO)
+            .expect("start buffer-pool thread");
+        let open = Open {
+            oldest: storage::runtime::VERSIONS.oldest(),
+            newest: Some(storage::runtime::VERSIONS.newest()),
+            epoch: 1,
+            trial: false,
+            regions: vec![
+                Region {
+                    name: "kv-0".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv".to_owned(),
+                    unit_bytes: 4096,
+                    part_bytes: 4096,
+                    reserved: 0,
+                    units: 4,
+                    limit: 4,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "slots".to_owned(),
+                    tier: Medium::Device,
+                    space: "slots".to_owned(),
+                    unit_bytes: 256,
+                    part_bytes: 256,
+                    reserved: 0,
+                    units: 4,
+                    limit: 4,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ],
+            classes: vec![Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: Some(Context::Appended { positions: 16 }),
+                pages: vec![(4096, 16)],
+            }],
+            trajectory: 0,
+            groups: vec![storage::runtime::Group {
+                id: GroupId(0),
+                memory: "g0".to_owned(),
+                slots: 1,
+                regions: vec![vec![0]],
+                receives: Vec::new(),
+                parts: vec![vec![("host".to_owned(), 0)]],
+            }],
+            schedulers: vec![vec![GroupId(0)]],
+        };
+        let (session, _opened, fds) = thread
+            .call(move |pools| pools.open("dep", &open))
+            .expect("call open")
+            .expect("open pool");
+        let mut descriptors = fds.into_iter();
+        let mut pair = QueuePair::open(
+            QueueDescriptors::take(&mut descriptors).expect("queue descriptors"),
+            true,
+        )
+        .expect("open engine queue pair");
+        let mut scratch = Vec::new();
+        while pair.next_completion(&mut scratch).expect("drain init") {}
+
+        // Enqueue a 6-offset `TailPages` scan AND simultaneously verify that a hot `Request::Owners`
+        // on the queue pair is served cleanly while `serve()` advances the incremental
+        // `cached_blocks` scan across `Duration::ZERO` slices.
+        let offsets: Vec<u64> = (0u64..6).map(|i| i * 4096).collect();
+        let pages = TailPages {
+            arena: 0,
+            groups: vec![GroupId(0)],
+            offsets,
+        };
+        let notifier = thread.notifier();
+        thread
+            .try_send(move |pools| {
+                pools.enqueue_cached_blocks("dep".to_owned(), session, (7, 42), pages, notifier);
+            })
+            .expect("enqueue cached_blocks");
+
+        // Submit a hot `Request::Owners` on the engine queue pair right alongside the scan.
+        let mut rec = Vec::new();
+        Request::Owners.encode(RequestId(99), &mut rec);
+        assert!(pair.submit(&rec).expect("submit owners"));
+
+        // Wait for both the hot queue completion and the sliced `Notice::PoolReply`.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_owners = false;
+        let mut saw_cached = false;
+        while Instant::now() < deadline && !(saw_owners && saw_cached) {
+            while pair.next_completion(&mut scratch).expect("poll pair") {
+                let (id, _comp) =
+                    storage::runtime::Completion::decode(&scratch).expect("decode completion");
+                if id == RequestId(99) {
+                    saw_owners = true;
+                }
+            }
+            for notice in thread.notices() {
+                if let SessionNotice::Pool(Notice::PoolReply {
+                    client,
+                    request,
+                    response,
+                }) = notice
+                {
+                    assert_eq!(client, 7);
+                    assert_eq!(request, 42);
+                    assert!(
+                        matches!(response, Response::Cached { ref blocks } if blocks.is_empty()),
+                        "expected empty Cached response, got {response:?}"
+                    );
+                    saw_cached = true;
+                }
+            }
+            if !(saw_owners && saw_cached) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert!(saw_owners, "hot queue request must complete cleanly");
+        assert!(saw_cached, "sliced cached_blocks must emit PoolReply");
+
+        // Also assert directly that `step_cached_blocks` advances strictly 1 offset per call
+        // under `maintenance_slice == Duration::ZERO` (never scanning all offsets in one shot).
+        let (done_tx, done_rx) = mpsc::channel();
+        thread
+            .try_send(move |pools| {
+                let pages = TailPages {
+                    arena: 0,
+                    groups: vec![GroupId(0)],
+                    offsets: vec![0, 4096, 8192],
+                };
+                let n = pools.notifier.clone();
+                pools.enqueue_cached_blocks("dep".to_owned(), session, (8, 43), pages, n);
+                let after_1 = pools.step_cached_blocks();
+                let after_2 = pools.step_cached_blocks();
+                let after_3 = pools.step_cached_blocks();
+                let _ = done_tx.send((after_1, after_2, after_3));
+            })
+            .expect("send slice check");
+        let (after_1, after_2, after_3) = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("receive slice progression");
+        assert!(
+            after_1 && after_2 && !after_3,
+            "3-offset scan under ZERO maintenance_slice must take exactly 3 slices: ({after_1}, {after_2}, {after_3})"
+        );
     }
 }

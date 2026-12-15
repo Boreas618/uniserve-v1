@@ -896,12 +896,26 @@ impl Scheduler {
         let Some((rw, ro)) = self.dual_pair(target) else {
             return Ok(false);
         };
-        // Never expand across a dual-arena pair while either half is fenced by an active handover
-        // release plan: migrating or growing segments behind a stated plan would append segments
-        // past its planned tail and contend with `handover::release`.
-        if self.arenas.fences.contains_key(&rw) || self.arenas.fences.contains_key(&ro) {
+        // Never migrate segments out of a fenced `kv_ro` or grow a fenced `kv_rw` behind an active
+        // handover release plan. When `kv_rw` itself is unfenced and only its paired `kv_ro` is
+        // fenced, allow `kv_rw` to draw strictly from already-parked free-pool units (`free > 0`),
+        // clamped to `free` so `DualExpandPolicy` emits `from_free = true` and never touches
+        // fenced `kv_ro`.
+        if self.arenas.fences.contains_key(&rw) {
             return Ok(false);
         }
+        let free_only_cap = if self.arenas.fences.contains_key(&ro) {
+            if target != rw {
+                return Ok(false);
+            }
+            let free = self.arenas.expand.free_units(rw).unwrap_or(0);
+            if free == 0 {
+                return Ok(false);
+            }
+            Some(free)
+        } else {
+            None
+        };
         // Coalesce concurrent waiting shortage demand across requests parked in shortage wait on
         // `kv_rw` so a post-promote surge emits one multi-segment `ExpandArena` flight instead of
         // N serial 1-segment flights, without counting normal in-flight grows that already fit in
@@ -913,8 +927,11 @@ impl Scheduler {
             missing_bytes
         };
         let target_part = self.arenas.part_bytes_of(target)?;
-        let missing_units =
+        let mut missing_units =
             u32::try_from(effective_missing.div_ceil(target_part).max(1)).unwrap_or(u32::MAX);
+        if let Some(free) = free_only_cap {
+            missing_units = missing_units.min(free);
+        }
         let rw_part = self.arenas.part_bytes_of(rw)?;
         let (rw_held, _) = self.allocator.occupied_usage(rw);
         let rw_held_units = u32::try_from(rw_held.div_ceil(rw_part)).unwrap_or(u32::MAX);
@@ -976,6 +993,73 @@ impl Scheduler {
             self.arenas.expand_refused.remove(&target);
         }
         Ok(emitted)
+    }
+
+    /// Pre-handover working-set check for `ro_region`: before `handover::describe_release` fences
+    /// `kv_ro`, asks `DualExpandPolicy` (the single verified expansion entry point) for an
+    /// expansion flight covering any current per-size-class `writable_next_block_places` slot
+    /// deficit on the paired `kv_rw`. Returns `Some((target, donor, units, flight_id))` for the
+    /// handover thread to execute synchronously before reading and fencing `kv_ro`, or `None` when
+    /// `kv_rw` already holds its active working set or expansion is not currently admissible.
+    pub(in crate::scheduler) fn provision_dual_writable(
+        &mut self,
+        ro_region: u8,
+    ) -> Option<(u8, u8, u32, ExpandFlightId)> {
+        if !self.serving.allows_arena_expansion() {
+            return None;
+        }
+        let ro_arena = u32::from(ro_region);
+        let (rw, ro) = self.dual_pair(ro_arena)?;
+        if ro != ro_arena {
+            return None;
+        }
+        if self.arenas.fences.contains_key(&rw) || self.arenas.fences.contains_key(&ro) {
+            return None;
+        }
+        let places = self.writable_next_block_places(rw);
+        let returning = self.dual_rw_returning(rw);
+        let deficit_bytes = self
+            .dual_rw_slot_deficit_bytes(rw, &places, &returning)
+            .unwrap_or(0)
+            .max(self.deferred_shortage_bytes(rw));
+        if deficit_bytes == 0 {
+            return None;
+        }
+        let rw_part = self.arenas.part_bytes_of(rw).ok()?;
+        let missing_units =
+            u32::try_from(deficit_bytes.div_ceil(rw_part).max(1)).unwrap_or(u32::MAX);
+        let (rw_held, _) = self.allocator.occupied_usage(rw);
+        let rw_held_units = u32::try_from(rw_held.div_ceil(rw_part)).unwrap_or(u32::MAX);
+        let rw_reserve_units =
+            u32::try_from(self.dual_rw_reserve_bytes(rw).div_ceil(rw_part)).unwrap_or(u32::MAX);
+
+        self.arenas.expand.take(ExpandInput::RequestExpand {
+            target_arena: rw,
+            missing_units,
+            rw_held_units,
+            rw_reserve_units,
+        });
+        let mut flight = None;
+        while let Some(out) = self.arenas.expand.next() {
+            if let ExpandOutput::Expand {
+                target_arena,
+                donor_arena,
+                units,
+                flight_id,
+                ..
+            } = out
+                && let (Ok(target_u8), Ok(donor_u8)) =
+                    (u8::try_from(target_arena), u8::try_from(donor_arena))
+            {
+                flight = Some((
+                    target_u8,
+                    donor_u8,
+                    units,
+                    ExpandFlightId::Policy(flight_id),
+                ));
+            }
+        }
+        flight
     }
 
     /// The arena the buffer pool numbers the layout's region `region`.

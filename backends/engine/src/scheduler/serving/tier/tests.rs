@@ -5004,6 +5004,149 @@ fn online_demote_unheld_paces_by_host_link_physics_and_single_wave_in_flight() {
     panic!("physics-paced online DemoteUnheld did not finish (waves={waves:?})");
 }
 
+/// Regression for S7 front (`07:24:16..25` `1,534ms` pure-CPU `scheduler:step` stalls):
+/// 1. Under active online traffic (`online_step_time().is_some()`), background `DemoteUnheld`
+///    `Completion::Stored` results defer into `pending_stored` rather than running synchronously
+///    inside pre-dispatch completion draining, and `advance_pending_stored` yields cleanly when
+///    `should_yield()` fires or `background_deadline` expires.
+/// 2. Measured CPU digestion rate (`stored_cpu_keys / stored_cpu_elapsed`) automatically bounds
+///    subsequent `DemoteUnheld` wave sizes to one `step_time / 2` CPU budget even when the host
+///    link bandwidth (`host_link_bytes_per_second * step_time`) is much larger.
+#[test]
+fn online_stored_completions_defer_post_dispatch_and_cpu_rate_caps_next_demote_wave() {
+    let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    let mut custom_tuning = (*sched.policy.tuning.load_full()).clone();
+    custom_tuning.copy_budget = Some(0);
+    sched.policy.tuning.store(Arc::new(custom_tuning));
+    sched.policy.budget.copy_budget = 0;
+
+    // Very fast host link (`16 * block_bytes` per 10ms step), matching Grace-Blackwell NVLink-C2C.
+    let block_bytes = sched.class_block_bytes(0);
+    let step_us = 10_000u64;
+    let bps = (16 * block_bytes) * (1_000_000 / step_us);
+
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::AttachHost(vec![0], Some(bps), tx));
+    sched.step();
+    assert_eq!(rx.try_recv(), Ok(()));
+
+    let keys: Vec<Key> = (1..=8u32)
+        .map(|i| {
+            let mut raw = [0u8; 32];
+            raw[..4].copy_from_slice(&i.to_le_bytes());
+            raw[31] = 0xE9;
+            Key(raw)
+        })
+        .collect();
+    sched.apply(Message::Relist);
+    finish_listing(
+        &mut sched,
+        &mut pool,
+        keys.iter().map(|&k| (k, 0, 16, 0, 1, 0)).collect(),
+    );
+
+    sched.apply(Message::AddRequest(
+        gen_request(9, vec![50, 51, 52, 53]),
+        NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    sched
+        .exec
+        .step_times
+        .insert(("decode".to_owned(), 1, 1), step_us);
+
+    let (demote_tx, demote_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::DemoteUnheld(
+        0,
+        cached(0, 0, keys.iter().copied()),
+        Reservations::default(),
+        demote_tx,
+    ));
+    let _ = drain_requests(&mut pool);
+    sched.step();
+    let store_batch: Vec<Key> = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(_, req)| match req {
+            PoolRequest::Store { keys, .. } => Some(keys),
+            _ => None,
+        })
+        .expect("online DemoteUnheld must submit Wave 1 Request::Store");
+    assert_eq!(store_batch.len(), 8);
+
+    // 1. Feeding `stored()` directly under online pacing must defer all 8 background keys into
+    //    `pending_stored` instead of applying them inline before online dispatch.
+    sched.stored(
+        store_batch
+            .iter()
+            .map(|&k| (k, crate::scheduler::serving::StoreEnd::Held)),
+    );
+    assert_eq!(
+        sched.tier.pending_stored.len(),
+        8,
+        "online DemoteUnheld Completion::Stored must defer into pending_stored"
+    );
+    assert!(sched.has_ready_background());
+
+    // Calling `advance_pending_stored` with `should_yield == true` yields immediately without
+    // consuming any keys.
+    let deadline = Some(Instant::now() + std::time::Duration::from_millis(5));
+    assert!(!sched.advance_pending_stored(deadline, &mut || true));
+    assert_eq!(sched.tier.pending_stored.len(), 8);
+
+    // Advancing with an active deadline drains all 8 keys and settles `DemoteUnheld`.
+    assert!(sched.advance_pending_stored(deadline, &mut || false));
+    assert!(sched.tier.pending_stored.is_empty());
+    let done = demote_rx
+        .try_recv()
+        .expect("DemoteUnheld must reply once pending_stored finishes");
+    assert_eq!(done.blocks, 8);
+    assert_eq!(done.unkept, None);
+
+    // 2. Seed a measured slow CPU digestion rate (`2.5ms` per key under a `10ms` step -> `5ms`
+    //    half-step budget => `2` keys/wave) even though link physics allows 16 blocks/wave:
+    //    the next `DemoteUnheld` wave must be capped to 2 keys.
+    let keys2: Vec<Key> = (9..=16u32)
+        .map(|i| {
+            let mut raw = [0u8; 32];
+            raw[..4].copy_from_slice(&i.to_le_bytes());
+            raw[31] = 0xEA;
+            Key(raw)
+        })
+        .collect();
+    sched.apply(Message::Relist);
+    finish_listing(
+        &mut sched,
+        &mut pool,
+        keys2.iter().map(|&k| (k, 0, 16, 0, 1, 0)).collect(),
+    );
+    sched
+        .tier
+        .record_stored_cpu(4, std::time::Duration::from_millis(10)); // 2.5ms/key -> 2 keys per 5ms half-step
+
+    let (demote_tx2, _demote_rx2) = crossbeam_channel::bounded(1);
+    sched.apply(Message::DemoteUnheld(
+        0,
+        cached(0, 0, keys2.iter().copied()),
+        Reservations::default(),
+        demote_tx2,
+    ));
+    let _ = drain_requests(&mut pool);
+    sched.step();
+    let wave2: usize = drain_requests(&mut pool)
+        .into_iter()
+        .filter_map(|(_, req)| match req {
+            PoolRequest::Store { keys, .. } => Some(keys.len()),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(
+        wave2, 2,
+        "measured CPU digestion rate (2.5ms/key vs 5ms half-step) must cap next DemoteUnheld wave to 2 keys"
+    );
+}
+
 /// With an active online request and measured step time, a `Listing::Shrunk` completion defers
 /// into post-dispatch `pending_listings`, forgets pre-existing unlisted blocks without emitting
 /// `Request::Evict`, and never forgets blocks published after `Completion::Listing` arrived.

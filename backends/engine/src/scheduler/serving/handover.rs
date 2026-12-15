@@ -637,7 +637,13 @@ impl Scheduler {
         self.allocator.set_fences(arena, normalized);
         if lifted {
             self.expand_donor_freed(arena);
+            self.wake_short_imports();
+            if self.serving.shortage_waiting() > 0 {
+                self.take(Input::WakeShortage { group: None });
+                self.perform();
+            }
             self.admit();
+            self.refill();
         }
     }
 
@@ -654,7 +660,13 @@ impl Scheduler {
             self.allocator.set_fences(arena, Vec::new());
             self.expand_donor_freed(arena);
         }
+        self.wake_short_imports();
+        if self.serving.shortage_waiting() > 0 {
+            self.take(Input::WakeShortage { group: None });
+            self.perform();
+        }
         self.admit();
+        self.refill();
     }
 
     /// Drives `self.handoff.handover` with `input` and performs every output it emits.

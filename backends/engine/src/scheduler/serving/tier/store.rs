@@ -200,6 +200,79 @@ impl Scheduler {
         &mut self,
         ended: impl IntoIterator<Item = (Key, StoreEnd)>,
     ) {
+        if self.online_step_time().is_none() {
+            self.apply_stored_batch(ended);
+            return;
+        }
+        // While online requests are active with a measured GPU step time, apply urgent shortage /
+        // active-bound store completions inline before dispatch and defer large background
+        // `DemoteUnheld` / write-through completions into `pending_stored` for post-dispatch
+        // `AdaptivePacer` digestion bounded by `background_deadline` (`step_time / 2`).
+        let bound_active = !self.arenas.bounds.is_empty();
+        let mut urgent = Vec::new();
+        for (key, end) in ended {
+            let is_urgent = bound_active
+                || self.tier.eviction_demotes.contains(&key)
+                || self.tier.behind_stores.get(&key) == Some(&false);
+            if is_urgent {
+                urgent.push((key, end));
+            } else {
+                self.tier.pending_stored.push_back((key, end));
+            }
+        }
+        if !urgent.is_empty() {
+            self.apply_stored_batch(urgent);
+        }
+    }
+
+    /// Digests queued background `Completion::Stored` entries post-dispatch in `AdaptivePacer`
+    /// slices bounded by `deadline` (`step_time / 2`) and `should_yield()`, recording the
+    /// measured per-key CPU digestion rate so subsequent `DemoteUnheld` waves size themselves to
+    /// fit cleanly inside one half-step budget without magic constants.
+    pub(in crate::scheduler) fn advance_pending_stored(
+        &mut self,
+        deadline: Option<Instant>,
+        should_yield: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        if self.tier.pending_stored.is_empty() {
+            return false;
+        }
+        let mut progressed = false;
+        let mut pacer = AdaptivePacer::new();
+        while !self.tier.pending_stored.is_empty() {
+            if let Some(limit) = deadline
+                && (Instant::now() >= limit || should_yield())
+            {
+                break;
+            }
+            let take = if deadline.is_some() {
+                pacer.quantum.min(self.tier.pending_stored.len())
+            } else {
+                self.tier.pending_stored.len()
+            };
+            let batch_start = Instant::now();
+            let was_demoting = !self.tier.demoting_unheld.is_empty();
+            let batch: Vec<(Key, StoreEnd)> = self.tier.pending_stored.drain(..take).collect();
+            let taken = batch.len();
+            self.apply_stored_batch(batch);
+            progressed = true;
+            let elapsed = batch_start.elapsed();
+            if deadline.is_some() && was_demoting {
+                self.tier.record_stored_cpu(taken, elapsed);
+            }
+            if let Some(limit) = deadline {
+                let done_at = Instant::now();
+                pacer.record(
+                    taken.max(1),
+                    elapsed,
+                    limit.saturating_duration_since(done_at),
+                );
+            }
+        }
+        progressed
+    }
+
+    fn apply_stored_batch(&mut self, ended: impl IntoIterator<Item = (Key, StoreEnd)>) {
         let mut offload_drained = false;
         let mut store_bytes_drained = false;
         let mut completed_eviction_demotes: Vec<(usize, usize, Key, u8)> = Vec::new();
@@ -767,7 +840,18 @@ impl Scheduler {
                 }
             }
         };
-        by_budget.min(max_ring_keys)
+        let by_cpu = if let Some(step_time) = self.online_step_time()
+            && self.tier.stored_cpu_keys > 0
+            && !self.tier.stored_cpu_elapsed.is_zero()
+        {
+            let half_step_ns = (step_time / 2).as_nanos();
+            let elapsed_ns = self.tier.stored_cpu_elapsed.as_nanos();
+            let cap = half_step_ns.saturating_mul(self.tier.stored_cpu_keys as u128) / elapsed_ns;
+            usize::try_from(cap).unwrap_or(usize::MAX).max(1)
+        } else {
+            usize::MAX
+        };
+        by_budget.min(by_cpu).min(max_ring_keys)
     }
 
     /// Remaining unconsumed units in `reservations` for `class`.
