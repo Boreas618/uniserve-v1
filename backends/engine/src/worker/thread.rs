@@ -3036,6 +3036,7 @@ impl Thread {
                 let graphs = self.runners[index].graphs();
                 let all: Vec<Bucket> = copied.iter().chain(captured.iter()).cloned().collect();
                 let order = graphs.prepare(all, Arc::clone(next))?;
+                graphs.stage_retarget_profiles(number, sources.replaced.clone());
                 let mut runner_retargets = Vec::with_capacity(copied.len());
                 let mut runner_captured = Vec::with_capacity(captured.len());
                 for bucket in order {
@@ -3197,6 +3198,16 @@ impl Thread {
             }
             let uses = graphs.uses_snapshot();
             let order = graphs.prepare(changed.keys().cloned().collect(), Arc::clone(next))?;
+            // Candidate capture instances profiled every bucket of the new model under
+            // `keyed(serving, sources)`; stamp their tables with `number` so trial preplans and
+            // cold captures see them as current, and stage them on the serving graphs for atomic
+            // adoption at `Graphs::commit(number)` (discarded on rollback).
+            profiled
+                .instances
+                .0
+                .graphs()
+                .stamp_profile_generation(number);
+            graphs.stage_profiles(number, profiled.instances.0.graphs().profiles());
             let mut sent = Vec::new();
             let mut retargets = Vec::new();
             for bucket in order {

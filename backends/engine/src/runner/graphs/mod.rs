@@ -136,6 +136,9 @@ type Copies = Vec<ops::InputCopy>;
 #[derive(Clone, Debug, Default)]
 pub(super) struct BucketProfile {
     pub(super) table: Option<Arc<Vec<LaunchRecord>>>,
+    /// Generation number under which `table` was profiled, retargeted, or captured (`None` when
+    /// `table` is `None`; `Some(0)` during pre-serving startup meta profiling).
+    pub(super) table_generation: Option<u64>,
     pub(super) shadow: Option<u64>,
     /// The most page-locked bytes the comparison of one of the bucket's calls holds at once
     /// ([`Graphs::comparison_staging`]).
@@ -282,8 +285,18 @@ impl Profiles {
             .and_then(|profile| profile.table.as_deref().map(Vec::as_slice))
     }
 
-    pub(super) fn has_table(&self, bucket: &Bucket) -> bool {
-        self.table(bucket).is_some()
+    pub(super) fn table_entry(&self, bucket: &Bucket) -> Option<(Option<u64>, &[LaunchRecord])> {
+        self.buckets.get(bucket).and_then(|profile| {
+            profile
+                .table
+                .as_deref()
+                .map(|table| (profile.table_generation, table.as_slice()))
+        })
+    }
+
+    pub(super) fn has_table_for(&self, bucket: &Bucket, generation: u64) -> bool {
+        self.table_entry(bucket)
+            .is_some_and(|(table_gen, _)| table_gen == Some(generation))
     }
 
     pub(super) fn tables(&self) -> impl Iterator<Item = &[LaunchRecord]> {
@@ -292,18 +305,42 @@ impl Profiles {
             .filter_map(|profile| profile.table.as_deref().map(Vec::as_slice))
     }
 
-    pub(super) fn set_table(&mut self, bucket: Bucket, table: Vec<LaunchRecord>) {
-        self.buckets.entry(bucket).or_default().table = Some(Arc::new(table));
+    pub(super) fn set_table_for(
+        &mut self,
+        bucket: Bucket,
+        table: Vec<LaunchRecord>,
+        generation: u64,
+    ) {
+        let entry = self.buckets.entry(bucket).or_default();
+        entry.table = Some(Arc::new(table));
+        entry.table_generation = Some(generation);
     }
 
     pub(super) fn ensure_table(
         &mut self,
         bucket: &Bucket,
+        generation: u64,
         table: impl FnOnce() -> Vec<LaunchRecord>,
     ) {
         let entry = self.buckets.entry(bucket.clone()).or_default();
         if entry.table.is_none() {
             entry.table = Some(Arc::new(table()));
+            entry.table_generation = Some(generation);
+        }
+    }
+
+    pub(super) fn clear_tables(&mut self) {
+        for profile in self.buckets.values_mut() {
+            profile.table = None;
+            profile.table_generation = None;
+        }
+    }
+
+    pub(super) fn stamp_table_generation(&mut self, generation: u64) {
+        for profile in self.buckets.values_mut() {
+            if profile.table.is_some() {
+                profile.table_generation = Some(generation);
+            }
         }
     }
 
@@ -313,6 +350,37 @@ impl Profiles {
                 && !keep(bucket, table)
             {
                 profile.table = None;
+                profile.table_generation = None;
+            }
+        }
+    }
+
+    pub(super) fn retarget_tables(
+        &mut self,
+        replaced: &std::collections::BTreeMap<builder::Key, builder::Key>,
+        generation: u64,
+        mut keep: impl FnMut(&Bucket, &[LaunchRecord], &[LaunchRecord]) -> bool,
+    ) {
+        for (bucket, profile) in &mut self.buckets {
+            let Some(table) = &profile.table else {
+                continue;
+            };
+            let retargeted: Vec<LaunchRecord> = table
+                .iter()
+                .map(|record| {
+                    LaunchRecord::new(
+                        record.operator.clone(),
+                        record.key.retargeted(replaced),
+                        record.path.clone(),
+                    )
+                })
+                .collect();
+            if keep(bucket, table, &retargeted) {
+                profile.table = Some(Arc::new(retargeted));
+                profile.table_generation = Some(generation);
+            } else {
+                profile.table = None;
+                profile.table_generation = None;
             }
         }
     }
@@ -321,12 +389,14 @@ impl Profiles {
         &mut self,
         bucket: &Bucket,
         table: Vec<LaunchRecord>,
+        generation: u64,
         (shadow, readback): (u64, u64),
         inputs: u64,
         peak: u64,
     ) {
         let entry = self.buckets.entry(bucket.clone()).or_default();
         entry.table = Some(Arc::new(table));
+        entry.table_generation = Some(generation);
         entry.shadow = Some(shadow);
         entry.readback = Some(readback);
         entry.inputs = Some(inputs);
@@ -361,7 +431,7 @@ impl Profiles {
         self.written_layouts.extend(layouts);
     }
 
-    pub(super) fn adopt(&mut self, other: &Self) {
+    pub(super) fn adopt(&mut self, other: &Self, default_generation: u64) {
         self.peak = self.peak.max(other.peak);
         self.outputs = self.outputs.max(other.outputs);
         self.input_peak = self.input_peak.max(other.input_peak);
@@ -372,6 +442,13 @@ impl Profiles {
             let entry = self.buckets.entry(bucket.clone()).or_default();
             if let Some(table) = &incoming.table {
                 entry.table = Some(Arc::clone(table));
+                // Startup meta profiling runs under generation 0 before serving generation 1
+                // opens; adopt lifts generation-0 tables onto the adopter's serving generation
+                // while preserving explicit non-zero generations.
+                entry.table_generation = incoming
+                    .table_generation
+                    .filter(|&g| g != 0)
+                    .or(Some(default_generation));
             }
             if let Some(shadow) = incoming.shadow {
                 entry.shadow = Some(shadow);
@@ -1570,14 +1647,26 @@ impl Graphs {
     /// it writes ([`Graphs::written_layouts`]), whose differences a per-operator comparison
     /// computes.
     fn profile(&self, runner: &dyn Forward, bucket: &Bucket) -> Result<Vec<LaunchRecord>> {
-        let table = self.profile_with(bucket, runner.packages(), || {
+        let kernels = Arc::clone(&self.state.borrow().serving);
+        self.profile_for(runner, bucket, &kernels)
+    }
+
+    /// Profiles `bucket` under an explicit kernel `generation` (used both by [`Self::profile`]
+    /// with `state.serving` and by [`Self::capture`] when capturing an unprofiled or
+    /// generation-invalidated cold bucket).
+    fn profile_for(
+        &self,
+        runner: &dyn Forward,
+        bucket: &Bucket,
+        kernels: &Arc<Generation>,
+    ) -> Result<Vec<LaunchRecord>> {
+        self.profile_with_kernels(bucket, Arc::clone(kernels), runner.packages(), || {
             let outputs = runner.forward(bucket)?;
             let bytes = outputs_bytes(&outputs);
             let mut state = self.state.borrow_mut();
             state.profiles.outputs = state.profiles.outputs.max(bytes);
             Ok(())
-        })?;
-        Ok(table)
+        })
     }
 
     /// Profiles `bucket` by running `run` under the meta profile context, which the generation
@@ -1598,6 +1687,17 @@ impl Graphs {
         // The meta context keys every launch against the generation these graphs serve, so a
         // profile after a generation update compiles the updated sources, not the startup ones.
         let kernels = Arc::clone(&self.state.borrow().serving);
+        self.profile_with_kernels(bucket, kernels, packages, run)
+    }
+
+    fn profile_with_kernels(
+        &self,
+        bucket: &Bucket,
+        kernels: Arc<Generation>,
+        packages: Arc<dyn ops::Packages>,
+        run: impl FnOnce() -> Result<()>,
+    ) -> Result<Vec<LaunchRecord>> {
+        let generation = kernels.number();
         self.profile.set_kernels(kernels);
         self.profile.reset();
         self.profile.record_launches();
@@ -1608,7 +1708,7 @@ impl Graphs {
         let written = self.profile.take_written_layouts();
         let reached = self.profile.reached();
 
-        self.keep_profile(bucket, (&table, &copies), (shadow, reached));
+        self.keep_profile(bucket, (&table, &copies), generation, (shadow, reached));
         self.state
             .borrow_mut()
             .profiles
@@ -1636,7 +1736,19 @@ impl Graphs {
     /// it sizes the rank's pools, and the serving graphs, their capture instances and their
     /// captures read that pass ([`Graphs::capture`] checks every capture against it).
     pub fn adopt_profiles(&self, profiles: &Profiles) {
-        self.state.borrow_mut().profiles.adopt(profiles);
+        let mut state = self.state.borrow_mut();
+        let default_generation = state.serving.number();
+        state.profiles.adopt(profiles, default_generation);
+    }
+
+    /// Stamps every currently populated bucket launch table in these graphs as verified for
+    /// `generation` (used when handing a candidate `Change::Model` capture instance profiled
+    /// under `keyed(serving, sources)` to the capture thread for `next`).
+    pub(crate) fn stamp_profile_generation(&self, generation: u64) {
+        self.state
+            .borrow_mut()
+            .profiles
+            .stamp_table_generation(generation);
     }
 
     /// Promotes a capture or planning `Graphs` instance to match the newly committed `serving`
@@ -1650,6 +1762,7 @@ impl Graphs {
         state.serving = serving;
         state.refresh_captured_count();
         state.lifecycle = hlse_core::graph_lease::GraphLifecycle::new(number);
+        state.staged_profiles = None;
         state.profiles = profiles;
     }
 
@@ -1660,11 +1773,13 @@ impl Graphs {
         &self,
         bucket: &Bucket,
         (table, copies): (&[LaunchRecord], &Copies),
+        generation: u64,
         (shadow, reached): ((u64, u64), u64),
     ) {
         self.state.borrow_mut().profiles.record(
             bucket,
             table.to_vec(),
+            generation,
             shadow,
             input_bound(copies),
             reached,
@@ -1713,7 +1828,12 @@ impl Graphs {
         let written = context.take_written_layouts();
         // The context ran this one forward: its peak is the bucket's.
         let reached = context.peak();
-        self.keep_profile(bucket, (&table, &copies), (shadow, reached));
+        self.keep_profile(
+            bucket,
+            (&table, &copies),
+            kernels.number(),
+            (shadow, reached),
+        );
         self.state
             .borrow_mut()
             .profiles
@@ -2256,11 +2376,11 @@ impl Graphs {
         ))
     }
 
-    /// Re-profiles `bucket` against `runner` under `next` when no profile is held or the held
-    /// profile references kernel keys absent from `next` (for example, an uncaptured or
-    /// `evict_unused`-dropped bucket whose cached startup profile still points at a replaced model
-    /// generation's kernel keys). Callers still invoke [`Self::first_uses`] afterwards, so a
-    /// generation that genuinely lacks a kernel launched by `runner` is still refused.
+    /// Re-profiles `bucket` against `runner` under `next` when no profile is held for `next`'s
+    /// generation or the held profile references kernel keys absent from `next` (for example, an
+    /// uncaptured or `evict_unused`-dropped bucket whose cached profile was recorded under a prior
+    /// generation). Callers still invoke [`Self::first_uses`] afterwards, so a generation that
+    /// genuinely lacks a kernel launched by `runner` is still refused.
     pub(crate) fn refresh_profile_if_stale(
         &self,
         runner: &dyn Forward,
@@ -2270,11 +2390,14 @@ impl Graphs {
     ) -> Result<()> {
         let stale = {
             let state = self.state.borrow();
-            match state.profiles.table(bucket) {
+            match state.profiles.table_entry(bucket) {
                 None => true,
-                Some(profiled) => self
-                    .verify_generation_launches(bucket, profiled, serving, next)
-                    .is_err(),
+                Some((table_gen, profiled)) => {
+                    table_gen != Some(next.number())
+                        || self
+                            .verify_generation_launches(bucket, profiled, serving, next)
+                            .is_err()
+                }
             }
         };
         if stale {
@@ -2542,10 +2665,15 @@ impl Graphs {
         bucket: &Bucket,
         kernels: &Arc<Generation>,
     ) -> Result<Graph> {
-        // A bucket captured without a profile run is profiled here: its keys and peaks are
-        // then known, and the capture is checked against them like any other.
-        if !self.state.borrow().profiles.has_table(bucket) {
-            self.profile(runner, bucket)?;
+        // A bucket captured without a profile run for `kernels`' generation is profiled here: its
+        // keys and peaks are then known, and the capture is checked against them like any other.
+        if !self
+            .state
+            .borrow()
+            .profiles
+            .has_table_for(bucket, kernels.number())
+        {
+            self.profile_for(runner, bucket, kernels)?;
         }
         // A profile run records the symmetric buffers its forward reaches and makes none; the
         // captured forward launches over them, so the capture makes what the bucket's profile

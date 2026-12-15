@@ -2549,3 +2549,237 @@ fn media_pre_consensus_staging_leaves_driver_gate_open_for_concurrent_plan() {
             .expect("media rank must finish consensus launch");
     }
 }
+
+/// Regression for generation hot-updates leaving stale `gen=1` launch tables in `state.profiles`
+/// for uncaptured cold buckets when all old kernel keys still exist in the committed generation
+/// (e.g., switching dispatch between two resident kernels like `mxfp8_gemm -> block_linear`):
+/// 1. Raw `Graphs::commit(2)` without staged profiles invalidates uncaptured cold buckets' stale
+///    launch tables even when every prior kernel key remains in `gen=2`, so cold capture cleanly
+///    re-profiles under `gen=2` with zero `check_profile` mismatch.
+/// 2. `stage_profiles` (`Change::Model`) leaves `state.profiles` intact on `rollback`, atomically
+///    replaces cold/eager tables on `commit`, and propagates cleanly through `promote_committed`.
+/// 3. `stage_retarget_profiles` (`Change::Sources`) retargets uncaptured cold tables so
+///    `Graphs::keys()` retains them across consecutive kernel-source updates.
+#[test]
+fn generation_commit_invalidates_or_updates_uncaptured_cold_profiles_without_check_profile_mismatch()
+ {
+    platform::background::run(platform::Admission::Immediate, |background| {
+        // 1. Start at gen 1 (`deep = false`): profile BOTH `hot` and `cold`, capture ONLY `hot`.
+        let profiled = TinyRunner::new(Arc::new(crate::modules::kernels::meta_generation(0)));
+        profiled.graphs.profile_run(&profiled).unwrap();
+        let gen1 = generation_of(&profiled, 1);
+
+        let runner = TinyRunner::new(Arc::clone(&gen1));
+        runner.graphs.adopt_profiles(&profiled.graphs.profiles());
+        let hot = Bucket::decode(2, true);
+        let cold = Bucket::decode(4, true);
+        let gen1_cold_len = runner.graphs.launch_table(&cold).unwrap().len();
+        let cold_peak_before = runner
+            .graphs
+            .profiles()
+            .peak_for(std::slice::from_ref(&cold));
+
+        let g_hot_1 = runner
+            .graphs
+            .capture(background, &runner, &hot, &gen1)
+            .unwrap();
+        runner.graphs.install(&hot, 1, Some(g_hot_1)).unwrap();
+        assert_eq!(runner.graphs.needs_capture(&hot), None);
+        assert_eq!(runner.graphs.needs_capture(&cold), Some(1));
+
+        // 2. Advance to gen 2 where the model launches a DIFFERENT kernel sequence (`deep = true`),
+        //    while ALL gen 1 kernel keys still exist in `gen2`. Capture and commit ONLY `hot`.
+        runner.model.deep.store(true, Ordering::Relaxed);
+        let gen2 = Arc::new(gen1.next(2));
+        runner
+            .graphs
+            .prepare(vec![hot.clone()], Arc::clone(&gen2))
+            .unwrap();
+        let beside2 = runner.capturer(runner.graphs.beside().unwrap()).unwrap();
+        beside2
+            .graphs()
+            .examine(&*beside2, &hot, None, Some(&gen1), &gen2)
+            .unwrap();
+        let g_hot_2 = beside2
+            .graphs()
+            .capture(background, &*beside2, &hot, &gen2)
+            .unwrap();
+        runner.graphs.install(&hot, 2, Some(g_hot_2)).unwrap();
+        runner
+            .graphs
+            .switch_buckets(2, std::slice::from_ref(&hot))
+            .unwrap();
+        runner.graphs.switch(2).unwrap();
+        runner.graphs.commit(2).unwrap();
+
+        // Commit must have invalidated `cold`'s stale gen-1 launch table while preserving sizing.
+        assert!(
+            runner.graphs.launch_table(&cold).is_none(),
+            "commit without staged profiles must invalidate uncaptured cold bucket launch table"
+        );
+        assert_eq!(
+            runner
+                .graphs
+                .profiles()
+                .peak_for(std::slice::from_ref(&cold)),
+            cold_peak_before,
+            "invalidating a cold launch table must preserve its recorded peak sizing"
+        );
+
+        // Cold capture path A: `refresh_profile_if_stale` + `first_uses` + `capture` (worker cold
+        // capture path) must re-profile `cold` under gen 2 and succeed with zero mismatch.
+        let cold_cap_a = runner.capturer(runner.graphs.beside().unwrap()).unwrap();
+        cold_cap_a
+            .graphs()
+            .refresh_profile_if_stale(&*cold_cap_a, &cold, None, &gen2)
+            .unwrap();
+        let _ = cold_cap_a
+            .graphs()
+            .first_uses(&cold, None, &gen2, &FirstUses::default())
+            .unwrap();
+        let g_cold_2a = cold_cap_a
+            .graphs()
+            .capture(background, &*cold_cap_a, &cold, &gen2)
+            .unwrap();
+        assert_eq!(g_cold_2a.table.len(), gen1_cold_len + 1);
+
+        // Cold capture path B: direct `capture` (without `refresh_profile_if_stale`) must also
+        // re-profile `cold` under gen 2 cleanly.
+        let cold_cap_b = runner.capturer(runner.graphs.beside().unwrap()).unwrap();
+        let g_cold_2b = cold_cap_b
+            .graphs()
+            .capture(background, &*cold_cap_b, &cold, &gen2)
+            .unwrap();
+        assert_eq!(g_cold_2b.table.len(), gen1_cold_len + 1);
+
+        // 3. `Change::Model` staged profiles: rollback leaves serving profiles intact, and commit
+        //    installs the new model's cold-bucket table so `promote_committed` + cold capture match.
+        runner.model.deep.store(false, Ordering::Relaxed);
+        let gen3 = Arc::new(gen2.next(3));
+        let candidate = runner.capturer(runner.graphs.beside().unwrap()).unwrap();
+        candidate
+            .graphs()
+            .forward_launches(&*candidate, &hot, &gen3)
+            .unwrap();
+        candidate
+            .graphs()
+            .forward_launches(&*candidate, &cold, &gen3)
+            .unwrap();
+        candidate.graphs().stamp_profile_generation(3);
+
+        // First test rollback safety: staged profiles must be discarded on rollback.
+        runner
+            .graphs
+            .prepare(vec![hot.clone()], Arc::clone(&gen3))
+            .unwrap();
+        runner
+            .graphs
+            .stage_profiles(3, candidate.graphs().profiles());
+        runner.graphs.rollback(3).unwrap();
+        assert!(
+            runner.graphs.launch_table(&cold).is_none(),
+            "rollback must discard staged_profiles without mutating serving state.profiles"
+        );
+
+        // Now prepare, commit ONLY `hot`, promote `candidate`, and hit `cold` under gen 3.
+        runner
+            .graphs
+            .prepare(vec![hot.clone()], Arc::clone(&gen3))
+            .unwrap();
+        runner
+            .graphs
+            .stage_profiles(3, candidate.graphs().profiles());
+        let g_hot_3 = candidate
+            .graphs()
+            .capture(background, &*candidate, &hot, &gen3)
+            .unwrap();
+        runner.graphs.install(&hot, 3, Some(g_hot_3)).unwrap();
+        runner
+            .graphs
+            .switch_buckets(3, std::slice::from_ref(&hot))
+            .unwrap();
+        runner.graphs.switch(3).unwrap();
+        runner.graphs.commit(3).unwrap();
+
+        assert_eq!(
+            runner.graphs.launch_table(&cold).map(|t| t.len()),
+            Some(gen1_cold_len),
+            "Change::Model commit must adopt staged cold-bucket profile for gen 3"
+        );
+        candidate
+            .graphs()
+            .promote_committed(Arc::clone(&gen3), runner.graphs.profiles());
+        let g_cold_3 = candidate
+            .graphs()
+            .capture(background, &*candidate, &cold, &gen3)
+            .unwrap();
+        assert_eq!(g_cold_3.table.len(), gen1_cold_len);
+
+        // 4. `Change::Sources` staged retarget: uncaptured `cold` table is retargeted on commit so
+        //    `Graphs::keys()` carries the replacement module key and drops the superseded key.
+        let cold_table_3 = runner.graphs.launch_table(&cold).unwrap();
+        let old_key = cold_table_3
+            .iter()
+            .flat_map(|r| r.key.module_keys.iter())
+            .next()
+            .cloned()
+            .expect("cold table must reference at least one module key");
+        let new_key = builder::Key::parse(&"2".repeat(64)).unwrap();
+        let replaced_map = std::collections::BTreeMap::from([(old_key.clone(), new_key.clone())]);
+        let gen4 = Arc::new(
+            gen3.next(4)
+                .with_modules([(new_key.clone(), unlaunched_kernel())]),
+        );
+        runner
+            .graphs
+            .prepare(vec![hot.clone()], Arc::clone(&gen4))
+            .unwrap();
+        runner
+            .graphs
+            .stage_retarget_profiles(4, replaced_map.clone());
+        let beside4 = runner.capturer(runner.graphs.beside().unwrap()).unwrap();
+        beside4
+            .graphs()
+            .examine(&*beside4, &hot, None, Some(&gen3), &gen4)
+            .unwrap();
+        let g_hot_4 = beside4
+            .graphs()
+            .capture(background, &*beside4, &hot, &gen4)
+            .unwrap();
+        runner.graphs.install(&hot, 4, Some(g_hot_4)).unwrap();
+        runner
+            .graphs
+            .switch_buckets(4, std::slice::from_ref(&hot))
+            .unwrap();
+        runner.graphs.switch(4).unwrap();
+        runner.graphs.commit(4).unwrap();
+
+        let cold_table_4 = runner
+            .graphs
+            .launch_table(&cold)
+            .expect("Change::Sources commit must retain retargeted cold table");
+        assert!(
+            cold_table_4
+                .iter()
+                .flat_map(|r| &r.key.module_keys)
+                .any(|k| k == &new_key),
+            "retargeted cold table must carry the replacement module key"
+        );
+        assert!(
+            cold_table_4
+                .iter()
+                .flat_map(|r| &r.key.module_keys)
+                .all(|k| k != &old_key),
+            "retargeted cold table must contain no superseded gen-3 module key"
+        );
+        assert!(
+            runner
+                .graphs
+                .keys()
+                .iter()
+                .flat_map(|r| &r.key.module_keys)
+                .any(|k| k == &new_key),
+            "Graphs::keys() must expose retargeted cold/eager module keys after commit"
+        );
+    });
+}

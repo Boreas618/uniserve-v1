@@ -443,6 +443,15 @@ impl ExecutionCounts {
     }
 }
 
+/// Generation-scoped profile update staged alongside [`Graphs::prepare`] and applied atomically
+/// in [`Graphs::commit`] (or discarded in [`Graphs::rollback`]).
+pub(super) enum StagedProfiles {
+    /// Complete candidate profiles measured for a `Change::Model` update (`Worker::profile`).
+    Profiles(super::Profiles),
+    /// Module compile-key replacements for a `Change::Sources` update (identical model modules).
+    Retarget(BTreeMap<builder::Key, builder::Key>),
+}
+
 /// What changes while a runner serves.
 pub(super) struct State {
     /// The generation that serves whole: eager forwards launch its kernels, and every bucket not
@@ -460,6 +469,10 @@ pub(super) struct State {
     /// Authoritative per-bucket profile measurements (launch tables, shadow scratch, input
     /// bounds, peaks, written layouts, and adopted overall peaks).
     pub(super) profiles: super::Profiles,
+    /// Staged profile update for the in-flight prepared/trial generation (`None` for raw
+    /// `Change::Kernels` / direct `Graphs::prepare`). Applied atomically in [`Graphs::commit`] and
+    /// discarded in [`Graphs::rollback`] so rollback leaves [`Self::profiles`] untouched.
+    pub(super) staged_profiles: Option<(u64, StagedProfiles)>,
     /// The graph of each captured bucket, by the generation it was captured for.
     pub(super) graphs: HashMap<(Bucket, u64), Graph>,
     /// Phase-1 staged cold graphs validated against [`Self::lifecycle`] and awaiting group-wide
@@ -1078,6 +1091,25 @@ impl Graphs {
         state.generations.get(&number).cloned()
     }
 
+    /// Stages the candidate model's freshly measured `profiles` for in-flight generation `number`,
+    /// applied atomically in [`Graphs::commit`] and discarded in [`Graphs::rollback`].
+    pub(crate) fn stage_profiles(&self, number: u64, profiles: super::Profiles) {
+        self.state.borrow_mut().staged_profiles =
+            Some((number, StagedProfiles::Profiles(profiles)));
+    }
+
+    /// Stages the `Change::Sources` module-key replacement map `replaced` for in-flight generation
+    /// `number`, applied to uncaptured cold/eager profile tables in [`Graphs::commit`] and
+    /// discarded in [`Graphs::rollback`].
+    pub(crate) fn stage_retarget_profiles(
+        &self,
+        number: u64,
+        replaced: BTreeMap<builder::Key, builder::Key>,
+    ) {
+        self.state.borrow_mut().staged_profiles =
+            Some((number, StagedProfiles::Retarget(replaced)));
+    }
+
     /// Installs `graph` as [`Graphs::install`] does, to be instantiated at its first replay: a
     /// start's instantiation of every graph ([`Graphs::instantiate`]) and the standing update
     /// room leave it out. What a runner installs whose buckets a workload replays few of (a media
@@ -1686,21 +1718,29 @@ impl Graphs {
                 evicted_graphs.push(graph);
             }
         }
-        // Keep `state.profiles` synchronized with every graph committed by this generation so
-        // `Graphs::keys()` and subsequent kernel-source updates (including reverts) resolve
-        // replaced module keys against the active serving graphs rather than startup profiles.
-        let committed_tables: Vec<(Bucket, Vec<LaunchRecord>)> = state
+        // Keep `state.profiles` synchronized with the committed generation `number`:
+        // - Every active serving graph remaining in `state.graphs` (captured/retargeted for
+        //   `number` or explicitly kept unchanged) is authoritative for `number`.
+        // - For `Change::Model`, replace prior-generation tables with the staged candidate profiles
+        //   so cold and eager buckets reflect the new model's launches.
+        // - For `Change::Sources` (identical model modules), retarget uncaptured cold/eager tables
+        //   with `replaced` so `Graphs::keys()` retains them across consecutive source updates.
+        // - Otherwise, invalidate uncaptured buckets' prior-generation launch tables (preserving
+        //   sizing watermarks) so cold buckets never mismatch `check_profile` on first hit even
+        //   when all prior kernel keys still exist in `number`.
+        let serving_buckets: BTreeSet<Bucket> = state
             .graphs
-            .iter()
-            .filter(|((_, generation), _)| *generation == number)
-            .map(|((bucket, _), graph)| (bucket.clone(), graph.table.clone()))
+            .keys()
+            .map(|(bucket, _)| bucket.clone())
             .collect();
-        for (bucket, table) in committed_tables {
-            state.profiles.set_table(bucket, table);
-        }
-        // Drop stale profiles from uncaptured or `evict_unused`-evicted buckets of a replaced
-        // model whose launch tables still reference kernel keys absent from the committed
-        // generation `number`; future on-demand captures re-profile them against the new model.
+        let serving_tables: Vec<(Bucket, Vec<LaunchRecord>)> = serving_buckets
+            .iter()
+            .filter_map(|bucket| {
+                state
+                    .served(bucket)
+                    .map(|(_, graph)| (bucket.clone(), graph.table.clone()))
+            })
+            .collect();
         let kept_kernels: Vec<Arc<Generation>> = state
             .generations
             .iter()
@@ -1709,22 +1749,58 @@ impl Graphs {
             .collect();
         let has_device = self.device.is_some();
         let committed_gen = Arc::clone(&state.serving);
-        let committed_buckets: BTreeSet<Bucket> = state
-            .graphs
-            .keys()
-            .filter(|(_, generation)| *generation == number)
-            .map(|(bucket, _)| bucket.clone())
-            .collect();
-        state.profiles.retain_tables(|bucket, table| {
-            if committed_buckets.contains(bucket) {
-                return true;
+        let staged = state
+            .staged_profiles
+            .take()
+            .filter(|(g, _)| *g == number)
+            .map(|(_, staged)| staged);
+        match staged {
+            Some(StagedProfiles::Profiles(mut candidate)) => {
+                candidate.stamp_table_generation(number);
+                state.profiles.clear_tables();
+                state.profiles.adopt(&candidate, number);
+                for (bucket, table) in serving_tables {
+                    state.profiles.set_table_for(bucket, table, number);
+                }
+                state.profiles.retain_tables(|bucket, table| {
+                    if serving_buckets.contains(bucket) {
+                        return true;
+                    }
+                    table.iter().all(|record| {
+                        let launched = has_device
+                            || kept_kernels.iter().any(|kept| kept.contains(&record.key));
+                        !launched || committed_gen.contains(&record.key)
+                    })
+                });
             }
-            table.iter().all(|record| {
-                let launched =
-                    has_device || kept_kernels.iter().any(|kept| kept.contains(&record.key));
-                !launched || committed_gen.contains(&record.key)
-            })
-        });
+            Some(StagedProfiles::Retarget(replaced)) => {
+                state.profiles.retarget_tables(
+                    &replaced,
+                    number,
+                    |bucket, original, retargeted| {
+                        if serving_buckets.contains(bucket) {
+                            return true;
+                        }
+                        original.iter().zip(retargeted).all(|(orig, next_rec)| {
+                            let launched = has_device
+                                || kept_kernels.iter().any(|kept| kept.contains(&orig.key));
+                            !launched || committed_gen.contains(&next_rec.key)
+                        })
+                    },
+                );
+                for (bucket, table) in serving_tables {
+                    state.profiles.set_table_for(bucket, table, number);
+                }
+            }
+            None => {
+                state
+                    .profiles
+                    .retain_tables(|bucket, _| serving_buckets.contains(bucket));
+                for (bucket, table) in serving_tables {
+                    state.profiles.set_table_for(bucket, table, number);
+                }
+            }
+        }
 
         // Remove superseded generation handles; park them behind `commit_point` on GPU so their
         // kernel references stay alive until every in-flight replay on `cuda.stream` completes.
@@ -1830,6 +1906,13 @@ impl Graphs {
             if let Some(graph) = state.staged_cold.remove(&key) {
                 dropped_graphs.push(graph);
             }
+        }
+        if state
+            .staged_profiles
+            .as_ref()
+            .is_some_and(|(g, _)| *g == number)
+        {
+            state.staged_profiles = None;
         }
         let dropped_generation = state.generations.remove(&number);
         drop(state);
@@ -2911,7 +2994,9 @@ fn record_installed_graph(state: &mut State, bucket: Bucket, number: u64, graph:
     state
         .profiles
         .note_input_bound(&bucket, input_bound(&graph.copies));
-    state.profiles.ensure_table(&bucket, || graph.table.clone());
+    state
+        .profiles
+        .ensure_table(&bucket, number, || graph.table.clone());
     state.graphs.insert((bucket, number), graph);
     state.refresh_captured_count();
 }
@@ -2928,6 +3013,7 @@ impl State {
             generations,
             stamp: None,
             profiles: super::Profiles::default(),
+            staged_profiles: None,
             graphs: HashMap::new(),
             staged_cold: HashMap::new(),
             uses: HashMap::new(),
