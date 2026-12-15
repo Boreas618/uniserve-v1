@@ -319,12 +319,30 @@ impl fmt::Display for ErrorCode {
 pub struct TimingCounters {
     /// Time spent waiting for worker execution, in microseconds.
     pub queued_us: u64,
-    /// Time spent executing device work, in microseconds.
+    /// Host launch-to-landing latency for device work (includes stream queue delay and any
+    /// intervening fenced work), in microseconds.
     pub device_us: u64,
+    /// Hardware GPU execution time measured between CUDA start/end events around the step's
+    /// forward launch, in microseconds. Zero when the runner has no hardware event timing.
+    #[serde(default)]
+    pub gpu_exec_us: u64,
     /// Time spent transferring completion data, in microseconds.
     pub copy_us: u64,
     /// Time spent processing the completion on the host, in microseconds.
     pub host_us: u64,
+}
+
+impl TimingCounters {
+    /// Hardware GPU execution duration of the serving step for duty-cycle accounting, falling back
+    /// to `device_us` only for runners without hardware CUDA event timing.
+    pub fn serving_gpu_exec(&self) -> std::time::Duration {
+        let us = if self.gpu_exec_us > 0 {
+            self.gpu_exec_us
+        } else {
+            self.device_us
+        };
+        std::time::Duration::from_micros(us)
+    }
 }
 
 /// One materialized media artifact: a sealed anonymous memory file the media host wrote and
