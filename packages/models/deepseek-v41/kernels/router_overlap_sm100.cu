@@ -1712,11 +1712,10 @@ __device__ __forceinline__ void align_from_bitmask_unified(
   __syncthreads();
 
   if constexpr (kThreads == 512 && kTop == 6) {
-    // 512 threads = 2 threads/token (`tokens <= 256`): `word = t >> 5 = warp >> 1` is
-    // warp-uniform (zero warp divergence, zero `at / 6` integer division, 3 routes/thread).
-    const int t = tid >> 1;
+    // 512 threads = 2 threads/token per 256-token pass: `word = t >> 5` is warp-uniform
+    // (zero warp divergence, zero `at / 6` integer division, 3 routes/thread per pass).
     const int s0 = (tid & 1) * 3;
-    if (t < tokens) {
+    for (int t = tid >> 1; t < tokens; t += kThreads >> 1) {
       const int word = t >> 5;
       const uint32_t low_mask = (1u << (t & 31)) - 1u;
 #pragma unroll
@@ -1734,14 +1733,14 @@ __device__ __forceinline__ void align_from_bitmask_unified(
       }
     }
   } else if constexpr (kThreads == 512 && kTop == 3) {
-    // 512 threads = 1 thread/token for `tid < tokens <= 256`: `word = tid >> 5 = warp` is
-    // warp-uniform (zero warp divergence, zero `at / 3` integer division, 3 routes/thread).
-    if (tid < tokens) {
-      const int word = tid >> 5;
-      const uint32_t low_mask = (1u << (tid & 31)) - 1u;
+    // 512 threads = 1 thread/token per 512-token pass: `word = t >> 5` is warp-uniform
+    // (zero warp divergence, zero `at / 3` integer division, 3 routes/thread per pass).
+    for (int t = tid; t < tokens; t += kThreads) {
+      const int word = t >> 5;
+      const uint32_t low_mask = (1u << (t & 31)) - 1u;
 #pragma unroll
       for (int s = 0; s < 3; ++s) {
-        const int at = tid * 3 + s;
+        const int at = t * 3 + s;
         const uint16_t local = s_route_local[at];
         if (local != 0xFFFFu) {
           int rank = 0;
@@ -2802,9 +2801,8 @@ __device__ __forceinline__ void router_route_align_multi_sk_16w_4w_impl(
   __syncthreads();
 
   if constexpr (kTop == 6) {
-    const int t = tid >> 1;
     const int s0 = (tid & 1) * 3;
-    if (t < tokens) {
+    for (int t = tid >> 1; t < tokens; t += kThreads >> 1) {
       const int32_t* row = routes_ptr + static_cast<int64_t>(t) * 12 + s0;
       const int word = t >> 5;
       const uint32_t bit = 1u << (t & 31);
@@ -2822,15 +2820,15 @@ __device__ __forceinline__ void router_route_align_multi_sk_16w_4w_impl(
       }
     }
   } else {
-    if (tid < tokens) {
-      const int32_t* row = routes_ptr + static_cast<int64_t>(tid) * (2 * kTop);
-      const int word = tid >> 5;
-      const uint32_t bit = 1u << (tid & 31);
+    for (int t = tid; t < tokens; t += kThreads) {
+      const int32_t* row = routes_ptr + static_cast<int64_t>(t) * (2 * kTop);
+      const int word = t >> 5;
+      const uint32_t bit = 1u << (t & 31);
 #pragma unroll
       for (int s = 0; s < kTop; ++s) {
         const int eid = ld_relaxed_gpu_i32(row + s);
         const int local = eid - first;
-        const int at = tid * kTop + s;
+        const int at = t * kTop + s;
         if (static_cast<unsigned>(local) < static_cast<unsigned>(held)) {
           sh.align.route_local[at] = static_cast<uint16_t>(local);
           atomicOr(&sh.align.mask[word][local], bit);
@@ -2994,9 +2992,8 @@ __device__ __forceinline__ void router_route_align_multi_sk_16w_1w_impl(
   __syncthreads();
 
   if constexpr (kTop == 6) {
-    const int t = tid >> 1;
     const int s0 = (tid & 1) * 3;
-    if (t < tokens) {
+    for (int t = tid >> 1; t < tokens; t += kThreads >> 1) {
       const int32_t* row = routes_ptr + static_cast<int64_t>(t) * 12 + s0;
       const int word = t >> 5;
       const uint32_t bit = 1u << (t & 31);
@@ -3014,15 +3011,15 @@ __device__ __forceinline__ void router_route_align_multi_sk_16w_1w_impl(
       }
     }
   } else {
-    if (tid < tokens) {
-      const int32_t* row = routes_ptr + static_cast<int64_t>(tid) * (2 * kTop);
-      const int word = tid >> 5;
-      const uint32_t bit = 1u << (tid & 31);
+    for (int t = tid; t < tokens; t += kThreads) {
+      const int32_t* row = routes_ptr + static_cast<int64_t>(t) * (2 * kTop);
+      const int word = t >> 5;
+      const uint32_t bit = 1u << (t & 31);
 #pragma unroll
       for (int s = 0; s < kTop; ++s) {
         const int eid = ld_relaxed_gpu_i32(row + s);
         const int local = eid - first;
-        const int at = tid * kTop + s;
+        const int at = t * kTop + s;
         if (static_cast<unsigned>(local) < static_cast<unsigned>(held)) {
           sh.align.route_local[at] = static_cast<uint16_t>(local);
           atomicOr(&sh.align.mask[word][local], bit);
@@ -3164,9 +3161,8 @@ __device__ __forceinline__ void align_from_bitmask_coop(
 
   // Division-free token-major scatter using L2-coherent stores (matching cooperative fill scope).
   if constexpr (kThreads == 512 && kTop == 6) {
-    const int t = tid >> 1;
     const int s0 = (tid & 1) * 3;
-    if (t < tokens) {
+    for (int t = tid >> 1; t < tokens; t += kThreads >> 1) {
       const int word = t >> 5;
       const uint32_t low_mask = (1u << (t & 31)) - 1u;
 #pragma unroll

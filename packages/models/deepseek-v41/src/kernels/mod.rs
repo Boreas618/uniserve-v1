@@ -647,6 +647,11 @@ mod tests {
             eval_cuda_expr(cuda_constexpr_rhs(router_overlap, "kMaxAlignWords")) * 32,
             router::ROUTER_ROUTE_ALIGN_MAX_TOKENS
         );
+        // Guard against single-pass `const int t = tid >> 1;` truncation on `tokens > 256`.
+        assert!(
+            !router_overlap.contains("const int t = tid >> 1;"),
+            "router_overlap_sm100.cu must loop `t += kThreads >> 1` when kMaxAlignTokens > 256"
+        );
         let shared_up = include_str!("../../kernels/moe_shared_up_sm100.cu");
         assert_eq!(
             eval_cuda_expr(cuda_constexpr_rhs(shared_up, "kSharedUpDsmemMaxRows")),
