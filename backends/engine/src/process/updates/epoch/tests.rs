@@ -4650,24 +4650,34 @@ fn grow_round_and_promote_restore_missing_reserved_segment_before_serving_or_rw_
         let rw_num = opened.regions[0].0;
         let ro_num = opened.regions[1].0;
 
+        let ro_held = Arc::new(Mutex::new(0_u32));
         let ro_mapped = Arc::new(Mutex::new(0_u32));
         let rw_mapped = Arc::new(Mutex::new(0_u32));
+        let free_slots = Arc::new(Mutex::new(0_u32));
         let allow_ro_fit = Arc::new(AtomicBool::new(false));
+        let allow_ro_create = Arc::new(AtomicBool::new(false));
+        let park_ro_create = Arc::new(AtomicBool::new(false));
         let created_order = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let created_targets = Arc::new(Mutex::new(Vec::<(u8, Option<u32>)>::new()));
         let promote_ops = Arc::new(Mutex::new(Vec::<&'static str>::new()));
 
+        let ro_held_bg = Arc::clone(&ro_held);
         let ro_mapped_bg = Arc::clone(&ro_mapped);
         let rw_mapped_bg = Arc::clone(&rw_mapped);
+        let free_slots_bg = Arc::clone(&free_slots);
         let allow_ro_fit_bg = Arc::clone(&allow_ro_fit);
+        let allow_ro_create_bg = Arc::clone(&allow_ro_create);
+        let park_ro_create_bg = Arc::clone(&park_ro_create);
         let created_order_bg = Arc::clone(&created_order);
+        let created_targets_bg = Arc::clone(&created_targets);
         let promote_ops_bg = Arc::clone(&promote_ops);
 
         let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
         let address = listener.endpoint().to_string();
         let peer_thread = std::thread::spawn(move || {
             let mut channel = register(&address, 1, 1, LONG).unwrap();
-            let make_table = |mapped: u32| CacheTable {
-                held: mapped,
+            let make_table = |held: u32, mapped: u32| CacheTable {
+                held,
                 mapped,
                 segments: (0..4_u32)
                     .map(|ordinal| CacheSegment {
@@ -4703,26 +4713,30 @@ fn grow_round_and_promote_restore_missing_reserved_segment_before_serving_or_rw_
                             DataOperation::DualPoolUnits { .. } => {
                                 let ro = *ro_mapped_bg.lock().unwrap() * SEG_UNITS;
                                 let rw = *rw_mapped_bg.lock().unwrap() * SEG_UNITS;
+                                let free = *free_slots_bg.lock().unwrap() * SEG_UNITS;
                                 MainProcessResponse::Operated {
-                                    reply: OperatedReply::DualPool(Some((ro, rw, 0, SEG_UNITS))),
+                                    reply: OperatedReply::DualPool(Some((ro, rw, free, SEG_UNITS))),
                                 }
                             }
                             DataOperation::DualLayout { .. } => MainProcessResponse::Operated {
                                 reply: OperatedReply::DualLayout(None),
                             },
                             DataOperation::SegmentTables { region, .. } => {
-                                let mapped = if region == ro_num {
-                                    *ro_mapped_bg.lock().unwrap()
+                                let (held, mapped) = if region == ro_num {
+                                    (*ro_held_bg.lock().unwrap(), *ro_mapped_bg.lock().unwrap())
                                 } else {
-                                    *rw_mapped_bg.lock().unwrap()
+                                    let m = *rw_mapped_bg.lock().unwrap();
+                                    (m, m)
                                 };
                                 MainProcessResponse::Operated {
-                                    reply: OperatedReply::Tables(vec![Some(make_table(mapped))]),
+                                    reply: OperatedReply::Tables(vec![Some(make_table(
+                                        held, mapped,
+                                    ))]),
                                 }
                             }
                             DataOperation::FittingSegments { region, .. } => {
                                 let cur = if region == ro_num {
-                                    *ro_mapped_bg.lock().unwrap()
+                                    *ro_held_bg.lock().unwrap()
                                 } else {
                                     *rw_mapped_bg.lock().unwrap()
                                 };
@@ -4745,22 +4759,60 @@ fn grow_round_and_promote_restore_missing_reserved_segment_before_serving_or_rw_
                             }
                             DataOperation::CreateSegments { region, to, .. } => {
                                 created_order_bg.lock().unwrap().push(region);
+                                created_targets_bg.lock().unwrap().push((region, to));
                                 if region == ro_num {
-                                    promote_ops_bg.lock().unwrap().push("create_ro");
-                                }
-                                let new_mapped = if region == ro_num {
-                                    let mut g = ro_mapped_bg.lock().unwrap();
-                                    *g = to.unwrap_or(4);
-                                    *g
+                                    if !allow_ro_create_bg.load(Ordering::Acquire) {
+                                        MainProcessResponse::failed_error(
+                                            crate::executor::messages::MainProcessResponseError::quota(
+                                                "no reclaimable quota remains for kv_ro segment 0",
+                                            ),
+                                            &[],
+                                            0,
+                                        )
+                                    } else {
+                                        promote_ops_bg.lock().unwrap().push("create_ro");
+                                        let target = to.unwrap_or(4);
+                                        let mut h = ro_held_bg.lock().unwrap();
+                                        let mut m = ro_mapped_bg.lock().unwrap();
+                                        let added = target.saturating_sub(*h);
+                                        *h = (*h).max(target);
+                                        if park_ro_create_bg.load(Ordering::Acquire) {
+                                            *free_slots_bg.lock().unwrap() += added;
+                                        } else {
+                                            *m = (*m).saturating_add(added);
+                                        }
+                                        MainProcessResponse::Operated {
+                                            reply: OperatedReply::Tables(vec![Some(make_table(
+                                                *h, *m,
+                                            ))]),
+                                        }
+                                    }
                                 } else {
                                     let mut g = rw_mapped_bg.lock().unwrap();
                                     *g = to.unwrap_or(4);
-                                    *g
-                                };
+                                    MainProcessResponse::Operated {
+                                        reply: OperatedReply::Tables(vec![Some(make_table(
+                                            *g, *g,
+                                        ))]),
+                                    }
+                                }
+                            }
+                            DataOperation::MapFreeSegments { region, count, .. } => {
+                                assert_eq!(region, ro_num);
+                                promote_ops_bg.lock().unwrap().push("map_free_ro");
+                                let mut free = free_slots_bg.lock().unwrap();
+                                let moved = (*free).min(count);
+                                *free -= moved;
+                                let mut m = ro_mapped_bg.lock().unwrap();
+                                *m += moved;
+                                let ro = *m * SEG_UNITS;
+                                let rw = *rw_mapped_bg.lock().unwrap() * SEG_UNITS;
+                                let remaining_free = *free * SEG_UNITS;
                                 MainProcessResponse::Operated {
-                                    reply: OperatedReply::Tables(vec![Some(make_table(
-                                        new_mapped,
-                                    ))]),
+                                    reply: OperatedReply::MappedFree {
+                                        pool: Some((ro, rw, remaining_free, SEG_UNITS)),
+                                        mapped: moved,
+                                    },
                                 }
                             }
                             DataOperation::Places { .. } => MainProcessResponse::Operated {
@@ -4814,8 +4866,9 @@ fn grow_round_and_promote_restore_missing_reserved_segment_before_serving_or_rw_
             }
         });
 
-        // Case 1: `grow_round` when `kv_ro` segment 0 cannot fit (`allow_ro_fit = false`) must
-        // NOT steal quota into `kv_rw`.
+        // Case 1: `grow_round` when `kv_ro` segment 0 cannot fit (`allow_ro_fit = false`) stays
+        // opportunistic (never calls `CreateSegments`/reclaim) and must NOT steal quota into
+        // `kv_rw`.
         let mut blocked = BTreeSet::new();
         let (created, _) = super::grow_round(
             background,
@@ -4829,13 +4882,15 @@ fn grow_round_and_promote_restore_missing_reserved_segment_before_serving_or_rw_
         assert_eq!(created, 0);
         assert!(
             created_order.lock().unwrap().is_empty(),
-            "kv_rw must not allocate ahead of unmapped reserved kv_ro segment 0"
+            "grow_round must neither reclaim kv_ro nor allocate kv_rw ahead of unmapped kv_ro seg 0"
         );
 
-        // Case 2: `epoch::promote` with production `kv_ro (reserved = 0)`, `ro_mapped == 0`, and
-        // `allow_ro_fit = false` refuses to resume `Serving` AND does not run `GrowStepPages`
-        // ahead of missing `VA_ARENA_BASE + 0`.
+        // Case 2: `epoch::promote` with `allow_ro_fit = false` and hard quota refusal on
+        // `CreateSegments` (`allow_ro_create = false`) still refuses to resume `Serving` AND does
+        // not run `GrowStepPages` ahead of missing `VA_ARENA_BASE + 0`.
         promote_ops.lock().unwrap().clear();
+        created_order.lock().unwrap().clear();
+        created_targets.lock().unwrap().clear();
         let err = super::promote(
             background,
             std::slice::from_ref(&tx),
@@ -4843,11 +4898,12 @@ fn grow_round_and_promote_restore_missing_reserved_segment_before_serving_or_rw_
             &binding,
             false,
         )
-        .expect_err("promote must refuse to serve when reserved kv_ro segment 0 is unmapped");
+        .expect_err("promote must refuse to serve when CreateSegments fails for kv_ro seg 0");
         assert!(
             format!("{err:#}").contains("reserved leading segments"),
             "{err:#}"
         );
+        assert_eq!(*created_targets.lock().unwrap(), vec![(ro_num, Some(1))]);
         assert!(
             !saw_resume.load(Ordering::Acquire),
             "failed promote must never send Resume"
@@ -4857,8 +4913,36 @@ fn grow_round_and_promote_restore_missing_reserved_segment_before_serving_or_rw_
             "failed promote must not consume quota in GrowStepPages before restoring kv_ro seg 0"
         );
 
-        // Case 3: once room exists (`allow_ro_fit = true`), `grow_round` restores `kv_ro`
-        // segment 0 strictly BEFORE growing `kv_rw`.
+        // Case 3: tight-quota `epoch::promote` (`allow_ro_fit = false`, simulating `fits = 0` with
+        // reclaimable predecessor bytes `elsewhere > 0`, `allow_ro_create = true`) MUST call
+        // `CreateSegments` directly to reclaim `kv_ro` segment 0 strictly BEFORE `GrowStepPages`
+        // and `Resume` instead of failing on `fits = 0`.
+        allow_ro_create.store(true, Ordering::Release);
+        created_order.lock().unwrap().clear();
+        created_targets.lock().unwrap().clear();
+        promote_ops.lock().unwrap().clear();
+        super::promote(
+            background,
+            std::slice::from_ref(&tx),
+            Some(&head),
+            &binding,
+            false,
+        )
+        .expect("tight-quota promote must reclaim missing reserved segment 0 via CreateSegments");
+        assert_eq!(*ro_mapped.lock().unwrap(), 1);
+        assert_eq!(*created_targets.lock().unwrap(), vec![(ro_num, Some(1))]);
+        assert_eq!(
+            *promote_ops.lock().unwrap(),
+            vec!["create_ro", "grow_step_pages"],
+            "promote must restore kv_ro segment 0 BEFORE GrowStepPages consumes quota"
+        );
+        assert!(saw_resume.load(Ordering::Acquire));
+
+        // Case 4: reset `ro_held = 0, ro_mapped = 0`; once local room exists (`allow_ro_fit =
+        // true`), `grow_round` restores `kv_ro` segment 0 strictly BEFORE growing `kv_rw`.
+        *ro_held.lock().unwrap() = 0;
+        *ro_mapped.lock().unwrap() = 0;
+        created_order.lock().unwrap().clear();
         allow_ro_fit.store(true, Ordering::Release);
         let (created, _) = super::grow_round(
             background,
@@ -4878,10 +4962,18 @@ fn grow_round_and_promote_restore_missing_reserved_segment_before_serving_or_rw_
             "reserved kv_ro segment 0 must be created before writable kv_rw segments"
         );
 
-        // Case 4: reset `ro_mapped = 0` and verify `epoch::promote(..., readied = false)`
-        // restores `kv_ro` segment 0 strictly BEFORE `GrowStepPages` and `Resume`.
+        // Case 5: `DualPool` cross-subregion ownership skew (`ro_held = 1`, `ro_mapped = 0`,
+        // `free_slots = 0`) where `CreateSegments` parks the new handle into `free_slots`:
+        // `promote` must request `to = held + (needed - mapped) = 2` (so `prepare_restore_subregion`
+        // does not no-op on `target <= owned`) and map the parked handle into `kv_ro` BEFORE
+        // `GrowStepPages` and `Resume`.
+        *ro_held.lock().unwrap() = 1;
         *ro_mapped.lock().unwrap() = 0;
-        created_order.lock().unwrap().clear();
+        *free_slots.lock().unwrap() = 0;
+        allow_ro_fit.store(false, Ordering::Release);
+        park_ro_create.store(true, Ordering::Release);
+        saw_resume.store(false, Ordering::Release);
+        created_targets.lock().unwrap().clear();
         promote_ops.lock().unwrap().clear();
         super::promote(
             background,
@@ -4890,13 +4982,15 @@ fn grow_round_and_promote_restore_missing_reserved_segment_before_serving_or_rw_
             &binding,
             false,
         )
-        .expect("promote restores missing reserved segment 0 before resuming");
+        .expect("promote restores parked reserved segment 0 when held > mapped");
+        assert_eq!(*ro_held.lock().unwrap(), 2);
         assert_eq!(*ro_mapped.lock().unwrap(), 1);
-        assert_eq!(*created_order.lock().unwrap(), vec![ro_num]);
+        assert_eq!(*free_slots.lock().unwrap(), 0);
+        assert_eq!(*created_targets.lock().unwrap(), vec![(ro_num, Some(2))]);
         assert_eq!(
             *promote_ops.lock().unwrap(),
-            vec!["create_ro", "grow_step_pages"],
-            "promote must restore kv_ro segment 0 BEFORE GrowStepPages consumes quota"
+            vec!["create_ro", "map_free_ro", "grow_step_pages"],
+            "promote must create, map parked free handle, then GrowStepPages"
         );
         assert!(saw_resume.load(Ordering::Acquire));
 

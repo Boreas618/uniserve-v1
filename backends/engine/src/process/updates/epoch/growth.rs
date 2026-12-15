@@ -196,14 +196,17 @@ pub(super) fn reserved_leading_segments(
     u32::try_from(segments.len()).unwrap_or(u32::MAX)
 }
 
-/// Ensures every device KV region with `reserved > 0` in `filter_groups` (or all groups when
-/// `None`) maps at least the leading segments covering `[0, reserved)` (such as `ImmutableArena`
-/// segment 0 at `VA_ARENA_BASE + 0`, the padding-gather page read by captured CUDA graphs).
+/// Ensures every device KV region with `reserved > 0` or a required leading segment (`VA_ARENA_BASE
+/// + 0`, the padding-gather page read by captured CUDA graphs) in `filter_groups` (or all groups
+/// when `None`) maps its leading prefix.
 ///
-/// When `require_mapped` is `true` (`epoch::promote`), any region that still maps fewer than its
-/// reserved segments after attempting free-pool mapping and bounded quota growth returns an error
-/// rather than opening `Serving` with `VA_ARENA_BASE + 0` unmapped. When `require_mapped` is
-/// `false` (`grow_round`), quota refusal is deferred cleanly and reported via the returned
+/// When `require_mapped` is `true` (`epoch::promote`), after attempting zero-allocation free-pool
+/// mapping, any remaining unmapped leading prefix is allocated directly via
+/// [`WeightBinding::create_segments`] so tight-quota promotion enters Storage Server reclaim
+/// against a retiring predecessor instead of bailing on `fitting_segments` (`fits = 0`), returning
+/// an error on hard refusal rather than opening `Serving` with `VA_ARENA_BASE + 0` unmapped. When
+/// `require_mapped` is `false` (`grow_round`), allocation stays opportunistic via
+/// [`WeightBinding::grow_segments`] (no reclaim), and quota deferral is reported via the returned
 /// `shortfall` flag so writable (`kv_rw`) growth does not steal quota ahead of an unmapped
 /// reserved prefix.
 pub(super) fn restore_reserved_segments(
@@ -312,9 +315,36 @@ pub(super) fn restore_reserved_segments(
         }
 
         // 2. If reserved segments remain unmapped, allocate only the missing leading prefix.
+        //
+        // When `require_mapped` is true (`epoch::promote`), call `create_segments` directly rather
+        // than gating on `fitting_segments` (`grow_segments`), which checks only local unallocated
+        // quota and returns `Ok(None)` (`fits = 0`) whenever a retiring predecessor still occupies
+        // reclaimable GPU quota `elsewhere`. Calling `create_segments` enters Storage Server's
+        // normal reclaim path (with atomic cross-host rollback on hard refusal). When
+        // `require_mapped` is false (`grow_round`), stay opportunistic via `grow_segments` so
+        // background growth never stalls inside reclaim.
         if mapped < needed {
-            let missing = needed - mapped;
-            match binding.grow_segments(background, &groups, number, Some(missing)) {
+            let outcome = if require_mapped {
+                let target_to = tables
+                    .iter()
+                    .flatten()
+                    .map(|table| {
+                        let cap = u32::try_from(table.segments.len()).unwrap_or(u32::MAX);
+                        table
+                            .held
+                            .saturating_add(needed.saturating_sub(table.mapped))
+                            .min(cap)
+                    })
+                    .max()
+                    .unwrap_or(needed);
+                binding
+                    .create_segments(background, &groups, number, Some(target_to))
+                    .map(Some)
+            } else {
+                let missing = needed - mapped;
+                binding.grow_segments(background, &groups, number, Some(missing))
+            };
+            match outcome {
                 Ok(Some(grown)) => {
                     tables = grown;
                     changed = true;
@@ -341,6 +371,13 @@ pub(super) fn restore_reserved_segments(
                         %error,
                         "reserved segment restoration deferred by device quota"
                     );
+                }
+                Err(error) if require_mapped => {
+                    return Err(anyhow::Error::new(error).context(format!(
+                        "region {name} lacks its reserved leading segments ({mapped} of {needed} \
+                         mapped for reserved={reserved}); refusing to resume serving with \
+                         reserved padding-gather pages unmapped"
+                    )));
                 }
                 Err(error) => return Err(error.into()),
             }
