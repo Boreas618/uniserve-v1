@@ -6,14 +6,16 @@
 //! - **A lender of this host** lends in this host's pool: its ranks' places are this server's,
 //!   and the pool holds the blocks the task reads. A read and a push are the same copy here.
 //! - **A lender of another host** is borrowed from its Storage Server
-//!   ([`storage::protocol::Request::Borrow`]) by a helper, which keeps the connection, and with
-//!   it the borrow, until the task's parts ended, then returns the lend
-//!   ([`storage::protocol::Request::Return`]). The task ends well only once the lender
-//!   acknowledged the return: a borrow whose connection failed meanwhile may have been revoked
-//!   there and its blocks given again while the import read them. A read runs on the Transfer
-//!   Server of each destination's host, which READs the lender's units; a push runs on the
-//!   lender's host, whose Transfer Server WRITEs them into this host's units, which it reaches
-//!   at the address the connection leaves this host from.
+//!   ([`storage::protocol::Request::Borrow`]) over a persistent multiplexed peer connection
+//!   ([`PeerBorrowPool`]), which keeps the connection, and with it every active borrow on that
+//!   connection generation, until each task's parts ended, then returns each lend
+//!   ([`storage::protocol::Request::Return`]) on the same connection. A successful import ends
+//!   well only once the lender acknowledged the return on that same connection generation: a
+//!   borrow whose connection failed meanwhile may have been revoked there and its blocks given
+//!   again while the import read them. A read runs on the Transfer Server of each destination's
+//!   host, which READs the lender's units; a push runs on the lender's host, whose Transfer
+//!   Server WRITEs them into this host's units, which it reaches at the address the connection
+//!   leaves this host from.
 //!
 //! Every import of a lend ends its lend once its task's parts ended, whatever its result: a lend
 //! of this host by the pool ([`crate::buffer_pool::BufferPool::give_back`]) once the pool took
@@ -21,16 +23,21 @@
 //! running owner of this host's shared blocks (`ImportWork::lent` false, an update's pre-copy)
 //! ends no lend.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::pipe::{PipeFlags, pipe_with};
+use rustix::time::Timespec;
 use storage::Location;
 use storage::client::Wait;
 use storage::protocol::{
-    ArenaClass, Bandwidths, Event, Lent, LentRank, LinkEnd, Priority, Region, Span,
+    ArenaClass, Bandwidths, ClientMessage, Event, Lent, LentRank, LinkEnd, Priority, Region,
+    Request, Response, Role, ServerMessage, Span,
 };
 use storage::runtime::{Lender, OwnerId, TransportCode};
 use storage::{Client, Result};
@@ -45,15 +52,215 @@ use crate::Secrets;
 use crate::buffer_pool::{ImportWork, NamedPage};
 use crate::server::{Handling, invalid, resource};
 
-/// Why the main loop tells a `lend-borrow` helper thread to return its remote lend.
+/// Why the main loop tells the persistent peer borrow channel to return a remote lend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::server::sessions) enum BorrowRelease {
-    /// Every part of the active import finished normally; return the lend and deliver
-    /// `Notice::Returned` so the task completes.
+    /// Every part of the active import succeeded; return the lend on the same TCP connection
+    /// generation that opened the borrow and deliver `Notice::Returned` so the task completes
+    /// only once the lender confirms the borrow stood throughout the copy.
     Complete,
-    /// Every lost remote part of a quarantined import proved stopped via `ConfirmStopped`;
-    /// return the lend cleanly and exit the helper thread without emitting `Notice::Returned`.
+    /// The import already failed/cancelled or every lost remote part of a quarantined import
+    /// proved stopped via `ConfirmStopped`; return the lend cleanly on the persistent channel
+    /// without emitting `Notice::Returned`.
     Reclaimed,
+}
+
+/// Handle releasing one remote borrow held on a persistent [`PeerBorrowPool`] channel.
+pub(in crate::server::sessions) struct BorrowHandle {
+    number: u64,
+    session: u32,
+    owner: u64,
+    tx: mpsc::Sender<PeerBorrowCommand>,
+    wake: Arc<OwnedFd>,
+}
+
+impl BorrowHandle {
+    /// Queues `Request::Return` for this borrow on its persistent peer channel.
+    pub(in crate::server::sessions) fn release(self, reason: BorrowRelease) {
+        let _ = self.tx.send(PeerBorrowCommand::Release {
+            number: self.number,
+            session: self.session,
+            owner: self.owner,
+            reason,
+        });
+        let _ = rustix::io::write(&*self.wake, b"x");
+    }
+}
+
+enum PeerBorrowCommand {
+    Borrow {
+        number: u64,
+        work: ImportWork,
+    },
+    Release {
+        number: u64,
+        session: u32,
+        owner: u64,
+        reason: BorrowRelease,
+    },
+    ReturnStanding {
+        number: u64,
+        session: u32,
+        owner: u64,
+    },
+}
+
+/// Persistent per-`(endpoint, deployment)` multiplexed TCP peer borrow channels owned by
+/// [`Sessions`].
+///
+/// Reuses one long-lived, non-blocking, request-ID-multiplexed peer Storage Server connection
+/// per remote `(endpoint, deployment)` across all concurrent cross-host `Request::Borrow` and
+/// `Request::Return` RPCs, eliminating per-handoff OS thread creation, TCP handshakes, and
+/// peer-secret authentication while preserving strict connection-generation proof that each
+/// borrow stood until its copy completed.
+#[derive(Default)]
+pub(in crate::server::sessions) struct PeerBorrowPool {
+    channels: BTreeMap<(String, String), PeerBorrowChannel>,
+}
+
+impl PeerBorrowPool {
+    fn channel(
+        &mut self,
+        endpoint: &str,
+        deployment: &str,
+        notifier: &Notifier,
+        secrets: &Secrets,
+    ) -> io::Result<&PeerBorrowChannel> {
+        let key = (endpoint.to_owned(), deployment.to_owned());
+        let needs_spawn = self
+            .channels
+            .get(&key)
+            .is_none_or(|channel| !channel.is_alive());
+        if needs_spawn {
+            let channel = PeerBorrowChannel::spawn(
+                endpoint.to_owned(),
+                deployment.to_owned(),
+                notifier.clone(),
+                secrets.clone(),
+            )?;
+            self.channels.insert(key.clone(), channel);
+        }
+        #[expect(
+            clippy::expect_used,
+            reason = "key was just verified live or freshly inserted above"
+        )]
+        Ok(self
+            .channels
+            .get(&key)
+            .expect("peer borrow channel present"))
+    }
+
+    /// Submits a remote `Request::Borrow` for import `number` on the persistent multiplexed
+    /// channel to `(endpoint, deployment)` and returns its [`BorrowHandle`].
+    pub(super) fn borrow(
+        &mut self,
+        (notifier, secrets): (&Notifier, &Secrets),
+        number: u64,
+        (endpoint, deployment): (&str, &str),
+        work: ImportWork,
+    ) -> io::Result<BorrowHandle> {
+        let (session, owner) = (work.lender.session, work.lender.owner.0);
+        let channel = self.channel(endpoint, deployment, notifier, secrets)?;
+        let handle = BorrowHandle {
+            number,
+            session,
+            owner,
+            tx: channel.tx.clone(),
+            wake: Arc::clone(&channel.wake),
+        };
+        channel.send(PeerBorrowCommand::Borrow { number, work })?;
+        Ok(handle)
+    }
+
+    /// Submits a zero-page `Request::Return` for a remote standing lend on the persistent
+    /// multiplexed channel to `(endpoint, deployment)`.
+    pub(super) fn return_standing(
+        &mut self,
+        (notifier, secrets): (&Notifier, &Secrets),
+        number: u64,
+        (endpoint, deployment): (&str, &str),
+        (session, owner): (u32, u64),
+    ) -> io::Result<()> {
+        let channel = self.channel(endpoint, deployment, notifier, secrets)?;
+        channel.send(PeerBorrowCommand::ReturnStanding {
+            number,
+            session,
+            owner,
+        })
+    }
+}
+
+struct PeerBorrowChannel {
+    tx: mpsc::Sender<PeerBorrowCommand>,
+    wake: Arc<OwnedFd>,
+    closing: Arc<AtomicBool>,
+    stop: hosts::Stop,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PeerBorrowChannel {
+    fn spawn(
+        endpoint: String,
+        deployment: String,
+        notifier: Notifier,
+        secrets: Secrets,
+    ) -> io::Result<Self> {
+        let (wake_reader, wake_writer) =
+            pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK).map_err(io::Error::from)?;
+        let wake = Arc::new(wake_writer);
+        let closing = Arc::new(AtomicBool::new(false));
+        let (stop, stopped) = hosts::Stop::new()?;
+        let (tx, rx) = mpsc::channel();
+        let thread_closing = Arc::clone(&closing);
+        let handle = std::thread::Builder::new()
+            .name("lend-peer-borrow".into())
+            .spawn(move || {
+                run_peer_borrow_channel(
+                    endpoint,
+                    deployment,
+                    notifier,
+                    secrets,
+                    rx,
+                    wake_reader,
+                    stopped,
+                    thread_closing,
+                );
+            })?;
+        Ok(Self {
+            tx,
+            wake,
+            closing,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    fn is_alive(&self) -> bool {
+        self.handle
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished())
+    }
+
+    fn send(&self, command: PeerBorrowCommand) -> io::Result<()> {
+        self.tx.send(command).map_err(|_| {
+            io::Error::new(io::ErrorKind::BrokenPipe, "peer borrow channel stopped")
+        })?;
+        let _ = rustix::io::write(&*self.wake, b"x");
+        Ok(())
+    }
+}
+
+impl Drop for PeerBorrowChannel {
+    fn drop(&mut self) {
+        self.closing.store(true, Ordering::Release);
+        self.stop.stop();
+        let _ = rustix::io::write(&*self.wake, b"x");
+        if let Some(handle) = self.handle.take()
+            && handle.thread().id() != std::thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
 }
 
 /// Receiver-side state for one active cross-host streaming follow (`Request::Import { follow: true }`),
@@ -780,23 +987,26 @@ impl Sessions {
     /// Returns a remote host's standing lend after a zero-page final import (every block of the
     /// prompt was already streamed by cross-host follow).
     fn return_remote_lend(
-        &self,
+        &mut self,
         session: &Session,
         number: u64,
         endpoint: &str,
         work: ImportWork,
     ) -> std::result::Result<(), String> {
-        return_at(
-            (self.thread.notifier(), self.secrets.clone()),
-            number,
-            (endpoint.to_owned(), session.0.clone()),
-            (work.lender.session, work.lender.owner.0),
-        )
-        .map_err(|error| format!("returning a zero-copy remote lend cannot start: {error}"))
+        let notifier = self.thread.notifier();
+        self.peer_borrows
+            .return_standing(
+                (&notifier, &self.secrets),
+                number,
+                (endpoint, &session.0),
+                (work.lender.session, work.lender.owner.0),
+            )
+            .map_err(|error| format!("returning a zero-copy remote lend cannot start: {error}"))
     }
 
-    /// The import from a lender of another host: a helper borrows the lend there
-    /// ([`Self::borrowed`]) and returns it once the task ended.
+    /// The import from a lender of another host: borrows the lend over the persistent multiplexed
+    /// peer channel ([`Self::borrowed`]) and returns it on the same connection generation once
+    /// the task ended.
     fn borrow_remote(
         &mut self,
         session: &Session,
@@ -804,17 +1014,18 @@ impl Sessions {
         endpoint: &str,
         work: ImportWork,
     ) -> std::result::Result<(), String> {
-        let (release, released) = mpsc::channel();
-        borrow_at(
-            (self.thread.notifier(), self.secrets.clone()),
-            number,
-            (endpoint.to_owned(), session.0.clone()),
-            work,
-            released,
-        )
-        .map_err(|error| format!("the borrow of a handoff's lend cannot start: {error}"))?;
+        let notifier = self.thread.notifier();
+        let handle = self
+            .peer_borrows
+            .borrow(
+                (&notifier, &self.secrets),
+                number,
+                (endpoint, &session.0),
+                work,
+            )
+            .map_err(|error| format!("the borrow of a handoff's lend cannot start: {error}"))?;
         if let Some(running) = self.in_flight.running.get_mut(&number) {
-            running.release = Some(release);
+            running.release = Some(handle);
         }
         Ok(())
     }
@@ -832,6 +1043,10 @@ impl Sessions {
         calibration: &Arc<CopyCosts>,
     ) -> Option<Dispatch> {
         let running = self.in_flight.running.get_mut(&number)?;
+        if lent.is_err() {
+            // The remote borrow never opened, so no `Request::Return` is owed.
+            running.release = None;
+        }
         if running.stopped {
             // The pool already cancelled this task while `Request::Borrow` was in flight:
             // skip planning/peer calibration and release the borrow cleanly right away.
@@ -1973,117 +2188,464 @@ fn region_of(pages: &[NamedPage]) -> std::result::Result<String, String> {
         .ok_or_else(|| "a handoff's pages lie in no region".to_owned())
 }
 
-/// A helper that borrows the lend of `work.lender` at the Storage Server at `endpoint` for the
-/// import `number` of `deployment` ([`Server::borrowed`]), over a connection that proves the
-/// deployment's peer secret, as `secrets` states it, keeps the borrow until `release` fires,
-/// which the task's end does once its parts all ended ([`Server::end_pool_task`]), then
-/// returns the lend and reports whether the lender acknowledged it ([`Notice::Returned`]),
-/// which ends the task. A `release` dropped unfired (the task quarantined) keeps the borrow
-/// for as long as this process serves.
-fn borrow_at(
-    (notifier, secrets): (Notifier, Secrets),
-    number: u64,
-    (endpoint, deployment): (String, String),
-    work: ImportWork,
-    release: mpsc::Receiver<BorrowRelease>,
-) -> io::Result<()> {
-    std::thread::Builder::new()
-        .name("lend-borrow".into())
-        .spawn(move || {
-            let (session, owner) = (work.lender.session, work.lender.owner.0);
-            let borrowed: Result<(Client, Lent)> = secrets
-                .get(&deployment)
-                .ok_or_else(|| {
-                    storage::Error::Protocol(format!(
-                        "no peer secret of {deployment} was stated, which the lender's server \
-                         asks this host to prove"
-                    ))
-                })
-                .and_then(|secret| Client::connect_peer(&endpoint, &deployment, &secret))
-                .and_then(|mut client| {
-                    let lent = client.borrow(deployment.clone(), session, owner)?;
-                    Ok((client, lent))
-                });
-            let (client, lent) = match borrowed {
-                Ok((client, lent)) => (Some(client), Ok(lent)),
-                Err(error) => (
-                    None,
-                    Err(format!("borrowing the lend at {endpoint}: {error}")),
-                ),
-            };
-            notifier.send(Notice::Borrowed {
-                number,
-                endpoint: endpoint.clone(),
-                left: client
-                    .as_ref()
-                    .and_then(|client| hosts::left_from(client).ok()),
-                work,
-                lent,
-            });
-
-            // Wait for either normal task completion (`BorrowRelease::Complete`) or explicit peer
-            // stop proof on a quarantined task (`BorrowRelease::Reclaimed`). Dropping the sender
-            // without sending (process exit / switchover retirement) exits the thread and closes
-            // the TCP socket so the lender revokes safely.
-            let reason = match release.recv() {
-                Ok(reason) => reason,
-                Err(_) => return,
-            };
-            let returned = match client {
-                Some(mut client) => match client.give_back(deployment, session, owner) {
-                    Ok(()) => true,
-                    Err(error) => {
-                        tracing::warn!(endpoint, %error, "returning a handoff's lend failed");
-                        false
-                    }
-                },
-                None => false,
-            };
-            if reason == BorrowRelease::Complete {
-                notifier.send(Notice::Returned { number, returned });
-            }
-        })?;
-    Ok(())
+struct LivePeerBorrowConn {
+    generation: u64,
+    connection: service::Connection,
+    next_id: u64,
+    left: Option<std::net::IpAddr>,
 }
 
-/// Helper thread returning a remote host's standing lend (`Request::Return`) for a zero-page
-/// final import after streaming follow already copied every prompt block locally.
-fn return_at(
-    (notifier, secrets): (Notifier, Secrets),
+impl LivePeerBorrowConn {
+    fn submit(&mut self, request: Request) -> io::Result<u64> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.connection
+            .send(&ClientMessage::Request { id, request })?;
+        Ok(id)
+    }
+}
+
+struct PendingPeerBorrow {
     number: u64,
-    (endpoint, deployment): (String, String),
-    (session, owner): (u32, u64),
-) -> io::Result<()> {
-    std::thread::Builder::new()
-        .name("lend-return".into())
-        .spawn(move || {
-            let result = secrets
-                .get(&deployment)
-                .ok_or_else(|| {
-                    storage::Error::Protocol(format!(
-                        "no peer secret of {deployment} was stated, which the lender's server \
-                         asks this host to prove"
-                    ))
-                })
-                .and_then(|secret| Client::connect_peer(&endpoint, &deployment, &secret))
-                .and_then(|mut client| client.give_back(deployment, session, owner));
-            if let Err(error) = result {
+    generation: u64,
+    work: ImportWork,
+    deadline: Instant,
+}
+
+struct PendingPeerReturn {
+    number: u64,
+    reason: BorrowRelease,
+    is_standing: bool,
+    deadline: Instant,
+}
+
+struct PeerBorrowLoop {
+    endpoint: String,
+    deployment: String,
+    notifier: Notifier,
+    secrets: Secrets,
+    stopped: OwnedFd,
+    conn: Option<LivePeerBorrowConn>,
+    next_generation: u64,
+    pending_borrows: HashMap<u64, PendingPeerBorrow>,
+    active_borrows: HashMap<u64, u64>,
+    pending_returns: HashMap<u64, PendingPeerReturn>,
+}
+
+impl PeerBorrowLoop {
+    fn connect(&mut self, timeout: Duration) -> std::result::Result<(), String> {
+        let secret = self.secrets.get(&self.deployment).ok_or_else(|| {
+            format!(
+                "no peer secret of {} was stated, which the lender's server asks this host to prove",
+                self.deployment
+            )
+        })?;
+        let client = Client::connect_remote_interruptible(
+            &self.endpoint,
+            Role::Peer {
+                deployment: self.deployment.clone(),
+            },
+            &secret,
+            self.stopped.as_fd(),
+            timeout,
+        )
+        .map_err(|error| error.to_string())?;
+        let left = hosts::left_from(&client).ok();
+        let (connection, _version, next_id, _events) = client
+            .into_connection()
+            .map_err(|error| error.to_string())?;
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        self.conn = Some(LivePeerBorrowConn {
+            generation: self.next_generation,
+            connection,
+            next_id,
+            left,
+        });
+        Ok(())
+    }
+
+    /// Drops the broken or timed-out TCP connection and settles every in-flight RPC on it.
+    ///
+    /// Entries in `active_borrows` keep their old `generation` so their subsequent `Release`
+    /// observes the broken connection and reports `returned: false` without ever faking a
+    /// `Request::Return` on a reconnected socket.
+    fn drop_connection(&mut self, reason: &str) {
+        self.conn = None;
+        for (_, pending) in self.pending_borrows.drain() {
+            self.notifier.send(Notice::Borrowed {
+                number: pending.number,
+                endpoint: self.endpoint.clone(),
+                left: None,
+                work: pending.work,
+                lent: Err(format!("borrowing the lend at {}: {reason}", self.endpoint)),
+            });
+        }
+        for (_, pending) in self.pending_returns.drain() {
+            if pending.is_standing {
                 tracing::warn!(
-                    endpoint,
-                    session,
-                    owner,
-                    %error,
+                    endpoint = self.endpoint,
+                    %reason,
                     "returning a zero-copy remote lend failed; decode already holds every block"
                 );
+                self.notifier.send(Notice::Returned {
+                    number: pending.number,
+                    returned: true,
+                });
+            } else {
+                tracing::warn!(
+                    endpoint = self.endpoint,
+                    %reason,
+                    "returning a handoff's lend failed"
+                );
+                if pending.reason == BorrowRelease::Complete {
+                    self.notifier.send(Notice::Returned {
+                        number: pending.number,
+                        returned: false,
+                    });
+                }
             }
-            // Decode already holds every prompt block locally from streaming follow, so the
-            // zero-page final import still completes even if the remote lender already exited.
-            notifier.send(Notice::Returned {
-                number,
-                returned: true,
+        }
+    }
+
+    /// Pumps non-blocking socket reads and queued outbox writes, dispatching every completed
+    /// `Response` to its matching pending `Borrow` or `Return`.
+    fn pump(&mut self) {
+        loop {
+            let recv = match self.conn.as_mut() {
+                Some(live) => live.connection.try_recv_with::<ServerMessage>(),
+                None => return,
+            };
+            match recv {
+                Ok(Some((ServerMessage::Response { id, response }, _))) => {
+                    self.handle_response(id, response);
+                }
+                Ok(Some((ServerMessage::Event(_), _))) => {}
+                Ok(Some((other, _))) => {
+                    self.drop_connection(&format!("unexpected peer message {other:?}"));
+                    return;
+                }
+                Ok(None) => return,
+                Err(error) => {
+                    self.drop_connection(&error.to_string());
+                    return;
+                }
+            }
+        }
+    }
+
+    fn handle_response(&mut self, id: u64, response: Response) {
+        if let Some(pending) = self.pending_borrows.remove(&id) {
+            let left = self.conn.as_ref().and_then(|live| live.left);
+            let lent = match response {
+                Response::Borrowed { lent } => {
+                    self.active_borrows
+                        .insert(pending.number, pending.generation);
+                    Ok(lent)
+                }
+                Response::Error { message, .. } => Err(format!(
+                    "borrowing the lend at {}: {message}",
+                    self.endpoint
+                )),
+                other => Err(format!(
+                    "borrowing the lend at {}: unexpected response {other:?}",
+                    self.endpoint
+                )),
+            };
+            self.notifier.send(Notice::Borrowed {
+                number: pending.number,
+                endpoint: self.endpoint.clone(),
+                left: lent.is_ok().then_some(left).flatten(),
+                work: pending.work,
+                lent,
             });
-        })?;
-    Ok(())
+            return;
+        }
+        if let Some(pending) = self.pending_returns.remove(&id) {
+            let returned = match response {
+                Response::Returned => true,
+                Response::Error { message, .. } => {
+                    tracing::warn!(
+                        endpoint = self.endpoint,
+                        %message,
+                        "returning a handoff's lend failed"
+                    );
+                    false
+                }
+                other => {
+                    tracing::warn!(
+                        endpoint = self.endpoint,
+                        ?other,
+                        "returning a handoff's lend received an unexpected response"
+                    );
+                    false
+                }
+            };
+            if pending.is_standing {
+                // Decode already holds every prompt block locally from streaming follow, so the
+                // zero-page final import completes even if the remote lender already exited.
+                self.notifier.send(Notice::Returned {
+                    number: pending.number,
+                    returned: true,
+                });
+            } else if pending.reason == BorrowRelease::Complete {
+                self.notifier.send(Notice::Returned {
+                    number: pending.number,
+                    returned,
+                });
+            }
+        }
+    }
+
+    fn submit_with_reconnect(
+        &mut self,
+        request: Request,
+    ) -> std::result::Result<(u64, u64, Duration), String> {
+        let timeout = request.remote_deadline();
+        let was_reused = self.conn.is_some();
+        if self.conn.is_none() {
+            self.connect(timeout)?;
+        }
+        if let Some(live) = self.conn.as_mut() {
+            match live.submit(request.clone()) {
+                Ok(id) => return Ok((id, live.generation, timeout)),
+                Err(error) => {
+                    let message = error.to_string();
+                    self.drop_connection(&message);
+                    if !was_reused {
+                        return Err(message);
+                    }
+                }
+            }
+        }
+        // Reconnect once if an idle cached TCP connection closed before the write.
+        self.connect(timeout)?;
+        let submitted = match self.conn.as_mut() {
+            Some(live) => live.submit(request).map(|id| (id, live.generation)),
+            None => return Err("peer connection closed immediately after connect".to_owned()),
+        };
+        match submitted {
+            Ok((id, generation)) => Ok((id, generation, timeout)),
+            Err(error) => {
+                let message = error.to_string();
+                self.drop_connection(&message);
+                Err(message)
+            }
+        }
+    }
+
+    fn handle_command(&mut self, command: PeerBorrowCommand) {
+        match command {
+            PeerBorrowCommand::Borrow { number, work } => {
+                let request = Request::Borrow {
+                    deployment: self.deployment.clone(),
+                    session: work.lender.session,
+                    owner: work.lender.owner.0,
+                };
+                match self.submit_with_reconnect(request) {
+                    Ok((id, generation, timeout)) => {
+                        self.pending_borrows.insert(
+                            id,
+                            PendingPeerBorrow {
+                                number,
+                                generation,
+                                work,
+                                deadline: Instant::now() + timeout,
+                            },
+                        );
+                    }
+                    Err(error) => {
+                        self.notifier.send(Notice::Borrowed {
+                            number,
+                            endpoint: self.endpoint.clone(),
+                            left: None,
+                            work,
+                            lent: Err(format!("borrowing the lend at {}: {error}", self.endpoint)),
+                        });
+                    }
+                }
+            }
+            PeerBorrowCommand::Release {
+                number,
+                session,
+                owner,
+                reason,
+            } => {
+                let borrowed_gen = self.active_borrows.remove(&number);
+                let same_conn = borrowed_gen.is_some()
+                    && self
+                        .conn
+                        .as_ref()
+                        .is_some_and(|live| Some(live.generation) == borrowed_gen);
+                if same_conn && let Some(live) = self.conn.as_mut() {
+                    let request = Request::Return {
+                        deployment: self.deployment.clone(),
+                        session,
+                        owner,
+                    };
+                    let timeout = request.remote_deadline();
+                    match live.submit(request) {
+                        Ok(id) => {
+                            self.pending_returns.insert(
+                                id,
+                                PendingPeerReturn {
+                                    number,
+                                    reason,
+                                    is_standing: false,
+                                    deadline: Instant::now() + timeout,
+                                },
+                            );
+                            return;
+                        }
+                        Err(error) => {
+                            let message = error.to_string();
+                            self.drop_connection(&message);
+                            tracing::warn!(
+                                endpoint = self.endpoint,
+                                %message,
+                                "returning a handoff's lend failed"
+                            );
+                        }
+                    }
+                }
+                if reason == BorrowRelease::Complete {
+                    self.notifier.send(Notice::Returned {
+                        number,
+                        returned: false,
+                    });
+                }
+            }
+            PeerBorrowCommand::ReturnStanding {
+                number,
+                session,
+                owner,
+            } => {
+                let request = Request::Return {
+                    deployment: self.deployment.clone(),
+                    session,
+                    owner,
+                };
+                match self.submit_with_reconnect(request) {
+                    Ok((id, _generation, timeout)) => {
+                        self.pending_returns.insert(
+                            id,
+                            PendingPeerReturn {
+                                number,
+                                reason: BorrowRelease::Complete,
+                                is_standing: true,
+                                deadline: Instant::now() + timeout,
+                            },
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            endpoint = self.endpoint,
+                            session,
+                            owner,
+                            %error,
+                            "returning a zero-copy remote lend failed; decode already holds every block"
+                        );
+                        self.notifier.send(Notice::Returned {
+                            number,
+                            returned: true,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.pending_borrows
+            .values()
+            .map(|pending| pending.deadline)
+            .chain(
+                self.pending_returns
+                    .values()
+                    .map(|pending| pending.deadline),
+            )
+            .min()
+    }
+}
+
+fn drain_wake(wake: &OwnedFd) {
+    let mut scratch = [0_u8; 64];
+    while rustix::io::read(wake, &mut scratch).is_ok_and(|read| read > 0) {}
+}
+
+/// Event-driven worker loop owning one persistent multiplexed peer TCP connection for
+/// `(endpoint, deployment)`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "worker thread owns all peer channel endpoints and lifecycle flags directly"
+)]
+fn run_peer_borrow_channel(
+    endpoint: String,
+    deployment: String,
+    notifier: Notifier,
+    secrets: Secrets,
+    rx: mpsc::Receiver<PeerBorrowCommand>,
+    wake_reader: OwnedFd,
+    stopped: OwnedFd,
+    closing: Arc<AtomicBool>,
+) {
+    let mut state = PeerBorrowLoop {
+        endpoint,
+        deployment,
+        notifier,
+        secrets,
+        stopped,
+        conn: None,
+        next_generation: 0,
+        pending_borrows: HashMap::new(),
+        active_borrows: HashMap::new(),
+        pending_returns: HashMap::new(),
+    };
+
+    loop {
+        if closing.load(Ordering::Acquire) {
+            return;
+        }
+        state.pump();
+        loop {
+            if closing.load(Ordering::Acquire) {
+                return;
+            }
+            match rx.try_recv() {
+                Ok(command) => state.handle_command(command),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => return,
+            }
+        }
+        state.pump();
+
+        if let Some(deadline) = state.next_deadline()
+            && Instant::now() >= deadline
+        {
+            state.drop_connection("timed out waiting for peer storage server");
+            continue;
+        }
+
+        let timeout = state.next_deadline().map(|deadline| {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            Timespec::try_from(remaining).unwrap_or_default()
+        });
+        if let Some(live) = state.conn.as_ref() {
+            let conn_fd = live.connection.as_fd();
+            let mut flags = PollFlags::IN;
+            if live.connection.wants_write() {
+                flags |= PollFlags::OUT;
+            }
+            let mut fds = [
+                PollFd::new(&conn_fd, flags),
+                PollFd::new(&wake_reader, PollFlags::IN),
+            ];
+            let _ = poll(&mut fds, timeout.as_ref());
+        } else {
+            let mut fds = [PollFd::new(&wake_reader, PollFlags::IN)];
+            let _ = poll(&mut fds, None);
+        }
+        drain_wake(&wake_reader);
+    }
 }
 
 /// Long-lived helper thread for one cross-host streaming follow (`Output::FollowRemote`):
@@ -3052,5 +3614,412 @@ mod tests {
             0,
             "multi-host epoch with remote ranks must not transfer host lends away prematurely"
         );
+    }
+
+    fn mock_peer_accept(
+        listener: &std::net::TcpListener,
+        secret: &storage::protocol::PeerSecret,
+    ) -> service::Connection {
+        use storage::protocol::Welcome;
+
+        const NONCE: [u8; 32] = [0x42; 32];
+        let (stream, _) = listener.accept().expect("accept peer borrow connection");
+        let mut conn = service::Connection::new(stream).expect("wrap tcp connection");
+        let ClientMessage::Hello(hello) = conn
+            .recv(Duration::from_secs(5))
+            .expect("recv hello")
+            .expect("hello frame")
+        else {
+            panic!("expected Hello");
+        };
+        conn.send(&ServerMessage::Challenge { nonce: NONCE })
+            .expect("send challenge");
+        let ClientMessage::Proof(proof) = conn
+            .recv(Duration::from_secs(5))
+            .expect("recv proof")
+            .expect("proof frame")
+        else {
+            panic!("expected Proof");
+        };
+        assert!(
+            proof.matches(&hello.proof(secret, &NONCE).expect("compute proof")),
+            "peer secret proof mismatch"
+        );
+        conn.send(&ServerMessage::Welcome(Welcome::Accepted))
+            .expect("send welcome");
+        conn
+    }
+
+    fn dummy_import_work(endpoint: &str, session: u32, owner: u64) -> ImportWork {
+        ImportWork {
+            memory: "kv".to_owned(),
+            lender: Lender {
+                endpoint: Some(endpoint.to_owned()),
+                session,
+                owner: OwnerId(owner),
+            },
+            lent: true,
+            follow: false,
+            transport: TransportCode(0),
+            pages: Vec::new(),
+            lender_memory: None,
+            lender_epoch: None,
+        }
+    }
+
+    #[test]
+    fn peer_borrow_pool_reuses_one_connection_and_multiplexes_concurrent_borrows_and_returns() {
+        use std::sync::atomic::AtomicUsize;
+        use storage::protocol::PeerSecret;
+
+        let secret = PeerSecret([0xA5; 32]);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let endpoint = listener.local_addr().expect("local addr").to_string();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let server_accepts = Arc::clone(&accepts);
+
+        let server = std::thread::spawn(move || {
+            let mut conn = mock_peer_accept(&listener, &secret);
+            server_accepts.fetch_add(1, Ordering::SeqCst);
+
+            // Read two concurrent `Request::Borrow` frames before replying to either, then reply
+            // out of order to verify true request-ID multiplexing on one TCP socket.
+            let ClientMessage::Request {
+                id: id1,
+                request: Request::Borrow { owner: o1, .. },
+            } = conn
+                .recv(Duration::from_secs(5))
+                .expect("recv borrow 1")
+                .expect("borrow 1")
+            else {
+                panic!("expected first Borrow");
+            };
+            let ClientMessage::Request {
+                id: id2,
+                request: Request::Borrow { owner: o2, .. },
+            } = conn
+                .recv(Duration::from_secs(5))
+                .expect("recv borrow 2")
+                .expect("borrow 2")
+            else {
+                panic!("expected second Borrow");
+            };
+            assert_eq!((o1, o2), (10, 20));
+
+            let empty_lent = Lent {
+                ranks: Vec::new(),
+                pages: Vec::new(),
+            };
+            conn.send(&ServerMessage::Response {
+                id: id2,
+                response: Response::Borrowed {
+                    lent: empty_lent.clone(),
+                },
+            })
+            .expect("reply borrow 2");
+            conn.send(&ServerMessage::Response {
+                id: id1,
+                response: Response::Borrowed { lent: empty_lent },
+            })
+            .expect("reply borrow 1");
+
+            // Now receive both `Return`s and a standing `Return` on the exact same TCP socket.
+            let mut returned_owners = Vec::new();
+            for _ in 0..3 {
+                let ClientMessage::Request {
+                    id,
+                    request: Request::Return { owner, .. },
+                } = conn
+                    .recv(Duration::from_secs(5))
+                    .expect("recv return")
+                    .expect("return frame")
+                else {
+                    panic!("expected Return");
+                };
+                returned_owners.push(owner);
+                conn.send(&ServerMessage::Response {
+                    id,
+                    response: Response::Returned,
+                })
+                .expect("reply return");
+            }
+            returned_owners
+        });
+
+        let sessions = Sessions::new(&storage::ServerSettings::default()).unwrap();
+        let notifier = sessions.thread.notifier();
+        let secrets = Secrets::of(vec![("dep".to_owned(), secret)]);
+
+        let mut buffered: std::collections::VecDeque<Notice> = std::collections::VecDeque::new();
+        let mut recv_notice = || -> Notice {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(notice) = buffered.pop_front() {
+                    return notice;
+                }
+                for notice in sessions.thread.notices() {
+                    if let crate::server::sessions::SessionNotice::Pool(notice) = notice {
+                        buffered.push_back(notice);
+                    }
+                }
+                if let Some(notice) = buffered.pop_front() {
+                    return notice;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "timed out waiting for peer borrow notice"
+                );
+                let wake = sessions.thread.wake();
+                let mut fds = [PollFd::new(&wake, PollFlags::IN)];
+                let spec = Timespec::try_from(remaining).unwrap_or_default();
+                let _ = poll(&mut fds, Some(&spec));
+            }
+        };
+
+        let mut pool = PeerBorrowPool::default();
+        let h1 = pool
+            .borrow(
+                (&notifier, &secrets),
+                1,
+                (&endpoint, "dep"),
+                dummy_import_work(&endpoint, 1, 10),
+            )
+            .expect("submit borrow 1");
+        let h2 = pool
+            .borrow(
+                (&notifier, &secrets),
+                2,
+                (&endpoint, "dep"),
+                dummy_import_work(&endpoint, 1, 20),
+            )
+            .expect("submit borrow 2");
+
+        let mut borrowed_order = Vec::new();
+        for _ in 0..2 {
+            match recv_notice() {
+                Notice::Borrowed { number, lent, .. } => {
+                    assert!(lent.is_ok(), "borrow {number} failed: {lent:?}");
+                    borrowed_order.push(number);
+                }
+                _ => panic!("expected Notice::Borrowed"),
+            }
+        }
+        assert_eq!(
+            borrowed_order,
+            vec![2, 1],
+            "out-of-order responses must complete without head-of-line blocking"
+        );
+
+        h1.release(BorrowRelease::Complete);
+        h2.release(BorrowRelease::Reclaimed);
+        pool.return_standing((&notifier, &secrets), 3, (&endpoint, "dep"), (1, 30))
+            .expect("submit standing return");
+
+        let mut returned_numbers = Vec::new();
+        for _ in 0..2 {
+            match recv_notice() {
+                Notice::Returned { number, returned } => {
+                    assert!(returned, "return {number} should succeed");
+                    returned_numbers.push(number);
+                }
+                _ => panic!("expected Notice::Returned"),
+            }
+        }
+        returned_numbers.sort_unstable();
+        assert_eq!(
+            returned_numbers,
+            vec![1, 3],
+            "Complete and ReturnStanding emit Notice::Returned; Reclaimed stays silent"
+        );
+
+        let returned_owners = server.join().expect("server thread");
+        assert_eq!(returned_owners, vec![10, 20, 30]);
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "all concurrent Borrows and Returns must reuse a single persistent TCP connection"
+        );
+    }
+
+    #[test]
+    fn peer_borrow_pool_rejects_return_after_disconnect_and_reconnects_for_new_borrow() {
+        use std::sync::atomic::AtomicUsize;
+        use storage::protocol::PeerSecret;
+
+        let secret = PeerSecret([0x5C; 32]);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let endpoint = listener.local_addr().expect("local addr").to_string();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let server_accepts = Arc::clone(&accepts);
+
+        let server = std::thread::spawn(move || {
+            // Generation 1: accept borrow 1, then abruptly close TCP before it returns.
+            let mut conn1 = mock_peer_accept(&listener, &secret);
+            server_accepts.fetch_add(1, Ordering::SeqCst);
+            let ClientMessage::Request {
+                id: id1,
+                request: Request::Borrow { owner: o1, .. },
+            } = conn1
+                .recv(Duration::from_secs(5))
+                .expect("recv borrow 1")
+                .expect("borrow 1")
+            else {
+                panic!("expected Borrow 1");
+            };
+            assert_eq!(o1, 100);
+            conn1
+                .send(&ServerMessage::Response {
+                    id: id1,
+                    response: Response::Borrowed {
+                        lent: Lent {
+                            ranks: Vec::new(),
+                            pages: Vec::new(),
+                        },
+                    },
+                })
+                .expect("reply borrow 1");
+            let _ = conn1.flush();
+            drop(conn1);
+
+            // Generation 2: accept reconnect for borrow 2 and verify ONLY owner 200 returns here.
+            let mut conn2 = mock_peer_accept(&listener, &secret);
+            server_accepts.fetch_add(1, Ordering::SeqCst);
+            let ClientMessage::Request {
+                id: id2,
+                request: Request::Borrow { owner: o2, .. },
+            } = conn2
+                .recv(Duration::from_secs(5))
+                .expect("recv borrow 2")
+                .expect("borrow 2")
+            else {
+                panic!("expected Borrow 2");
+            };
+            assert_eq!(o2, 200);
+            conn2
+                .send(&ServerMessage::Response {
+                    id: id2,
+                    response: Response::Borrowed {
+                        lent: Lent {
+                            ranks: Vec::new(),
+                            pages: Vec::new(),
+                        },
+                    },
+                })
+                .expect("reply borrow 2");
+
+            let ClientMessage::Request {
+                id: ret_id,
+                request:
+                    Request::Return {
+                        owner: ret_owner, ..
+                    },
+            } = conn2
+                .recv(Duration::from_secs(5))
+                .expect("recv return 2")
+                .expect("return 2")
+            else {
+                panic!("expected Return 2");
+            };
+            assert_eq!(
+                ret_owner, 200,
+                "stale borrow from dropped connection generation must never fake Return on conn2"
+            );
+            conn2
+                .send(&ServerMessage::Response {
+                    id: ret_id,
+                    response: Response::Returned,
+                })
+                .expect("reply return 2");
+        });
+
+        let sessions = Sessions::new(&storage::ServerSettings::default()).unwrap();
+        let notifier = sessions.thread.notifier();
+        let secrets = Secrets::of(vec![("dep".to_owned(), secret)]);
+
+        let mut buffered: std::collections::VecDeque<Notice> = std::collections::VecDeque::new();
+        let mut recv_notice = || -> Notice {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(notice) = buffered.pop_front() {
+                    return notice;
+                }
+                for notice in sessions.thread.notices() {
+                    if let crate::server::sessions::SessionNotice::Pool(notice) = notice {
+                        buffered.push_back(notice);
+                    }
+                }
+                if let Some(notice) = buffered.pop_front() {
+                    return notice;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "timed out waiting for peer borrow notice"
+                );
+                let wake = sessions.thread.wake();
+                let mut fds = [PollFd::new(&wake, PollFlags::IN)];
+                let spec = Timespec::try_from(remaining).unwrap_or_default();
+                let _ = poll(&mut fds, Some(&spec));
+            }
+        };
+
+        let mut pool = PeerBorrowPool::default();
+        let h1 = pool
+            .borrow(
+                (&notifier, &secrets),
+                1,
+                (&endpoint, "dep"),
+                dummy_import_work(&endpoint, 1, 100),
+            )
+            .expect("submit borrow 1");
+        match recv_notice() {
+            Notice::Borrowed {
+                number: 1, lent, ..
+            } => assert!(lent.is_ok()),
+            _ => panic!("expected Borrowed 1"),
+        }
+
+        // Open borrow 2; the channel detects EOF from `drop(conn1)` and reconnects transparently.
+        let h2 = pool
+            .borrow(
+                (&notifier, &secrets),
+                2,
+                (&endpoint, "dep"),
+                dummy_import_work(&endpoint, 1, 200),
+            )
+            .expect("submit borrow 2");
+        match recv_notice() {
+            Notice::Borrowed {
+                number: 2, lent, ..
+            } => assert!(lent.is_ok()),
+            _ => panic!("expected Borrowed 2"),
+        }
+
+        // Releasing borrow 1 (opened on dropped gen 1) MUST report `returned: false`.
+        h1.release(BorrowRelease::Complete);
+        match recv_notice() {
+            Notice::Returned {
+                number: 1,
+                returned,
+            } => assert!(
+                !returned,
+                "borrow from dropped TCP generation must report returned=false"
+            ),
+            _ => panic!("expected Returned 1"),
+        }
+
+        // Releasing borrow 2 (opened on live gen 2) succeeds cleanly.
+        h2.release(BorrowRelease::Complete);
+        match recv_notice() {
+            Notice::Returned {
+                number: 2,
+                returned,
+            } => assert!(returned, "borrow on live TCP generation must succeed"),
+            _ => panic!("expected Returned 2"),
+        }
+
+        server.join().expect("server thread");
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
     }
 }

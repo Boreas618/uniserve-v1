@@ -426,13 +426,23 @@ impl Server {
             }) => {
                 self.begin_exposure(exposure, ranges, transport);
                 self.send_events();
-                StepQueue::Stopped
+                let multiplexed = self
+                    .connections
+                    .clients
+                    .get(&id)
+                    .is_some_and(Client::is_multiplexed);
+                if multiplexed {
+                    StepQueue::Continued
+                } else {
+                    StepQueue::Stopped
+                }
             }
             Ok(Handling::Held) => {
-                // Multiplexed connections (`Transfer`, `Head`, `Worker`) tag each RPC with its own
-                // `request_id`: never head-of-line block their queue when one request suspends in
-                // `ReclaimQueue` or awaits Transfer Server work, or concurrent `LocalCopyDone`/
-                // `Reclaimed`/`WindowEnd`/`Released`/`Allocated` reports would stall behind it.
+                // Multiplexed connections (`Transfer`, `Head`, `Worker`, `Peer`) tag each RPC with
+                // its own `request_id`: never head-of-line block their queue when one request
+                // suspends in `ReclaimQueue` or awaits Transfer Server work, or concurrent
+                // completions and peer `Expose`/`Unexpose`/`Borrow`/`Return` RPCs would stall
+                // behind it.
                 let multiplexed = self
                     .connections
                     .clients

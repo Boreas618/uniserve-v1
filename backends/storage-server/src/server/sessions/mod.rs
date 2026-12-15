@@ -102,7 +102,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::os::fd::{AsFd as _, BorrowedFd};
 use std::path::PathBuf;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -512,11 +512,11 @@ impl SessionsInFlight {
     }
 }
 
-/// Process-local helper release handles retained for a quarantined task so its `lend-borrow` or
-/// `lend-follow` thread exits cleanly (sending `Request::Return` and closing its socket) once
-/// peer stop proof confirms every lost remote part stopped.
+/// Process-local helper release handles retained for a quarantined task so its remote borrow
+/// or `lend-follow` helper releases cleanly (`Request::Return`) once peer stop proof confirms
+/// every lost remote part stopped.
 struct QuarantineHandles {
-    borrow_release: Option<mpsc::Sender<imports::BorrowRelease>>,
+    borrow_release: Option<imports::BorrowHandle>,
     follow_stop: Option<hosts::Stop>,
 }
 
@@ -556,6 +556,9 @@ pub(crate) struct Sessions {
     /// `places_version` advances (ephemeral process-local cache; empty after switchover forces one
     /// refresh on the next batch).
     follow_rank_versions: BTreeMap<(ClientId, String, u32, u64), (String, u64)>,
+    /// Persistent per-`(endpoint, deployment)` multiplexed TCP peer borrow channels (process-local;
+    /// cleanly torn down on drop so any remaining quarantined borrows revoke on the lender).
+    peer_borrows: imports::PeerBorrowPool,
 }
 
 impl Drop for Sessions {
@@ -598,8 +601,9 @@ pub(super) struct Running {
     pub(super) stopped: bool,
     /// What stops its transfers on other hosts' Transfer Servers.
     cancels: Vec<hosts::Stop>,
-    /// For an import from a lend of another host: tells the helper when to return the lend.
-    release: Option<mpsc::Sender<imports::BorrowRelease>>,
+    /// For an import from a lend of another host: returns the lend over its persistent multiplexed
+    /// peer borrow channel once the import settles.
+    release: Option<imports::BorrowHandle>,
     /// For an import from a lend of this host, the lender's session and owner, whose lend
     /// ends with the task.
     pub(super) lend: Option<(PoolSession, storage::runtime::OwnerId)>,
@@ -946,6 +950,7 @@ impl Sessions {
             peer_calibrations: BTreeMap::new(),
             draining_remote_follows: false,
             follow_rank_versions: BTreeMap::new(),
+            peer_borrows: imports::PeerBorrowPool::default(),
         })
     }
 
@@ -1135,7 +1140,7 @@ impl Sessions {
         self.quarantine_schedule.remove(key);
         if let Some(handles) = self.quarantine_handles.remove(key) {
             if let Some(release) = handles.borrow_release {
-                let _ = release.send(imports::BorrowRelease::Reclaimed);
+                release.release(imports::BorrowRelease::Reclaimed);
             }
             if let Some(stop) = handles.follow_stop {
                 stop.stop();
@@ -1230,6 +1235,7 @@ impl Sessions {
             peer_calibrations: _,
             draining_remote_follows: _,
             follow_rank_versions: _,
+            peer_borrows: _,
         } = self;
         let quarantined: BTreeSet<(String, PoolTask)> =
             persistent.quarantined.keys().cloned().collect();
@@ -2901,14 +2907,21 @@ impl Sessions {
         if let Some(clock) = running.import.as_mut() {
             clock.copied();
         }
-        if let Some(release) = &running.release {
-            // A lend of another host: the import read what that host held lent only if the
-            // borrow still stood once its reads ended, which the lender's acknowledgment of its
-            // return shows (a borrow whose connection failed is revoked there, and its blocks
-            // given again). The helper returns it now, and the task ends once it reported.
-            let _ = release.send(imports::BorrowRelease::Complete);
-            self.in_flight.running.insert(number, running);
-            return;
+        if let Some(release) = running.release.take() {
+            if running.ok {
+                // A lend of another host: the import read what that host held lent only if the
+                // borrow still stood once its reads ended, which the lender's acknowledgment of
+                // its return on the same connection generation shows (a borrow whose connection
+                // failed is revoked there, and its blocks given again). Return it on the
+                // persistent multiplexed peer channel and complete once acknowledged.
+                release.release(imports::BorrowRelease::Complete);
+                self.in_flight.running.insert(number, running);
+                return;
+            }
+            // The import already failed or was cancelled (`ok` is guaranteed false regardless of
+            // `returned`): release the remote borrow asynchronously on the persistent channel
+            // without blocking failure completion on a remote RTT.
+            release.release(imports::BorrowRelease::Reclaimed);
         }
         if let Some(clock) = &running.import {
             clock.ended(&running.session.0, number, running.ok);

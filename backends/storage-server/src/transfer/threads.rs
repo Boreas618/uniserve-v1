@@ -51,13 +51,12 @@
 //!   with a fabric handle is copied over the fabric only into a GPU the
 //!   calibration states that rate for, and READ otherwise. A link the
 //!   calibration does not state fails the chunks queued for it.
-//! - **Threads and contexts.** A copy thread runs while its queue has
-//!   chunks queued or in flight, and ends when it has none; the next piece
-//!   queued for its link and runner starts another. A GPU copy thread holds its GPU
-//!   ([`Hold`]) and creates its stream in the GPU's context, and every piece
-//!   holds the GPUs whose storage or context its ends need, so a GPU's
-//!   context is released once its last task's last chunk completed and its
-//!   copy threads ended ([`super::contexts`]).
+//! - **Threads and contexts.** A copy thread stays parked on a condition variable
+//!   across idle gaps so successive tasks reuse its OS thread, CUDA stream, and
+//!   RDMA host bounce buffers without teardown/recreation latency. On explicit
+//!   memory-pressure reclaim (`Event::Reclaim`) or shutdown, parked threads
+//!   holding a reclaimed GPU drop their stream and [`Hold`] immediately so that
+//!   GPU's context still closes to 0 MiB ([`super::contexts`]).
 //!
 //! A device fault (a failed copy submission or completion) leaves the CUDA
 //! context unusable, so the process ends: the Storage Server fails every
@@ -682,6 +681,13 @@ struct State {
     /// What lost chunks may still use ([`Copied::Lost`]): kept while the process runs, since
     /// only the process's end shows that the transport stopped using it.
     stranded: Vec<Box<dyn Send>>,
+    /// Monotonic counter incremented whenever `next_round` enqueues pieces so parked threads wake.
+    work_seq: u64,
+    /// Per-device reclaim generation incremented by `CopyThreads::release_device` so parked copy
+    /// threads release streams and GPU `Hold`s for reclaimed devices.
+    device_reclaim_gen: HashMap<DeviceId, u64>,
+    /// Set by `CopyThreads::shutdown` so parked copy threads exit cleanly.
+    stopping: bool,
 }
 
 /// Maximum number of small pieces coalesced into a single batched GPU copy submission and
@@ -704,8 +710,12 @@ enum Next {
     Batch(u64, Vec<Span<End>>),
     /// Nothing is queued: complete the oldest batch in flight.
     Busy,
-    /// Nothing is queued or in flight: the thread ends.
-    Idle,
+    /// Nothing is queued or in flight; drop auxiliary GPU streams/holds for these devices before
+    /// parking again.
+    ReleaseAuxDevices(Vec<DeviceId>),
+    /// Nothing is queued or in flight and either shutdown or this device's reclaim was requested:
+    /// the thread left `state.running` and exits.
+    Exit,
 }
 
 impl State {
@@ -831,6 +841,7 @@ impl State {
             }
             self.queues.entry(thread).or_default().levels[level].push_back((task, span));
         }
+        self.work_seq = self.work_seq.wrapping_add(1);
         true
     }
 
@@ -963,6 +974,9 @@ struct Shared {
     /// Signalled when a budget's rate changes or a task's end is decided, which
     /// a chunk waiting for its budget takes up at once.
     paced: Condvar,
+    /// Signalled when new pieces are queued, a device reclaim is requested, or shutdown begins so
+    /// parked copy threads wake immediately.
+    work_available: Condvar,
     /// The write end of the main thread's wake pipe, written when a report
     /// is made.
     wake: OwnedFd,
@@ -1065,20 +1079,74 @@ impl Shared {
         Ok(cost)
     }
 
-    /// What the copy thread `thread` does next: copy a batch of up to `max_pieces` chunks totaling
-    /// at most `chunk` bytes; complete a batch in flight when `busy` and nothing is queued; or
-    /// end. A thread that ends leaves under the lock that saw its queue empty, so a piece queued
-    /// after it starts a new thread.
-    fn next_batch(&self, thread: &ThreadKey, chunk: u64, max_pieces: usize, busy: bool) -> Next {
+    fn device_reclaim_gen(&self, device: DeviceId) -> u64 {
+        self.lock()
+            .device_reclaim_gen
+            .get(&device)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Non-blocking check for queued or in-flight work on `thread`. Returns `None` when nothing
+    /// is queued and `busy` is false so the caller can flush burst telemetry and park.
+    fn try_next_batch(
+        &self,
+        thread: &ThreadKey,
+        chunk: u64,
+        max_pieces: usize,
+        busy: bool,
+    ) -> Option<Next> {
         let mut state = self.lock();
         if let Some((task, pieces)) = state.take_batch(thread, chunk, max_pieces) {
-            return Next::Batch(task, pieces);
+            return Some(Next::Batch(task, pieces));
         }
         if busy {
-            return Next::Busy;
+            return Some(Next::Busy);
         }
-        state.running.remove(thread);
-        Next::Idle
+        None
+    }
+
+    /// Parks an idle copy thread on `work_available` until new pieces arrive for `thread`,
+    /// `pinned_device` or an `aux_device_gens` entry is reclaimed, or shutdown begins. A thread
+    /// returning [`Next::Exit`] leaves `state.running` under the same lock that observed its
+    /// queue empty, so any piece queued afterwards spawns a fresh thread.
+    fn wait_next_batch(
+        &self,
+        thread: &ThreadKey,
+        chunk: u64,
+        max_pieces: usize,
+        pinned_device: Option<(DeviceId, u64)>,
+        aux_device_gens: Option<&HashMap<DeviceId, u64>>,
+    ) -> Next {
+        let mut state = self.lock();
+        loop {
+            if let Some((task, pieces)) = state.take_batch(thread, chunk, max_pieces) {
+                return Next::Batch(task, pieces);
+            }
+            if state.stopping {
+                state.running.remove(thread);
+                return Next::Exit;
+            }
+            if let Some((device, seen_gen)) = pinned_device
+                && state.device_reclaim_gen.get(&device).copied().unwrap_or(0) != seen_gen
+            {
+                state.running.remove(thread);
+                return Next::Exit;
+            }
+            if let Some(aux_gens) = aux_device_gens {
+                let reclaimed: Vec<DeviceId> = aux_gens
+                    .iter()
+                    .filter(|(device, seen_gen)| {
+                        state.device_reclaim_gen.get(device).copied().unwrap_or(0) != **seen_gen
+                    })
+                    .map(|(device, _)| *device)
+                    .collect();
+                if !reclaimed.is_empty() {
+                    return Next::ReleaseAuxDevices(reclaimed);
+                }
+            }
+            state = ::service::wait(&self.work_available, state);
+        }
     }
 
     /// Charge a batch of `count` chunks (`bytes` total) of `task` to `link`'s budget and wait until
@@ -1141,15 +1209,23 @@ impl Shared {
         }
         let bytes: u64 = pieces.iter().map(Span::copied).sum();
         let failed = !matches!(copied, Copied::Whole);
-        let (reported, dequeued) = self.lock().complete_batch(
-            task,
-            pieces.len(),
-            bytes,
-            copied,
-            Instant::now(),
-            self.progress(),
-        );
+        let (reported, dequeued, woke_work) = {
+            let mut state = self.lock();
+            let before = state.work_seq;
+            let (reported, dequeued) = state.complete_batch(
+                task,
+                pieces.len(),
+                bytes,
+                copied,
+                Instant::now(),
+                self.progress(),
+            );
+            (reported, dequeued, state.work_seq != before)
+        };
         drop(dequeued);
+        if woke_work {
+            self.work_available.notify_all();
+        }
         if failed {
             // The task's chunks waiting for their budget are abandoned.
             self.paced.notify_all();
@@ -1160,9 +1236,22 @@ impl Shared {
     }
 
     /// Fail every chunk queued for `thread` with `message`, until nothing is
-    /// queued: the thread cannot copy. It ends when its queue is idle.
+    /// queued: the thread cannot copy. It removes itself from `running` and exits immediately.
     fn refuse(&self, thread: &ThreadKey, message: &str) {
-        while let Next::Batch(task, pieces) = self.next_batch(thread, u64::MAX, 1, false) {
+        loop {
+            let next = {
+                let mut state = self.lock();
+                match state.take_batch(thread, u64::MAX, 1) {
+                    Some(batch) => Some(batch),
+                    None => {
+                        state.running.remove(thread);
+                        None
+                    }
+                }
+            };
+            let Some((task, pieces)) = next else {
+                return;
+            };
             self.complete_batch(task, &pieces, Copied::Failed(message.to_owned()));
         }
     }
@@ -1210,8 +1299,12 @@ impl CopyThreads {
                     remote_links: Vec::new(),
                     reported_links: HashSet::new(),
                     stranded: Vec::new(),
+                    work_seq: 0,
+                    device_reclaim_gen: HashMap::new(),
+                    stopping: false,
                 }),
                 paced: Condvar::new(),
+                work_available: Condvar::new(),
                 wake,
                 calibration,
                 gpus,
@@ -1273,6 +1366,7 @@ impl CopyThreads {
         state.next_round(task);
         let started = std::mem::take(&mut state.starting);
         drop(state);
+        self.shared.work_available.notify_all();
         for thread in started {
             self.spawn(thread);
         }
@@ -1372,10 +1466,23 @@ impl CopyThreads {
         std::mem::take(&mut self.shared.lock().remote_links)
     }
 
-    /// Cancels all active tasks, wakes paced threads, and joins every running copy thread.
+    /// Signals parked copy threads holding a stream or [`Hold`] on `device` to release them once
+    /// idle so `Contexts::request_release(device)` can close `device`'s CUDA context back to 0 MiB.
+    pub(super) fn release_device(&mut self, device: DeviceId) {
+        self.reap_finished();
+        {
+            let mut state = self.shared.lock();
+            let generation = state.device_reclaim_gen.entry(device).or_insert(0);
+            *generation = generation.wrapping_add(1);
+        }
+        self.shared.work_available.notify_all();
+    }
+
+    /// Cancels all active tasks, wakes paced and parked threads, and joins every running copy thread.
     pub(super) fn shutdown(&mut self) {
         let dequeued = {
             let mut state = self.shared.lock();
+            state.stopping = true;
             let task_ids: Vec<u64> = state.tasks.keys().copied().collect();
             let mut dequeued = Vec::new();
             for task in task_ids {
@@ -1390,6 +1497,7 @@ impl CopyThreads {
         };
         drop(dequeued);
         self.shared.paced.notify_all();
+        self.shared.work_available.notify_all();
 
         let current = std::thread::current().id();
         for handle in self.handles.drain(..) {
@@ -1446,7 +1554,8 @@ impl CopyThreads {
                     }
                     Runner::Host => run(&shared, &thread, &mut HostCopier, cost, born),
                     Runner::Network => {
-                        let mut copier = NetworkCopier::new(background, &network, &contexts, cost);
+                        let mut copier =
+                            NetworkCopier::new(background, &shared, &network, &contexts, cost);
                         run(&shared, &thread, &mut copier, cost, born);
                     }
                 }
@@ -1486,6 +1595,21 @@ trait Copier {
     /// Wait until `flight`, the copies of `pieces`, completed, whatever became of `task`
     /// meanwhile: returns how they came out.
     fn complete_batch(&mut self, task: u64, pieces: &[Span<End>], flight: Self::Flight) -> Copied;
+
+    /// If this copier pins one GPU's stream and [`Hold`] for its whole lifetime (`DeviceCopier`),
+    /// returns `(device, observed_reclaim_gen)` so an idle reclaim wakes and exits this thread.
+    fn pinned_device(&self) -> Option<(DeviceId, u64)> {
+        None
+    }
+
+    /// Optional per-device reclaim generations for auxiliary GPU streams held by a non-device
+    /// copier (`NetworkCopier` host-bounce unpack streams).
+    fn aux_device_gens(&self) -> Option<&HashMap<DeviceId, u64>> {
+        None
+    }
+
+    /// Drops auxiliary GPU streams/holds for `devices` while keeping the thread warm.
+    fn release_aux_devices(&mut self, _devices: &[DeviceId]) {}
 }
 
 /// How a submitted chunk's copy came out, as its copier saw it.
@@ -1546,9 +1670,15 @@ impl Spent {
     }
 }
 
-/// Run `thread`'s chunks with `copier`, sized by the link's `cost`, until
-/// nothing is queued or in flight; the thread started at `born`.
-fn run<C: Copier>(shared: &Shared, thread: &ThreadKey, copier: &mut C, cost: Cost, born: Instant) {
+/// Run `thread`'s chunks with `copier`, sized by the link's `cost`, parking across idle gaps
+/// until shutdown or device reclaim; the thread started at `born`.
+fn run<C: Copier>(
+    shared: &Shared,
+    thread: &ThreadKey,
+    copier: &mut C,
+    cost: Cost,
+    mut born: Instant,
+) {
     let mut chunk = shared.chunk();
     let mut sizing = Sizing::of(cost, chunk, shared.page, C::ASYNCHRONOUS);
     let mut flight: VecDeque<(u64, Vec<Span<End>>, C::Flight)> =
@@ -1571,12 +1701,33 @@ fn run<C: Copier>(shared: &Shared, thread: &ThreadKey, copier: &mut C, cost: Cos
             chunk = paced;
             sizing = Sizing::of(cost, chunk, shared.page, C::ASYNCHRONOUS);
         }
-        let (task, pieces) = match shared.next_batch(
+        let next = match shared.try_next_batch(
             thread,
             sizing.bytes,
             C::MAX_BATCH_PIECES,
             !flight.is_empty(),
         ) {
+            Some(next) => next,
+            None => {
+                if first.is_some() {
+                    spent.log(thread, born, first);
+                    spent = Spent::default();
+                    first = None;
+                }
+                let parked = shared.wait_next_batch(
+                    thread,
+                    sizing.bytes,
+                    C::MAX_BATCH_PIECES,
+                    copier.pinned_device(),
+                    copier.aux_device_gens(),
+                );
+                if matches!(parked, Next::Batch(..)) {
+                    born = Instant::now();
+                }
+                parked
+            }
+        };
+        let (task, pieces) = match next {
             Next::Batch(task, pieces) => (task, pieces),
             Next::Busy => {
                 // Nothing is queued: the oldest batch in flight completes first.
@@ -1585,8 +1736,14 @@ fn run<C: Copier>(shared: &Shared, thread: &ThreadKey, copier: &mut C, cost: Cos
                 }
                 continue;
             }
-            Next::Idle => {
-                spent.log(thread, born, first);
+            Next::ReleaseAuxDevices(devices) => {
+                copier.release_aux_devices(&devices);
+                continue;
+            }
+            Next::Exit => {
+                if first.is_some() {
+                    spent.log(thread, born, first);
+                }
                 return;
             }
         };
@@ -1655,11 +1812,15 @@ fn device_thread(
     device: DeviceId,
     (cost, born): (Cost, Instant),
 ) {
+    // Snapshot the device's reclaim generation *before* taking `Hold` so an `Event::Reclaim` that
+    // arrives while we initialize or copy still causes this thread to exit as soon as it goes idle.
+    let reclaim_gen = shared.device_reclaim_gen(device);
     // Locals drop in reverse order: the copier (its stream), then the hold, which may release the
     // context. Every chunk in flight completed when `run` returns.
     let started = contexts.hold(device).and_then(|hold| {
         hold.session(background)?;
-        // A stream kept idle would keep the GPU's context past the session.
+        // Transient stream kept warm while parked and dropped immediately on `Event::Reclaim` or
+        // shutdown before `_hold` drops so `PrimaryContext` still returns to 0 MiB.
         let stream = Stream::transient(device)
             .map_err(|error| format!("creating a stream for transfers on {device}: {error}"))?;
         Ok((hold, stream))
@@ -1672,7 +1833,12 @@ fn device_thread(
             return;
         }
     };
-    let mut copier = DeviceCopier { background, stream };
+    let mut copier = DeviceCopier {
+        background,
+        stream,
+        device,
+        reclaim_gen,
+    };
     run(shared, thread, &mut copier, cost, born);
 }
 
@@ -1701,6 +1867,8 @@ struct DeviceCopier<'a> {
     /// session the first time a copy reaches it.
     background: &'a Background,
     stream: Stream,
+    device: DeviceId,
+    reclaim_gen: u64,
 }
 
 impl Copier for DeviceCopier<'_> {
@@ -1724,6 +1892,10 @@ impl Copier for DeviceCopier<'_> {
             fatal("waiting for a copy", &error);
         }
         Copied::Whole
+    }
+
+    fn pinned_device(&self) -> Option<(DeviceId, u64)> {
+        Some((self.device, self.reclaim_gen))
     }
 }
 
@@ -2018,6 +2190,7 @@ struct NetworkCopier<'a> {
     /// The copy thread's capability: a READ's destination is registered with the agent in its
     /// GPU's session the first time a READ reaches it.
     background: &'a Background,
+    shared: &'a Shared,
     network: &'a Network,
     contexts: &'a Arc<Contexts>,
     /// Calibrated link bandwidth and per-copy fixed overhead.
@@ -2034,17 +2207,21 @@ struct NetworkCopier<'a> {
     /// Lazily created transient copy streams per destination GPU for host-bounce unpack; tuple
     /// order drops `Stream` before `Hold`.
     streams: HashMap<DeviceId, (Stream, Hold)>,
+    /// Reclaim generation observed when each cached `streams` entry's `Hold` was acquired.
+    stream_reclaim_gens: HashMap<DeviceId, u64>,
 }
 
 impl<'a> NetworkCopier<'a> {
     fn new(
         background: &'a Background,
+        shared: &'a Shared,
         network: &'a Network,
         contexts: &'a Arc<Contexts>,
         cost: Cost,
     ) -> Self {
         Self {
             background,
+            shared,
             network,
             contexts,
             cost,
@@ -2052,6 +2229,7 @@ impl<'a> NetworkCopier<'a> {
             bounce_pool: Vec::new(),
             compact_buffer: None,
             streams: HashMap::new(),
+            stream_reclaim_gens: HashMap::new(),
         }
     }
 
@@ -2103,12 +2281,14 @@ impl<'a> NetworkCopier<'a> {
 
     fn device_stream(&mut self, device: DeviceId) -> Result<&Stream, String> {
         if !self.streams.contains_key(&device) {
+            let reclaim_gen = self.shared.device_reclaim_gen(device);
             let hold = self.contexts.hold(device)?;
             hold.session(self.background)?;
             let stream = Stream::transient(device)
                 .map_err(|error| format!("creating a stream for transfers on {device}: {error}"))?;
             // Tuple drop order: `Stream` (field 0) drops before `Hold` (field 1).
             self.streams.insert(device, (stream, hold));
+            self.stream_reclaim_gens.insert(device, reclaim_gen);
         }
         Ok(&self.streams[&device].0)
     }
@@ -2479,6 +2659,17 @@ impl Copier for NetworkCopier<'_> {
             "a batched transfer with another host completed"
         );
         Copied::Whole
+    }
+
+    fn aux_device_gens(&self) -> Option<&HashMap<DeviceId, u64>> {
+        Some(&self.stream_reclaim_gens)
+    }
+
+    fn release_aux_devices(&mut self, devices: &[DeviceId]) {
+        for device in devices {
+            self.streams.remove(device);
+            self.stream_reclaim_gens.remove(device);
+        }
     }
 }
 
@@ -3827,8 +4018,12 @@ mod tests {
                 remote_links: Vec::new(),
                 reported_links: HashSet::new(),
                 stranded: Vec::new(),
+                work_seq: 0,
+                device_reclaim_gen: HashMap::new(),
+                stopping: false,
             }),
             paced: Condvar::new(),
+            work_available: Condvar::new(),
             wake: wake_write,
             calibration: Arc::new(Calibration {
                 format: crate::transfer::calibration::FORMAT,
@@ -4020,6 +4215,8 @@ mod tests {
             submitted_sizes: Vec::new(),
             completed_batches: 0,
         };
+        // Drain all queued pieces and exit once idle (no parked wait in synchronous unit test).
+        shared.lock().stopping = true;
         run(&shared, &thread, &mut copier, cost, Instant::now());
 
         // All small pieces complete in strictly fewer batched submissions than piece count,
@@ -4212,6 +4409,8 @@ mod tests {
         let mut copier = CountingNetworkCopier {
             batch_sizes: Vec::new(),
         };
+        // Drain all queued pieces and exit once idle (no parked wait in synchronous unit test).
+        shared.lock().stopping = true;
         run(&shared, &thread, &mut copier, cost, Instant::now());
         assert_eq!(copier.batch_sizes.iter().sum::<usize>(), 409);
         assert!(copier.batch_sizes.len() < 409);
@@ -4925,5 +5124,283 @@ mod tests {
             compact_slice,
             &bounce_slice[h1_start..h1_start + copied as usize]
         );
+    }
+
+    /// A parked copy thread stays alive across idle gaps so successive tasks reuse the exact same
+    /// OS thread and copier state, and exits cleanly when shutdown begins.
+    #[test]
+    fn copy_thread_parks_across_idle_gaps_and_reuses_same_os_thread_until_shutdown() {
+        let (shared, _wake_read, thread) = test_shared();
+        let cost = Cost {
+            bytes_per_second: 100_000_000_000,
+            overhead_ns: 0,
+        };
+
+        struct RecordingCopier {
+            seen: Arc<Mutex<Vec<(u64, std::thread::ThreadId)>>>,
+        }
+        impl Copier for RecordingCopier {
+            type Flight = ();
+            const ASYNCHRONOUS: bool = false;
+
+            fn submit_batch(&mut self, task: u64, _pieces: &[Span<End>]) -> Result<(), String> {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push((task, std::thread::current().id()));
+                Ok(())
+            }
+
+            fn complete_batch(&mut self, _task: u64, _pieces: &[Span<End>], (): ()) -> Copied {
+                Copied::Whole
+            }
+        }
+
+        enqueue_task(
+            &shared,
+            &thread,
+            1,
+            Priority::Request,
+            vec![test_span(4096, 1, 4096)],
+        );
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_worker = Arc::clone(&seen);
+        let shared_worker = Arc::clone(&shared);
+        let thread_worker = thread.clone();
+        let handle = std::thread::spawn(move || {
+            let mut copier = RecordingCopier { seen: seen_worker };
+            run(
+                &shared_worker,
+                &thread_worker,
+                &mut copier,
+                cost,
+                Instant::now(),
+            );
+        });
+
+        // Wait for task 1 to finish and the thread to park while remaining in `state.running`.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while shared.lock().tasks.contains_key(&1) {
+            assert!(Instant::now() < deadline, "task 1 timed out");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            shared.lock().running.contains(&thread),
+            "idle copy thread must stay parked in `running`"
+        );
+
+        // Enqueue task 2 across the idle gap and wake the parked thread.
+        enqueue_task(
+            &shared,
+            &thread,
+            2,
+            Priority::Request,
+            vec![test_span(4096, 1, 4096)],
+        );
+        shared.work_available.notify_all();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while shared.lock().tasks.contains_key(&2) {
+            assert!(Instant::now() < deadline, "task 2 timed out");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Shutdown wakes the parked thread and removes it from `state.running`.
+        shared.lock().stopping = true;
+        shared.work_available.notify_all();
+        handle.join().unwrap();
+        assert!(!shared.lock().running.contains(&thread));
+
+        let recorded = seen.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].0, 1);
+        assert_eq!(recorded[1].0, 2);
+        assert_eq!(
+            recorded[0].1, recorded[1].1,
+            "both tasks must run on the exact same parked OS thread"
+        );
+    }
+
+    /// A parked `DeviceCopier`-style thread exits and drops its GPU hold when its device's reclaim
+    /// generation advances, while a parked `NetworkCopier`-style thread drops only the reclaimed
+    /// device's auxiliary stream and stays warm for subsequent tasks.
+    #[test]
+    fn parked_copy_thread_exits_on_device_reclaim_and_releases_aux_devices() {
+        let cost = Cost {
+            bytes_per_second: 100_000_000_000,
+            overhead_ns: 0,
+        };
+
+        // Case 1: pinned device thread exits immediately on `device_reclaim_gen` bump.
+        {
+            let (shared, _wake_read, thread) = test_shared();
+            let device = DeviceId(3);
+            let reclaim_gen = shared.device_reclaim_gen(device);
+
+            struct PinnedCopier {
+                device: DeviceId,
+                reclaim_gen: u64,
+            }
+            impl Copier for PinnedCopier {
+                type Flight = ();
+                const ASYNCHRONOUS: bool = false;
+                fn submit_batch(&mut self, _: u64, _: &[Span<End>]) -> Result<(), String> {
+                    Ok(())
+                }
+                fn complete_batch(&mut self, _: u64, _: &[Span<End>], (): ()) -> Copied {
+                    Copied::Whole
+                }
+                fn pinned_device(&self) -> Option<(DeviceId, u64)> {
+                    Some((self.device, self.reclaim_gen))
+                }
+            }
+
+            enqueue_task(
+                &shared,
+                &thread,
+                10,
+                Priority::Request,
+                vec![test_span(4096, 1, 4096)],
+            );
+            let shared_worker = Arc::clone(&shared);
+            let thread_worker = thread.clone();
+            let handle = std::thread::spawn(move || {
+                let mut copier = PinnedCopier {
+                    device,
+                    reclaim_gen,
+                };
+                run(
+                    &shared_worker,
+                    &thread_worker,
+                    &mut copier,
+                    cost,
+                    Instant::now(),
+                );
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while shared.lock().tasks.contains_key(&10) {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(shared.lock().running.contains(&thread));
+
+            // Reclaiming a different device does NOT evict `DeviceId(3)`.
+            {
+                let mut state = shared.lock();
+                *state.device_reclaim_gen.entry(DeviceId(7)).or_insert(0) += 1;
+            }
+            shared.work_available.notify_all();
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(shared.lock().running.contains(&thread));
+
+            // Reclaiming `DeviceId(3)` wakes and exits the parked device thread.
+            {
+                let mut state = shared.lock();
+                *state.device_reclaim_gen.entry(device).or_insert(0) += 1;
+            }
+            shared.work_available.notify_all();
+            handle.join().unwrap();
+            assert!(!shared.lock().running.contains(&thread));
+        }
+
+        // Case 2: auxiliary-device copier drops only the reclaimed device and stays alive.
+        {
+            let (shared, _wake_read, thread) = test_shared();
+            let dev_a = DeviceId(0);
+            let dev_b = DeviceId(1);
+            let released = Arc::new(Mutex::new(Vec::<DeviceId>::new()));
+
+            struct AuxCopier {
+                gens: HashMap<DeviceId, u64>,
+                released: Arc<Mutex<Vec<DeviceId>>>,
+            }
+            impl Copier for AuxCopier {
+                type Flight = ();
+                const ASYNCHRONOUS: bool = false;
+                fn submit_batch(&mut self, _: u64, _: &[Span<End>]) -> Result<(), String> {
+                    Ok(())
+                }
+                fn complete_batch(&mut self, _: u64, _: &[Span<End>], (): ()) -> Copied {
+                    Copied::Whole
+                }
+                fn aux_device_gens(&self) -> Option<&HashMap<DeviceId, u64>> {
+                    Some(&self.gens)
+                }
+                fn release_aux_devices(&mut self, devices: &[DeviceId]) {
+                    let mut log = self.released.lock().unwrap();
+                    for device in devices {
+                        self.gens.remove(device);
+                        log.push(*device);
+                    }
+                }
+            }
+
+            enqueue_task(
+                &shared,
+                &thread,
+                20,
+                Priority::Request,
+                vec![test_span(4096, 1, 4096)],
+            );
+            let shared_worker = Arc::clone(&shared);
+            let thread_worker = thread.clone();
+            let released_worker = Arc::clone(&released);
+            let handle = std::thread::spawn(move || {
+                let mut gens = HashMap::new();
+                gens.insert(dev_a, shared_worker.device_reclaim_gen(dev_a));
+                gens.insert(dev_b, shared_worker.device_reclaim_gen(dev_b));
+                let mut copier = AuxCopier {
+                    gens,
+                    released: released_worker,
+                };
+                run(
+                    &shared_worker,
+                    &thread_worker,
+                    &mut copier,
+                    cost,
+                    Instant::now(),
+                );
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while shared.lock().tasks.contains_key(&20) {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+
+            // Reclaim `dev_a`: AuxCopier drops `dev_a` but stays parked and serves task 21.
+            {
+                let mut state = shared.lock();
+                *state.device_reclaim_gen.entry(dev_a).or_insert(0) += 1;
+            }
+            shared.work_available.notify_all();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while released.lock().unwrap().is_empty() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(*released.lock().unwrap(), vec![dev_a]);
+            assert!(shared.lock().running.contains(&thread));
+
+            enqueue_task(
+                &shared,
+                &thread,
+                21,
+                Priority::Request,
+                vec![test_span(4096, 1, 4096)],
+            );
+            shared.work_available.notify_all();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while shared.lock().tasks.contains_key(&21) {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+
+            shared.lock().stopping = true;
+            shared.work_available.notify_all();
+            handle.join().unwrap();
+        }
     }
 }

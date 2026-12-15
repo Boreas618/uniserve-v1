@@ -101,14 +101,15 @@ impl Client {
         }
     }
 
-    /// Multiplexed connections (`Transfer`, `Head`, `Worker`) tag every RPC with its own wire
-    /// `request_id` and may submit concurrent completions (`LocalCopyDone`, `Reclaimed`,
-    /// `WindowEnd`, `Released`, `Allocated`) while another request on the same socket is suspended
-    /// in `ReclaimQueue` or waiting on Transfer Server settlement.
+    /// Multiplexed connections (`Transfer`, `Head`, `Worker`, `Peer`) tag every RPC with its own
+    /// wire `request_id` and may submit concurrent requests or completions (`LocalCopyDone`,
+    /// `Reclaimed`, `WindowEnd`, `Released`, `Allocated`, `Expose`, `Unexpose`, `Borrow`,
+    /// `Return`) while another request on the same socket is suspended in `ReclaimQueue` or
+    /// waiting on Transfer Server settlement.
     pub(super) fn is_multiplexed(&self) -> bool {
         matches!(
             self.role,
-            Some(Role::Transfer | Role::Head { .. } | Role::Worker { .. })
+            Some(Role::Transfer | Role::Head { .. } | Role::Worker { .. } | Role::Peer { .. })
         )
     }
 }

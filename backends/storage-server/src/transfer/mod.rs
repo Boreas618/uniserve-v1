@@ -351,11 +351,7 @@ pub fn run(
         held: Held::new(Arc::clone(&wake)),
         releasing: Vec::new(),
         release_gate: Arc::clone(&release_gate),
-        helpers: Helpers {
-            sender: sender.clone(),
-            wake: Arc::clone(&wake),
-            handles: warmup_handles,
-        },
+        helpers: Helpers::new(sender.clone(), Arc::clone(&wake), warmup_handles),
         allocators: Allocators {
             sender,
             wake,
@@ -779,41 +775,182 @@ impl ReleaseGate {
     }
 }
 
-/// Runs work that waits on another host, on a GPU's context or on
-/// registering storage, off the main thread, and wakes the main thread with
-/// its result. Tracks spawned handles so finished threads are reaped and
-/// remaining threads are joined cleanly on shutdown.
-struct Helpers {
-    sender: mpsc::Sender<Done>,
-    /// The write end of the main thread's wake pipe.
-    wake: Arc<OwnedFd>,
-    /// Managed handles of helper and startup warmup threads.
+type HelperJob = Box<dyn FnOnce(&Background) -> Option<Done> + Send + 'static>;
+
+/// Worker pool size per helper lane derived from host CPU parallelism (`sqrt(cpus)`), keeping
+/// persistent background threads proportional to the machine without magic constants.
+fn helper_lane_capacity() -> usize {
+    std::thread::available_parallelism().map_or(1, |cpus| cpus.get().isqrt().max(1))
+}
+
+#[derive(Default)]
+struct HelperLaneQueue {
+    jobs: VecDeque<HelperJob>,
+    idle_workers: usize,
+    spawned_workers: usize,
+    stopping: bool,
+}
+
+/// One persistent bounded worker lane backed by `platform::background::spawn` threads.
+/// Workers are created lazily on demand up to `max_workers` and parked on `available` across idle
+/// gaps so hot-path handoff tasks never pay per-task OS thread creation overhead.
+struct HelperLane {
+    name: &'static str,
+    max_workers: usize,
+    state: Arc<(Mutex<HelperLaneQueue>, Condvar)>,
     handles: Vec<std::thread::JoinHandle<()>>,
 }
 
-impl Helpers {
-    /// Runs `work` on a helper thread of its own, with that thread's capability: a helper
-    /// creates, releases and maps storage and waits for the release thread.
-    fn spawn(&mut self, work: impl FnOnce(&Background) -> Option<Done> + Send + 'static) {
-        self.reap_finished();
-        let sender = self.sender.clone();
-        let wake = Arc::clone(&self.wake);
+impl HelperLane {
+    fn new(name: &'static str, max_workers: usize) -> Self {
+        Self {
+            name,
+            max_workers: max_workers.max(1),
+            state: Arc::new((Mutex::new(HelperLaneQueue::default()), Condvar::new())),
+            handles: Vec::new(),
+        }
+    }
+
+    fn submit(
+        &mut self,
+        work: impl FnOnce(&Background) -> Option<Done> + Send + 'static,
+        sender: &mpsc::Sender<Done>,
+        wake: &Arc<OwnedFd>,
+    ) {
+        let need_spawn = {
+            let (lock, available) = &*self.state;
+            let mut queue = ::service::lock(lock);
+            queue.jobs.push_back(Box::new(work));
+            let spawn = queue.idle_workers == 0 && queue.spawned_workers < self.max_workers;
+            if spawn {
+                queue.spawned_workers += 1;
+            }
+            available.notify_one();
+            spawn
+        };
+        if !need_spawn {
+            return;
+        }
+        let state = Arc::clone(&self.state);
+        let sender = sender.clone();
+        let wake = Arc::clone(wake);
         let spawned = platform::background::spawn(
-            std::thread::Builder::new().name("hlse-transfer-helper".into()),
+            std::thread::Builder::new().name(self.name.into()),
             Admission::Immediate,
             move |background| {
-                if let Some(done) = work(background) {
-                    // The main thread ends only with the process, so its
-                    // receiver outlives every helper.
-                    let _ = sender.send(done);
-                    let _ = rustix::io::write(&*wake, b"x");
+                let (lock, available) = &*state;
+                loop {
+                    let job = {
+                        let mut queue = ::service::lock(lock);
+                        loop {
+                            if let Some(job) = queue.jobs.pop_front() {
+                                break Some(job);
+                            }
+                            if queue.stopping {
+                                break None;
+                            }
+                            queue.idle_workers += 1;
+                            queue = ::service::wait(available, queue);
+                            queue.idle_workers = queue.idle_workers.saturating_sub(1);
+                        }
+                    };
+                    let Some(job) = job else {
+                        return;
+                    };
+                    if let Some(done) = job(background) {
+                        // The main thread ends only with the process, so its receiver outlives
+                        // every helper.
+                        let _ = sender.send(done);
+                        let _ = rustix::io::write(&*wake, b"x");
+                    }
                 }
             },
         );
         match spawned {
             Ok(handle) => self.handles.push(handle),
-            Err(error) => threads::fatal("starting a helper thread", &error),
+            Err(error) => {
+                let (lock, _) = &*self.state;
+                let mut queue = ::service::lock(lock);
+                queue.spawned_workers = queue.spawned_workers.saturating_sub(1);
+                drop(queue);
+                threads::fatal("starting a helper thread", &error);
+            }
         }
+    }
+
+    fn signal_stop(&self) {
+        let (lock, available) = &*self.state;
+        ::service::lock(lock).stopping = true;
+        available.notify_all();
+    }
+
+    fn join_all(&mut self) {
+        self.signal_stop();
+        let current = std::thread::current().id();
+        for handle in self.handles.drain(..) {
+            if handle.thread().id() != current && handle.join().is_err() {
+                tracing::warn!("a Transfer Server helper thread panicked");
+            }
+        }
+    }
+}
+
+/// Runs work that waits on another host, on a GPU's context or on
+/// registering storage, off the main thread, and wakes the main thread with
+/// its result. Uses two independent persistent worker lanes (`work_pool` for
+/// `transfer`/`register` and `teardown_pool` for `ended`/`deregister`/`settle_releases`)
+/// so teardown work freeing peer staging and GPU memory can never deadlock behind
+/// incoming expose/register tasks waiting for staging capacity.
+struct Helpers {
+    sender: mpsc::Sender<Done>,
+    /// The write end of the main thread's wake pipe.
+    wake: Arc<OwnedFd>,
+    /// Persistent workers for incoming cross-host exposure and staging registration.
+    work_pool: HelperLane,
+    /// Dedicated persistent workers for unexpose, deregister, and storage release settlement.
+    teardown_pool: HelperLane,
+    /// Managed handles of one-shot startup warmup threads.
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Helpers {
+    fn new(
+        sender: mpsc::Sender<Done>,
+        wake: Arc<OwnedFd>,
+        warmup_handles: Vec<std::thread::JoinHandle<()>>,
+    ) -> Self {
+        let capacity = helper_lane_capacity();
+        Self::with_capacity(sender, wake, warmup_handles, capacity)
+    }
+
+    fn with_capacity(
+        sender: mpsc::Sender<Done>,
+        wake: Arc<OwnedFd>,
+        warmup_handles: Vec<std::thread::JoinHandle<()>>,
+        capacity: usize,
+    ) -> Self {
+        Self {
+            sender,
+            wake,
+            work_pool: HelperLane::new("hlse-transfer-work", capacity),
+            teardown_pool: HelperLane::new("hlse-transfer-teardown", capacity),
+            handles: warmup_handles,
+        }
+    }
+
+    /// Runs incoming cross-host work (`transfer` expose/pieces or `register` staging copy) on the
+    /// persistent work helper lane.
+    fn spawn_work(&mut self, work: impl FnOnce(&Background) -> Option<Done> + Send + 'static) {
+        self.reap_finished();
+        self.work_pool.submit(work, &self.sender, &self.wake);
+    }
+
+    /// Runs teardown work (`ended` unexpose, `deregister` exposure drop, or `settle_releases`) on
+    /// the dedicated persistent teardown lane so freeing remote staging and GPU memory can never
+    /// queue behind blocked incoming work.
+    fn spawn_teardown(&mut self, work: impl FnOnce(&Background) -> Option<Done> + Send + 'static) {
+        self.reap_finished();
+        self.teardown_pool.submit(work, &self.sender, &self.wake);
     }
 
     fn reap_finished(&mut self) {
@@ -831,6 +968,11 @@ impl Helpers {
     }
 
     fn join_all(&mut self) {
+        // Signal both lanes before joining so parked workers wake and drain in parallel.
+        self.work_pool.signal_stop();
+        self.teardown_pool.signal_stop();
+        self.work_pool.join_all();
+        self.teardown_pool.join_all();
         let current = std::thread::current().id();
         for handle in self.handles.drain(..) {
             if handle.thread().id() != current && handle.join().is_err() {
@@ -1602,6 +1744,7 @@ impl TransferServer {
                         "received explicit memory-pressure reclaim; releasing GPU context when idle"
                     );
                     self.fabric_cache.evict_device(found.device);
+                    self.threads.release_device(found.device);
                     self.contexts.request_release(found.device);
                 }
             }
@@ -1711,7 +1854,7 @@ impl TransferServer {
         let network = Arc::clone(&self.network);
         let calibration = Arc::clone(&self.calibration);
         let hardware = self.gpus.remote_hardware();
-        self.helpers.spawn(move |background| {
+        self.helpers.spawn_work(move |background| {
             let pieces = threads::pieces(
                 background,
                 &network,
@@ -1746,7 +1889,7 @@ impl TransferServer {
             return;
         }
         let network = Arc::clone(&self.network);
-        self.helpers.spawn(move |_| {
+        self.helpers.spawn_teardown(move |_| {
             network.unexpose(leases);
             None
         });
@@ -1785,7 +1928,7 @@ impl TransferServer {
             .collect::<Result<Vec<_>, String>>();
         // Each range holds its GPU; the task-wide holds taken to find them go with the helper.
         let network = Arc::clone(&self.network);
-        self.helpers.spawn(move |background| {
+        self.helpers.spawn_work(move |background| {
             let registered = exposed
                 .and_then(|exposed| network::register(background, &network, exposed, transport));
             drop(holds);
@@ -1831,7 +1974,7 @@ impl TransferServer {
     /// (its placement failed) is reported at once.
     fn deregister(&mut self, request: u64) {
         let exposure = self.exposures.remove(&request);
-        self.helpers.spawn(move |_| {
+        self.helpers.spawn_teardown(move |_| {
             drop(exposure);
             Some(Done::Deregistered {
                 request,
@@ -1991,7 +2134,7 @@ impl TransferServer {
                 .into_iter()
                 .map(|device| self.release_gate.enter(device))
                 .collect();
-            self.helpers.spawn(move |background| {
+            self.helpers.spawn_teardown(move |background| {
                 let _guards = guards;
                 // Release fabric-creating handles in parallel per GPU when multiple devices are
                 // present so large multi-GPU frees do not serialize across devices on one thread.
@@ -2707,5 +2850,66 @@ mod tests {
             }),
             Ok(Some(&11))
         );
+    }
+
+    /// `Helpers` reuses persistent worker threads across sequential jobs on each lane and runs
+    /// `spawn_teardown` without blocking even when every worker on `work_pool` is occupied.
+    #[test]
+    fn helpers_reuses_persistent_workers_and_never_blocks_teardown_behind_work() {
+        use std::collections::HashSet;
+        use std::sync::Barrier;
+
+        let (done_tx, done_rx) = mpsc::channel::<Done>();
+        let (_wake_read, wake_write) = rustix::pipe::pipe().unwrap();
+        let mut helpers = Helpers::with_capacity(done_tx, Arc::new(wake_write), Vec::new(), 1);
+
+        // Sequential jobs on `work_pool` (capacity 1) must execute on the exact same OS thread.
+        let seen_threads = Arc::new(Mutex::new(HashSet::new()));
+        for seq in 0..8u64 {
+            let seen = Arc::clone(&seen_threads);
+            helpers.spawn_work(move |_| {
+                seen.lock().unwrap().insert(std::thread::current().id());
+                Some(Done::Deregistered {
+                    request: seq,
+                    failure: None,
+                })
+            });
+            match done_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                Done::Deregistered { request, .. } => assert_eq!(request, seq),
+                _ => panic!("unexpected Done variant"),
+            }
+        }
+        assert_eq!(
+            seen_threads.lock().unwrap().len(),
+            1,
+            "sequential work jobs must reuse the single persistent worker thread"
+        );
+
+        // Saturate `work_pool` (capacity 1) with a blocked job, then submit a teardown job:
+        // `teardown_pool` must complete immediately without waiting for `work_pool`.
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let entered_w = Arc::clone(&entered);
+        let release_w = Arc::clone(&release);
+        helpers.spawn_work(move |_| {
+            entered_w.wait();
+            release_w.wait();
+            None
+        });
+        entered.wait();
+
+        helpers.spawn_teardown(move |_| {
+            Some(Done::Deregistered {
+                request: 999,
+                failure: None,
+            })
+        });
+        match done_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Done::Deregistered { request, .. } => assert_eq!(request, 999),
+            _ => panic!("unexpected Done variant"),
+        }
+
+        release.wait();
+        helpers.join_all();
     }
 }

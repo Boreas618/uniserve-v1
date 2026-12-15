@@ -78,15 +78,16 @@
 //! [`Role::Peer`]: ::storage::protocol::Role::Peer
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ops::{Deref, DerefMut};
+use std::io;
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use ::storage::Client;
 use ::storage::protocol::{
-    Event, Extent, FabricExport, LinkEnd, PeerReader, PeerSecret, Region, Registration, Span,
-    TaskFailure, TaskStatus,
+    ClientMessage, Event, Extent, FabricExport, LinkEnd, PeerReader, PeerSecret, Region,
+    Registration, Request, Response, Role, ServerMessage, Span, TaskFailure, TaskStatus,
 };
 use ::storage::settings::Transports;
 use hlse::kv::Transport;
@@ -131,9 +132,10 @@ pub(super) struct Network {
     agent: TryOnce<nixl::Agent>,
     /// The Transfer Engine once started; transient initialization errors are not cached.
     engine: TryOnce<mooncake::Engine>,
-    /// Other hosts' Storage Servers by endpoint, each serialized through a cancel-interruptible
-    /// slot so waiting helpers exit immediately when cancelled instead of blocking behind an
-    /// active peer exposure RPC. Bounded by `max_hosts` with LRU eviction of idle entries.
+    /// Other hosts' Storage Servers by endpoint, each multiplexing concurrent peer RPCs over one
+    /// persistent TCP connection per deployment so concurrent `Expose` and `Unexpose` calls never
+    /// head-of-line block each other while preserving one `ClientId` per `(endpoint, deployment)`.
+    /// Bounded by `max_hosts` with LRU eviction of idle entries.
     hosts: Mutex<HostsTable>,
     /// Peer endpoints whose NVLink fabric import failed (for example, peers in a different fabric
     /// domain), tracked independently of LRU slot eviction in `hosts` so evicting a peer slot
@@ -192,6 +194,11 @@ impl Drop for Network {
                 let _ = handle.join();
             }
         }
+        // Drain peer RPC slots outside `self.hosts` so each `PeerRpcChannel` stops and joins its
+        // I/O thread without holding the table lock.
+        let drained: HashMap<String, HostEntry> =
+            std::mem::take(&mut ::service::lock(&self.hosts).entries);
+        drop(drained);
         self.fabric_cache.clear_all();
     }
 }
@@ -218,14 +225,18 @@ impl HostsTable {
     }
 
     /// Returns the slot for `endpoint`, inserting one if absent and evicting idle LRU entries
-    /// (disconnected slots first) if the table exceeds `max_hosts`. Returns any NIXL peer names
-    /// owned by evicted slots so the caller can forget them outside the table lock.
-    fn get_or_insert(&mut self, endpoint: &str) -> (Arc<HostSlot>, Vec<String>) {
+    /// (disconnected slots first) if the table exceeds `max_hosts`. Returns evicted slots and any
+    /// NIXL peer names owned by evicted slots so the caller can drop channels and forget NIXL
+    /// peers outside the table lock.
+    fn get_or_insert(
+        &mut self,
+        endpoint: &str,
+    ) -> (Arc<HostSlot>, Vec<Arc<HostSlot>>, Vec<String>) {
         self.clock = self.clock.wrapping_add(1);
         let now = self.clock;
         if let Some(entry) = self.entries.get_mut(endpoint) {
             entry.last_used = now;
-            return (Arc::clone(&entry.slot), Vec::new());
+            return (Arc::clone(&entry.slot), Vec::new(), Vec::new());
         }
 
         let slot = Arc::new(HostSlot::default());
@@ -237,6 +248,7 @@ impl HostsTable {
             },
         );
 
+        let mut evicted = Vec::new();
         let mut forgotten = Vec::new();
         while self.entries.len() > self.max_hosts {
             let victim = self
@@ -251,7 +263,7 @@ impl HostsTable {
                     if !state.is_evictable() {
                         return None;
                     }
-                    let connected = state.host.as_ref().is_some_and(|h| h.connection.is_some());
+                    let connected = state.is_connected();
                     // Evict disconnected idle entries before connected ones, then oldest first.
                     Some(((connected, entry.last_used), key.clone()))
                 })
@@ -263,12 +275,15 @@ impl HostsTable {
             };
             if let Some(removed) = self.entries.remove(&victim_key) {
                 let mut state = ::service::lock(&removed.slot.state);
-                if let Some(peer) = state.host.as_mut().and_then(|host| host.peer.take()) {
+                if let Some(peer) = state.nixl_peer.take() {
                     forgotten.push(peer);
                 }
+                state.nixl_metadata = None;
+                drop(state);
+                evicted.push(removed.slot);
             }
         }
-        (slot, forgotten)
+        (slot, evicted, forgotten)
     }
 
     /// Returns an existing slot for `endpoint` without inserting a new entry.
@@ -280,27 +295,561 @@ impl HostsTable {
     }
 
     /// Removes `endpoint` if it is evictable (idle, zero live exposures, no queued waiters), has
-    /// no external references, and holds no open client connection, returning its cached NIXL peer
-    /// name (if any) to be forgotten outside the lock.
-    fn prune_if_disconnected(&mut self, endpoint: &str) -> Option<String> {
+    /// no external references, and holds no open client connection, returning the removed slot and
+    /// its cached NIXL peer name (if any) to be dropped/forgotten outside the lock.
+    fn prune_if_disconnected(&mut self, endpoint: &str) -> Option<(Arc<HostSlot>, Option<String>)> {
         let removable = self.entries.get(endpoint).is_some_and(|entry| {
             if Arc::strong_count(&entry.slot) != 1 {
                 return false;
             }
             let state = ::service::lock(&entry.slot.state);
-            state.is_evictable() && state.host.as_ref().is_none_or(|h| h.connection.is_none())
+            state.is_evictable() && !state.is_connected()
         });
         if !removable {
             return None;
         }
         let removed = self.entries.remove(endpoint)?;
         let mut state = ::service::lock(&removed.slot.state);
-        state.host.as_mut().and_then(|host| host.peer.take())
+        let peer = state.nixl_peer.take();
+        state.nixl_metadata = None;
+        drop(state);
+        Some((removed.slot, peer))
     }
 }
 
-/// Serializes peer RPCs to one remote Storage Server without holding a mutex across network I/O,
-/// allowing cancelled waiters to wake and exit immediately via `available`.
+/// Outcome of one multiplexed peer RPC on [`PeerRpcChannel`].
+enum PeerRpcOutcome {
+    Exposed {
+        exposure: u64,
+        metadata: Vec<u8>,
+        regions: Vec<Registration>,
+    },
+    Unexposed,
+}
+
+/// One queued peer RPC command submitted to a [`PeerRpcChannel`].
+struct PeerRpcCommand {
+    /// Waiter key in [`HostState::pending_replies`], or `None` for fire-and-forget cleanup
+    /// `Unexpose` requests emitted when a caller cancelled an in-flight `Expose`.
+    call_id: Option<u64>,
+    request: Request,
+    /// Whether this command may reconnect and retry once if a previously idle TCP connection
+    /// closes before answering.
+    allow_retry: bool,
+}
+
+#[derive(Default)]
+struct PeerRpcInbox {
+    /// High-priority `Unexpose` queue drained ahead of `Expose` so releasing peer staging is
+    /// never delayed behind incoming exposures.
+    unexpose: VecDeque<PeerRpcCommand>,
+    /// FIFO `Expose` queue.
+    expose: VecDeque<PeerRpcCommand>,
+    shutdown: bool,
+}
+
+struct PeerRpcShared {
+    inbox: Mutex<PeerRpcInbox>,
+    connected: AtomicBool,
+    shutdown: AtomicBool,
+    wake_write: OwnedFd,
+    stop_write: OwnedFd,
+}
+
+/// Persistent multiplexed TCP RPC channel to one remote `(endpoint, deployment)` peer Storage
+/// Server. All concurrent `Expose` and `Unexpose` RPCs for that `(endpoint, deployment)` share
+/// one `ClientId` on the remote server (satisfying `Exposures::unexpose`'s `live.peer == peer`
+/// check) while pipelining out of order by wire `request_id`.
+struct PeerRpcChannel {
+    shared: Arc<PeerRpcShared>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PeerRpcChannel {
+    fn spawn(
+        endpoint: String,
+        deployment: String,
+        secret: PeerSecret,
+        reader: Option<PeerReader>,
+        slot: Weak<HostSlot>,
+    ) -> ::storage::Result<Self> {
+        let (wake_read, wake_write) = rustix::pipe::pipe().map_err(io::Error::from)?;
+        let (stop_read, stop_write) = rustix::pipe::pipe().map_err(io::Error::from)?;
+        rustix::fs::fcntl_setfl(&wake_read, rustix::fs::OFlags::NONBLOCK)
+            .map_err(io::Error::from)?;
+        rustix::fs::fcntl_setfl(&wake_write, rustix::fs::OFlags::NONBLOCK)
+            .map_err(io::Error::from)?;
+        rustix::fs::fcntl_setfl(&stop_read, rustix::fs::OFlags::NONBLOCK)
+            .map_err(io::Error::from)?;
+        rustix::fs::fcntl_setfl(&stop_write, rustix::fs::OFlags::NONBLOCK)
+            .map_err(io::Error::from)?;
+
+        let shared = Arc::new(PeerRpcShared {
+            inbox: Mutex::new(PeerRpcInbox::default()),
+            connected: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
+            wake_write,
+            stop_write,
+        });
+        let loop_state = PeerRpcLoop {
+            endpoint,
+            deployment,
+            secret,
+            reader,
+            slot,
+            shared: Arc::clone(&shared),
+            wake_read,
+            stop_read,
+            conn: None,
+            retry_unexpose: VecDeque::new(),
+            retry_expose: VecDeque::new(),
+            in_flight: HashMap::new(),
+        };
+        let handle = std::thread::Builder::new()
+            .name("hlse-peer-rpc".into())
+            .spawn(move || loop_state.run())
+            .map_err(::storage::Error::Io)?;
+        Ok(Self {
+            shared,
+            thread: Some(handle),
+        })
+    }
+
+    fn is_connected(&self) -> bool {
+        self.shared.connected.load(Ordering::Acquire)
+    }
+
+    fn enqueue(&self, command: PeerRpcCommand, priority_unexpose: bool) {
+        {
+            let mut inbox = ::service::lock(&self.shared.inbox);
+            if priority_unexpose {
+                inbox.unexpose.push_back(command);
+            } else {
+                inbox.expose.push_back(command);
+            }
+        }
+        let _ = rustix::io::write(&self.shared.wake_write, b"x");
+    }
+}
+
+impl Drop for PeerRpcChannel {
+    fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::Release);
+        {
+            let mut inbox = ::service::lock(&self.shared.inbox);
+            inbox.shutdown = true;
+        }
+        let _ = rustix::io::write(&self.shared.stop_write, b"x");
+        let _ = rustix::io::write(&self.shared.wake_write, b"x");
+        if let Some(handle) = self.thread.take()
+            && handle.thread().id() != std::thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct LivePeerRpcConn {
+    connection: ::service::Connection,
+    next_id: u64,
+}
+
+struct PendingPeerRpc {
+    call_id: Option<u64>,
+    request: Request,
+    allow_retry: bool,
+    deadline: Instant,
+}
+
+struct PeerRpcLoop {
+    endpoint: String,
+    deployment: String,
+    secret: PeerSecret,
+    reader: Option<PeerReader>,
+    slot: Weak<HostSlot>,
+    shared: Arc<PeerRpcShared>,
+    wake_read: OwnedFd,
+    stop_read: OwnedFd,
+    conn: Option<LivePeerRpcConn>,
+    retry_unexpose: VecDeque<PeerRpcCommand>,
+    retry_expose: VecDeque<PeerRpcCommand>,
+    in_flight: HashMap<u64, PendingPeerRpc>,
+}
+
+fn clone_storage_error(error: &::storage::Error) -> ::storage::Error {
+    match error {
+        ::storage::Error::Io(io_err) => {
+            ::storage::Error::Io(io::Error::new(io_err.kind(), io_err.to_string()))
+        }
+        ::storage::Error::Server { kind, message } => ::storage::Error::Server {
+            kind: *kind,
+            message: message.clone(),
+        },
+        ::storage::Error::Protocol(message) => ::storage::Error::Protocol(message.clone()),
+        ::storage::Error::Refused(refusal) => ::storage::Error::Refused(refusal.clone()),
+        other => ::storage::Error::Protocol(other.to_string()),
+    }
+}
+
+impl PeerRpcLoop {
+    fn run(mut self) {
+        loop {
+            if self.shared.shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            drain_wake_pipe(&self.wake_read);
+
+            let shutdown = {
+                let mut inbox = ::service::lock(&self.shared.inbox);
+                self.retry_unexpose.append(&mut inbox.unexpose);
+                self.retry_expose.append(&mut inbox.expose);
+                inbox.shutdown
+            };
+            if shutdown || self.shared.shutdown.load(Ordering::Acquire) {
+                break;
+            }
+
+            self.submit_queued();
+            if self.conn.is_some() {
+                self.flush_and_pump();
+                self.check_deadlines();
+            }
+
+            // Re-submit immediately if pumping discovered a stale idle connection closed and
+            // requeued retryable commands, or if a cancelled Expose emitted a cleanup Unexpose.
+            if !self.retry_unexpose.is_empty() || !self.retry_expose.is_empty() {
+                continue;
+            }
+
+            let timeout = self.next_deadline().map(|deadline| {
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .try_into()
+                    .unwrap_or(rustix::event::Timespec {
+                        tv_sec: 0,
+                        tv_nsec: 1,
+                    })
+            });
+
+            let wake_fd = self.wake_read.as_fd();
+            let stop_fd = self.stop_read.as_fd();
+            if let Some(live) = self.conn.as_ref() {
+                let conn_fd = live.connection.as_fd();
+                let mut conn_events = rustix::event::PollFlags::IN;
+                if live.connection.wants_write() {
+                    conn_events |= rustix::event::PollFlags::OUT;
+                }
+                let mut fds = [
+                    rustix::event::PollFd::new(&wake_fd, rustix::event::PollFlags::IN),
+                    rustix::event::PollFd::new(&stop_fd, rustix::event::PollFlags::IN),
+                    rustix::event::PollFd::new(&conn_fd, conn_events),
+                ];
+                match rustix::event::poll(&mut fds, timeout.as_ref()) {
+                    Ok(_) => {}
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(_) => break,
+                }
+                if !fds[1].revents().is_empty() {
+                    break;
+                }
+                if !fds[2].revents().is_empty() {
+                    self.flush_and_pump();
+                }
+            } else {
+                let mut fds = [
+                    rustix::event::PollFd::new(&wake_fd, rustix::event::PollFlags::IN),
+                    rustix::event::PollFd::new(&stop_fd, rustix::event::PollFlags::IN),
+                ];
+                match rustix::event::poll(&mut fds, timeout.as_ref()) {
+                    Ok(_) => {}
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(_) => break,
+                }
+                if !fds[1].revents().is_empty() {
+                    break;
+                }
+            }
+            self.check_deadlines();
+        }
+
+        let closing = ::storage::Error::Io(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "peer RPC channel shut down",
+        ));
+        self.drop_connection(&closing, false);
+        while let Some(cmd) = self
+            .retry_unexpose
+            .pop_front()
+            .or_else(|| self.retry_expose.pop_front())
+        {
+            self.deliver(cmd.call_id, Err(clone_storage_error(&closing)));
+        }
+    }
+
+    fn connect(&mut self, timeout: Duration) -> ::storage::Result<()> {
+        let client = Client::connect_remote_interruptible(
+            &self.endpoint,
+            Role::Peer {
+                deployment: self.deployment.clone(),
+            },
+            &self.secret,
+            self.stop_read.as_fd(),
+            timeout,
+        )?;
+        let (connection, _version, next_id, _events) = client.into_connection()?;
+        self.conn = Some(LivePeerRpcConn {
+            connection,
+            next_id,
+        });
+        self.shared.connected.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn submit_queued(&mut self) {
+        if self.retry_unexpose.is_empty() && self.retry_expose.is_empty() {
+            return;
+        }
+        // Before sending on an idle cached connection, check whether the peer already closed it.
+        if self.conn.is_some() && self.in_flight.is_empty() {
+            self.flush_and_pump();
+        }
+        while let Some(cmd) = self
+            .retry_unexpose
+            .pop_front()
+            .or_else(|| self.retry_expose.pop_front())
+        {
+            let is_unexpose = matches!(cmd.request, Request::Unexpose { .. });
+            let timeout = cmd.request.remote_deadline();
+            let reused = self.conn.is_some();
+            if self.conn.is_none()
+                && let Err(error) = self.connect(timeout)
+            {
+                self.deliver(cmd.call_id, Err(clone_storage_error(&error)));
+                while let Some(queued) = self
+                    .retry_unexpose
+                    .pop_front()
+                    .or_else(|| self.retry_expose.pop_front())
+                {
+                    self.deliver(queued.call_id, Err(clone_storage_error(&error)));
+                }
+                return;
+            }
+            let queued_res = if let Some(live) = self.conn.as_mut() {
+                let id = live.next_id;
+                live.next_id = live.next_id.wrapping_add(1);
+                let frame = ClientMessage::Request {
+                    id,
+                    request: cmd.request.clone(),
+                };
+                match live.connection.send(&frame) {
+                    Ok(()) => Ok(id),
+                    Err(err) => Err(::storage::Error::Io(err)),
+                }
+            } else {
+                Err(::storage::Error::Io(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "peer connection unavailable",
+                )))
+            };
+            match queued_res {
+                Ok(id) => {
+                    self.in_flight.insert(
+                        id,
+                        PendingPeerRpc {
+                            call_id: cmd.call_id,
+                            request: cmd.request,
+                            allow_retry: reused && cmd.allow_retry,
+                            deadline: Instant::now() + timeout,
+                        },
+                    );
+                }
+                Err(error) => {
+                    self.drop_connection(&error, true);
+                    if reused && cmd.allow_retry {
+                        let retried = PeerRpcCommand {
+                            allow_retry: false,
+                            ..cmd
+                        };
+                        if is_unexpose {
+                            self.retry_unexpose.push_front(retried);
+                        } else {
+                            self.retry_expose.push_front(retried);
+                        }
+                    } else {
+                        self.deliver(cmd.call_id, Err(error));
+                    }
+                }
+            }
+        }
+    }
+
+    fn flush_and_pump(&mut self) {
+        if let Some(live) = self.conn.as_mut()
+            && live.connection.wants_write()
+            && let Err(error) = live.connection.flush()
+        {
+            self.drop_connection(&::storage::Error::Io(error), true);
+            return;
+        }
+        loop {
+            let recv = match self.conn.as_mut() {
+                Some(live) => live.connection.try_recv_with::<ServerMessage>(),
+                None => return,
+            };
+            match recv {
+                Ok(Some((ServerMessage::Response { id, response }, _))) => {
+                    self.handle_response(id, response);
+                }
+                Ok(Some((ServerMessage::Event(_), _))) => {}
+                Ok(Some((other, _))) => {
+                    self.drop_connection(
+                        &::storage::Error::Protocol(format!("unexpected peer message {other:?}")),
+                        true,
+                    );
+                    return;
+                }
+                Ok(None) => return,
+                Err(error) => {
+                    self.drop_connection(&::storage::Error::Io(error), true);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn handle_response(&mut self, id: u64, response: Response) {
+        let Some(pending) = self.in_flight.remove(&id) else {
+            return;
+        };
+        let outcome = match (&pending.request, response) {
+            (
+                Request::Expose { .. },
+                Response::Exposed {
+                    exposure,
+                    metadata,
+                    regions,
+                },
+            ) => Ok(PeerRpcOutcome::Exposed {
+                exposure,
+                metadata,
+                regions,
+            }),
+            (Request::Unexpose { .. }, Response::Unexposed) => Ok(PeerRpcOutcome::Unexposed),
+            (_, Response::Error { kind, message }) => {
+                Err(::storage::Error::Server { kind, message })
+            }
+            (_, other) => Err(::storage::Error::Protocol(format!(
+                "unexpected peer response: {other:?}"
+            ))),
+        };
+        if !self.deliver(pending.call_id, outcome) {
+            // If `deliver` returned false, the caller had already cancelled an in-flight `Expose`
+            // whose `Response::Exposed` just arrived; `deliver` already queued cleanup `Unexpose`.
+        }
+    }
+
+    fn check_deadlines(&mut self) {
+        let now = Instant::now();
+        let timed_out = self
+            .in_flight
+            .values()
+            .any(|pending| pending.deadline <= now);
+        if timed_out {
+            let error = ::storage::Error::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("peer RPC to {} timed out", self.endpoint),
+            ));
+            self.drop_connection(&error, false);
+        }
+    }
+
+    fn drop_connection(&mut self, error: &::storage::Error, retry_stale: bool) {
+        self.conn = None;
+        self.shared.connected.store(false, Ordering::Release);
+        let pending_list = std::mem::take(&mut self.in_flight);
+        for (_, pending) in pending_list {
+            if retry_stale && pending.allow_retry {
+                let is_unexpose = matches!(pending.request, Request::Unexpose { .. });
+                let cmd = PeerRpcCommand {
+                    call_id: pending.call_id,
+                    request: pending.request,
+                    allow_retry: false,
+                };
+                if is_unexpose {
+                    self.retry_unexpose.push_front(cmd);
+                } else {
+                    self.retry_expose.push_front(cmd);
+                }
+            } else {
+                self.deliver(pending.call_id, Err(clone_storage_error(error)));
+            }
+        }
+    }
+
+    /// Delivers `outcome` to `call_id` on `self.slot`. If a caller cancelled an in-flight `Expose`
+    /// before its reply arrived, enqueues an immediate internal `Unexpose` on the same connection
+    /// so no remote exposure leaks.
+    fn deliver(
+        &mut self,
+        call_id: Option<u64>,
+        outcome: ::storage::Result<PeerRpcOutcome>,
+    ) -> bool {
+        let Some(call_id) = call_id else {
+            return true;
+        };
+        let exposed_id = match &outcome {
+            Ok(PeerRpcOutcome::Exposed { exposure, .. }) => Some(*exposure),
+            _ => None,
+        };
+        let delivered = if let Some(slot) = self.slot.upgrade() {
+            let mut state = ::service::lock(&slot.state);
+            if let Some(entry) = state.pending_replies.get_mut(&call_id) {
+                *entry = Some(outcome);
+                drop(state);
+                slot.available.notify_all();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !delivered && let Some(exposure) = exposed_id {
+            self.retry_unexpose.push_back(PeerRpcCommand {
+                call_id: None,
+                request: Request::Unexpose {
+                    exposure,
+                    reader: self.reader,
+                },
+                allow_retry: false,
+            });
+        }
+        delivered
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.in_flight
+            .values()
+            .map(|pending| pending.deadline)
+            .min()
+    }
+}
+
+fn drain_wake_pipe(fd: &OwnedFd) {
+    let mut buf = [0u8; 64];
+    loop {
+        match rustix::io::read(fd, &mut buf) {
+            Ok(0) => break,
+            Ok(_) => continue,
+            Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => break,
+            Err(_) => break,
+        }
+    }
+}
+
+/// Coordinates staging reservations, cached NIXL peer metadata, and persistent multiplexed peer
+/// RPC channels to one remote Storage Server without holding a mutex across network I/O or
+/// `agent.load_peer`.
 #[derive(Default)]
 struct HostSlot {
     state: Mutex<HostState>,
@@ -309,66 +858,59 @@ struct HostSlot {
 
 #[derive(Default)]
 struct HostState {
-    busy: bool,
-    host: Option<Host>,
+    /// Count of active in-flight peer RPCs on this slot (prevents LRU eviction while non-zero).
+    in_flight: usize,
+    /// Persistent multiplexed TCP peer RPC channels keyed by deployment so all `Expose` and
+    /// `Unexpose` RPCs for one deployment share a single remote `ClientId`.
+    channels: HashMap<String, PeerRpcChannel>,
+    /// The NIXL agent name of that host's Transfer Server whose metadata was loaded last.
+    nixl_peer: Option<String>,
+    /// Exact metadata bytes passed to `load_peer` for `nixl_peer`, so repeated exposures whose
+    /// remote registrations did not change skip redundant UCX metadata loads.
+    nixl_metadata: Option<Vec<u8>>,
     /// The bytes of this process's live exposures at the host, and of those it asked for:
     /// what its staging there holds for them.
     exposed: u64,
-    /// Monotonic ticket counter for FIFO fairness across concurrent `reserve` and `acquire` waits.
+    /// Monotonic ticket counter for FIFO `reserve` fairness and multiplexed RPC reply routing.
     next_ticket: u64,
     /// Strict FIFO queue of tickets waiting for staging capacity when `peer_staging_bytes` is set,
     /// preventing condvar wakeup starvation during concurrent migration bursts.
     reserve_waiters: VecDeque<u64>,
-    /// Priority-ordered FIFO queue of `(is_unexpose, ticket)` waiting for the peer RPC slot so
-    /// `unexpose` calls freeing peer staging always cut ahead of queued `expose` RPCs.
-    acquire_waiters: VecDeque<(bool, u64)>,
+    /// Active peer RPC callers waiting for responses on `available`, keyed by `call_id`.
+    pending_replies: HashMap<u64, Option<::storage::Result<PeerRpcOutcome>>>,
 }
 
 impl HostState {
-    /// Whether this peer slot holds no active RPC, no live exposures, and no waiting callers,
+    /// Whether this peer slot holds no active RPCs, no live exposures, and no waiting callers,
     /// making it safe to evict or prune.
     fn is_evictable(&self) -> bool {
-        !self.busy
+        self.in_flight == 0
             && self.exposed == 0
             && self.reserve_waiters.is_empty()
-            && self.acquire_waiters.is_empty()
+            && self.pending_replies.is_empty()
+    }
+
+    fn is_connected(&self) -> bool {
+        self.channels.values().any(PeerRpcChannel::is_connected)
     }
 }
 
-struct HostGuard<'a> {
+/// RAII counter for one active peer RPC on a [`HostSlot`], preventing LRU eviction while in flight.
+struct InFlightGuard<'a> {
     slot: &'a HostSlot,
-    host: Option<Host>,
 }
 
-impl Deref for HostGuard<'_> {
-    type Target = Host;
-
-    fn deref(&self) -> &Self::Target {
-        #[expect(
-            clippy::expect_used,
-            reason = "HostGuard owns the Host for its entire lifetime until Drop restores it"
-        )]
-        self.host.as_ref().expect("HostGuard holds Host")
+impl<'a> InFlightGuard<'a> {
+    fn enter(slot: &'a HostSlot) -> Self {
+        ::service::lock(&slot.state).in_flight += 1;
+        Self { slot }
     }
 }
 
-impl DerefMut for HostGuard<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        #[expect(
-            clippy::expect_used,
-            reason = "HostGuard owns the Host for its entire lifetime until Drop restores it"
-        )]
-        self.host.as_mut().expect("HostGuard holds Host")
-    }
-}
-
-impl Drop for HostGuard<'_> {
+impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
         let mut state = ::service::lock(&self.slot.state);
-        state.host = self.host.take();
-        state.busy = false;
-        drop(state);
-        self.slot.available.notify_all();
+        state.in_flight = state.in_flight.saturating_sub(1);
     }
 }
 
@@ -435,95 +977,97 @@ impl HostSlot {
         self.available.notify_all();
     }
 
-    /// Acquires exclusive ownership of this peer's connection in FIFO order, returning
-    /// immediately with an error if `cancelled` becomes set while waiting. When `priority` is
-    /// true (used by `unexpose`), the waiter cuts ahead of non-priority `expose` waiters so
-    /// releasing peer staging is never blocked behind new exposure requests.
-    fn acquire_with_priority(
-        &self,
+    /// Sends one multiplexed peer RPC (`Expose` or `Unexpose`) over this slot's persistent
+    /// connection for `deployment`, awaiting its reply while waking immediately if `cancelled`
+    /// becomes set.
+    fn call_rpc(
+        self: &Arc<Self>,
+        endpoint: &str,
+        (deployment, secret): (&str, &PeerSecret),
+        reader: Option<PeerReader>,
+        request: Request,
+        priority_unexpose: bool,
         cancelled: Option<&AtomicBool>,
-        priority: bool,
-    ) -> Result<HostGuard<'_>, (TaskFailure, String)> {
-        let mut state = ::service::lock(&self.state);
+    ) -> Result<PeerRpcOutcome, (::storage::Error, bool)> {
         if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            return Err(copy(
-                "the task was cancelled while waiting to expose regions".into(),
+            return Err((
+                ::storage::Error::Protocol(
+                    "the task was cancelled while waiting to expose regions".into(),
+                ),
+                true,
             ));
         }
-        let can_fast_acquire = !state.busy
-            && (state.acquire_waiters.is_empty()
-                || (priority && !state.acquire_waiters.front().is_some_and(|&(p, _)| p)));
-        if can_fast_acquire {
-            state.busy = true;
-            let host = state.host.take().unwrap_or_default();
-            return Ok(HostGuard {
-                slot: self,
-                host: Some(host),
-            });
-        }
-        let ticket = state.next_ticket;
-        state.next_ticket = state.next_ticket.wrapping_add(1);
-        if priority {
-            let pos = state
-                .acquire_waiters
-                .iter()
-                .position(|&(is_prio, _)| !is_prio)
-                .unwrap_or(state.acquire_waiters.len());
-            state.acquire_waiters.insert(pos, (true, ticket));
-        } else {
-            state.acquire_waiters.push_back((false, ticket));
-        }
-        loop {
-            if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                let was_front = state.acquire_waiters.front() == Some(&(priority, ticket));
-                state
-                    .acquire_waiters
-                    .retain(|&(_, queued)| queued != ticket);
-                drop(state);
-                if was_front {
-                    self.available.notify_all();
-                }
-                return Err(copy(
-                    "the task was cancelled while waiting to expose regions".into(),
-                ));
+        let _in_flight = InFlightGuard::enter(self);
+        let call_id = {
+            let mut state = ::service::lock(&self.state);
+            let call_id = state.next_ticket;
+            state.next_ticket = state.next_ticket.wrapping_add(1);
+            if !state.channels.contains_key(deployment) {
+                let channel = match PeerRpcChannel::spawn(
+                    endpoint.to_owned(),
+                    deployment.to_owned(),
+                    *secret,
+                    reader,
+                    Arc::downgrade(self),
+                ) {
+                    Ok(channel) => channel,
+                    Err(error) => return Err((error, false)),
+                };
+                state.channels.insert(deployment.to_owned(), channel);
             }
-            if !state.busy && state.acquire_waiters.front() == Some(&(priority, ticket)) {
-                state.acquire_waiters.pop_front();
-                state.busy = true;
-                let host = state.host.take().unwrap_or_default();
-                return Ok(HostGuard {
-                    slot: self,
-                    host: Some(host),
-                });
+            state.pending_replies.insert(call_id, None);
+            if let Some(channel) = state.channels.get(deployment) {
+                channel.enqueue(
+                    PeerRpcCommand {
+                        call_id: Some(call_id),
+                        request,
+                        allow_retry: true,
+                    },
+                    priority_unexpose,
+                );
+            }
+            call_id
+        };
+
+        let mut state = ::service::lock(&self.state);
+        loop {
+            if let Some(Some(reply)) = state.pending_replies.get(&call_id).map(Option::as_ref) {
+                let _ = reply;
+                if let Some(Some(result)) = state.pending_replies.remove(&call_id) {
+                    return result.map_err(|err| (err, false));
+                }
+            }
+            if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                state.pending_replies.remove(&call_id);
+                return Err((
+                    ::storage::Error::Protocol(
+                        "the task was cancelled while waiting to expose regions".into(),
+                    ),
+                    true,
+                ));
             }
             state = ::service::wait(&self.available, state);
         }
     }
 
-    fn acquire(
-        &self,
-        cancelled: Option<&AtomicBool>,
-    ) -> Result<HostGuard<'_>, (TaskFailure, String)> {
-        self.acquire_with_priority(cancelled, false)
+    fn is_connected(&self) -> bool {
+        ::service::lock(&self.state).is_connected()
     }
 
-    fn acquire_unexpose(&self) -> Result<HostGuard<'_>, (TaskFailure, String)> {
-        self.acquire_with_priority(None, true)
+    fn cached_nixl_peer(&self, metadata: &[u8]) -> Option<String> {
+        let state = ::service::lock(&self.state);
+        match (&state.nixl_peer, &state.nixl_metadata) {
+            (Some(peer), Some(cached)) if cached.as_slice() == metadata => Some(peer.clone()),
+            _ => None,
+        }
     }
-}
 
-/// Another host's Storage Server, as this process reaches it.
-#[derive(Default)]
-struct Host {
-    /// The connection, while it works, with the deployment it proved the peer secret of: a
-    /// connection serves that deployment's exposures alone.
-    connection: Option<(String, Client)>,
-    /// The agent of that host's Transfer Server whose metadata was loaded
-    /// last.
-    peer: Option<String>,
-    /// The exact metadata bytes passed to `load_peer` for `peer`, so repeated exposures whose
-    /// remote registrations did not change skip redundant UCX metadata loads.
-    peer_metadata: Option<Vec<u8>>,
+    fn update_nixl_peer(&self, peer: String, metadata: Vec<u8>) -> Option<String> {
+        let mut state = ::service::lock(&self.state);
+        let previous = state.nixl_peer.replace(peer.clone());
+        state.nixl_metadata = Some(metadata);
+        previous.filter(|prev| prev != &peer)
+    }
 }
 
 /// A byte range of a region of another host's storage that its Transfer Server registered for
@@ -1224,9 +1768,10 @@ impl Network {
         Ok(sources)
     }
 
-    /// Ends one peer exposure on `slot`, reconnecting once if the cached TCP connection closed so
-    /// the lender receives explicit `Request::Unexpose` stop proof even across transient
-    /// disconnects, then unreserves its staging bytes and prunes a disconnected idle slot.
+    /// Ends one peer exposure on `slot` over its persistent multiplexed peer channel, reconnecting
+    /// once if the cached TCP connection closed so the lender receives explicit `Request::Unexpose`
+    /// stop proof even across transient disconnects, then unreserves its staging bytes and prunes
+    /// a disconnected idle slot.
     fn unexpose_lease(
         &self,
         slot: Arc<HostSlot>,
@@ -1235,47 +1780,33 @@ impl Network {
         exposure: u64,
         bytes: u64,
     ) {
-        let disconnected = {
-            let Ok(mut host) = slot.acquire_unexpose() else {
-                slot.unreserve(bytes);
-                drop(slot);
-                return;
-            };
-            let first = match &mut host.connection {
-                Some((proven, client)) if proven == deployment => {
-                    client.unexpose_as(exposure, self.reader)
+        let disconnected = match self.secret(deployment) {
+            Ok(secret) => {
+                let ended = slot.call_rpc(
+                    endpoint,
+                    (deployment, &secret),
+                    self.reader,
+                    Request::Unexpose {
+                        exposure,
+                        reader: self.reader,
+                    },
+                    true,
+                    None,
+                );
+                if let Err((error, _)) = ended {
+                    tracing::warn!(%error, endpoint, exposure, "ending an exposure failed");
                 }
-                _ => Err(::storage::Error::Protocol("not connected".into())),
-            };
-            let ended = match first {
-                Ok(()) => Ok(()),
-                Err(error @ ::storage::Error::Server { .. }) => Err(error),
-                Err(_) => {
-                    host.connection = None;
-                    match self.secret(deployment) {
-                        Ok(secret) => match Client::connect_peer(endpoint, deployment, &secret) {
-                            Ok(mut client) => {
-                                let res = client.unexpose_as(exposure, self.reader);
-                                if res.is_ok()
-                                    || matches!(res, Err(::storage::Error::Server { .. }))
-                                {
-                                    host.connection = Some((deployment.to_owned(), client));
-                                }
-                                res
-                            }
-                            Err(error) => Err(error),
-                        },
-                        Err((_, message)) => Err(::storage::Error::Protocol(message)),
-                    }
-                }
-            };
-            if let Err(error) = ended {
-                tracing::warn!(%error, endpoint, exposure, "ending an exposure failed");
-                if !matches!(error, ::storage::Error::Server { .. }) {
-                    host.connection = None;
-                }
+                !slot.is_connected()
             }
-            host.connection.is_none()
+            Err((_, message)) => {
+                tracing::warn!(
+                    error = %message,
+                    endpoint,
+                    exposure,
+                    "ending an exposure failed"
+                );
+                !slot.is_connected()
+            }
         };
         slot.unreserve(bytes);
         drop(slot);
@@ -1346,7 +1877,9 @@ impl Network {
     /// The host whose Storage Server listens at `endpoint`, evicting idle LRU entries when the
     /// bounded table exceeds capacity.
     fn host(&self, endpoint: &str) -> Arc<HostSlot> {
-        let (slot, forgotten) = ::service::lock(&self.hosts).get_or_insert(endpoint);
+        let (slot, evicted, forgotten) = ::service::lock(&self.hosts).get_or_insert(endpoint);
+        // Drop evicted slots (joining their peer RPC threads) and forget NIXL peers outside lock.
+        drop(evicted);
         self.forget_peers(forgotten);
         slot
     }
@@ -1366,9 +1899,13 @@ impl Network {
                 !(ep == endpoint && matches!(slot, WatcherSlotState::Unsupported))
             });
         }
-        let peer = ::service::lock(&self.hosts).prune_if_disconnected(endpoint);
-        if let Some(peer) = peer {
-            self.forget_peers(vec![peer]);
+        let pruned = ::service::lock(&self.hosts).prune_if_disconnected(endpoint);
+        if let Some((slot, peer)) = pruned {
+            // Drop the pruned slot (joining its peer RPC thread) outside `self.hosts`.
+            drop(slot);
+            if let Some(peer) = peer {
+                self.forget_peers(vec![peer]);
+            }
         }
     }
 
@@ -1415,15 +1952,13 @@ impl Network {
             return Err(cancelled);
         }
         // Own the staging reservation—and, as soon as the peer returns an exposure id, the remote
-        // exposure—in an RAII guard declared before `host`. Any error or unwind after `host.expose`
-        // drops `host` first (releasing the peer slot lock) and then automatically sends
-        // `Unexpose(exposure)` and unreserves `reserve_bytes`.
+        // exposure—in an RAII guard. Any error or unwind after `call_rpc` automatically sends
+        // `Unexpose(exposure)` on the multiplexed channel and unreserves `reserve_bytes`.
         let mut guard = ExposureGuard::reserved(self, endpoint, deployment, slot, reserve_bytes);
         let (exposure, resolved) = {
             let slot_ref = guard
                 .slot_clone()
                 .ok_or_else(|| copy("exposure guard lost its peer slot".into()))?;
-            let mut host = slot_ref.acquire(Some(cancelled))?;
             tracing::debug!(
                 endpoint,
                 deployment,
@@ -1431,16 +1966,25 @@ impl Network {
                 fabric_only,
                 "asking another host to expose ranges"
             );
-            let (exposure, metadata, ranges) = host
-                .expose(
+            let outcome = slot_ref
+                .call_rpc(
                     endpoint,
                     (deployment, &secret),
-                    ranges,
-                    transport,
                     self.reader,
-                    fabric_only,
+                    Request::Expose {
+                        deployment: deployment.to_owned(),
+                        ranges,
+                        transport,
+                        reader: self.reader,
+                        fabric_only,
+                    },
+                    false,
+                    Some(cancelled),
                 )
-                .map_err(|error| {
+                .map_err(|(error, was_cancelled)| {
+                    if was_cancelled {
+                        return copy(error.to_string());
+                    }
                     let failure = match &error {
                         ::storage::Error::Server { kind, .. } => {
                             TaskFailure::Refused { kind: *kind }
@@ -1454,6 +1998,17 @@ impl Network {
                         format!("{endpoint} did not expose the regions of {deployment}: {error}");
                     (failure, message)
                 })?;
+            let PeerRpcOutcome::Exposed {
+                exposure,
+                metadata,
+                regions: ranges,
+            } = outcome
+            else {
+                return Err((
+                    TaskFailure::Unreachable,
+                    format!("{endpoint} returned an unexpected response to expose"),
+                ));
+            };
             guard.arm(exposure);
 
             let resolved = if fabric_only
@@ -1461,9 +2016,8 @@ impl Network {
                 && !ranges.is_empty()
                 && ranges.iter().all(|range| range.fabric.is_some())
             {
-                // The peer served a zero-staging NVLink fabric-only exposure: release the peer
-                // connection slot immediately without touching the NIXL or Mooncake agent.
-                drop(host);
+                // The peer served a zero-staging NVLink fabric-only exposure: no NIXL or Mooncake
+                // metadata load needed.
                 tracing::debug!(
                     endpoint,
                     exposure,
@@ -1504,22 +2058,20 @@ impl Network {
                     })
                     .collect()
             } else {
-                let peer = match (&host.peer, &host.peer_metadata) {
-                    (Some(peer), Some(cached)) if cached.as_slice() == metadata.as_slice() => {
-                        peer.clone()
-                    }
-                    _ => {
+                // Fast path: check cached NIXL peer metadata under a brief lock; on miss, invoke
+                // `agent.load_peer` and `agent.forget_peer` completely outside any slot lock.
+                let peer = match slot_ref.cached_nixl_peer(&metadata) {
+                    Some(peer) => peer,
+                    None => {
                         let agent = self.agent().map_err(copy)?;
                         let peer = agent.load_peer(&metadata).map_err(|error| {
                             copy(format!(
                                 "loading the metadata of the NIXL agent of {endpoint}: {error}"
                             ))
                         })?;
-                        if let Some(previous) = host.peer.replace(peer.clone())
-                            && previous != peer
-                        {
-                            // The host's Transfer Server restarted, and its previous agent
-                            // ended with it.
+                        if let Some(previous) = slot_ref.update_nixl_peer(peer.clone(), metadata) {
+                            // The host's Transfer Server restarted, and its previous agent ended
+                            // with it.
                             if let Err(error) = agent.forget_peer(&previous) {
                                 tracing::warn!(
                                     %error,
@@ -1528,12 +2080,9 @@ impl Network {
                                 );
                             }
                         }
-                        host.peer_metadata = Some(metadata);
                         peer
                     }
                 };
-                // Release the peer connection slot before building local endpoint descriptors.
-                drop(host);
                 tracing::debug!(
                     endpoint,
                     exposure,
@@ -1656,64 +2205,6 @@ impl Drop for LeaseBatchGuard<'_> {
         if !self.leases.is_empty() {
             self.network.unexpose(std::mem::take(&mut self.leases));
         }
-    }
-}
-
-impl Host {
-    /// One exposure on the connection to the server at `endpoint` for `deployment`, whose peer
-    /// secret it proves: the open connection while the server keeps it, a new one otherwise.
-    fn expose(
-        &mut self,
-        endpoint: &str,
-        (deployment, secret): (&str, &PeerSecret),
-        ranges: Vec<Extent>,
-        transport: Transport,
-        reader: Option<PeerReader>,
-        fabric_only: bool,
-    ) -> ::storage::Result<(u64, Vec<u8>, Vec<Registration>)> {
-        // A server that ended or restarted since the last task closed the
-        // connection: reading what it sent shows the end. A connection proves one deployment.
-        if let Some((proven, client)) = &mut self.connection
-            && (proven != deployment || client.pump().is_err())
-        {
-            self.connection = None;
-        }
-        let reused = self.connection.is_some();
-        let client = match &mut self.connection {
-            Some((_, client)) => client,
-            None => {
-                let client = Client::connect_peer(endpoint, deployment, secret)?;
-                &mut self.connection.insert((deployment.to_owned(), client)).1
-            }
-        };
-        let responded = client.expose_with(
-            deployment.to_owned(),
-            ranges.clone(),
-            transport,
-            reader,
-            fabric_only,
-        );
-        if let Err(::storage::Error::Io(_) | ::storage::Error::Protocol(_)) = &responded {
-            self.connection = None;
-            // If an idle cached connection closed between `pump` and `expose_with`, reconnect once
-            // and retry the expose request.
-            if reused {
-                let client = Client::connect_peer(endpoint, deployment, secret)?;
-                let client = &mut self.connection.insert((deployment.to_owned(), client)).1;
-                let retried = client.expose_with(
-                    deployment.to_owned(),
-                    ranges,
-                    transport,
-                    reader,
-                    fabric_only,
-                );
-                if let Err(::storage::Error::Io(_) | ::storage::Error::Protocol(_)) = &retried {
-                    self.connection = None;
-                }
-                return retried;
-            }
-        }
-        responded
     }
 }
 
@@ -2003,10 +2494,70 @@ mod tests {
         assert!(::service::lock(&network.hosts).entries.is_empty());
     }
 
-    /// A task blocked waiting for a busy peer connection wakes and exits immediately upon
-    /// cancellation, even while another task continues holding the peer slot.
+    /// A task cancelled while awaiting an in-flight peer `Expose` wakes and exits immediately
+    /// without waiting for the peer, and when the peer later answers `Response::Exposed` the
+    /// channel automatically sends `Request::Unexpose` so no remote exposure leaks.
     #[test]
     fn a_cancelled_exposure_wakes_immediately_while_peer_is_busy() {
+        use ::storage::protocol::{
+            ClientMessage, Request, Response, ServerMessage, VERSIONS, Welcome,
+        };
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let (seen_expose_tx, seen_expose_rx) = std::sync::mpsc::channel::<()>();
+        let (release_reply_tx, release_reply_rx) = std::sync::mpsc::channel::<()>();
+
+        let peer = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut conn = ::service::Connection::new(stream).unwrap();
+            let Some(ClientMessage::Hello(hello)) =
+                conn.recv::<ClientMessage>(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("expected Hello");
+            };
+            conn.send(&ServerMessage::Welcome(Welcome::of_version(
+                &hello,
+                VERSIONS.newest(),
+            )))
+            .unwrap();
+            let Some(ClientMessage::Request {
+                id,
+                request: Request::Expose { .. },
+            }) = conn.recv::<ClientMessage>(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("expected Expose");
+            };
+            seen_expose_tx.send(()).unwrap();
+            release_reply_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            conn.send(&ServerMessage::Response {
+                id,
+                response: Response::Exposed {
+                    exposure: 55,
+                    metadata: Vec::new(),
+                    regions: Vec::new(),
+                },
+            })
+            .unwrap();
+            // Because the caller cancelled before receiving `Exposed`, the channel must emit an
+            // automatic cleanup `Unexpose { exposure: 55 }` on the same connection.
+            let Some(ClientMessage::Request {
+                id: unexpose_id,
+                request: Request::Unexpose { exposure, .. },
+            }) = conn.recv::<ClientMessage>(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("expected automatic cleanup Unexpose");
+            };
+            conn.send(&ServerMessage::Response {
+                id: unexpose_id,
+                response: Response::Unexposed,
+            })
+            .unwrap();
+            exposure
+        });
+
         let network = Arc::new(Network::new(
             Transports::Rdma,
             "node".to_owned(),
@@ -2014,15 +2565,14 @@ mod tests {
             None,
         ));
         network.admit("test".into(), PeerSecret([1; 32]));
-        let slot = network.host("127.0.0.1:1");
-        let _busy = slot.acquire(None).unwrap();
 
         let cancelled = Arc::new(AtomicBool::new(false));
         let waiter_network = Arc::clone(&network);
         let waiter_cancelled = Arc::clone(&cancelled);
+        let waiter_endpoint = endpoint.clone();
         let handle = std::thread::spawn(move || {
             waiter_network.expose(
-                "127.0.0.1:1",
+                &waiter_endpoint,
                 "test",
                 (Vec::new(), 0),
                 Transport::Nixl,
@@ -2031,9 +2581,9 @@ mod tests {
             )
         });
 
-        // Wait briefly so the waiter thread enters `HostSlot::acquire`, then cancel while `_busy`
-        // is still held.
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        seen_expose_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("peer should receive Expose");
         cancelled.store(true, Ordering::Release);
         network.notify_cancel();
 
@@ -2041,9 +2591,12 @@ mod tests {
         let result = handle.join().unwrap();
         assert!(result.is_err());
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(1),
-            "cancelled waiter must not block until the peer slot is released"
+            started.elapsed() < Duration::from_secs(1),
+            "cancelled waiter must not block until the peer replies"
         );
+
+        release_reply_tx.send(()).unwrap();
+        assert_eq!(peer.join().unwrap(), 55);
     }
 
     /// A peer's exposures of one host wait while they would take more than the configured
@@ -2155,7 +2708,7 @@ mod tests {
 
         // Pin host-a as busy; inserting host-d must evict idle host-c instead of busy host-a.
         let pinned_a = network.host("host-a:1");
-        let _guard = pinned_a.acquire(None).unwrap();
+        let _guard = InFlightGuard::enter(&pinned_a);
         let slot_d = network.host("host-d:1");
         drop(slot_d);
         {
@@ -2187,7 +2740,7 @@ mod tests {
     #[test]
     fn prune_if_disconnected_preserves_slot_with_active_exposures() {
         let mut table = HostsTable::new(4);
-        let (slot, _) = table.get_or_insert("peer-exposed:41001");
+        let (slot, _, _) = table.get_or_insert("peer-exposed:41001");
         ::service::lock(&slot.state).exposed = 4096;
         drop(slot);
 
@@ -2265,61 +2818,176 @@ mod tests {
         assert_eq!(*admitted.lock().unwrap(), vec![1, 2, 3, 4]);
     }
 
-    /// `unexpose` (`acquire_unexpose`) cuts ahead of queued `expose` (`acquire`) waiters so
-    /// releasing remote staging is never blocked behind new incoming exposures.
+    /// Concurrent `Expose` and `Unexpose` RPCs for the same `(endpoint, deployment)` multiplex
+    /// over a single persistent TCP connection (`accepts == 1`), completing out of order without
+    /// head-of-line blocking while preserving one `ClientId` for `Exposures::unexpose`.
     #[test]
-    fn host_slot_acquire_prioritizes_unexpose_over_queued_expose() {
+    fn peer_rpc_multiplexes_concurrent_expose_and_unexpose_on_one_connection() {
+        use std::sync::atomic::AtomicUsize;
+
+        use ::storage::protocol::{
+            ClientMessage, FabricHandle, Request, Response, ServerMessage, VERSIONS, Welcome,
+        };
+
+        const BYTES: u64 = 4096;
+        let gpu = [0x91; 16];
+        let export = FabricExport {
+            handle: FabricHandle([0x92; 64]),
+            bytes: BYTES,
+            offset: 0,
+        };
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_peer = Arc::clone(&accepts);
+
+        let peer = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            accepts_peer.fetch_add(1, Ordering::Relaxed);
+            let mut conn = ::service::Connection::new(stream).unwrap();
+            let Some(ClientMessage::Hello(hello)) =
+                conn.recv::<ClientMessage>(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("expected Hello");
+            };
+            conn.send(&ServerMessage::Welcome(Welcome::of_version(
+                &hello,
+                VERSIONS.newest(),
+            )))
+            .unwrap();
+
+            // Receive BOTH concurrent `Expose` requests before replying to either.
+            let mut exposes = Vec::new();
+            while exposes.len() < 2 {
+                match conn.recv::<ClientMessage>(Duration::from_secs(5)).unwrap() {
+                    Some(ClientMessage::Request {
+                        id,
+                        request: Request::Expose { ranges, .. },
+                    }) => exposes.push((id, ranges[0].offset)),
+                    other => panic!("expected concurrent Expose, got {other:?}"),
+                }
+            }
+            // Reply to the SECOND Expose first (out-of-order completion).
+            let (id_first, off_first) = exposes[0];
+            let (id_second, off_second) = exposes[1];
+            let exp_second = 200 + off_second;
+            let exp_first = 100 + off_first;
+            let make_region = || {
+                vec![Registration {
+                    end: LinkEnd::Device { gpu },
+                    address: 0,
+                    bytes: BYTES,
+                    key: 0,
+                    fabric: Some(export),
+                }]
+            };
+            conn.send(&ServerMessage::Response {
+                id: id_second,
+                response: Response::Exposed {
+                    exposure: exp_second,
+                    metadata: Vec::new(),
+                    regions: make_region(),
+                },
+            })
+            .unwrap();
+
+            // Receive `Unexpose` for the second exposure WHILE the first `Expose` is still
+            // awaiting its response on the exact same TCP connection!
+            let Some(ClientMessage::Request {
+                id: unexpose_second_id,
+                request: Request::Unexpose { exposure, .. },
+            }) = conn.recv::<ClientMessage>(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("expected Unexpose for second exposure while first Expose is still pending");
+            };
+            assert_eq!(exposure, exp_second);
+            conn.send(&ServerMessage::Response {
+                id: unexpose_second_id,
+                response: Response::Unexposed,
+            })
+            .unwrap();
+
+            // Now reply to the first `Expose` and accept its `Unexpose`.
+            conn.send(&ServerMessage::Response {
+                id: id_first,
+                response: Response::Exposed {
+                    exposure: exp_first,
+                    metadata: Vec::new(),
+                    regions: make_region(),
+                },
+            })
+            .unwrap();
+            let Some(ClientMessage::Request {
+                id: unexpose_first_id,
+                request: Request::Unexpose { exposure, .. },
+            }) = conn.recv::<ClientMessage>(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("expected Unexpose for first exposure");
+            };
+            assert_eq!(exposure, exp_first);
+            conn.send(&ServerMessage::Response {
+                id: unexpose_first_id,
+                response: Response::Unexposed,
+            })
+            .unwrap();
+        });
+
         let network = Arc::new(Network::new(
-            Transports::Rdma,
+            Transports::Selected,
             "node".to_owned(),
             None,
             None,
         ));
-        let slot = network.host("127.0.0.1:41008");
-        let initial = slot.acquire(None).unwrap();
+        network.admit("dep".into(), PeerSecret([9; 32]));
 
-        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let make_extent = move |offset: u64| {
+            vec![Extent {
+                region: Region::Tensor {
+                    key: ::storage::Key([0x79; 32]),
+                    at: Some(::storage::protocol::Location::Device { gpu }),
+                },
+                offset,
+                bytes: BYTES,
+            }]
+        };
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<(u64, Lease)>();
         let mut handles = Vec::new();
-
-        for label in ["expose-1", "expose-2"] {
-            let s = Arc::clone(&slot);
-            let log = Arc::clone(&order);
-            let expected_len = handles.len() + 1;
+        for offset in [1u64, 2u64] {
+            let net = Arc::clone(&network);
+            let ep = endpoint.clone();
+            let tx = done_tx.clone();
             handles.push(std::thread::spawn(move || {
-                let _guard = s.acquire(None).unwrap();
-                log.lock().unwrap().push(label);
+                let cancelled = AtomicBool::new(false);
+                let (lease, _) = net
+                    .expose(
+                        &ep,
+                        "dep",
+                        (make_extent(offset), BYTES),
+                        Transport::Nixl,
+                        true,
+                        &cancelled,
+                    )
+                    .unwrap();
+                tx.send((offset, lease)).unwrap();
             }));
-            loop {
-                if ::service::lock(&slot.state).acquire_waiters.len() == expected_len {
-                    break;
-                }
-                std::thread::yield_now();
-            }
         }
 
-        // Queue an unexpose waiter while the slot is still busy.
-        {
-            let s = Arc::clone(&slot);
-            let log = Arc::clone(&order);
-            handles.push(std::thread::spawn(move || {
-                let _guard = s.acquire_unexpose().unwrap();
-                log.lock().unwrap().push("unexpose");
-            }));
-            loop {
-                if ::service::lock(&slot.state).acquire_waiters.len() == 3 {
-                    break;
-                }
-                std::thread::yield_now();
-            }
-        }
+        // The second-arriving Expose returns first; immediately unexpose it while the other Expose
+        // is still in flight on the same TCP connection.
+        let (_, lease_a) = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        network.unexpose(vec![lease_a]);
+        let (_, lease_b) = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        network.unexpose(vec![lease_b]);
 
-        drop(initial);
         for handle in handles {
             handle.join().unwrap();
         }
+        peer.join().unwrap();
         assert_eq!(
-            *order.lock().unwrap(),
-            vec!["unexpose", "expose-1", "expose-2"]
+            accepts.load(Ordering::Relaxed),
+            1,
+            "concurrent Expose and Unexpose RPCs must reuse one TCP connection"
         );
     }
 
@@ -2504,9 +3172,7 @@ mod tests {
         network.admit("dep".into(), PeerSecret([3; 32]));
         {
             let slot = network.host(&endpoint);
-            let mut host = slot.acquire(None).unwrap();
-            host.peer = Some("cached-peer".to_owned());
-            host.peer_metadata = Some(metadata);
+            let _ = slot.update_nixl_peer("cached-peer".to_owned(), metadata);
         }
 
         let (fd, _) = crate::memory::shared_memory("test-expose-guard", 4096, None, false).unwrap();
