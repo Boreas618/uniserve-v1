@@ -501,7 +501,7 @@ pub(super) struct Transfers {
     pub(super) exposures: Exposures,
     /// Local GPUs touched by each active (registering or live) RDMA exposure, keyed by exposure
     /// number; re-derived on switchover restore from `exposures.live` + `store`.
-    exposure_gpus: BTreeMap<u64, BTreeSet<[u8; 16]>>,
+    pub(super) exposure_gpus: BTreeMap<u64, BTreeSet<[u8; 16]>>,
 }
 
 /// A response held until the storages its request freed have left their GPU: the Transfer
@@ -1305,14 +1305,7 @@ impl Server {
             return;
         };
         for gpu in gpus {
-            if let Some(loc) = self.store.names.find_gpu(&gpu) {
-                let overrun = self.reclaim.overrun_on(loc);
-                if overrun > 0 {
-                    self.arm_transfer_context_release_if_overrun_unreclaimable(loc);
-                } else {
-                    self.maybe_release_idle_transfer_context(loc);
-                }
-            }
+            self.reevaluate_transfer_context_release_on(gpu);
         }
     }
 
@@ -2304,6 +2297,36 @@ impl Server {
             .any(|session| session.gpus.contains(&gpu))
     }
 
+    /// Re-evaluates Transfer Server context release on `gpu` after an explicit session or RDMA
+    /// exposure ends.
+    ///
+    /// When a physical overrun stands on `gpu`:
+    /// - once no open transfer session or active RDMA exposure still pins `gpu`, arm Transfer
+    ///   Server context release immediately so an idle primary context yields its memory rather
+    ///   than forcing live engine epochs to evict KV cache for the overrun;
+    /// - while another session or exposure still pins `gpu`, defer to
+    ///   [`Self::arm_transfer_context_release_if_overrun_unreclaimable`] so in-flight transfers
+    ///   are not disrupted while reclaimable engine targets remain.
+    ///
+    /// When no overrun stands, release the context only if the entire GPU is idle.
+    fn reevaluate_transfer_context_release_on(&mut self, gpu: [u8; 16]) {
+        let Some(loc) = self.store.names.find_gpu(&gpu) else {
+            return;
+        };
+        let overrun = self.reclaim.overrun_on(loc);
+        if overrun > 0 {
+            if !self.transfer_session_pins_gpu(gpu)
+                && !self.transfers.has_exposure_touching_gpu(gpu)
+            {
+                self.arm_transfer_context_release(loc, overrun);
+            } else {
+                self.arm_transfer_context_release_if_overrun_unreclaimable(loc);
+            }
+        } else {
+            self.maybe_release_idle_transfer_context(loc);
+        }
+    }
+
     fn close_transfer(&mut self, session: u64) {
         let gpus = self
             .transfers
@@ -2323,14 +2346,7 @@ impl Server {
         }
         if let Some(gpus) = gpus {
             for gpu in gpus {
-                if let Some(loc) = self.store.names.find_gpu(&gpu) {
-                    let overrun = self.reclaim.overrun_on(loc);
-                    if overrun > 0 {
-                        self.arm_transfer_context_release_if_overrun_unreclaimable(loc);
-                    } else {
-                        self.maybe_release_idle_transfer_context(loc);
-                    }
-                }
+                self.reevaluate_transfer_context_release_on(gpu);
             }
         }
     }

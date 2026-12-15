@@ -2238,3 +2238,433 @@ fn reclaim_failed_during_and_after_describe_keeps_reclaim_quiescent_for_handover
         "Reclaim must remain quiescent after rejected ReleasePlan"
     );
 }
+
+/// Regression: when a `StorageTag::TransferContext` physical overrun stands on a GPU alongside
+/// reclaimable engine targets (`has_engine_demand == true`):
+/// 1. `WindowEnd` and closing a non-final session or exposure while another session/exposure still
+///    pins the GPU must NOT prematurely arm Transfer Server context teardown (avoiding mid-transfer
+///    primary-context churn);
+/// 2. Closing the LAST session (or deregistering the LAST exposure) on that GPU must immediately
+///    arm Transfer Server context release even while engine reclaim targets remain unexhausted,
+///    so an idle overrun context yields its memory and delivers `Event::LiftReclaim` instead of
+///    forcing live engine epochs to evict KV cache.
+#[test]
+fn closing_last_session_or_exposure_arms_overrun_transfer_context_release_despite_engine_demand() {
+    use std::collections::BTreeSet;
+
+    use ::storage::protocol::{
+        Bandwidths, ContextBytes, Event, Link, LinkBandwidth, LinkEnd, Request, Response,
+        ServerMessage, StorageTag,
+    };
+
+    use super::ledger::Input;
+
+    const GPU: [u8; 16] = [0x88; 16];
+
+    let dir = tempfile::tempdir().unwrap();
+    let (listener, _lock) = bound(&dir.path().join("storage-transfer-idle-overrun.sock"));
+    let mut server = server_on(listener);
+    let dep = server.store.names.deployment_id("model");
+    let scope = Scope {
+        deployment: "model".into(),
+        group: "text".into(),
+        rank: 0,
+    };
+    let scope_id = server.store.names.scope_id(&scope);
+
+    // Claim epoch 1 for "model".
+    let _ = server.take(Input::HeadConnect {
+        head: 1,
+        deployment: dep,
+    });
+    let _ = server.take(Input::Claim {
+        head: 1,
+        claimant: 0,
+        scopes: vec![scope_id],
+        epoch: 1,
+        retire: Vec::new(),
+        secret: 601,
+    });
+    let claim = Claim(601_u128.to_le_bytes());
+
+    let own_pid = rustix::process::getpid();
+    let pid = own_pid.as_raw_nonzero().get();
+    let pidfd = Arc::new(
+        rustix::process::pidfd_open(own_pid, rustix::process::PidfdFlags::empty()).unwrap(),
+    );
+
+    let step = |server: &mut Server| {
+        let _ = server.serve_queues();
+        server.drain_freed_gpus();
+        server.send_events();
+        server.flush_and_reap();
+    };
+    let drain_all = |conn: &mut service::Connection| -> Vec<ServerMessage> {
+        let mut out = Vec::new();
+        while let Some((msg, _)) = conn.try_recv_with::<ServerMessage>().unwrap() {
+            out.push(msg);
+        }
+        out
+    };
+
+    // Connect engine head (id=2), engine worker (id=3), and Transfer Server (id=10).
+    let (head_srv, head_cli) = std::os::unix::net::UnixStream::pair().unwrap();
+    let head_role = Role::Head {
+        deployment: "model".into(),
+        epoch: 1,
+        generation: 1,
+        claim: Some(claim),
+    };
+    let mut head_client = super::connections::admit_unix(head_srv).unwrap();
+    head_client.version = ::storage::protocol::VERSIONS.newest();
+    head_client.role = Some(head_role.clone());
+    head_client.pid = pid;
+    head_client.pidfd = Some(Arc::clone(&pidfd));
+    server.connections.clients.insert(2, head_client);
+    let mut head_conn = service::Connection::new(head_cli).unwrap();
+    server.enter_ledger(2, &head_role, (pid, Arc::clone(&pidfd)));
+
+    let (worker_srv, worker_cli) = std::os::unix::net::UnixStream::pair().unwrap();
+    let worker_role = Role::Worker {
+        scope,
+        generation: 1,
+        claim,
+        epoch: 1,
+    };
+    let mut worker_client = super::connections::admit_unix(worker_srv).unwrap();
+    worker_client.version = ::storage::protocol::VERSIONS.newest();
+    worker_client.role = Some(worker_role.clone());
+    worker_client.pid = pid;
+    worker_client.pidfd = Some(Arc::clone(&pidfd));
+    server.connections.clients.insert(3, worker_client);
+    let mut worker_conn = service::Connection::new(worker_cli).unwrap();
+    server.enter_ledger(3, &worker_role, (pid, Arc::clone(&pidfd)));
+
+    let (tx_srv, tx_cli) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut tx_client = super::connections::admit_unix(tx_srv).unwrap();
+    tx_client.version = ::storage::protocol::VERSIONS.newest();
+    tx_client.child = Some(::storage::protocol::Child::TransferServer);
+    tx_client.role = Some(Role::Transfer);
+    tx_client.pid = pid;
+    tx_client.pidfd = Some(Arc::clone(&pidfd));
+    server.connections.clients.insert(10, tx_client);
+    server.transfers.persistent.client = Some(10);
+    let mut tx_conn = service::Connection::new(tx_cli).unwrap();
+
+    // Transfer Server reports initial GPU calibration so `OpenSession` accepts `GPU`.
+    server
+        .connections
+        .clients
+        .get_mut(&10)
+        .unwrap()
+        .push_request(
+            1,
+            Request::Measured {
+                bandwidths: Bandwidths {
+                    links: vec![LinkBandwidth {
+                        link: Link {
+                            source: LinkEnd::Device { gpu: GPU },
+                            destination: LinkEnd::Device { gpu: GPU },
+                        },
+                        bytes_per_second: 100_000_000_000,
+                    }],
+                    ..Bandwidths::default()
+                },
+                contexts: vec![ContextBytes {
+                    gpu: GPU,
+                    bytes: 600,
+                }],
+                platform: None,
+                granularities: vec![(GPU, 2 << 20)],
+            },
+            Vec::new(),
+        );
+    step(&mut server);
+    assert!(matches!(
+        drain_all(&mut tx_conn).as_slice(),
+        [ServerMessage::Response {
+            id: 1,
+            response: Response::Noted
+        }]
+    ));
+
+    // Engine worker reserves 700 / 1000 bytes on GPU, leaving 300 bytes of headroom.
+    server
+        .connections
+        .clients
+        .get_mut(&3)
+        .unwrap()
+        .push_request(
+            1,
+            Request::Quota {
+                gpu: GPU,
+                total: 4000,
+                limit: Some(1000),
+                outside_limit: None,
+                reservations: vec![(StorageTag::Private, 700)],
+            },
+            Vec::new(),
+        );
+    step(&mut server);
+    assert!(matches!(
+        drain_all(&mut worker_conn).as_slice(),
+        [ServerMessage::Response {
+            id: 1,
+            response: Response::Usage(_)
+        }]
+    ));
+    let loc = server
+        .store
+        .names
+        .find_gpu(&GPU)
+        .expect("GPU must be registered");
+
+    // --- Part A: close_transfer with two overlapping sessions ---
+    // Open two transfer sessions pinning `GPU`.
+    server
+        .connections
+        .clients
+        .get_mut(&3)
+        .unwrap()
+        .push_request(2, Request::OpenSession { gpus: vec![GPU] }, Vec::new());
+    server
+        .connections
+        .clients
+        .get_mut(&3)
+        .unwrap()
+        .push_request(3, Request::OpenSession { gpus: vec![GPU] }, Vec::new());
+    step(&mut server);
+    let worker_msgs = drain_all(&mut worker_conn);
+    let (s1, s2) = match worker_msgs.as_slice() {
+        [
+            ServerMessage::Response {
+                id: 2,
+                response: Response::SessionOpened { session: s1 },
+            },
+            ServerMessage::Response {
+                id: 3,
+                response: Response::SessionOpened { session: s2 },
+            },
+        ] => (*s1, *s2),
+        other => panic!("expected two SessionOpened responses, got {other:?}"),
+    };
+    let _ = drain_all(&mut tx_conn);
+
+    // Transfer Server retains its 600-byte context inside a measurement window, creating a 300-byte
+    // overrun while engine epoch 1 is a live reclaim target (`has_engine_demand == true`).
+    server
+        .connections
+        .clients
+        .get_mut(&10)
+        .unwrap()
+        .push_request(2, Request::WindowBegin { gpu: GPU }, Vec::new());
+    step(&mut server);
+    server
+        .connections
+        .clients
+        .get_mut(&10)
+        .unwrap()
+        .push_request(
+            3,
+            Request::WindowEnd {
+                gpu: GPU,
+                total: 4000,
+                tag: StorageTag::TransferContext,
+                bytes: 600,
+            },
+            Vec::new(),
+        );
+    step(&mut server);
+
+    let head_msgs = drain_all(&mut head_conn);
+    assert!(
+        matches!(
+            head_msgs.as_slice(),
+            [ServerMessage::Event(Event::Reclaim { gpu, bytes: 300 })] if *gpu == GPU
+        ),
+        "engine head must receive overrun Event::Reclaim(300), got {head_msgs:?}"
+    );
+    let tx_msgs = drain_all(&mut tx_conn);
+    assert!(
+        tx_msgs
+            .iter()
+            .all(|msg| !matches!(msg, ServerMessage::Event(Event::Reclaim { .. }))),
+        "WindowEnd must not arm TransferContext teardown while engine reclaim targets exist: {tx_msgs:?}"
+    );
+    assert_eq!(server.reclaim.overrun_on(loc), 300);
+
+    // Branch 1: closing `s1` while `s2` still pins `GPU` must NOT arm context release while engine
+    // reclaim targets remain unexhausted.
+    server
+        .connections
+        .clients
+        .get_mut(&3)
+        .unwrap()
+        .push_request(4, Request::CloseSession { session: s1 }, Vec::new());
+    step(&mut server);
+    let _ = drain_all(&mut worker_conn);
+    let tx_after_s1 = drain_all(&mut tx_conn);
+    assert!(
+        matches!(
+            tx_after_s1.as_slice(),
+            [ServerMessage::Event(Event::Session { session, gpus })]
+                if *session == s1 && gpus.is_empty()
+        ),
+        "closing a non-final session must not emit Event::Reclaim while another session pins GPU: {tx_after_s1:?}"
+    );
+
+    // Branch 2: closing the last session `s2` must immediately arm TransferContext release even
+    // though `engine_head` still has an unexhausted standing reclaim demand.
+    assert!(
+        drain_all(&mut head_conn).is_empty(),
+        "engine head must still hold an unlifted standing reclaim demand"
+    );
+    server
+        .connections
+        .clients
+        .get_mut(&3)
+        .unwrap()
+        .push_request(5, Request::CloseSession { session: s2 }, Vec::new());
+    step(&mut server);
+    let _ = drain_all(&mut worker_conn);
+    let tx_after_s2 = drain_all(&mut tx_conn);
+    assert!(
+        matches!(
+            tx_after_s2.as_slice(),
+            [
+                ServerMessage::Event(Event::Session { session, gpus }),
+                ServerMessage::Event(Event::Reclaim { gpu, bytes: 300 }),
+            ] if *session == s2 && gpus.is_empty() && *gpu == GPU
+        ),
+        "closing the last session with standing overrun must immediately arm Event::Reclaim(300): {tx_after_s2:?}"
+    );
+
+    // Transfer Server releases its context (bytes = 0) -> clears overrun and delivers LiftReclaim.
+    server
+        .connections
+        .clients
+        .get_mut(&10)
+        .unwrap()
+        .push_request(4, Request::WindowBegin { gpu: GPU }, Vec::new());
+    step(&mut server);
+    server
+        .connections
+        .clients
+        .get_mut(&10)
+        .unwrap()
+        .push_request(
+            5,
+            Request::WindowEnd {
+                gpu: GPU,
+                total: 4000,
+                tag: StorageTag::TransferContext,
+                bytes: 0,
+            },
+            Vec::new(),
+        );
+    step(&mut server);
+    let _ = drain_all(&mut tx_conn);
+    let head_after_release = drain_all(&mut head_conn);
+    assert!(
+        matches!(
+            head_after_release.as_slice(),
+            [ServerMessage::Event(Event::LiftReclaim { gpu })] if *gpu == GPU
+        ),
+        "releasing the idle overrun context must lift engine reclaim, got {head_after_release:?}"
+    );
+    assert_eq!(server.reclaim.overrun_on(loc), 0);
+
+    // --- Part B: release_exposure_gpus with two overlapping exposures ---
+    server
+        .transfers
+        .exposure_gpus
+        .insert(101, BTreeSet::from([GPU]));
+    server
+        .transfers
+        .exposure_gpus
+        .insert(102, BTreeSet::from([GPU]));
+    server
+        .connections
+        .clients
+        .get_mut(&10)
+        .unwrap()
+        .push_request(6, Request::WindowBegin { gpu: GPU }, Vec::new());
+    step(&mut server);
+    server
+        .connections
+        .clients
+        .get_mut(&10)
+        .unwrap()
+        .push_request(
+            7,
+            Request::WindowEnd {
+                gpu: GPU,
+                total: 4000,
+                tag: StorageTag::TransferContext,
+                bytes: 600,
+            },
+            Vec::new(),
+        );
+    step(&mut server);
+    let head_msgs_b = drain_all(&mut head_conn);
+    assert!(
+        matches!(
+            head_msgs_b.as_slice(),
+            [ServerMessage::Event(Event::Reclaim { gpu, bytes: 300 })] if *gpu == GPU
+        ),
+        "engine head must receive second overrun Event::Reclaim(300), got {head_msgs_b:?}"
+    );
+    let tx_msgs_b = drain_all(&mut tx_conn);
+    assert!(
+        tx_msgs_b
+            .iter()
+            .all(|msg| !matches!(msg, ServerMessage::Event(Event::Reclaim { .. }))),
+        "WindowEnd must not arm TransferContext teardown while engine reclaim targets exist: {tx_msgs_b:?}"
+    );
+
+    // Deregistering exposure 101 while exposure 102 still touches `GPU` must NOT arm release.
+    server
+        .connections
+        .clients
+        .get_mut(&10)
+        .unwrap()
+        .push_request(
+            8,
+            Request::Deregistered {
+                request: 101,
+                failure: None,
+            },
+            Vec::new(),
+        );
+    step(&mut server);
+    let tx_after_exp1 = drain_all(&mut tx_conn);
+    assert!(
+        tx_after_exp1
+            .iter()
+            .all(|msg| !matches!(msg, ServerMessage::Event(Event::Reclaim { .. }))),
+        "deregistering a non-final exposure must not arm Event::Reclaim while another exposure pins GPU: {tx_after_exp1:?}"
+    );
+
+    // Deregistering the last exposure 102 with no open sessions must immediately arm release.
+    server
+        .connections
+        .clients
+        .get_mut(&10)
+        .unwrap()
+        .push_request(
+            9,
+            Request::Deregistered {
+                request: 102,
+                failure: None,
+            },
+            Vec::new(),
+        );
+    step(&mut server);
+    let tx_after_exp2 = drain_all(&mut tx_conn);
+    assert!(
+        tx_after_exp2
+            .iter()
+            .any(|msg| matches!(msg, ServerMessage::Event(Event::Reclaim { gpu, bytes: 300 }) if *gpu == GPU)),
+        "deregistering the last exposure with standing overrun must immediately arm Event::Reclaim(300): {tx_after_exp2:?}"
+    );
+}
