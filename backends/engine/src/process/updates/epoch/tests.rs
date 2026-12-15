@@ -135,73 +135,174 @@ fn a_release_after_a_shrink_withdraws_only_the_segments_past_the_units() {
     })
 }
 
-/// Half-open interval single source of truth (`segments_covering` and `bounded_mapped_segments`):
-/// segments intersecting `[0, reserved + units)` are retained (`start >= reserved + units`), so
-/// `reserved > 0, units == 0` preserves the reserved leading segment(s) while `reserved == 0,
-/// units == 0` (such as epoch-private `kv_rw`) releases all segments with zero special cases.
+/// Half-open interval + live-segment floor single source of truth (`min_live_segments`,
+/// `segments_covering`, `bounded_mapped_segments`):
+/// - `reserved > 0, units == 0` retains `[0, reserved)`;
+/// - production base-VA KV regions (`kv_ro` and single-arena `kv`, where `layout.rs` sets
+///   `reserved == 0`) have `min_live_segments == 1` so `units == 0` retains segment 0
+///   (`VA_ARENA_BASE + 0`);
+/// - epoch-private `kv_rw` (`unsegmented`) and `Medium::Host` regions have `min_live_segments == 0`
+///   so `reserved == 0, units == 0` releases all segments cleanly.
 #[test]
 fn segments_covering_and_bounded_mapped_segments_preserve_reserved_prefix_and_release_unreserved_zero()
  {
     let table: Vec<(storage::Segment, u32, u32)> = (0..4_u32).map(segment).collect();
 
-    // `reserved = 1` (`ImmutableArena` / single-arena padding-gather unit `[0, 1)`):
-    assert_eq!(super::segments_covering(&table, 1, 0), 1);
-    assert_eq!(super::bounded_mapped_segments(&table, 1, 0), 1);
-    assert_eq!(super::segments_covering(&table, 1, 15), 1);
-    assert_eq!(super::bounded_mapped_segments(&table, 1, 15), 1);
-    assert_eq!(super::segments_covering(&table, 1, 16), 2);
-    assert_eq!(super::bounded_mapped_segments(&table, 1, 16), 2);
-    assert_eq!(super::segments_covering(&table, 1, 31), 2);
-    assert_eq!(super::bounded_mapped_segments(&table, 1, 31), 2);
+    // `reserved = 1` (`min_segments = 0` or `1`):
+    assert_eq!(super::segments_covering(&table, 1, 0, 0), 1);
+    assert_eq!(super::bounded_mapped_segments(&table, 1, 0, 0), 1);
+    assert_eq!(super::segments_covering(&table, 1, 15, 1), 1);
+    assert_eq!(super::bounded_mapped_segments(&table, 1, 15, 1), 1);
+    assert_eq!(super::segments_covering(&table, 1, 16, 1), 2);
+    assert_eq!(super::bounded_mapped_segments(&table, 1, 16, 1), 2);
+    assert_eq!(super::segments_covering(&table, 1, 31, 1), 2);
+    assert_eq!(super::bounded_mapped_segments(&table, 1, 31, 1), 2);
 
     // Multi-segment reserved prefix (`reserved = 17` intersects segments 0 and 1):
-    assert_eq!(super::segments_covering(&table, 17, 0), 2);
-    assert_eq!(super::bounded_mapped_segments(&table, 17, 0), 2);
+    assert_eq!(super::segments_covering(&table, 17, 0, 1), 2);
+    assert_eq!(super::bounded_mapped_segments(&table, 17, 0, 1), 2);
 
-    // `reserved = 0` (epoch-private `kv_rw`): `units = 0` releases all segments cleanly.
-    assert_eq!(super::segments_covering(&table, 0, 0), 0);
-    assert_eq!(super::bounded_mapped_segments(&table, 0, 0), 0);
-    assert_eq!(super::segments_covering(&table, 0, 1), 1);
-    assert_eq!(super::bounded_mapped_segments(&table, 0, 1), 1);
-    assert_eq!(super::segments_covering(&table, 0, 16), 1);
-    assert_eq!(super::segments_covering(&table, 0, 17), 2);
+    // Production `layout.rs:233,250` base-VA KV (`reserved = 0`, `min_segments = 1`):
+    // shrinking usable units to `0` still preserves segment 0 (`VA_ARENA_BASE + 0`).
+    assert_eq!(super::segments_covering(&table, 0, 0, 1), 1);
+    assert_eq!(super::bounded_mapped_segments(&table, 0, 0, 1), 1);
+    assert_eq!(super::bounded_mapped_segments(&[], 0, 0, 1), 1);
+    assert_eq!(super::segments_covering(&table, 0, 16, 1), 1);
+    assert_eq!(super::segments_covering(&table, 0, 17, 1), 2);
+
+    // `reserved = 0`, `min_segments = 0` (epoch-private `kv_rw` / `Host`): `units = 0` releases
+    // all segments cleanly.
+    assert_eq!(super::segments_covering(&table, 0, 0, 0), 0);
+    assert_eq!(super::bounded_mapped_segments(&table, 0, 0, 0), 0);
+    assert_eq!(super::segments_covering(&table, 0, 1, 0), 1);
+    assert_eq!(super::bounded_mapped_segments(&table, 0, 1, 0), 1);
+    assert_eq!(super::segments_covering(&table, 0, 16, 0), 1);
+    assert_eq!(super::segments_covering(&table, 0, 17, 0), 2);
 
     // Extrapolation past `table_end` (`4 * 16 = 64` units):
-    assert_eq!(super::bounded_mapped_segments(&table, 1, 64), 5);
-    assert_eq!(super::bounded_mapped_segments(&table, 0, 64), 4);
+    assert_eq!(super::bounded_mapped_segments(&table, 1, 64, 1), 5);
+    assert_eq!(super::bounded_mapped_segments(&table, 0, 64, 1), 4);
+    assert_eq!(super::bounded_mapped_segments(&table, 0, 64, 0), 4);
 }
 
-/// Symmetric counterpart to `reserved = 1`: an unreserved region (`reserved = 0`, matching
-/// epoch-private `kv_rw`) shrinking to `0` usable units withdraws all of its segments cleanly.
+/// Production dual-arena `layout.rs:226-256` regression (`reserved = 0` on both `kv_rw` and
+/// `kv_ro`):
+/// - `kv_ro` (`!unsegmented`, maps `VA_ARENA_BASE + 0`) has `min_live_segments == 1` and preserves
+///   `[segment(0)]` when shrunk and released to `units == 0`;
+/// - `kv_rw` (`unsegmented`, past the guard page) has `min_live_segments == 0` and withdraws all
+///   4 segments cleanly when shrunk and released to `units == 0`.
 #[test]
-fn a_release_to_zero_on_an_unreserved_region_withdraws_all_segments() {
+fn production_zero_reserved_kv_ro_preserves_segment_zero_while_unsegmented_kv_rw_withdraws_all_segments()
+ {
     platform::background::run(platform::Admission::Immediate, |background| {
-        let mut unreserved = crate::process::updates::operations::tests::layout(1);
-        unreserved.regions[0].reserved = 0;
-        unreserved.regions[0].units = KV_UNITS;
-        let node = Node::start_with_layout(background, unreserved);
-        let kv = node.kv();
+        use storage::runtime::{Medium, Region};
 
-        let reached = ask(&node.schedulers, |reply| Message::Resize(kv, 0, reply)).unwrap();
+        let make_dual_layout = |epoch: u64, with_segments: bool| {
+            let mut open = crate::process::updates::operations::tests::layout(epoch);
+            let rw_segs = if with_segments {
+                (0..KV_UNITS / SEGMENT_UNITS).map(segment).collect()
+            } else {
+                Vec::new()
+            };
+            let ro_segs = if with_segments {
+                (0..KV_UNITS / SEGMENT_UNITS)
+                    .map(|ordinal| {
+                        (
+                            storage::Segment {
+                                epoch: 10 + epoch,
+                                ordinal,
+                            },
+                            ordinal * SEGMENT_UNITS,
+                            SEGMENT_UNITS,
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            open.regions[0] = Region {
+                name: "kv 0 rw".to_owned(),
+                tier: Medium::Device,
+                space: format!("kv 0 rw {epoch}"),
+                unit_bytes: UNIT_BYTES,
+                part_bytes: UNIT_BYTES,
+                reserved: 0,
+                units: if with_segments { KV_UNITS } else { 0 },
+                limit: KV_UNITS,
+                segments: rw_segs,
+                memory: String::new(),
+            };
+            let ro_index = open.regions.len();
+            open.regions.push(Region {
+                name: "kv 0 ro".to_owned(),
+                tier: Medium::Device,
+                space: "kv 0 ro".to_owned(),
+                unit_bytes: UNIT_BYTES,
+                part_bytes: UNIT_BYTES,
+                reserved: 0,
+                units: if with_segments { KV_UNITS } else { 0 },
+                limit: KV_UNITS,
+                segments: ro_segs,
+                memory: String::new(),
+            });
+            open.groups[0].regions[0] = vec![0, ro_index as u8];
+            open
+        };
+
+        let dual = make_dual_layout(1, true);
+        let ro_index = 2;
+        assert_eq!(super::min_live_segments(&dual, 0), 0);
+        assert_eq!(super::min_live_segments(&dual, ro_index), 1);
+        assert_eq!(super::min_live_segments(&dual, 1), 0);
+
+        let node = Node::start_with_layout(background, dual);
+        let (_, opened) = node.head.session().unwrap();
+        let rw_num = opened.regions[0].0;
+        let ro_num = opened.regions[ro_index].0;
+        let ro_seg0 = (
+            storage::Segment {
+                epoch: 11,
+                ordinal: 0,
+            },
+            0,
+            SEGMENT_UNITS,
+        );
+
+        // 1. Production `kv_ro` (`reserved = 0`) shrinking to `units = 0` keeps segment 0 and
+        //    releases only segments 1..4 (`3 * SEGMENT_UNITS * UNIT_BYTES`).
+        let reached = ask(&node.schedulers, |reply| Message::Resize(ro_num, 0, reply)).unwrap();
         assert_eq!(reached, [0]);
-        let (_, bytes) = release(
+        let (_, ro_bytes) = release(
             background,
             &node.schedulers,
             &node.head,
             &node.binding,
-            kv,
+            ro_num,
             0,
         )
         .unwrap();
-        assert_eq!(bytes, 4 * u64::from(SEGMENT_UNITS) * UNIT_BYTES);
-
-        let mut reader = crate::process::updates::operations::tests::layout(2);
-        reader.regions[0].reserved = 0;
-        reader.regions[0].units = 0;
-        assert!(
-            node.segments_seen_with(reader).is_empty(),
-            "reserved=0 region shrinking to 0 units must withdraw all segments"
+        assert_eq!(ro_bytes, 3 * u64::from(SEGMENT_UNITS) * UNIT_BYTES);
+        let ro_seen = node.head.session().unwrap().1.segments[ro_index].clone();
+        assert_eq!(
+            ro_seen,
+            vec![ro_seg0],
+            "production kv_ro (reserved=0) shrinking to 0 units must preserve segment 0 (VA_ARENA_BASE + 0)"
         );
+
+        // 2. Epoch-private `kv_rw` (`unsegmented`, `reserved = 0`) shrinking to `units = 0`
+        //    releases all 4 segments cleanly (`4 * SEGMENT_UNITS * UNIT_BYTES`).
+        let reached = ask(&node.schedulers, |reply| Message::Resize(rw_num, 0, reply)).unwrap();
+        assert_eq!(reached, [0]);
+        let (_, rw_bytes) = release(
+            background,
+            &node.schedulers,
+            &node.head,
+            &node.binding,
+            rw_num,
+            0,
+        )
+        .unwrap();
+        assert_eq!(rw_bytes, 4 * u64::from(SEGMENT_UNITS) * UNIT_BYTES);
     })
 }
 
@@ -4477,11 +4578,13 @@ fn grow_round_and_promote_restore_missing_reserved_segment_before_serving_or_rw_
                 Region {
                     name: "kv 0 ro".to_owned(),
                     tier: Medium::Device,
-                    space: "kv".to_owned(),
+                    space: "kv 0 ro".to_owned(),
                     unit_bytes: 1024,
                     part_bytes: 1024,
-                    reserved: 1,
-                    units: 4 * SEG_UNITS - 1,
+                    // Mirrors production `topology/ranks/layout.rs:250` (`reserved == 0` on
+                    // `kv_ro` while `VA_ARENA_BASE + 0` still requires segment 0 mapped).
+                    reserved: 0,
+                    units: 4 * SEG_UNITS,
                     limit: 4 * SEG_UNITS,
                     segments: Vec::new(),
                     memory: String::new(),
@@ -4527,11 +4630,13 @@ fn grow_round_and_promote_restore_missing_reserved_segment_before_serving_or_rw_
         let rw_mapped = Arc::new(Mutex::new(0_u32));
         let allow_ro_fit = Arc::new(AtomicBool::new(false));
         let created_order = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let promote_ops = Arc::new(Mutex::new(Vec::<&'static str>::new()));
 
         let ro_mapped_bg = Arc::clone(&ro_mapped);
         let rw_mapped_bg = Arc::clone(&rw_mapped);
         let allow_ro_fit_bg = Arc::clone(&allow_ro_fit);
         let created_order_bg = Arc::clone(&created_order);
+        let promote_ops_bg = Arc::clone(&promote_ops);
 
         let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
         let address = listener.endpoint().to_string();
@@ -4562,9 +4667,12 @@ fn grow_round_and_promote_restore_missing_reserved_segment_before_serving_or_rw_
                                     reply: OperatedReply::Unit,
                                 }
                             }
-                            DataOperation::GrowStepPages => MainProcessResponse::Operated {
-                                reply: OperatedReply::Count(0),
-                            },
+                            DataOperation::GrowStepPages => {
+                                promote_ops_bg.lock().unwrap().push("grow_step_pages");
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::Count(0),
+                                }
+                            }
                             DataOperation::StepChunks { .. } => MainProcessResponse::Operated {
                                 reply: OperatedReply::StepChunks(StepChunks::unchunked()),
                             },
@@ -4613,6 +4721,9 @@ fn grow_round_and_promote_restore_missing_reserved_segment_before_serving_or_rw_
                             }
                             DataOperation::CreateSegments { region, to, .. } => {
                                 created_order_bg.lock().unwrap().push(region);
+                                if region == ro_num {
+                                    promote_ops_bg.lock().unwrap().push("create_ro");
+                                }
                                 let new_mapped = if region == ro_num {
                                     let mut g = ro_mapped_bg.lock().unwrap();
                                     *g = to.unwrap_or(4);
@@ -4697,8 +4808,10 @@ fn grow_round_and_promote_restore_missing_reserved_segment_before_serving_or_rw_
             "kv_rw must not allocate ahead of unmapped reserved kv_ro segment 0"
         );
 
-        // Case 2: `epoch::promote` with `ro_mapped == 0` and `allow_ro_fit = false` refuses to
-        // resume `Serving` with `VA_ARENA_BASE + 0` unmapped.
+        // Case 2: `epoch::promote` with production `kv_ro (reserved = 0)`, `ro_mapped == 0`, and
+        // `allow_ro_fit = false` refuses to resume `Serving` AND does not run `GrowStepPages`
+        // ahead of missing `VA_ARENA_BASE + 0`.
+        promote_ops.lock().unwrap().clear();
         let err = super::promote(
             background,
             std::slice::from_ref(&tx),
@@ -4714,6 +4827,10 @@ fn grow_round_and_promote_restore_missing_reserved_segment_before_serving_or_rw_
         assert!(
             !saw_resume.load(Ordering::Acquire),
             "failed promote must never send Resume"
+        );
+        assert!(
+            !promote_ops.lock().unwrap().contains(&"grow_step_pages"),
+            "failed promote must not consume quota in GrowStepPages before restoring kv_ro seg 0"
         );
 
         // Case 3: once room exists (`allow_ro_fit = true`), `grow_round` restores `kv_ro`
@@ -4738,9 +4855,10 @@ fn grow_round_and_promote_restore_missing_reserved_segment_before_serving_or_rw_
         );
 
         // Case 4: reset `ro_mapped = 0` and verify `epoch::promote(..., readied = false)`
-        // restores `kv_ro` segment 0 before sending `Resume`.
+        // restores `kv_ro` segment 0 strictly BEFORE `GrowStepPages` and `Resume`.
         *ro_mapped.lock().unwrap() = 0;
         created_order.lock().unwrap().clear();
+        promote_ops.lock().unwrap().clear();
         super::promote(
             background,
             std::slice::from_ref(&tx),
@@ -4751,6 +4869,11 @@ fn grow_round_and_promote_restore_missing_reserved_segment_before_serving_or_rw_
         .expect("promote restores missing reserved segment 0 before resuming");
         assert_eq!(*ro_mapped.lock().unwrap(), 1);
         assert_eq!(*created_order.lock().unwrap(), vec![ro_num]);
+        assert_eq!(
+            *promote_ops.lock().unwrap(),
+            vec!["create_ro", "grow_step_pages"],
+            "promote must restore kv_ro segment 0 BEFORE GrowStepPages consumes quota"
+        );
         assert!(saw_resume.load(Ordering::Acquire));
 
         drop(tx);

@@ -461,6 +461,7 @@ pub(super) fn partial_release_from(
         &candidate.table,
         candidate.reserved,
         reach.max(kept),
+        candidate.min_segments,
     ))
     .filter(|&pos| pos >= 1 && pos < candidate.table.len()) else {
         return Ok(None);
@@ -473,17 +474,28 @@ pub(super) fn partial_release_from(
         .into_iter()
         .next()
         .unwrap_or(units);
-        let bounded = epoch::bounded_mapped_segments(&candidate.table, candidate.reserved, resized);
+        let bounded = epoch::bounded_mapped_segments(
+            &candidate.table,
+            candidate.reserved,
+            resized,
+            candidate.min_segments,
+        );
         Ok(Some(epoch::segments_covering(
             &candidate.table,
             candidate.reserved,
             resized.max(partial_kept),
+            candidate.min_segments,
         ))
         .filter(|&p| p >= 1 && p < candidate.table.len())
         .map(|p| (p.max(bounded as usize), bounded))
         .filter(|&(p, _)| p < candidate.table.len()))
     } else {
-        let bounded = epoch::bounded_mapped_segments(&candidate.table, candidate.reserved, units);
+        let bounded = epoch::bounded_mapped_segments(
+            &candidate.table,
+            candidate.reserved,
+            units,
+            candidate.min_segments,
+        );
         let release_pos = pos.max(bounded as usize);
         Ok((release_pos < candidate.table.len()).then_some((release_pos, bounded)))
     }

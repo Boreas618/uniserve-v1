@@ -13,7 +13,7 @@ use super::dual_arena::{
 };
 use super::rpc::{
     ask_resizes, ask_resizes_for, device_regions, groups_of, index_of, kv_regions, mapped_units,
-    reached, scheduler_of, session, stopped,
+    min_live_segments, reached, scheduler_of, session, stopped,
 };
 use crate::process::topology::binding::WeightBinding;
 use crate::scheduler::Message;
@@ -226,7 +226,8 @@ pub(super) fn restore_reserved_segments(
             continue;
         }
         let reserved = open.regions.get(index).map_or(0, |r| r.reserved);
-        if reserved == 0 {
+        let min_segments = u32::try_from(min_live_segments(&open, index)).unwrap_or(u32::MAX);
+        if reserved == 0 && min_segments == 0 {
             continue;
         }
         let unsegmented = dual_mutable.contains(&index);
@@ -235,21 +236,31 @@ pub(super) fn restore_reserved_segments(
             .any(|&(_, rw, ro, _)| number == rw || number == ro);
 
         // Fast path during `promote`: when a region's Storage Server segment table already covers
-        // `[0, reserved)` (and for dual arenas `DualPool` also maps at least `reserved` units in
-        // `ImmutableArena`), skip extra peer `SegmentTables` RPCs.
+        // both `min_segments` and `[0, reserved)` (and for dual arenas `DualPool` also maps at
+        // least those leading segments in `ImmutableArena`), skip extra peer `SegmentTables` RPCs.
         if require_mapped {
+            let granted_segs = opened
+                .segments
+                .get(index)
+                .map_or(0, |segs| u32::try_from(segs.len()).unwrap_or(u32::MAX));
             let granted_units: u32 = opened
                 .segments
                 .get(index)
                 .map_or(0, |segs| segs.iter().map(|&(_, _, u)| u).sum());
             let dual_ok = if is_dual {
-                binding
-                    .dual_pool_units(&groups, number)?
-                    .is_none_or(|(ro_units, _, _, _)| ro_units >= reserved)
+                binding.dual_pool_units(&groups, number)?.is_none_or(
+                    |(ro_units, _, _, seg_units)| {
+                        ro_units >= reserved
+                            && (min_segments == 0
+                                || (seg_units > 0 && ro_units / seg_units >= min_segments))
+                    },
+                )
             } else {
                 true
             };
-            if (unsegmented || granted_units >= reserved) && dual_ok {
+            if (unsegmented || (granted_segs >= min_segments && granted_units >= reserved))
+                && dual_ok
+            {
                 continue;
             }
         }
@@ -258,7 +269,10 @@ pub(super) fn restore_reserved_segments(
         let Some(needed) = tables
             .iter()
             .flatten()
-            .map(|table| reserved_leading_segments(&table.segments, reserved))
+            .map(|table| {
+                let cap = u32::try_from(table.segments.len()).unwrap_or(u32::MAX);
+                reserved_leading_segments(&table.segments, reserved).max(min_segments.min(cap))
+            })
             .max()
         else {
             continue;
