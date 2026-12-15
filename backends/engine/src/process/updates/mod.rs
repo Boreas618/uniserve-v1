@@ -1855,4 +1855,70 @@ mod program_occupancy_tests {
             "Parked expand_arena must not dispatch a Lane::Scheduler job"
         );
     }
+
+    /// Regression for `#1282` (`L80934` `epoch_ctrl.rs:1233`): when `epoch::expand_arena` returns
+    /// a non-partial-unmap error, `finish_expand_arena` must emit `Message::CancelExpand` to clear
+    /// `DualExpandPolicy::in_flight` (preventing permanent expansion deadlock on the pair), while
+    /// a partial-unmap divergence fails the epoch without cancelling.
+    #[test]
+    fn expand_arena_error_sends_cancel_expand_to_unblock_policy() {
+        let (mut main, _daemon_requests, _daemon_process) = test_epoch_loop();
+        let (inbox_tx, inbox_rx) = crossbeam_channel::unbounded();
+        let (_out_tx, out_rx) = crossbeam_channel::unbounded();
+        let thread = std::thread::spawn(|| {});
+        main.engine.as_mut().unwrap().schedulers.threads.push(
+            crate::process::topology::start::SchedulerThread {
+                inbox: inbox_tx,
+                outputs: out_rx,
+                thread,
+            },
+        );
+
+        let fid = crate::scheduler::ExpandFlightId::Policy(2311);
+        main.finish_expand_arena(
+            0,
+            4,
+            3,
+            1,
+            fid,
+            Err(anyhow::anyhow!("simulated non-fatal expand error")),
+        );
+        assert_eq!(
+            main.control.lifecycle(),
+            hlse_core::epoch::Lifecycle::Serving,
+            "non-partial-unmap expand error must keep the epoch serving"
+        );
+        assert!(matches!(
+            inbox_rx.try_recv(),
+            Ok(crate::scheduler::Message::CancelExpand {
+                target: 4,
+                flight_id,
+                free_units: None,
+                donor_pinned: false,
+            }) if flight_id == fid
+        ));
+
+        // Partial unmap divergence must fail the epoch and NOT emit CancelExpand.
+        let fid_fatal = crate::scheduler::ExpandFlightId::Policy(2312);
+        main.finish_expand_arena(
+            0,
+            4,
+            3,
+            1,
+            fid_fatal,
+            Err(anyhow::Error::from(crate::error::rollback_error(
+                true,
+                "simulated partial unmap divergence".to_owned(),
+            ))),
+        );
+        assert_eq!(
+            main.control.lifecycle(),
+            hlse_core::epoch::Lifecycle::Failed,
+            "partial unmap divergence must fail the epoch"
+        );
+        assert!(
+            inbox_rx.try_recv().is_err(),
+            "partial unmap divergence must not resume expansion via CancelExpand"
+        );
+    }
 }

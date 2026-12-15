@@ -563,74 +563,97 @@ impl Arena {
             )));
         };
 
-        let (from, count, indices, first, bytes, mode) = match (&segments.dual, subregion) {
-            (Some(dual), Some(sub)) => {
-                let owned = dual.pool.owned_count(sub) as u32;
-                let table_len = dual.table_target_len(sub);
-                let capacity = dual.pool.capacity();
-                let room = match to {
-                    // Explicit subregion target (e.g., epoch-private `kv_rw` growth under shared
-                    // `kv_ro`): bounded by `DualPool`'s per-subregion VA ceiling (`capacity`) and
-                    // combined `2 * capacity` slot ceiling.
-                    Some(_) => capacity.saturating_sub(dual.pool.owned_count(sub)).min(
-                        capacity
-                            .saturating_mul(2)
-                            .saturating_sub(dual.pool.total_held()),
-                    ) as u32,
-                    // Implicit restore to table budget (`to == None`): preserve single-session
-                    // physical conservation `ro + rw + free <= capacity`.
-                    None => capacity.saturating_sub(dual.pool.total_held()) as u32,
-                };
-                let target = to.map_or(table_len, |t| t.min(owned.saturating_add(room)));
-                if target <= owned || room == 0 {
-                    return Ok(None);
+        let (from, count, indices, vmm_slots, first, bytes, mode) =
+            match (&segments.dual, subregion) {
+                (Some(dual), Some(sub)) => {
+                    let owned = dual.pool.owned_count(sub) as u32;
+                    let table_len = dual.table_target_len(sub);
+                    let capacity = dual.pool.capacity();
+                    let room = match to {
+                        // Explicit subregion target (e.g., epoch-private `kv_rw` growth under shared
+                        // `kv_ro`): bounded by `DualPool`'s per-subregion VA ceiling (`capacity`) and
+                        // combined `2 * capacity` slot ceiling.
+                        Some(_) => capacity.saturating_sub(dual.pool.owned_count(sub)).min(
+                            capacity
+                                .saturating_mul(2)
+                                .saturating_sub(dual.pool.total_held()),
+                        ) as u32,
+                        // Implicit restore to table budget (`to == None`): preserve single-session
+                        // physical conservation `ro + rw + free <= capacity`.
+                        None => capacity.saturating_sub(dual.pool.total_held()) as u32,
+                    };
+                    let target = to.map_or(table_len, |t| t.min(owned.saturating_add(room)));
+                    if target <= owned || room == 0 {
+                        return Ok(None);
+                    }
+                    let wanted = (target - owned).min(room);
+                    let (indices, park) = dual.plan_restore_parts(sub, wanted);
+                    let add = indices.len() as u32;
+                    if add == 0 {
+                        return Ok(None);
+                    }
+                    let target = owned + add;
+                    let (mapped, base_idx, base_va, dual_ro) = match sub {
+                        Subregion::Immutable => (dual.pool.ro_held() as u32, 0usize, 0u64, true),
+                        Subregion::Mutable => (
+                            dual.pool.rw_held() as u32,
+                            dual.pool.rw_start_index(),
+                            dual.mut_va_start,
+                            false,
+                        ),
+                    };
+                    // Every segment mapped by `SplitRestore::run` MUST stage into an unmapped
+                    // `DualVmm` virtual slot in `[base_idx + mapped, base_idx + capacity)` — never an
+                    // already-mapped slot `< mapped` even when `plan_restore_parts` wrapped around to
+                    // reuse a free lower `part_index` for parked allocation.
+                    let vmm_slots: Vec<usize> = (mapped..mapped + add)
+                        .map(|slot| base_idx + slot as usize)
+                        .collect();
+                    let (first, bytes) = if park.is_none() {
+                        let start_slot = mapped;
+                        let end_slot = start_slot + add;
+                        let first =
+                            base_va + u64::from(segments.first_unit(start_slot)) * self.unit_bytes;
+                        let bytes = u64::from(segments.first_unit(end_slot)) * self.unit_bytes
+                            - u64::from(segments.first_unit(start_slot)) * self.unit_bytes;
+                        (first, bytes)
+                    } else {
+                        (0, 0)
+                    };
+                    (
+                        owned,
+                        target,
+                        indices,
+                        vmm_slots,
+                        first,
+                        bytes,
+                        RestoreMode::Dual {
+                            immutable: dual_ro,
+                            park_into_free: park,
+                        },
+                    )
                 }
-                let wanted = (target - owned).min(room);
-                let (indices, park) = dual.plan_restore_parts(sub, wanted);
-                let add = indices.len() as u32;
-                if add == 0 {
-                    return Ok(None);
+                _ => {
+                    let from = segments.range.mapped();
+                    let count = to.map_or(segments.count(), |to| to.min(segments.count()));
+                    if count <= from {
+                        return Ok(None);
+                    }
+                    let first = u64::from(segments.first_unit(from)) * self.unit_bytes;
+                    let bytes = u64::from(segments.first_unit(count)) * self.unit_bytes - first;
+                    let indices: Vec<usize> = (from..count).map(|index| index as usize).collect();
+                    let vmm_slots = indices.clone();
+                    (
+                        from,
+                        count,
+                        indices,
+                        vmm_slots,
+                        first,
+                        bytes,
+                        RestoreMode::Single,
+                    )
                 }
-                let target = owned + add;
-                let (mapped, base_va, dual_ro) = match sub {
-                    Subregion::Immutable => (dual.pool.ro_held() as u32, 0u64, true),
-                    Subregion::Mutable => (dual.pool.rw_held() as u32, dual.mut_va_start, false),
-                };
-                let (first, bytes) = if park.is_none() {
-                    let start_slot = mapped;
-                    let end_slot = start_slot + add;
-                    let first =
-                        base_va + u64::from(segments.first_unit(start_slot)) * self.unit_bytes;
-                    let bytes = u64::from(segments.first_unit(end_slot)) * self.unit_bytes
-                        - u64::from(segments.first_unit(start_slot)) * self.unit_bytes;
-                    (first, bytes)
-                } else {
-                    (0, 0)
-                };
-                (
-                    owned,
-                    target,
-                    indices,
-                    first,
-                    bytes,
-                    RestoreMode::Dual {
-                        immutable: dual_ro,
-                        park_into_free: park,
-                    },
-                )
-            }
-            _ => {
-                let from = segments.range.mapped();
-                let count = to.map_or(segments.count(), |to| to.min(segments.count()));
-                if count <= from {
-                    return Ok(None);
-                }
-                let first = u64::from(segments.first_unit(from)) * self.unit_bytes;
-                let bytes = u64::from(segments.first_unit(count)) * self.unit_bytes - first;
-                let indices = (from..count).map(|index| index as usize).collect();
-                (from, count, indices, first, bytes, RestoreMode::Single)
-            }
-        };
+            };
 
         let mut parts = segments.parts.clone();
         if kind == RestoreKind::Create {
@@ -657,6 +680,7 @@ impl Arena {
             mode,
             kind,
             indices,
+            vmm_slots,
             from,
             count,
             range: (first, bytes),

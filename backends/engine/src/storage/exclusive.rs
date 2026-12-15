@@ -317,6 +317,22 @@ pub trait ExclusiveStorage {
         config: &SegmentedConfig<'_>,
         storage: &Storage,
         segments: &[usize],
+    ) -> Result<()> {
+        let pairs: Vec<(usize, usize)> = segments.iter().map(|&idx| (idx, idx)).collect();
+        self.restore_segments_at(background, config, storage, &pairs)
+    }
+
+    /// Creates each `(part_idx, vmm_slot)` pair of `config`: `part_idx` names the Storage Server
+    /// tensor metadata in `config.parts`, while `vmm_slot` is the unmapped virtual slot in
+    /// `storage` where the freshly created physical memory is mapped (and registered). Separating
+    /// the two lets parked dual-arena restores allocate under a free lower `part_idx` while
+    /// staging strictly through an unmapped upper `DualVmm` virtual slot `[mapped..capacity)`.
+    fn restore_segments_at(
+        &self,
+        background: &Background,
+        config: &SegmentedConfig<'_>,
+        storage: &Storage,
+        pairs: &[(usize, usize)],
     ) -> Result<()>;
 
     /// Creates the parts `segments` across all `(config, storage)` planes together, allowing
@@ -485,22 +501,22 @@ impl ExclusiveStorage for LocalStorage {
         }))
     }
 
-    fn restore_segments(
+    fn restore_segments_at(
         &self,
         background: &Background,
         config: &SegmentedConfig<'_>,
         storage: &Storage,
-        segments: &[usize],
+        pairs: &[(usize, usize)],
     ) -> Result<()> {
-        for &index in segments {
+        for &(part_idx, vmm_slot) in pairs {
             let part = config
                 .parts
-                .get(index)
-                .ok_or_else(|| Error::Invalid(format!("{} has no part {index}", config.name)))?;
+                .get(part_idx)
+                .ok_or_else(|| Error::Invalid(format!("{} has no part {part_idx}", config.name)))?;
             if part.kind == SegmentKind::Guard {
                 continue;
             }
-            Self::create_part(background, storage, index, part)?;
+            Self::create_part(background, storage, vmm_slot, part)?;
         }
         Ok(())
     }

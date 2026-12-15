@@ -546,6 +546,125 @@ fn reserve_host_admits_declared_local_bytes_before_host_parts_exist() {
     }
 }
 
+/// Regression for `#1282` (`S7` `handover.rs:2723` `the host lacks 1310720 bytes` TOCTOU race):
+/// when a concurrent reservation/store consumes an unreserved free host unit between pass 1
+/// (`admitted = None`) and pass 2 (`admitted = Some(lacking_1)`), `reserve_host` must return a
+/// strictly larger `HostReservation::Grows { units: lacking_2, .. }` (as long as
+/// `lacking_2 <= in_range`) rather than spuriously failing with `Response::HostShort`, so
+/// `dispatch.rs` admits the monotonic increase and grants the reservation cleanly.
+#[test]
+fn reserve_host_re_admits_when_unreserved_units_shrink_between_passes() {
+    use super::{Handling, HostReservation};
+    use ::storage::protocol::{HOST_RESERVATIONS, Response};
+    use ::storage::runtime::HostAttachment;
+
+    let mut sessions = Sessions::new(&ServerSettings::default()).unwrap();
+    let mut initial = layout(1, "device");
+    initial.regions.pop();
+    initial.classes[0].host = None;
+    let client = 100u64;
+    sessions
+        .open_pool(client, (DEPLOYMENT, 1, 1), &initial)
+        .unwrap();
+
+    // Attach a switch-time host region (`limit = 64`), then grow & release 5 units so the pool
+    // holds 5 active free unreserved units.
+    let attach = HostAttachment {
+        region: Region {
+            space: "host-toctou".to_owned(),
+            name: "host-toctou".to_owned(),
+            tier: Medium::Host,
+            units: 0,
+            limit: 64,
+            reserved: 0,
+            unit_bytes: PART,
+            part_bytes: PART,
+            segments: Vec::new(),
+            memory: String::new(),
+        },
+        bindings: vec![(0, 1)],
+        parts: vec![(GroupId(0), vec![(0, vec![("node-a".to_owned(), 0)])])],
+    };
+    sessions
+        .attach_host(client, (DEPLOYMENT, 1), &attach, HOST_RESERVATIONS)
+        .unwrap();
+    let seed = sessions
+        .reserve_host(client, (DEPLOYMENT, 1), ("host-toctou", 5, 64), Some(5))
+        .unwrap();
+    let seed_id = match seed {
+        HostReservation::Reserved(Handling::Response(
+            Response::HostReserved {
+                reservation,
+                units: 5,
+            },
+            _,
+        )) => reservation,
+        _ => panic!("expected seed HostReserved(units=5)"),
+    };
+    sessions
+        .end_reservation(client, (DEPLOYMENT, 1), seed_id)
+        .unwrap();
+
+    // Pass 1 (`admitted = None`): asking for 10 units with 5 unreserved -> needs `lacking = 5`.
+    let pass1 = sessions
+        .reserve_host(client, (DEPLOYMENT, 1), ("host-toctou", 10, 64), None)
+        .unwrap();
+    let lacking_1 = match pass1 {
+        HostReservation::Grows { units, bytes } => {
+            assert_eq!(units, 5);
+            assert_eq!(bytes, 5 * PART);
+            units
+        }
+        HostReservation::Reserved(_) => panic!("expected Grows(5), got Reserved"),
+    };
+
+    // Concurrent consumer takes 1 of the 5 free unreserved units before pass 2 runs.
+    let concurrent = sessions
+        .reserve_host(client, (DEPLOYMENT, 1), ("host-toctou", 1, 64), None)
+        .unwrap();
+    assert!(matches!(
+        concurrent,
+        HostReservation::Reserved(Handling::Response(Response::HostReserved { .. }, _))
+    ));
+
+    // Pass 2 (`admitted = Some(5)`): only 4 unreserved remain (`lacking = 6 > 5`, still `<= 59`
+    // in_range). Must ask to re-admit `Grows(6)` instead of returning `HostShort(1)`.
+    let pass2 = sessions
+        .reserve_host(
+            client,
+            (DEPLOYMENT, 1),
+            ("host-toctou", 10, 64),
+            Some(lacking_1),
+        )
+        .unwrap();
+    let lacking_2 = match pass2 {
+        HostReservation::Grows { units, bytes } => {
+            assert_eq!(units, 6);
+            assert_eq!(bytes, 6 * PART);
+            units
+        }
+        HostReservation::Reserved(_) => {
+            panic!("concurrent 1-unit shrink within range must re-admit Grows(6), not HostShort")
+        }
+    };
+
+    // Pass 3 (`admitted = Some(6)`): grows by 6 (to 11 active units) and grants the reservation.
+    let pass3 = sessions
+        .reserve_host(
+            client,
+            (DEPLOYMENT, 1),
+            ("host-toctou", 10, 64),
+            Some(lacking_2),
+        )
+        .unwrap();
+    match pass3 {
+        HostReservation::Reserved(Handling::Response(Response::HostReserved { units, .. }, _)) => {
+            assert_eq!(units, 11)
+        }
+        _ => panic!("expected HostReserved(units=11)"),
+    }
+}
+
 /// A lend transferred to the session that imports it is read after its lender's epoch closed:
 /// the transfer records the lender's ranks of the host region its blocks lie in, as the lender's
 /// arena describes their pages, and those ranks stay once the lender's places are gone. The

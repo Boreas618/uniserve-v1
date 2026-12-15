@@ -470,7 +470,11 @@ pub(crate) struct SplitRestore {
     pub(super) target: SegmentTarget,
     pub(super) mode: RestoreMode,
     pub(super) kind: RestoreKind,
+    /// Free `Segments::parts` indices carrying Storage Server tensor metadata/keys.
     pub(super) indices: Vec<usize>,
+    /// Unmapped `DualVmm` / `Storage` virtual slot indices (`[base_idx + mapped .. capacity)`)
+    /// where each restored segment is mapped (and parked, when `park_into_free.is_some()`).
+    pub(super) vmm_slots: Vec<usize>,
     pub(super) from: u32,
     pub(super) count: u32,
     /// The byte range of the arena the segments hold.
@@ -538,17 +542,25 @@ impl SplitRestore {
             } => (immutable, park_into_free),
         };
 
-        owner.restore_segments(background, &config, &self.target.storage, &self.indices)?;
+        let pairs: Vec<(usize, usize)> = self
+            .indices
+            .iter()
+            .copied()
+            .zip(self.vmm_slots.iter().copied())
+            .collect();
+        owner.restore_segments_at(background, &config, &self.target.storage, &pairs)?;
 
         if let Some(park_front) = park_into_free {
             // Freshly restored segments are parked before being exposed to any GPU stream, page
-            // table, or `LocalCopy` reader.
+            // table, or `LocalCopy` reader. Park from `self.vmm_slots` (guaranteed unmapped before
+            // `restore_segments_at`), never `self.indices` which may have wrapped around into
+            // already-mapped lower virtual slots.
             let unexposed = StreamFence::unexposed(self.target.device);
             let mut runs: Vec<(usize, usize)> = Vec::new();
-            for &index in &self.indices {
+            for &slot in &self.vmm_slots {
                 match runs.last_mut() {
-                    Some((start, len)) if *start + *len == index => *len += 1,
-                    _ => runs.push((index, 1)),
+                    Some((start, len)) if *start + *len == slot => *len += 1,
+                    _ => runs.push((slot, 1)),
                 }
             }
             // When parking at the front (`Immutable`), process runs in reverse with
@@ -558,6 +570,7 @@ impl SplitRestore {
                 runs.reverse();
             }
             let mut parked = 0usize;
+            let mut parked_slots: Vec<usize> = Vec::with_capacity(self.vmm_slots.len());
             let park_res: Result<()> = (|| {
                 for &(start, len) in &runs {
                     let permit = self
@@ -568,6 +581,7 @@ impl SplitRestore {
                         .storage
                         .park_range(background, permit, park_front, park_front)?;
                     parked += len;
+                    parked_slots.extend(start..start + len);
                 }
                 Ok(())
             })();
@@ -584,15 +598,22 @@ impl SplitRestore {
                     fatal |= undo.is_partial_unmap();
                     undo_errors.push(format!("release_parked({parked}): {undo}"));
                 }
-                if let Err(undo) = owner.release_segments(
+                let unparked_slots: Vec<usize> = self
+                    .vmm_slots
+                    .iter()
+                    .copied()
+                    .filter(|slot| !parked_slots.contains(slot))
+                    .collect();
+                if let Err(undo) = owner.release_segments_with_keys(
                     background,
                     &config,
                     &self.target.storage,
+                    &unparked_slots,
                     &self.indices,
                     &unexposed,
                 ) {
                     fatal |= undo.is_partial_unmap();
-                    undo_errors.push(format!("release_segments: {undo}"));
+                    undo_errors.push(format!("release_segments_with_keys: {undo}"));
                 }
                 if !undo_errors.is_empty() {
                     return Err(crate::error::rollback_error(
@@ -649,10 +670,11 @@ impl SplitRestore {
                     ));
                 }
             };
-            if let Err(undo) = owner.release_segments(
+            if let Err(undo) = owner.release_segments_with_keys(
                 background,
                 &config,
                 &self.target.storage,
+                &self.vmm_slots,
                 &self.indices,
                 &rollback_fence,
             ) {
@@ -691,20 +713,31 @@ impl SplitRestore {
         let unexposed = StreamFence::unexposed(self.target.device);
         if let Some(park_front) = self.parked() {
             // The handles created for the restore are back at the driver before their keys
-            // leave the Storage Server below.
+            // leave the Storage Server below; pass empty `segments` because the temporary
+            // `vmm_slots` were already unmapped during parking.
             let returned = self
                 .target
                 .storage
                 .release_parked(self.indices.len(), park_front)?;
             let _ = await_returned(background, returned)?;
+            owner.release_segments_with_keys(
+                background,
+                &config,
+                &self.target.storage,
+                &[],
+                &self.indices,
+                &unexposed,
+            )
+        } else {
+            owner.release_segments_with_keys(
+                background,
+                &config,
+                &self.target.storage,
+                &self.vmm_slots,
+                &self.indices,
+                &unexposed,
+            )
         }
-        owner.release_segments(
-            background,
-            &config,
-            &self.target.storage,
-            &self.indices,
-            &unexposed,
-        )
     }
 
     /// Rolls back a subset of directly imported segment indices (e.g. when

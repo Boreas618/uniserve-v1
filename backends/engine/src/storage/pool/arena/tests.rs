@@ -3046,3 +3046,224 @@ fn step_grow_handle_release_completes_when_async_work_drops_extent_lease_without
             .expect("in-flight tracker drained");
     });
 }
+
+/// Regression for `#1282` (`L80934` `invalid argument: segment 154 is mapped already`):
+/// when `DualShell::plan_restore_parts` wraps around into `[0..mapped)` to pick an unused lower
+/// `part_index` for a parked restore (because upper `part_index`es `[mapped..capacity)` are still
+/// retained by live rehomed handles in `dual.meta`), `SplitRestore::vmm_slots` must stay strictly
+/// inside the unmapped `DualVmm` suffix `[base_idx + mapped..base_idx + capacity)` rather than
+/// mapping onto an already-mapped virtual slot `< base_idx + mapped`.
+#[test]
+fn split_restore_parked_wrap_around_uses_unmapped_vmm_slots() {
+    use std::collections::HashMap;
+    use std::os::fd::OwnedFd;
+    use std::sync::Mutex;
+
+    use hlse_core::Machine;
+    use hlse_core::dual_pool::{
+        DualPool, DualPoolInput, MigrateDir, RetireKind, SegmentRange, Subregion,
+    };
+    use platform::{DeviceId, SegmentKind};
+    use proto::config::WriteProtection;
+    use storage::{Key, Scope};
+
+    use super::{ARENA, DeviceArena, RestoreKind, Segments};
+    use crate::storage::allocation::Storage;
+    use crate::storage::exclusive::{CachePlaneRun, CacheSegment, SegmentPart};
+
+    const OWN_EPOCH: u64 = 34;
+    const UNIT_BYTES: u64 = 4096;
+    const GPU: [u8; 16] = [0x42; 16];
+    const CAPACITY: usize = 6;
+
+    platform::background::spawn(
+        std::thread::Builder::new(),
+        platform::Admission::Immediate,
+        move |background| {
+            let scope = Scope {
+                deployment: "test-deploy".into(),
+                group: "model-0".into(),
+                rank: 0,
+            };
+            let key_for = |seg: CacheSegment| -> Key {
+                storage::key::exclusive(
+                    &scope,
+                    &format!("{ARENA}#0/{}", seg.ordinal),
+                    UNIT_BYTES,
+                    &GPU,
+                    seg.epoch,
+                )
+            };
+            let run_for = |first: u32, seg: CacheSegment| -> CachePlaneRun {
+                CachePlaneRun {
+                    field: format!("{ARENA}/0"),
+                    key: key_for(seg),
+                    gpu: GPU,
+                    first,
+                    count: seg.units,
+                    offset: 0,
+                    bytes: UNIT_BYTES,
+                }
+            };
+            let file = tempfile::tempfile().expect("create backing tempfile");
+            file.set_len(UNIT_BYTES).expect("size backing tempfile");
+            let fd: OwnedFd = file.into();
+            let cpu_storage = Storage::map_host_units(
+                background,
+                fd,
+                (1, 0, UNIT_BYTES),
+                UNIT_BYTES,
+                DeviceId(0),
+                true,
+            )
+            .expect("pure-CPU host unit storage");
+
+            let ro_segments: Vec<CacheSegment> = (0..CAPACITY as u32)
+                .map(|ordinal| CacheSegment {
+                    epoch: OWN_EPOCH,
+                    ordinal,
+                    units: 1,
+                })
+                .collect();
+            let mut parts: Vec<SegmentPart> = ro_segments
+                .iter()
+                .copied()
+                .map(|segment| SegmentPart {
+                    length: UNIT_BYTES as usize,
+                    column: 0,
+                    segment,
+                    create: true,
+                    kind: SegmentKind::DualReadOnly,
+                    local: false,
+                })
+                .collect();
+            parts.push(SegmentPart {
+                length: 4096,
+                column: 2,
+                segment: CacheSegment {
+                    epoch: OWN_EPOCH,
+                    ordinal: 0,
+                    units: 0,
+                },
+                create: false,
+                kind: SegmentKind::Guard,
+                local: true,
+            });
+            for ordinal in 0..CAPACITY as u32 {
+                parts.push(SegmentPart {
+                    length: UNIT_BYTES as usize,
+                    column: 3,
+                    segment: CacheSegment {
+                        epoch: OWN_EPOCH,
+                        ordinal,
+                        units: 1,
+                    },
+                    create: false,
+                    kind: SegmentKind::ReadWrite,
+                    local: false,
+                });
+            }
+            let runs: Vec<CachePlaneRun> = ro_segments
+                .iter()
+                .enumerate()
+                .map(|(i, &seg)| run_for(i as u32, seg))
+                .collect();
+
+            let mut shell = DualShell {
+                pool: DualPool::new(CAPACITY),
+                mut_va_start: (CAPACITY as u64) * UNIT_BYTES + 4096,
+                meta: HashMap::new(),
+                next_handle_id: 1,
+                rw_warm_segments: 0,
+                rw_demand_segments: 0,
+            };
+            for (i, &seg) in ro_segments.iter().enumerate().take(5) {
+                let h = shell.alloc_handle(Subregion::Immutable, seg, i, runs.get(i).cloned());
+                shell.pool.take(DualPoolInput::SeedMapped {
+                    subregion: Subregion::Immutable,
+                    handle: h,
+                });
+                let _ = shell.pool.next();
+            }
+
+            // Migrate `ro_slots[4]` (`part_idx = 4`) to `rw_slots` and `Rehome` it to `Mutable`,
+            // leaving `ro_slots` with `mapped = 4` (`part_idx = 0, 1, 2, 3`) and `rw_slots` with
+            // `part_idx = 4`.
+            shell.pool.take(DualPoolInput::BeginRetire {
+                kind: RetireKind::Migrate(MigrateDir::RoToRw),
+                count: 1,
+            });
+            let _ = shell.pool.next();
+            shell.pool.take(DualPoolInput::ObserveLeaseDrain);
+            let _ = shell.pool.next();
+            shell.pool.take(DualPoolInput::ObservePublishDrain);
+            let _ = shell.pool.next();
+            shell.pool.take(DualPoolInput::CompleteRetire);
+            let _ = shell.pool.next();
+            shell.pool.take(DualPoolInput::Rehome {
+                target: Subregion::Mutable,
+            });
+            let _ = shell.pool.next();
+
+            // Re-tag `ro_slots[2]` to hold `part_idx = 5` (simulating a parked/rehomed upper part
+            // mapped into lower VMM slot 2), so upper parts `[4, 5]` are both in `used_parts`
+            // while `part_idx = 2` is free and strictly `< mapped = 4`.
+            let slot2_id = shell.pool.ro_slots()[2].handle_id;
+            shell.meta.get_mut(&slot2_id).unwrap().1 = 5;
+            assert_eq!(shell.pool.ro_held(), 4);
+
+            let arena = Arena {
+                units: CAPACITY as u32,
+                unit_bytes: UNIT_BYTES,
+                step_bytes: 0,
+                step_grow: None,
+                protection: ArenaProtection {
+                    mode: WriteProtection::Always,
+                    initial_rw_segments: Some(0),
+                    rw_warm_segments: Some(0),
+                    defer_shared_prefix: Some(1),
+                },
+                guard_bytes: 4096,
+                device: Some(DeviceArena {
+                    device: DeviceId(0),
+                    peers: Vec::new(),
+                    storage: cpu_storage,
+                    segments: Some(Segments {
+                        segments: ro_segments,
+                        own_epoch: OWN_EPOCH,
+                        range: SegmentRange::new(CAPACITY as u32, 4),
+                        parts,
+                        spares: Vec::new(),
+                        dual: Some(shell),
+                    }),
+                    spares: None,
+                    runs,
+                    runs_rw: Vec::new(),
+                }),
+                extent: Extent::new(4 * UNIT_BYTES, None, None),
+                vmm_gate: Arc::new(Mutex::new(())),
+            };
+
+            let restore = arena
+                .prepare_restore_subregion(Some(Subregion::Immutable), Some(5), RestoreKind::Create)
+                .unwrap()
+                .expect("wrap-around restore must plan 1 segment");
+            assert_eq!(
+                restore.parked(),
+                Some(true),
+                "wrap-around restore must park into free_slots"
+            );
+            assert_eq!(
+                restore.indices,
+                vec![2],
+                "free Storage Server part_index wraps around to unused lower part 2"
+            );
+            assert_eq!(
+                restore.vmm_slots,
+                vec![4],
+                "DualVmm staging slot must stay strictly in unmapped [mapped=4..capacity=6), never mapped slot 2"
+            );
+        },
+    )
+    .expect("background join");
+}

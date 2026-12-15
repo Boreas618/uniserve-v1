@@ -111,12 +111,14 @@ impl DualShell {
         }
         // Scan `[mapped..capacity)` first, then wrap around to `[0..mapped)` so arbitrary
         // `Rehome` ownership transfers that retain higher `part_index`es never starve lower free
-        // `part_index`es when `total_held + add <= capacity`.
+        // `part_index`es when `total_held + add <= capacity`. Cap by `capacity - mapped` so every
+        // restored part has a distinct unmapped `DualVmm` staging slot in `[mapped..capacity)`.
+        let max_stageable = add.min(capacity.saturating_sub(mapped)) as usize;
         let indices: Vec<usize> = (mapped..capacity)
             .chain(0..mapped)
             .map(|slot| base_idx + slot as usize)
             .filter(|part_index| !used_parts.contains(part_index))
-            .take(add as usize)
+            .take(max_stageable)
             .collect();
         (indices, Some(dual_ro))
     }
