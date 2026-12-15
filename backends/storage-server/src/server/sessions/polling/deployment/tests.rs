@@ -5962,3 +5962,491 @@ fn dual_arena_kv_ro_shrink_does_not_block_release_commit_batched_grow_or_import(
     );
     assert_eq!(hosted.refused, 0);
 }
+
+/// Regression for S7 mid-phase `t ≈ 191s` decode stall (`PoolGate::owners_conflict` two-hop
+/// `SetTarget(kv_ro) -> Commit(owner, class, idx + 1) -> Release(owner, class, prev + 1) ->
+/// batched Grow([all active owners])` cascade):
+///
+/// Under a dual-arena hybrid layout (`class 0 = Appended`, `class 1 = Overwritten` GDN
+/// checkpoints sharing `[kv_rw = 0, kv_ro = 1]`), while `SetTarget(kv_ro)` is converging 24
+/// unheld tail blocks in `Maintenance::ConvergeTarget`:
+/// 1. Submitting `Commit(Owner 2, class 1, at = 2)` followed by disjoint
+///    `Release(Owner 2, class 1, at = 1, count = 1)` (matching `Contexts::land_snapshot` releasing
+///    `prev != idx`) and a batched `Grow([Owner 2, Owner 4])` on `kv_rw` MUST execute `Release`
+///    and batched `Grow` immediately while `SetTarget(kv_ro)` is still converging, leaving only
+///    `Commit(Owner 2, at = 2)` deferred behind `SetTarget(kv_ro)`.
+/// 2. Submitting `Commit(Owner 3, class 1, at = 1)` followed by an overlapping
+///    `Release(Owner 3, class 1, at = 1, count = 1)` MUST keep `Release(Owner 3, at = 1)` ordered
+///    strictly behind `Commit(Owner 3, at = 1)` until `SetTarget(kv_ro)` completes.
+#[test]
+fn dual_arena_kv_ro_shrink_commit_then_disjoint_release_does_not_stall_batched_grow() {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::ZERO, None);
+    let mut layout = dual_arena_layout(32);
+    // Add `class 1 = Overwritten` (GDN checkpoints) mapped onto the same dual-arena pair `[0, 1]`.
+    let mut gdn_class = layout.classes[0].clone();
+    gdn_class.tensors = [2; 32];
+    gdn_class.context = Some(Context::Overwritten);
+    layout.classes.push(gdn_class);
+    layout.groups[0].regions.push(vec![0, 1]);
+    if let Some(parts0) = layout.groups[0].parts.first().cloned() {
+        layout.groups[0].parts.push(parts0);
+    }
+    let mut engine = open_with_layout(&mut hosted, &layout);
+
+    let mut next_id = 1u64;
+    // Populate 24 unheld cached blocks in `kv_ro` (arena 1) at offsets `64..=24*64` so
+    // `SetTarget(1, 64)` stays in multi-turn `ConvergeTarget` under `maintenance_slice == 0`.
+    engine.submit(
+        next_id,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    next_id += 1;
+    settle(&mut hosted, 10);
+    let _ = drain_completions(&mut engine);
+
+    engine.submit(
+        next_id,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0u8, 24 * 64)])],
+        },
+    );
+    next_id += 1;
+    settle(&mut hosted, 20);
+    let q_grow = engine.question();
+    let offsets: Vec<Option<u64>> = (1..=24).map(|i| Some((i as u64) * 64)).collect();
+    engine.submit(
+        next_id,
+        Request::Reply {
+            question: q_grow,
+            offsets,
+            moves: Vec::new(),
+        },
+    );
+    next_id += 1;
+    settle(&mut hosted, 30);
+    let _ = drain_completions(&mut engine);
+
+    let ro_keys = keys(24, 0x8D);
+    for (at, key) in ro_keys.iter().copied().enumerate() {
+        engine.submit(
+            next_id,
+            Request::Commit {
+                owner: OwnerId(1),
+                class: 0,
+                at: at as u32,
+                key,
+                tokens: 64,
+                after: vec![(GroupId(0), 1)],
+            },
+        );
+        next_id += 1;
+    }
+    engine.complete(1);
+    settle(&mut hosted, 40);
+    let mut now = 50u64;
+    let mut placed_ro = 0usize;
+    for _ in 0..64 {
+        let events = drain_completions(&mut engine);
+        let mut answered = false;
+        for (_, (_, comp)) in events {
+            match comp {
+                Completion::Upcall {
+                    question,
+                    migrate,
+                    demands,
+                    ..
+                } => {
+                    let reply_offsets: Vec<Option<u64>> = if migrate {
+                        Vec::new()
+                    } else {
+                        (0..demands.len())
+                            .map(|_| {
+                                placed_ro += 1;
+                                Some((placed_ro as u64) * 64)
+                            })
+                            .collect()
+                    };
+                    engine.submit(
+                        next_id,
+                        Request::Reply {
+                            question,
+                            offsets: reply_offsets,
+                            moves: Vec::new(),
+                        },
+                    );
+                    next_id += 1;
+                    answered = true;
+                }
+                Completion::Move { id, .. } => {
+                    engine.submit(
+                        next_id,
+                        Request::Moved {
+                            id,
+                            ok: true,
+                            after: Vec::new(),
+                        },
+                    );
+                    next_id += 1;
+                    answered = true;
+                }
+                _ => {}
+            }
+        }
+        if !answered {
+            break;
+        }
+        settle(&mut hosted, now);
+        now += 10;
+    }
+    assert_eq!(placed_ro, 24);
+
+    // Detach Owner 1 so all 24 `kv_ro` blocks become unheld tail blocks, then attach Owners 2, 3, 4.
+    engine.submit(
+        next_id,
+        Request::Detach {
+            owner: OwnerId(1),
+            after: Vec::new(),
+        },
+    );
+    next_id += 1;
+    settle(&mut hosted, now);
+    now += 10;
+    for (_, (_, comp)) in drain_completions(&mut engine) {
+        if let Completion::Upcall {
+            question,
+            migrate: true,
+            ..
+        } = comp
+        {
+            engine.submit(
+                next_id,
+                Request::Reply {
+                    question,
+                    offsets: Vec::new(),
+                    moves: Vec::new(),
+                },
+            );
+            next_id += 1;
+        }
+    }
+    settle(&mut hosted, now);
+    now += 10;
+    let _ = drain_completions(&mut engine);
+
+    for owner_id in [2u64, 3, 4] {
+        engine.submit(
+            next_id,
+            Request::Attach {
+                owner: OwnerId(owner_id),
+                group: GroupId(0),
+            },
+        );
+        next_id += 1;
+    }
+    settle(&mut hosted, now);
+    now += 10;
+    let _ = drain_completions(&mut engine);
+
+    // Seed Owner 2 with GDN checkpoints at positions 1 (previous) and 2 (new), and Owner 3 with
+    // GDN checkpoint at position 1 (for the overlapping Commit -> Release check).
+    let mut rw_off = 0u64;
+    let mut answer_rw_upcalls =
+        |hosted: &mut Deployment, engine: &mut Engine, now: &mut u64, next_id: &mut u64| {
+            let mut count = 0usize;
+            for _ in 0..8 {
+                let mut answered = false;
+                for (_, (_, comp)) in drain_completions(engine) {
+                    if let Completion::Upcall {
+                        question,
+                        migrate: false,
+                        demands,
+                        ..
+                    } = comp
+                    {
+                        count += 1;
+                        let mut offsets = Vec::with_capacity(demands.len());
+                        for _ in 0..demands.len() {
+                            offsets.push(Some(rw_off));
+                            rw_off += 64;
+                        }
+                        engine.submit(
+                            *next_id,
+                            Request::Reply {
+                                question,
+                                offsets,
+                                moves: Vec::new(),
+                            },
+                        );
+                        *next_id += 1;
+                        answered = true;
+                    }
+                }
+                if !answered {
+                    break;
+                }
+                settle(hosted, *now);
+                *now += 10;
+            }
+            count
+        };
+
+    engine.submit(
+        next_id,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 2,
+            items: vec![(OwnerId(2), vec![(1u8, 1)]), (OwnerId(3), vec![(1u8, 1)])],
+        },
+    );
+    next_id += 1;
+    settle(&mut hosted, now);
+    now += 10;
+    assert!(answer_rw_upcalls(&mut hosted, &mut engine, &mut now, &mut next_id) >= 1);
+
+    engine.submit(
+        next_id,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 3,
+            items: vec![(OwnerId(2), vec![(1u8, 2)])],
+        },
+    );
+    next_id += 1;
+    settle(&mut hosted, now);
+    now += 10;
+    assert!(answer_rw_upcalls(&mut hosted, &mut engine, &mut now, &mut next_id) >= 1);
+
+    // Now reproduce the exact production order from `Contexts::land_snapshot` during an active
+    // `SetTarget(kv_ro)`:
+    // 1. `SetTarget(kv_ro = 1, bytes = 64)` -> enters multi-slice `ConvergeTarget`.
+    // 2. `Commit(Owner 2, class 1, at = 2)` -> targets `kv_ro` (deferred behind `SetTarget`).
+    // 3. `Release(Owner 2, class 1, at = 1, count = 1)` -> disjoint position `1 != 2`, targets
+    //    `kv_rw` (MUST execute immediately without trapping behind `Commit(at = 2)`!).
+    // 4. Batched `Grow([Owner 2 (class 0 & 1 -> 3), Owner 4 (class 0)])` -> targets `kv_rw` (MUST
+    //    execute immediately without stalling behind `SetTarget(kv_ro)`!).
+    // 5. `Commit(Owner 3, class 1, at = 1)` -> deferred behind `SetTarget(kv_ro)`.
+    // 6. Overlapping `Release(Owner 3, class 1, at = 1, count = 1)` -> SAME position `1`, MUST
+    //    stay deferred strictly behind `Commit(Owner 3, at = 1)` until `SetTarget(kv_ro)` finishes.
+    let shrink_ro_id = next_id;
+    next_id += 1;
+    engine.submit(
+        shrink_ro_id,
+        Request::SetTarget {
+            arena: 1,
+            bytes: 64,
+        },
+    );
+    let commit_owner2_id = next_id;
+    next_id += 1;
+    engine.submit(
+        commit_owner2_id,
+        Request::Commit {
+            owner: OwnerId(2),
+            class: 1,
+            at: 2,
+            key: Key([0xB1; 32]),
+            tokens: 0,
+            after: Vec::new(),
+        },
+    );
+    let release_owner2_disjoint_id = next_id;
+    next_id += 1;
+    engine.submit(
+        release_owner2_disjoint_id,
+        Request::Release {
+            owner: OwnerId(2),
+            class: 1,
+            at: 1,
+            count: 1,
+            after: Vec::new(),
+        },
+    );
+    let batched_grow_id = next_id;
+    next_id += 1;
+    engine.submit(
+        batched_grow_id,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 4,
+            items: vec![
+                (OwnerId(2), vec![(0u8, 64), (1u8, 3)]),
+                (OwnerId(4), vec![(0u8, 64)]),
+            ],
+        },
+    );
+    let commit_owner3_id = next_id;
+    next_id += 1;
+    engine.submit(
+        commit_owner3_id,
+        Request::Commit {
+            owner: OwnerId(3),
+            class: 1,
+            at: 1,
+            key: Key([0xB2; 32]),
+            tokens: 0,
+            after: Vec::new(),
+        },
+    );
+    let release_owner3_overlap_id = next_id;
+    next_id += 1;
+    engine.submit(
+        release_owner3_overlap_id,
+        Request::Release {
+            owner: OwnerId(3),
+            class: 1,
+            at: 1,
+            count: 1,
+            after: Vec::new(),
+        },
+    );
+
+    let mut early_events = Vec::new();
+    let mut rw_upcalls = 0usize;
+    for _ in 0..8 {
+        let _ = hosted.turn(DEPLOYMENT, now);
+        now += 10;
+        for event in drain_completions(&mut engine) {
+            if let (
+                Lane::Hot,
+                (
+                    RequestId(0),
+                    Completion::Upcall {
+                        question,
+                        migrate: false,
+                        arena: Some(0),
+                        demands,
+                        ..
+                    },
+                ),
+            ) = &event
+            {
+                rw_upcalls += 1;
+                let mut offsets = Vec::with_capacity(demands.len());
+                for _ in 0..demands.len() {
+                    offsets.push(Some(rw_off));
+                    rw_off += 64;
+                }
+                engine.submit(
+                    next_id,
+                    Request::Reply {
+                        question: *question,
+                        offsets,
+                        moves: Vec::new(),
+                    },
+                );
+                next_id += 1;
+            }
+            early_events.push(event);
+        }
+    }
+
+    assert!(
+        hosted.pool.has_urgent_maintenance(),
+        "SetTarget(kv_ro) with 24 tail blocks and zero slice must stay in ConvergeTarget"
+    );
+    assert!(
+        early_events.iter().any(|(lane, (id, comp))| {
+            *lane == Lane::Hot
+                && *id == RequestId(release_owner2_disjoint_id)
+                && *comp == Completion::Done
+        }),
+        "disjoint Release(Owner 2, class 1, at = 1) after Commit(at = 2) must bypass \
+         SetTarget(kv_ro) immediately: {early_events:?}"
+    );
+    assert!(
+        early_events.iter().any(|(lane, (id, comp))| {
+            *lane == Lane::Hot
+                && *id == RequestId(batched_grow_id)
+                && matches!(comp, Completion::Place { .. })
+        }),
+        "batched Grow([Owner 2, Owner 4]) on kv_rw must complete immediately while SetTarget(kv_ro) \
+         is converging: {early_events:?}"
+    );
+    assert!(
+        rw_upcalls >= 1,
+        "batched Grow on kv_rw must allocate immediately during ConvergeTarget"
+    );
+    assert!(
+        !early_events.iter().any(|(_, (id, _))| {
+            *id == RequestId(commit_owner2_id)
+                || *id == RequestId(commit_owner3_id)
+                || *id == RequestId(release_owner3_overlap_id)
+        }),
+        "Commit(kv_ro) and overlapping Release(Owner 3, at = 1) must stay deferred while \
+         SetTarget(kv_ro) is converging: {early_events:?}"
+    );
+
+    // Finish `SetTarget(kv_ro)` and verify both deferred `Commit`s and the overlapping `Release`
+    // complete cleanly in order with zero refusals.
+    let mut saw_resized = false;
+    let mut ro_commit_upcalls = 0usize;
+    let mut saw_overlap_release_done = false;
+    let mut ro_off = 0u64;
+    for _ in 0..80 {
+        let _ = hosted.turn(DEPLOYMENT, now);
+        now += 10;
+        for (_, (id, comp)) in drain_completions(&mut engine) {
+            if id == RequestId(shrink_ro_id) && comp == (Completion::Resized { bytes: 64 }) {
+                saw_resized = true;
+            }
+            if id == RequestId(release_owner3_overlap_id) && comp == Completion::Done {
+                saw_overlap_release_done = true;
+            }
+            match comp {
+                Completion::Upcall {
+                    question,
+                    migrate: false,
+                    arena: Some(1),
+                    demands,
+                    ..
+                } => {
+                    ro_commit_upcalls += 1;
+                    let mut offsets = Vec::with_capacity(demands.len());
+                    for _ in 0..demands.len() {
+                        offsets.push(Some(ro_off));
+                        ro_off += 64;
+                    }
+                    engine.submit(
+                        next_id,
+                        Request::Reply {
+                            question,
+                            offsets,
+                            moves: Vec::new(),
+                        },
+                    );
+                    next_id += 1;
+                }
+                Completion::Move { id: move_id, .. } => {
+                    engine.submit(
+                        next_id,
+                        Request::Moved {
+                            id: move_id,
+                            ok: true,
+                            after: Vec::new(),
+                        },
+                    );
+                    next_id += 1;
+                }
+                _ => {}
+            }
+        }
+        if saw_resized && ro_commit_upcalls >= 2 && saw_overlap_release_done {
+            break;
+        }
+    }
+    assert!(saw_resized, "SetTarget(kv_ro) must finish cleanly");
+    assert!(
+        ro_commit_upcalls >= 2,
+        "both deferred Commit(kv_ro) requests must run after SetTarget(kv_ro) finishes"
+    );
+    assert!(
+        saw_overlap_release_done,
+        "overlapping Release(Owner 3, at = 1) must complete cleanly after Commit(Owner 3, at = 1)"
+    );
+    assert_eq!(hosted.refused, 0);
+}
