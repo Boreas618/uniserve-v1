@@ -239,12 +239,13 @@ pub(in crate::scheduler) struct Bound {
     /// declaring `Bounded::Held` before `Hold::Retiring` frees deferred behind those batches
     /// arrive, without blocking `approach_bounds` from retrying `SetTarget` on copy completions.
     compact_retiring_until: BTreeMap<runtime::GroupId, u64>,
-    /// One-shot watermark of `blocks.publishes.next_id()` snapshotted when a [`BoundMode::Compact`]
-    /// bound on a dual-arena immutable partner (`kv_ro`) clamped the allocator to `bytes`
-    /// (`begin_bound`): only pre-bound publishes (`pub_id < compact_publish_before`) could have
-    /// allocated pages at or above `bytes`; later publishes allocate strictly below `bytes` and
-    /// must not stall or reset `CompactState::Probing`. Cleared to `0` once drained.
-    compact_publish_before: u64,
+    /// One-shot watermark of `blocks.publishes.next_id()` snapshotted when a non-reclaim bound
+    /// (`BoundMode::Wait`, `BoundMode::Yield`, `BoundMode::Compact`, or `hold_shrink`) on a
+    /// dual-arena immutable partner (`kv_ro`) clamped the allocator to `bytes`: only pre-bound
+    /// publishes (`pub_id < pre_bound_publish_before`) could have allocated pages at or above
+    /// `bytes`; later publishes allocate strictly below `bytes` and must not stall or reset
+    /// `CompactState::Probing`. Cleared to `0` once drained.
+    pre_bound_publish_before: u64,
     /// Event-driven compaction phase for [`BoundMode::Compact`]; `None` for all other modes.
     compact: Option<CompactState>,
     /// In-flight intra-arena compaction moves on `arena`, cleared once the worker reports
@@ -277,6 +278,13 @@ impl Bound {
     /// Whether this bound is an active [`BoundMode::Compact`] shrink.
     pub(super) fn is_compact(&self) -> bool {
         self.compact.is_some()
+    }
+
+    /// Whether this active bound belongs to a handover release (`BoundMode::Wait` with a caller
+    /// reply channel) or handover tail compaction (`BoundMode::Compact`), which an in-flight
+    /// `ExpandArena` resize must never preempt or cancel.
+    pub(in crate::scheduler) fn is_handover_bound(&self) -> bool {
+        self.reply.is_some() && matches!(self.mode, BoundMode::Wait | BoundMode::Compact)
     }
 }
 
@@ -703,6 +711,13 @@ impl Scheduler {
     pub(in crate::scheduler) fn hold_shrink(&mut self, arena: u32, bytes: u64) {
         self.end_bounds(Some(arena));
         self.allocator.bound(arena, Some(bytes));
+        let pre_bound_publish_before = if self.dual_pair(arena).is_some_and(|(_, ro)| ro == arena)
+            && !self.blocks.publishes.is_empty()
+        {
+            self.blocks.publishes.next_id()
+        } else {
+            0
+        };
         // The pool has just refused the shrink: it is asked again once places were freed since.
         self.arenas.bounds.push(Bound {
             arena,
@@ -722,7 +737,7 @@ impl Scheduler {
             yielded_owners: BTreeSet::new(),
             deferred_until: BTreeMap::new(),
             compact_retiring_until: BTreeMap::new(),
-            compact_publish_before: 0,
+            pre_bound_publish_before,
             compact: None,
             moving: MovingSet::default(),
             move_readers: HashSet::new(),
@@ -756,7 +771,7 @@ impl Scheduler {
             !mode.yields() && !matches!(mode, BoundMode::Compact) && self.tier.stores_any();
         let started_block_id = self.blocks.catalogue.next_id();
         let is_compact = matches!(mode, BoundMode::Compact);
-        let compact_publish_before = if is_compact
+        let pre_bound_publish_before = if !matches!(mode, BoundMode::Reclaim { .. })
             && self.dual_pair(arena).is_some_and(|(_, ro)| ro == arena)
             && !self.blocks.publishes.is_empty()
         {
@@ -782,7 +797,7 @@ impl Scheduler {
             yielded_owners: BTreeSet::new(),
             deferred_until: BTreeMap::new(),
             compact_retiring_until: BTreeMap::new(),
-            compact_publish_before,
+            pre_bound_publish_before,
             compact: is_compact.then_some(CompactState::Resizing),
             moving: MovingSet::default(),
             move_readers: HashSet::new(),
@@ -2080,22 +2095,58 @@ impl Scheduler {
         }
     }
 
-    /// Clears `owner` from any active bound's one-shot `waiting_lends` snapshot once its
-    /// same-epoch P/D handoff lend returns or fails, immediately probing `Request::SetTarget`
-    /// once no other bound-local work is in flight rather than waiting for unrelated lends below
-    /// the bound to finish too.
+    /// Wakes every non-reclaim bound (`BoundMode::Wait`, `BoundMode::Yield`, `BoundMode::Compact`,
+    /// or `hold_shrink`) after a shared-block pin leaves without emitting `Completion::Freed`
+    /// (such as a standing lend returning via `Completion::Returned` or swapping out via
+    /// `SwapOut`).
+    pub(in crate::scheduler) fn wake_non_reclaim_bounds(&mut self) {
+        if self.arenas.bounds.is_empty() {
+            return;
+        }
+        let mut woke = false;
+        for bound in &mut self.arenas.bounds {
+            if matches!(bound.mode, BoundMode::Reclaim { .. }) {
+                continue;
+            }
+            bound.freed = true;
+            if matches!(bound.compact, Some(CompactState::Probing { .. })) {
+                bound.compact = Some(CompactState::Preparing);
+            }
+            woke = true;
+        }
+        if woke {
+            self.approach_bounds(Some(&[]));
+        }
+    }
+
+    /// Clears `owner` from any active reclaim bound's one-shot `waiting_lends` snapshot once its
+    /// same-epoch P/D handoff lend returns or fails, and wakes all non-reclaim bounds
+    /// (`BoundMode::Wait`, `BoundMode::Yield`, `BoundMode::Compact`, `hold_shrink`) because
+    /// returning a lent owner's reference on shared cached blocks (`refs: 2 -> 1`) emits no
+    /// `Completion::Freed` for those blocks.
     pub(in crate::scheduler) fn note_standing_lend_ended(&mut self, owner: OwnerId) {
         if self.arenas.bounds.is_empty() {
             return;
         }
         let mut woke = false;
         for index in 0..self.arenas.bounds.len() {
-            if !self.arenas.bounds[index].waiting_lends.remove(&owner) {
-                continue;
-            }
-            self.arenas.bounds[index].lend_returned = true;
-            if !self.bound_work_in_flight(&self.arenas.bounds[index]) {
+            if matches!(self.arenas.bounds[index].mode, BoundMode::Reclaim { .. }) {
+                if !self.arenas.bounds[index].waiting_lends.remove(&owner) {
+                    continue;
+                }
+                self.arenas.bounds[index].lend_returned = true;
+                if !self.bound_work_in_flight(&self.arenas.bounds[index]) {
+                    self.arenas.bounds[index].freed = true;
+                    woke = true;
+                }
+            } else {
                 self.arenas.bounds[index].freed = true;
+                if matches!(
+                    self.arenas.bounds[index].compact,
+                    Some(CompactState::Probing { .. })
+                ) {
+                    self.arenas.bounds[index].compact = Some(CompactState::Preparing);
+                }
                 woke = true;
             }
         }
@@ -2228,11 +2279,12 @@ impl Scheduler {
     }
 
     /// Notes that dual-arena `Commit`/`Publish` promotions (`blocks.publishes`) progressed, waking
-    /// any active [`BoundMode::Compact`] bound on a dual-arena immutable half (`kv_ro`) whose
-    /// pre-bound publish watermark (`compact_publish_before`) has just drained so it retries
-    /// `SetTarget` immediately without waiting for unrelated post-bound low-address publishes.
+    /// any active non-reclaim bound (`BoundMode::Wait`, `BoundMode::Yield`, `BoundMode::Compact`,
+    /// or `hold_shrink`) on a dual-arena immutable half (`kv_ro`) whose pre-bound publish watermark
+    /// (`pre_bound_publish_before`) has just drained so it retries `SetTarget` immediately without
+    /// waiting for unrelated post-bound low-address publishes.
     ///
-    /// Does not emit `expand_donor_freed(ro)` unconditionally when no `Compact` bound is waiting:
+    /// Does not emit `expand_donor_freed(ro)` unconditionally when no bound is waiting:
     /// routine steady-state `Commit`s on unrelated requests must not clear a genuine `DonorPinned`
     /// state held by a remote cross-host P/D `StandingLend`.
     pub(in crate::scheduler::serving) fn note_publish_drained(&mut self) {
@@ -2254,14 +2306,13 @@ impl Scheduler {
         for &ro in &ro_arenas {
             for bound in &mut self.arenas.bounds {
                 if bound.arena == ro
-                    && bound.compact.is_some()
-                    && bound.compact_publish_before > 0
+                    && bound.pre_bound_publish_before > 0
                     && !self
                         .blocks
                         .publishes
-                        .has_pending_before(bound.compact_publish_before)
+                        .has_pending_before(bound.pre_bound_publish_before)
                 {
-                    bound.compact_publish_before = 0;
+                    bound.pre_bound_publish_before = 0;
                     bound.freed = true;
                     if matches!(bound.compact, Some(CompactState::Probing { .. })) {
                         bound.compact = Some(CompactState::Preparing);
@@ -2364,10 +2415,10 @@ impl Scheduler {
                 .iter()
                 .any(|&(_, gid)| self.pair.has_pending_releases_for_group(gid));
             let pending_publishes = if self.dual_pair(arena).is_some_and(|(_, ro)| ro == arena) {
-                let watermark = self.arenas.bounds[index].compact_publish_before;
+                let watermark = self.arenas.bounds[index].pre_bound_publish_before;
                 let still_pending = self.blocks.publishes.has_pending_before(watermark);
                 if !still_pending && watermark > 0 {
-                    self.arenas.bounds[index].compact_publish_before = 0;
+                    self.arenas.bounds[index].pre_bound_publish_before = 0;
                 }
                 still_pending
             } else {
@@ -3837,7 +3888,7 @@ mod tests {
             yielded_owners: std::collections::BTreeSet::new(),
             deferred_until: std::collections::BTreeMap::new(),
             compact_retiring_until: std::collections::BTreeMap::new(),
-            compact_publish_before: 0,
+            pre_bound_publish_before: 0,
             compact: None,
             moving: MovingSet::default(),
             move_readers: std::collections::HashSet::new(),
@@ -3877,7 +3928,7 @@ mod tests {
             yielded_owners: std::collections::BTreeSet::new(),
             deferred_until: std::collections::BTreeMap::new(),
             compact_retiring_until: std::collections::BTreeMap::new(),
-            compact_publish_before: 0,
+            pre_bound_publish_before: 0,
             compact: None,
             moving: MovingSet::default(),
             move_readers: std::collections::HashSet::new(),
@@ -6014,7 +6065,7 @@ mod tests {
             yielded_owners: std::collections::BTreeSet::new(),
             deferred_until: std::collections::BTreeMap::new(),
             compact_retiring_until: std::collections::BTreeMap::new(),
-            compact_publish_before: 0,
+            pre_bound_publish_before: 0,
             compact: None,
             moving: MovingSet::default(),
             move_readers: std::collections::HashSet::new(),
@@ -6041,7 +6092,7 @@ mod tests {
             yielded_owners: std::collections::BTreeSet::new(),
             deferred_until: std::collections::BTreeMap::new(),
             compact_retiring_until: std::collections::BTreeMap::new(),
-            compact_publish_before: 0,
+            pre_bound_publish_before: 0,
             compact: None,
             moving: MovingSet::default(),
             move_readers: std::collections::HashSet::new(),
@@ -6503,5 +6554,423 @@ mod tests {
             !sched.blocks.publishes.is_empty(),
             "post-bound publish remains tracked until its own Commit answers"
         );
+    }
+
+    /// Regression for `#1480` / `#1483` Bug 1b (`daemon-rank-1.log:2082` `Ended(128)`):
+    /// a `Message::ExpandResize` arriving from an in-flight `ExpandArena` while a handover
+    /// `Message::Fence` or active `BoundMode::Wait` / `BoundMode::Compact` stands on `kv_ro`
+    /// MUST be rejected with `None` at the scheduler linearization point without cancelling the
+    /// active handover bound or submitting a conflicting `SetTarget`.
+    #[test]
+    fn expand_resize_defers_while_handover_fence_or_bound_stands_without_ending_bound() {
+        let part = PAGE;
+        let (mut sched, mut pool, _submitted, _stamped) = make_dual_scheduler(8, 2);
+        finish_initial_listing(&mut sched, &mut pool);
+
+        // 1. Handover `Fence` + `BoundMode::Wait` active on `kv_ro` (arena 1).
+        sched.apply(Message::Fence(1, vec![(part, u64::MAX)]));
+        let (bound_tx, bound_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(1, 1, None, BoundMode::Wait, bound_tx));
+        sched.step();
+        let reqs = drain_requests(&mut pool);
+        assert!(
+            reqs.iter().any(
+                |(_, r)| matches!(r, PoolRequest::SetTarget { arena: 1, bytes } if *bytes == part)
+            ),
+            "BoundMode::Wait must submit SetTarget(1, part): {reqs:?}"
+        );
+        for (id, req) in reqs {
+            match req {
+                PoolRequest::Lease { .. } => push_completion(&mut pool, id, Completion::Done),
+                PoolRequest::SetTarget { arena: 1, .. } => {
+                    push_completion(&mut pool, id, Completion::Resized { bytes: 2 * part });
+                }
+                _ => {}
+            }
+        }
+        sched.step();
+        assert!(
+            bound_rx.try_recv().is_err(),
+            "BoundMode::Wait must remain active after short Resized(2 * part)"
+        );
+
+        // Concurrent `ExpandResize(1, 2)` arrives while handover Fence + Wait bound stand.
+        let (exp_tx, exp_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::ExpandResize(1, 2, exp_tx));
+        assert_eq!(
+            exp_rx.try_recv(),
+            Ok(None),
+            "ExpandResize must reply None while handover Fence/BoundMode::Wait stands"
+        );
+        assert!(
+            bound_rx.try_recv().is_err(),
+            "ExpandResize must NOT cancel the active handover BoundMode::Wait with Ended(2)"
+        );
+        let after_reqs = drain_requests(&mut pool);
+        assert!(
+            !after_reqs
+                .iter()
+                .any(|(_, r)| matches!(r, PoolRequest::SetTarget { arena: 1, bytes } if *bytes == 2 * part)),
+            "rejected ExpandResize must submit zero SetTarget requests: {after_reqs:?}"
+        );
+
+        // Lift fence and finish the Wait bound; also verify unfenced `BoundMode::Compact` is
+        // equally protected against `ExpandResize`.
+        sched.apply(Message::Fence(1, Vec::new()));
+        sched.wake_non_reclaim_bounds();
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            if let PoolRequest::SetTarget { arena: 1, .. } = req {
+                push_completion(&mut pool, id, Completion::Resized { bytes: part });
+            }
+        }
+        sched.step();
+        assert_eq!(bound_rx.try_recv(), Ok(Bounded::Reached(1)));
+
+        // Expand back to 2 units now that neither fence nor handover bound stands.
+        let (exp_tx2, exp_rx2) = crossbeam_channel::bounded(1);
+        sched.apply(Message::ExpandResize(1, 2, exp_tx2));
+        sched.step();
+        let reqs2 = drain_requests(&mut pool);
+        for (id, req) in reqs2 {
+            match req {
+                PoolRequest::Lease { .. } => push_completion(&mut pool, id, Completion::Done),
+                PoolRequest::SetTarget { arena: 1, bytes } if bytes == 2 * part => {
+                    push_completion(&mut pool, id, Completion::Resized { bytes: 2 * part });
+                }
+                _ => {}
+            }
+        }
+        sched.step();
+        assert_eq!(
+            exp_rx2.try_recv(),
+            Ok(Some(2)),
+            "unfenced ExpandResize with no handover bound must succeed and reply Some(2)"
+        );
+
+        // Unfenced `BoundMode::Compact` on arena 1 must also block `ExpandResize`.
+        let (cmp_tx, cmp_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(1, 1, None, BoundMode::Compact, cmp_tx));
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Lease { .. } => push_completion(&mut pool, id, Completion::Done),
+                PoolRequest::SetTarget { arena: 1, .. } => {
+                    push_completion(&mut pool, id, Completion::Resized { bytes: 2 * part });
+                }
+                _ => {}
+            }
+        }
+        let (exp_tx3, exp_rx3) = crossbeam_channel::bounded(1);
+        sched.apply(Message::ExpandResize(1, 2, exp_tx3));
+        assert_eq!(
+            exp_rx3.try_recv(),
+            Ok(None),
+            "ExpandResize must reply None while BoundMode::Compact stands"
+        );
+        assert!(
+            cmp_rx.try_recv().is_err(),
+            "ExpandResize must NOT end an active BoundMode::Compact"
+        );
+    }
+
+    /// Regression for `#1480` / `#1483` Bug 2a (`Completion::Returned` and `SwapOut::Done` lost
+    /// wakeup deadlock):
+    /// when `BoundMode::Wait` (used by `handover::prepare_release_tail`) receives a short
+    /// `Resized` because a standing P/D lend pins a shared cached `kv_ro` block (`refs == 2`),
+    /// returning that lend (`Completion::Returned`) or swapping it out (`SwapOut` `Done`) drops
+    /// `refs` from `2 -> 1` without emitting `Completion::Freed`. Both transitions must wake the
+    /// parked `BoundMode::Wait` bound to re-submit `SetTarget` and converge to `Bounded::Reached`.
+    #[test]
+    fn completion_returned_and_swap_out_wake_wait_bound_without_freed() {
+        let part = PAGE;
+        let (mut sched, mut pool, _submitted, _stamped) = make_dual_scheduler(8, 2);
+        finish_initial_listing(&mut sched, &mut pool);
+
+        // 1. Park `BoundMode::Wait` on `kv_ro` (arena 1) after initial `SetTarget` stops short at
+        //    `2 * part` (pinned by standing lend `OwnerId(99)`).
+        let (bound_tx, bound_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(1, 1, None, BoundMode::Wait, bound_tx));
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Lease { .. } => push_completion(&mut pool, id, Completion::Done),
+                PoolRequest::SetTarget { arena: 1, bytes } if bytes == part => {
+                    push_completion(&mut pool, id, Completion::Resized { bytes: 2 * part });
+                }
+                _ => {}
+            }
+        }
+        sched.step();
+        assert!(bound_rx.try_recv().is_err());
+        assert!(!sched.resizing(1));
+        assert!(drain_requests(&mut pool).is_empty());
+
+        // Deliver `Completion::Returned` with ZERO `Completion::Freed`: `BoundMode::Wait` must
+        // immediately re-submit `SetTarget(1, part)` and settle `Bounded::Reached(1)`.
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Returned {
+                owner: storage::runtime::OwnerId(99),
+            },
+        );
+        sched.step();
+        let retried = drain_requests(&mut pool);
+        let set_target_id = retried
+            .iter()
+            .find_map(|&(id, ref req)| {
+                matches!(req, PoolRequest::SetTarget { arena: 1, bytes } if *bytes == part)
+                    .then_some(id)
+            })
+            .expect("Completion::Returned must re-submit SetTarget for parked BoundMode::Wait");
+        push_completion(
+            &mut pool,
+            set_target_id,
+            Completion::Resized { bytes: part },
+        );
+        sched.step();
+        assert_eq!(bound_rx.try_recv(), Ok(Bounded::Reached(1)));
+
+        // Grow back to 2 units, park a second `BoundMode::Wait`, and verify `swapped_out(...,
+        // &Completion::Done)` likewise wakes it without `Completion::Freed`.
+        let (r_tx, r_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Resize(1, 2, r_tx));
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Lease { .. } => push_completion(&mut pool, id, Completion::Done),
+                PoolRequest::SetTarget { arena: 1, .. } => {
+                    push_completion(&mut pool, id, Completion::Resized { bytes: 2 * part });
+                }
+                _ => {}
+            }
+        }
+        sched.step();
+        assert_eq!(r_rx.try_recv(), Ok(2));
+
+        let (bound_tx2, bound_rx2) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(1, 1, None, BoundMode::Wait, bound_tx2));
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Lease { .. } => push_completion(&mut pool, id, Completion::Done),
+                PoolRequest::SetTarget { arena: 1, bytes } if bytes == part => {
+                    push_completion(&mut pool, id, Completion::Resized { bytes: 2 * part });
+                }
+                _ => {}
+            }
+        }
+        sched.step();
+        assert!(bound_rx2.try_recv().is_err());
+
+        sched.swapped_out(storage::runtime::OwnerId(100), &Completion::Done);
+        sched.step();
+        let retried2 = drain_requests(&mut pool);
+        let set_target_id2 = retried2
+            .iter()
+            .find_map(|&(id, ref req)| {
+                matches!(req, PoolRequest::SetTarget { arena: 1, bytes } if *bytes == part)
+                    .then_some(id)
+            })
+            .expect("SwapOut Done must re-submit SetTarget for parked BoundMode::Wait");
+        push_completion(
+            &mut pool,
+            set_target_id2,
+            Completion::Resized { bytes: part },
+        );
+        sched.step();
+        assert_eq!(bound_rx2.try_recv(), Ok(Bounded::Reached(1)));
+    }
+
+    /// Regression for `#1480` / `#1483` Bug 2b & 2c:
+    /// 1. `Message::Holders` (`Scheduler::segment_holders`) must report a running request whose
+    ///    `Request::Commit` batch is still in flight in `blocks.publishes` when `cached_blocks`
+    ///    already resolves that block in the tail segment (before `publish.learned()` populates
+    ///    `entry.binding.shared`).
+    /// 2. A `BoundMode::Wait` bound on dual-arena `kv_ro` started while a pre-bound publish is in
+    ///    flight must re-submit `SetTarget` as soon as `pre_bound_publish_before` drains.
+    #[test]
+    fn wait_bound_reprobes_on_pre_bound_publish_drain_and_segment_holders_tracks_in_flight_publish()
+    {
+        let part = PAGE;
+        let (mut sched, mut pool, submitted, stamped) = make_dual_scheduler(8, 2);
+        finish_initial_listing(&mut sched, &mut pool);
+        sched.policy.budget.prefix_caching = true;
+
+        // Occupy `kv_ro` (arena 1) page 1 (`offset = PAGE`, `owner = None` shared/publish page).
+        let held_pages = vec![
+            storage::runtime::Page {
+                arena: 1,
+                offset: 0,
+                bytes: PAGE,
+            },
+            storage::runtime::Page {
+                arena: 1,
+                offset: PAGE,
+                bytes: PAGE,
+            },
+        ];
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Upcall {
+                question: 1,
+                migrate: false,
+                arena: Some(1),
+                demands: Vec::new(),
+                held: Some(held_pages),
+            },
+        );
+        sched.step();
+        let _ = drain_requests(&mut pool);
+
+        // Start a running request (`req 7`) with a `CacheResume` key and leave its `Request::Commit`
+        // unanswered in `sched.blocks.publishes`.
+        let mut req = gen_request(7, vec![42u32; 24]);
+        if let proto::request::Request::Generation(ref mut body) = req {
+            body.max_und_tokens = 4;
+            body.cache.resume = Some(proto::request::CacheResume {
+                epoch: 1,
+                request_id: 7,
+                num_computed_tokens: 0,
+            });
+        }
+        sched.apply(Message::AddRequest(
+            req,
+            NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+        let batch = loop {
+            sched.step();
+            if let Some(batch) = submitted.lock().unwrap().pop() {
+                break batch;
+            }
+            for (id, req) in drain_requests(&mut pool) {
+                match req {
+                    PoolRequest::Attach { .. } => {
+                        push_completion(&mut pool, id, Completion::Attached { slot: 0 });
+                    }
+                    PoolRequest::Grow { items, .. } => {
+                        for (owner, reaches) in items {
+                            let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                            let blocks = reaches
+                                .iter()
+                                .flat_map(|&(class, through)| {
+                                    (0..through).map(move |at| {
+                                        (
+                                            class,
+                                            at,
+                                            vec![Page {
+                                                arena: 0,
+                                                offset: u64::from(at) * PAGE,
+                                                bytes: PAGE,
+                                            }],
+                                        )
+                                    })
+                                })
+                                .collect();
+                            push_completion(
+                                &mut pool,
+                                id,
+                                Completion::Place {
+                                    owner,
+                                    through,
+                                    blocks,
+                                },
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        };
+        sched.apply(Message::Output(
+            batch,
+            Ok(BatchOutput {
+                calls: vec![CallOutput {
+                    status: CallStatus::Ok,
+                    error_code: None,
+                    error_message: None,
+                    tokens: vec![99],
+                    committed: 24,
+                    token_logprobs: Vec::new(),
+                    prompt_logprobs: Vec::new(),
+                    media_output: None,
+                }],
+                timing: TimingCounters::default(),
+                forward_stats: None,
+            }),
+        ));
+        sched.step();
+        flush_stamped(&mut sched, &stamped);
+        sched.pair.post().unwrap();
+        let (commit_id, commit_key, commit_class) = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(id, req)| match req {
+                PoolRequest::Commit { key, class, .. } => Some((id, key, class)),
+                _ => None,
+            })
+            .expect("prefill crossing block boundary must submit Request::Commit");
+        assert!(!sched.blocks.publishes.is_empty());
+
+        // 1. Bug 2c: `Message::Holders` must report `req 7` while its publish is still in flight
+        //    in `blocks.publishes` (not yet in `entry.binding.shared`).
+        let cached: Arc<[storage::protocol::CachedBlock]> =
+            Arc::from([storage::protocol::CachedBlock {
+                group: GroupId(0),
+                class: commit_class,
+                key: commit_key,
+                hosted: false,
+                offset: PAGE,
+            }]);
+        let (h_tx, h_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Holders(1, vec![PAGE], cached, h_tx));
+        let found = h_rx.try_recv().expect("Message::Holders answers at once");
+        assert_eq!(
+            found[0].holders,
+            vec![(
+                storage::protocol::RequestKey {
+                    origin: 1,
+                    request: 7,
+                },
+                false,
+            )],
+            "segment_holders must include running requests whose Publish batch is still in flight"
+        );
+
+        // 2. Bug 2b: start `BoundMode::Wait` on `kv_ro` while the pre-bound publish is in flight.
+        //    Initial `SetTarget` stops short at `2 * part`; completing `commit_id` must drain
+        //    `pre_bound_publish_before` and immediately re-submit `SetTarget(1, part)`.
+        let (bound_tx, bound_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(1, 1, None, BoundMode::Wait, bound_tx));
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Lease { .. } => push_completion(&mut pool, id, Completion::Done),
+                PoolRequest::SetTarget { arena: 1, bytes } if bytes == part => {
+                    push_completion(&mut pool, id, Completion::Resized { bytes: 2 * part });
+                }
+                _ => {}
+            }
+        }
+        sched.step();
+        assert!(bound_rx.try_recv().is_err());
+
+        push_completion(&mut pool, commit_id, Completion::Committed);
+        sched.step();
+        let retried = drain_requests(&mut pool);
+        let retry_id = retried
+            .iter()
+            .find_map(|&(id, ref req)| {
+                matches!(req, PoolRequest::SetTarget { arena: 1, bytes } if *bytes == part)
+                    .then_some(id)
+            })
+            .expect(
+                "draining pre_bound_publish_before must re-submit SetTarget for BoundMode::Wait",
+            );
+        push_completion(&mut pool, retry_id, Completion::Resized { bytes: part });
+        sched.step();
+        assert_eq!(bound_rx.try_recv(), Ok(Bounded::Reached(1)));
     }
 }

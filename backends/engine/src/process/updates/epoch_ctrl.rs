@@ -1250,6 +1250,7 @@ impl EpochLoop {
                     return Ok(());
                 }
                 let reclaim_active = lock(&switch_host).has_active_reclaim();
+                let is_region_fenced = |region: u8| lock(&plans).is_active_for_regions(&[region]);
                 epoch::expand_arena_with_fence(
                     background,
                     &inbox,
@@ -1257,6 +1258,7 @@ impl EpochLoop {
                     &binding,
                     reclaim_active,
                     donor_fenced,
+                    Some(&is_region_fenced),
                     epoch::ExpandRequest {
                         target,
                         donor,

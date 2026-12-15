@@ -4172,6 +4172,14 @@ fn restructuring_lock_is_not_held_across_scheduler_waits_in_lift_reclaim_grow_ro
                         }
                         let _ = reply.send(units);
                     }
+                    Message::ExpandResize(_, units, reply) => {
+                        if !pause_on_inspect && !paused {
+                            paused = true;
+                            let _ = paused_tx.send(());
+                            let _ = release_rx.recv();
+                        }
+                        let _ = reply.send(Some(units));
+                    }
                     Message::Bound(_, units, _, _, reply) => {
                         let _ = reply.send(Bounded::Held {
                             units,
