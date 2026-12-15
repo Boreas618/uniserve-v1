@@ -1809,7 +1809,15 @@ pub(in crate::process::updates) fn return_peer_borrowed_tail(
             options.is_cancelled,
         );
     }
-    let target_peer_segs = info.peer_borrowed_floor.min(info.peer_mapped);
+    let min_reserved_segs = if peer_reserved > 0 {
+        peer_reserved.div_ceil(info.seg_units.max(1))
+    } else {
+        0
+    };
+    let target_peer_segs = info
+        .peer_borrowed_floor
+        .max(min_reserved_segs)
+        .min(info.peer_mapped);
     let park_count = info.peer_mapped.saturating_sub(target_peer_segs);
     if park_count == 0 {
         return Ok(PeerTailReturn::Ready {

@@ -3591,3 +3591,46 @@ fn stage1_standing_handoff_lends_defer_to_stage2_yielding_bound_and_reclaim_tail
         );
     });
 }
+
+/// Regression for the `start.max(reserved) >= end` interval defect in reclaim accounting and
+/// partial tail release: when `reserved = 1` and `reach == 0` / `running_reach == 0`, segment 0
+/// (`[0, seg_units)`) holds the reserved padding-gather unit `[0, 1)` and must NEVER be counted as
+/// free/unpinned reclaimable memory or returned as a partial release start.
+#[test]
+fn reclaim_interval_bounds_preserve_reserved_segment_zero_when_reach_is_zero() {
+    let seg = |ordinal: u32| storage::Segment { epoch: 1, ordinal };
+    let seg_units = 16_u32;
+    let table: Vec<(storage::Segment, u32, u32)> = (0..3_u32)
+        .map(|ord| (seg(ord), ord * seg_units, seg_units))
+        .collect();
+
+    // Only segment 0 mapped (`table[..1]`) with `reserved = 1`, `reach = 0`:
+    // segment 0 covers `[0, 1)` so `free_from == 1` (`0` free/unpinned units).
+    let single = &table[..1];
+    assert_eq!(epoch::segments_covering(single, 1, 0), 1);
+    assert_eq!(epoch::bounded_mapped_segments(single, 1, 0), 1);
+
+    // 3 segments mapped with `reserved = 1`, `reach = 0`, `tail_start = 0` (even without the
+    // `tail_start >= 1` clamp, `segments_covering` starts strictly at segment 1):
+    let free_from = epoch::segments_covering(&table, 1, 0);
+    assert_eq!(free_from, 1);
+    let free_units: u64 = table[free_from..]
+        .iter()
+        .map(|&(_, _, u)| u64::from(u))
+        .sum();
+    assert_eq!(
+        free_units,
+        2 * u64::from(seg_units),
+        "only segments 1 and 2 are free; segment 0 holds reserved [0, 1)"
+    );
+
+    // Contrast with `reserved = 0` (`kv_rw`): `reach = 0` covers 0 segments so all 3 segments
+    // are free.
+    let unreserved_from = epoch::segments_covering(&table, 0, 0);
+    assert_eq!(unreserved_from, 0);
+    let unreserved_units: u64 = table[unreserved_from..]
+        .iter()
+        .map(|&(_, _, u)| u64::from(u))
+        .sum();
+    assert_eq!(unreserved_units, 3 * u64::from(seg_units));
+}

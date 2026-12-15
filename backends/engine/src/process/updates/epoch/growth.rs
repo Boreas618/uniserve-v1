@@ -80,22 +80,38 @@ pub(crate) fn grow_round(
         // Query scheduler `InspectTail` strictly outside the per-group structural lock.
         let demands = query_dual_rw_demand(schedulers, head, binding, Some(&groups))?;
 
-        // Phase A: grow primary (`kv_rw`) regions first up to `MAX_GROW_ROUND` (capped by live
-        // `rw_demand_segments`), map newly parked handles, and enqueue this group's resizes under
-        // the lock before releasing `restructuring_groups` and awaiting scheduler replies.
-        let (rw_created, rw_resizing) = {
+        // Phase A: restore any missing reserved leading segments (`[0, reserved)`, such as
+        // `ImmutableArena` segment 0 at `VA_ARENA_BASE + 0`) BEFORE funding writable `kv_rw`
+        // growth so `kv_rw` can never starve a region's padding-gather page, then grow primary
+        // (`kv_rw`) regions up to `MAX_GROW_ROUND` (capped by live `rw_demand_segments`), map
+        // newly parked handles, and enqueue this group's resizes under the lock before releasing
+        // `restructuring_groups` and awaiting scheduler replies.
+        let (rw_created, reserved_shortfall, rw_resizing) = {
             let _held = binding.restructuring_groups(&groups);
-            apply_dual_rw_demand(binding, &demands)?;
-            let created = create_fitting_scoped(
+            let (reserved_created, reserved_shortfall) = restore_reserved_segments(
                 background,
                 head,
                 binding,
-                None,
-                Some(MAX_GROW_ROUND),
-                blocked_grants,
                 Some(&groups),
-                Some(true),
+                blocked_grants,
+                false,
             )?;
+            let rw_only_created = if reserved_shortfall {
+                0
+            } else {
+                apply_dual_rw_demand(binding, &demands)?;
+                create_fitting_scoped(
+                    background,
+                    head,
+                    binding,
+                    None,
+                    Some(MAX_GROW_ROUND),
+                    blocked_grants,
+                    Some(&groups),
+                    Some(true),
+                )?
+            };
+            let created = reserved_created + rw_only_created;
             let resizing = if created > 0 {
                 map_parked_owned_after_grow_for_groups(
                     background,
@@ -108,7 +124,7 @@ pub(crate) fn grow_round(
             } else {
                 None
             };
-            (created, resizing)
+            (created, reserved_shortfall, resizing)
         };
         if let Some(resizing) = rw_resizing {
             all_reached.extend(reached(resizing)?);
@@ -116,10 +132,12 @@ pub(crate) fn grow_round(
 
         // Phase B: re-acquire ONLY this group's structural lock (allowing any waiting
         // `ExpandArena` for `groups` to preempt `kv_ro` growth) and grow secondary (`kv_ro`)
-        // regions up to `round` segments unless `kv_rw` still lags its live demand.
+        // regions up to `round` segments unless `kv_rw` still lags its live demand or reserved
+        // restoration already hit a quota shortfall.
         let (ro_created, ro_resizing) = {
             let _held = binding.restructuring_groups(&groups);
-            let skip_ro = rw_created > 0 && primary_lags_demand(head, binding, &groups)?;
+            let skip_ro = reserved_shortfall
+                || (rw_created > 0 && primary_lags_demand(head, binding, &groups)?);
             let created = if skip_ro {
                 0
             } else {
@@ -158,6 +176,191 @@ pub(crate) fn grow_round(
     }
 
     Ok((total_created + step_mapped, all_reached))
+}
+
+/// Number of leading segments of `segments` intersecting the reserved unit prefix `[0, reserved)`.
+pub(super) fn reserved_leading_segments(
+    segments: &[crate::storage::pool::info::CacheSegment],
+    reserved: u32,
+) -> u32 {
+    if reserved == 0 {
+        return 0;
+    }
+    let mut start = 0_u32;
+    for (idx, seg) in segments.iter().enumerate() {
+        if start >= reserved {
+            return u32::try_from(idx).unwrap_or(u32::MAX);
+        }
+        start = start.saturating_add(seg.units);
+    }
+    u32::try_from(segments.len()).unwrap_or(u32::MAX)
+}
+
+/// Ensures every device KV region with `reserved > 0` in `filter_groups` (or all groups when
+/// `None`) maps at least the leading segments covering `[0, reserved)` (such as `ImmutableArena`
+/// segment 0 at `VA_ARENA_BASE + 0`, the padding-gather page read by captured CUDA graphs).
+///
+/// When `require_mapped` is `true` (`epoch::promote`), any region that still maps fewer than its
+/// reserved segments after attempting free-pool mapping and bounded quota growth returns an error
+/// rather than opening `Serving` with `VA_ARENA_BASE + 0` unmapped. When `require_mapped` is
+/// `false` (`grow_round`), quota refusal is deferred cleanly and reported via the returned
+/// `shortfall` flag so writable (`kv_rw`) growth does not steal quota ahead of an unmapped
+/// reserved prefix.
+pub(super) fn restore_reserved_segments(
+    background: &Background,
+    head: &StorageClient,
+    binding: &WeightBinding,
+    filter_groups: Option<&[GroupId]>,
+    blocked_grants: &mut BTreeSet<usize>,
+    require_mapped: bool,
+) -> Result<(usize, bool)> {
+    let regions = device_regions(head)?;
+    let (open, opened) = session(head)?;
+    let dual_mutable = dual_mutable_regions(&open);
+    let pairs = dual_pairs(&open, &opened);
+
+    let mut progress = 0usize;
+    let mut shortfall = false;
+    for (index, number, name, groups) in regions {
+        if filter_groups.is_some_and(|allowed| groups.as_slice() != allowed) {
+            continue;
+        }
+        let reserved = open.regions.get(index).map_or(0, |r| r.reserved);
+        if reserved == 0 {
+            continue;
+        }
+        let unsegmented = dual_mutable.contains(&index);
+        let is_dual = pairs
+            .iter()
+            .any(|&(_, rw, ro, _)| number == rw || number == ro);
+
+        // Fast path during `promote`: when a region's Storage Server segment table already covers
+        // `[0, reserved)` (and for dual arenas `DualPool` also maps at least `reserved` units in
+        // `ImmutableArena`), skip extra peer `SegmentTables` RPCs.
+        if require_mapped {
+            let granted_units: u32 = opened
+                .segments
+                .get(index)
+                .map_or(0, |segs| segs.iter().map(|&(_, _, u)| u).sum());
+            let dual_ok = if is_dual {
+                binding
+                    .dual_pool_units(&groups, number)?
+                    .is_none_or(|(ro_units, _, _, _)| ro_units >= reserved)
+            } else {
+                true
+            };
+            if (unsegmented || granted_units >= reserved) && dual_ok {
+                continue;
+            }
+        }
+
+        let mut tables = binding.segment_tables(&groups, number)?;
+        let Some(needed) = tables
+            .iter()
+            .flatten()
+            .map(|table| reserved_leading_segments(&table.segments, reserved))
+            .max()
+        else {
+            continue;
+        };
+        if needed == 0 {
+            continue;
+        }
+        let mapped_of = |tables: &[Option<CacheTable>]| -> u32 {
+            tables
+                .iter()
+                .flatten()
+                .map(|table| table.mapped)
+                .min()
+                .unwrap_or(needed)
+        };
+        let mut mapped = mapped_of(&tables);
+        if mapped >= needed {
+            continue;
+        }
+
+        let mut changed = false;
+        // 1. Prefer mapping already-parked handles directly from `DualPool::free_slots` into this
+        // reserved region (zero new GPU allocation).
+        if is_dual
+            && let Some((_, _, free, _)) = binding.dual_pool_units(&groups, number)?
+            && free > 0
+            && binding
+                .map_free_segments(background, &groups, number, needed - mapped)?
+                .is_some()
+        {
+            tables = binding.segment_tables(&groups, number)?;
+            let now = mapped_of(&tables);
+            if now > mapped {
+                changed = true;
+                mapped = now;
+            }
+        }
+
+        // 2. If reserved segments remain unmapped, allocate only the missing leading prefix.
+        if mapped < needed {
+            let missing = needed - mapped;
+            match binding.grow_segments(background, &groups, number, Some(missing)) {
+                Ok(Some(grown)) => {
+                    tables = grown;
+                    changed = true;
+                    // Newly restored segments may park into `free_slots` when `DualPool` holds
+                    // foreign handles or wrapped `part_index`es: map them directly into this
+                    // reserved region before publishing placements and grants.
+                    if is_dual
+                        && let Some((_, _, free, _)) = binding.dual_pool_units(&groups, number)?
+                        && free > 0
+                    {
+                        let still = needed.saturating_sub(mapped_of(&tables));
+                        if still > 0 {
+                            let _ =
+                                binding.map_free_segments(background, &groups, number, still)?;
+                            tables = binding.segment_tables(&groups, number)?;
+                        }
+                    }
+                    mapped = mapped_of(&tables);
+                }
+                Ok(None) => {}
+                Err(error) if !require_mapped && error.is_quota() => {
+                    tracing::info!(
+                        region = %name,
+                        %error,
+                        "reserved segment restoration deferred by device quota"
+                    );
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+
+        if changed {
+            binding.place_peers(head, Some(&groups))?;
+            let granted = if unsegmented {
+                0
+            } else {
+                grant_held_with_blocked(head, index, &tables, blocked_grants)?
+            };
+            progress += granted.max(1);
+            tracing::info!(
+                region = %name,
+                mapped,
+                needed,
+                granted,
+                "restored reserved leading segments before serving or writable growth"
+            );
+        }
+
+        if mapped < needed {
+            if require_mapped {
+                bail!(
+                    "region {name} lacks its reserved leading segments ({mapped} of {needed} \
+                     mapped for reserved={reserved}); refusing to resume serving with \
+                     reserved padding-gather pages unmapped"
+                );
+            }
+            shortfall = true;
+        }
+    }
+    Ok((progress, shortfall))
 }
 
 /// Returns whether any primary (`kv_rw`) region of `groups` still holds fewer segments than its

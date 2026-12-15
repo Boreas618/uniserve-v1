@@ -115,7 +115,10 @@ fn a_release_after_a_shrink_withdraws_only_the_segments_past_the_units() {
         assert_eq!(bytes, 2 * u64::from(SEGMENT_UNITS) * UNIT_BYTES);
         assert_eq!(node.segments_seen(2), [segment(0), segment(1)]);
 
-        // A region of no unit covers none of segment 0's units past the reserved one either.
+        // Segment 0 holds the reserved padding-gather unit `[0, 1)` (`VA_ARENA_BASE + 0`)
+        // referenced by captured CUDA graphs whenever a padding row gathers `NO_PAGE -> 0`. While
+        // the epoch remains alive, shrinking usable units to `0` keeps `[0, reserved)` mapped and
+        // withdraws only segment 1 (`[16, 32)`).
         let reached = ask(&node.schedulers, |reply| Message::Resize(kv, 0, reply)).unwrap();
         assert_eq!(reached, [0]);
         let (_, bytes) = release(
@@ -127,8 +130,78 @@ fn a_release_after_a_shrink_withdraws_only_the_segments_past_the_units() {
             0,
         )
         .unwrap();
-        assert_eq!(bytes, 2 * u64::from(SEGMENT_UNITS) * UNIT_BYTES);
-        assert!(node.segments_seen(3).is_empty());
+        assert_eq!(bytes, u64::from(SEGMENT_UNITS) * UNIT_BYTES);
+        assert_eq!(node.segments_seen(3), [segment(0)]);
+    })
+}
+
+/// Half-open interval single source of truth (`segments_covering` and `bounded_mapped_segments`):
+/// segments intersecting `[0, reserved + units)` are retained (`start >= reserved + units`), so
+/// `reserved > 0, units == 0` preserves the reserved leading segment(s) while `reserved == 0,
+/// units == 0` (such as epoch-private `kv_rw`) releases all segments with zero special cases.
+#[test]
+fn segments_covering_and_bounded_mapped_segments_preserve_reserved_prefix_and_release_unreserved_zero()
+ {
+    let table: Vec<(storage::Segment, u32, u32)> = (0..4_u32).map(segment).collect();
+
+    // `reserved = 1` (`ImmutableArena` / single-arena padding-gather unit `[0, 1)`):
+    assert_eq!(super::segments_covering(&table, 1, 0), 1);
+    assert_eq!(super::bounded_mapped_segments(&table, 1, 0), 1);
+    assert_eq!(super::segments_covering(&table, 1, 15), 1);
+    assert_eq!(super::bounded_mapped_segments(&table, 1, 15), 1);
+    assert_eq!(super::segments_covering(&table, 1, 16), 2);
+    assert_eq!(super::bounded_mapped_segments(&table, 1, 16), 2);
+    assert_eq!(super::segments_covering(&table, 1, 31), 2);
+    assert_eq!(super::bounded_mapped_segments(&table, 1, 31), 2);
+
+    // Multi-segment reserved prefix (`reserved = 17` intersects segments 0 and 1):
+    assert_eq!(super::segments_covering(&table, 17, 0), 2);
+    assert_eq!(super::bounded_mapped_segments(&table, 17, 0), 2);
+
+    // `reserved = 0` (epoch-private `kv_rw`): `units = 0` releases all segments cleanly.
+    assert_eq!(super::segments_covering(&table, 0, 0), 0);
+    assert_eq!(super::bounded_mapped_segments(&table, 0, 0), 0);
+    assert_eq!(super::segments_covering(&table, 0, 1), 1);
+    assert_eq!(super::bounded_mapped_segments(&table, 0, 1), 1);
+    assert_eq!(super::segments_covering(&table, 0, 16), 1);
+    assert_eq!(super::segments_covering(&table, 0, 17), 2);
+
+    // Extrapolation past `table_end` (`4 * 16 = 64` units):
+    assert_eq!(super::bounded_mapped_segments(&table, 1, 64), 5);
+    assert_eq!(super::bounded_mapped_segments(&table, 0, 64), 4);
+}
+
+/// Symmetric counterpart to `reserved = 1`: an unreserved region (`reserved = 0`, matching
+/// epoch-private `kv_rw`) shrinking to `0` usable units withdraws all of its segments cleanly.
+#[test]
+fn a_release_to_zero_on_an_unreserved_region_withdraws_all_segments() {
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let mut unreserved = crate::process::updates::operations::tests::layout(1);
+        unreserved.regions[0].reserved = 0;
+        unreserved.regions[0].units = KV_UNITS;
+        let node = Node::start_with_layout(background, unreserved);
+        let kv = node.kv();
+
+        let reached = ask(&node.schedulers, |reply| Message::Resize(kv, 0, reply)).unwrap();
+        assert_eq!(reached, [0]);
+        let (_, bytes) = release(
+            background,
+            &node.schedulers,
+            &node.head,
+            &node.binding,
+            kv,
+            0,
+        )
+        .unwrap();
+        assert_eq!(bytes, 4 * u64::from(SEGMENT_UNITS) * UNIT_BYTES);
+
+        let mut reader = crate::process::updates::operations::tests::layout(2);
+        reader.regions[0].reserved = 0;
+        reader.regions[0].units = 0;
+        assert!(
+            node.segments_seen_with(reader).is_empty(),
+            "reserved=0 region shrinking to 0 units must withdraw all segments"
+        );
     })
 }
 
@@ -4342,4 +4415,350 @@ fn restructuring_lock_is_not_held_across_scheduler_waits_in_lift_reclaim_grow_ro
     peer_thread.join().unwrap();
     drop(head);
     drop(server);
+}
+
+/// Regression for the `E06` rollback `ro_held == 0` fault: when a dual-arena `ImmutableArena`
+/// (`kv_ro`, `reserved = 1`) somehow has `mapped == 0`:
+/// 1. `grow_round` with zero room for `kv_ro` segment 0 defers cleanly without letting Phase A
+///    allocate quota into `kv_rw` ahead of the missing reserved segment;
+/// 2. `grow_round` once room opens restores `kv_ro` segment 0 strictly BEFORE `kv_rw` growth;
+/// 3. `epoch::promote(..., readied = false)` refuses to resume `Serving` if `kv_ro` segment 0
+///    cannot be restored, and restores `kv_ro` segment 0 BEFORE sending `Resume` once room exists.
+#[test]
+fn grow_round_and_promote_restore_missing_reserved_segment_before_serving_or_rw_growth() {
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use crate::executor::messages::{
+            DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
+        };
+        use crate::executor::peers::{Liveness, Remote, accept, register};
+        use crate::process::topology::binding::{Target, WeightBinding};
+        use crate::storage::client::StorageClient;
+        use crate::storage::pool::StepChunks;
+        use crate::storage::pool::info::{CacheSegment, CacheTable, SegmentReach};
+        use storage::runtime::{self, Class, Group, GroupId, Medium, Open, Region};
+        use testkit::LONG;
+        use testkit::serving::{DEPLOYMENT, StorageServer};
+
+        const G0: GroupId = GroupId(0);
+        const SEG_UNITS: u32 = 16;
+
+        let server = StorageServer::start();
+        let head = StorageClient::connect_head(
+            &server.socket,
+            DEPLOYMENT,
+            1,
+            1,
+            server.claim(1),
+            crate::storage::client::StorageContext::default(),
+        )
+        .expect("head");
+        let open = Open {
+            oldest: runtime::VERSIONS.oldest(),
+            newest: Some(runtime::VERSIONS.newest()),
+            epoch: 1,
+            trial: false,
+            regions: vec![
+                Region {
+                    name: "kv 0 rw".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv".to_owned(),
+                    unit_bytes: 1024,
+                    part_bytes: 1024,
+                    reserved: 0,
+                    units: 4 * SEG_UNITS,
+                    limit: 4 * SEG_UNITS,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "kv 0 ro".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv".to_owned(),
+                    unit_bytes: 1024,
+                    part_bytes: 1024,
+                    reserved: 1,
+                    units: 4 * SEG_UNITS - 1,
+                    limit: 4 * SEG_UNITS,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "slots".to_owned(),
+                    tier: Medium::Device,
+                    space: "slots".to_owned(),
+                    unit_bytes: 256,
+                    part_bytes: 256,
+                    reserved: 1,
+                    units: 8,
+                    limit: 9,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ],
+            classes: vec![Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: None,
+                pages: Vec::new(),
+            }],
+            trajectory: 0,
+            groups: vec![Group {
+                id: G0,
+                memory: "node-a/0".to_owned(),
+                slots: 2,
+                regions: vec![vec![0, 1]],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            }],
+            schedulers: vec![vec![G0]],
+        };
+        let _pairs = head.open(open).expect("open dual session");
+        let (_, opened) = head.session().expect("session");
+        let rw_num = opened.regions[0].0;
+        let ro_num = opened.regions[1].0;
+
+        let ro_mapped = Arc::new(Mutex::new(0_u32));
+        let rw_mapped = Arc::new(Mutex::new(0_u32));
+        let allow_ro_fit = Arc::new(AtomicBool::new(false));
+        let created_order = Arc::new(Mutex::new(Vec::<u8>::new()));
+
+        let ro_mapped_bg = Arc::clone(&ro_mapped);
+        let rw_mapped_bg = Arc::clone(&rw_mapped);
+        let allow_ro_fit_bg = Arc::clone(&allow_ro_fit);
+        let created_order_bg = Arc::clone(&created_order);
+
+        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = listener.endpoint().to_string();
+        let peer_thread = std::thread::spawn(move || {
+            let mut channel = register(&address, 1, 1, LONG).unwrap();
+            let make_table = |mapped: u32| CacheTable {
+                held: mapped,
+                mapped,
+                segments: (0..4_u32)
+                    .map(|ordinal| CacheSegment {
+                        epoch: 1,
+                        ordinal,
+                        units: SEG_UNITS,
+                    })
+                    .collect(),
+            };
+            loop {
+                let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                    continue;
+                };
+                match request {
+                    MainProcessRequest::Data { operation } => {
+                        let response = match operation {
+                            DataOperation::RestoreGraphs
+                            | DataOperation::ReserveServing
+                            | DataOperation::SetDualRwDemand { .. } => {
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::Unit,
+                                }
+                            }
+                            DataOperation::GrowStepPages => MainProcessResponse::Operated {
+                                reply: OperatedReply::Count(0),
+                            },
+                            DataOperation::StepChunks { .. } => MainProcessResponse::Operated {
+                                reply: OperatedReply::StepChunks(StepChunks::unchunked()),
+                            },
+                            DataOperation::DualPoolUnits { .. } => {
+                                let ro = *ro_mapped_bg.lock().unwrap() * SEG_UNITS;
+                                let rw = *rw_mapped_bg.lock().unwrap() * SEG_UNITS;
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::DualPool(Some((ro, rw, 0, SEG_UNITS))),
+                                }
+                            }
+                            DataOperation::DualLayout { .. } => MainProcessResponse::Operated {
+                                reply: OperatedReply::DualLayout(None),
+                            },
+                            DataOperation::SegmentTables { region, .. } => {
+                                let mapped = if region == ro_num {
+                                    *ro_mapped_bg.lock().unwrap()
+                                } else {
+                                    *rw_mapped_bg.lock().unwrap()
+                                };
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::Tables(vec![Some(make_table(mapped))]),
+                                }
+                            }
+                            DataOperation::FittingSegments { region, .. } => {
+                                let cur = if region == ro_num {
+                                    *ro_mapped_bg.lock().unwrap()
+                                } else {
+                                    *rw_mapped_bg.lock().unwrap()
+                                };
+                                let reach = if region == ro_num {
+                                    if allow_ro_fit_bg.load(Ordering::Acquire) {
+                                        (cur + 1).min(4)
+                                    } else {
+                                        cur
+                                    }
+                                } else {
+                                    (cur + 2).min(4)
+                                };
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::Reach(Some(SegmentReach {
+                                        fewest: cur,
+                                        most: cur,
+                                        reach,
+                                    })),
+                                }
+                            }
+                            DataOperation::CreateSegments { region, to, .. } => {
+                                created_order_bg.lock().unwrap().push(region);
+                                let new_mapped = if region == ro_num {
+                                    let mut g = ro_mapped_bg.lock().unwrap();
+                                    *g = to.unwrap_or(4);
+                                    *g
+                                } else {
+                                    let mut g = rw_mapped_bg.lock().unwrap();
+                                    *g = to.unwrap_or(4);
+                                    *g
+                                };
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::Tables(vec![Some(make_table(
+                                        new_mapped,
+                                    ))]),
+                                }
+                            }
+                            DataOperation::Places { .. } => MainProcessResponse::Operated {
+                                reply: OperatedReply::Places(Vec::new()),
+                            },
+                            DataOperation::DeviceRooms { .. } => MainProcessResponse::Operated {
+                                reply: OperatedReply::DeviceRooms(Vec::new()),
+                            },
+                            other => panic!("unexpected peer operation: {other:?}"),
+                        };
+                        channel.deliver(&FromPeer { id, response }).unwrap();
+                    }
+                    MainProcessRequest::Close => return,
+                    other => panic!("unexpected peer request: {other:?}"),
+                }
+            }
+        });
+
+        let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+        let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+        let config = testkit::serving::launch().engine_config;
+        let binding = WeightBinding::new(
+            Vec::new(),
+            Target::of(&config, BTreeMap::new()),
+            vec![(vec![G0], Arc::clone(&remote))],
+        );
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let saw_resume = Arc::new(AtomicBool::new(false));
+        let saw_resume_bg = Arc::clone(&saw_resume);
+        let sched = std::thread::spawn(move || {
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    Message::Resize(_, units, reply) => {
+                        let _ = reply.send(units);
+                    }
+                    Message::InspectTail(_, _, reply) => {
+                        let _ = reply.send(crate::scheduler::TailState {
+                            reach: 0,
+                            running_reach: 0,
+                            past_unowned: 0,
+                            past_running: 0,
+                            pending_demand: 0,
+                        });
+                    }
+                    Message::Resume => {
+                        saw_resume_bg.store(true, Ordering::Release);
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        // Case 1: `grow_round` when `kv_ro` segment 0 cannot fit (`allow_ro_fit = false`) must
+        // NOT steal quota into `kv_rw`.
+        let mut blocked = BTreeSet::new();
+        let (created, _) = super::grow_round(
+            background,
+            std::slice::from_ref(&tx),
+            &head,
+            &binding,
+            1,
+            &mut blocked,
+        )
+        .expect("grow_round defers cleanly on reserved shortfall");
+        assert_eq!(created, 0);
+        assert!(
+            created_order.lock().unwrap().is_empty(),
+            "kv_rw must not allocate ahead of unmapped reserved kv_ro segment 0"
+        );
+
+        // Case 2: `epoch::promote` with `ro_mapped == 0` and `allow_ro_fit = false` refuses to
+        // resume `Serving` with `VA_ARENA_BASE + 0` unmapped.
+        let err = super::promote(
+            background,
+            std::slice::from_ref(&tx),
+            Some(&head),
+            &binding,
+            false,
+        )
+        .expect_err("promote must refuse to serve when reserved kv_ro segment 0 is unmapped");
+        assert!(
+            format!("{err:#}").contains("reserved leading segments"),
+            "{err:#}"
+        );
+        assert!(
+            !saw_resume.load(Ordering::Acquire),
+            "failed promote must never send Resume"
+        );
+
+        // Case 3: once room exists (`allow_ro_fit = true`), `grow_round` restores `kv_ro`
+        // segment 0 strictly BEFORE growing `kv_rw`.
+        allow_ro_fit.store(true, Ordering::Release);
+        let (created, _) = super::grow_round(
+            background,
+            std::slice::from_ref(&tx),
+            &head,
+            &binding,
+            1,
+            &mut blocked,
+        )
+        .expect("grow_round restores reserved segment 0 then grows kv_rw");
+        assert!(created >= 2);
+        assert_eq!(*ro_mapped.lock().unwrap(), 1);
+        assert_eq!(*rw_mapped.lock().unwrap(), 2);
+        assert_eq!(
+            *created_order.lock().unwrap(),
+            vec![ro_num, rw_num],
+            "reserved kv_ro segment 0 must be created before writable kv_rw segments"
+        );
+
+        // Case 4: reset `ro_mapped = 0` and verify `epoch::promote(..., readied = false)`
+        // restores `kv_ro` segment 0 before sending `Resume`.
+        *ro_mapped.lock().unwrap() = 0;
+        created_order.lock().unwrap().clear();
+        super::promote(
+            background,
+            std::slice::from_ref(&tx),
+            Some(&head),
+            &binding,
+            false,
+        )
+        .expect("promote restores missing reserved segment 0 before resuming");
+        assert_eq!(*ro_mapped.lock().unwrap(), 1);
+        assert_eq!(*created_order.lock().unwrap(), vec![ro_num]);
+        assert!(saw_resume.load(Ordering::Acquire));
+
+        drop(tx);
+        sched.join().unwrap();
+        drop(binding);
+        remote.close();
+        peer_thread.join().unwrap();
+        drop(head);
+        drop(server);
+    })
 }
