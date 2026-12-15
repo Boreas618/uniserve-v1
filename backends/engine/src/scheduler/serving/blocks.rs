@@ -15,6 +15,7 @@ use super::super::handoff::{AfterReturn, BlockRanges, ImportPhase, ImportTransfe
 use super::super::probes::{BlockEvent, DEVICE};
 use super::super::types::Error;
 use super::super::{PendingImport, Scheduler};
+use super::reserve::Places;
 
 impl Scheduler {
     /// `Publish`: a `Commit` of each block under its key, the block's identity learned once every
@@ -1476,7 +1477,8 @@ impl Scheduler {
             "a handoff's import starts"
         );
         let index = import.group() as usize;
-        let needs = self.import_needs(index, &tables);
+        let places = self.import_places(index, &tables);
+        let needs = places.bytes();
         let request = runtime::Request::Import {
             owner,
             tables,
@@ -1504,6 +1506,7 @@ impl Scheduler {
                         began: self.clock.now(),
                         submitted_at: None,
                         shortage_wait: false,
+                        places,
                         needs,
                         submitted_avail: Vec::new(),
                     },
@@ -1707,25 +1710,83 @@ impl Scheduler {
         in_flight
     }
 
-    /// Exact byte needs per target arena for an `Import`'s `tables` on group `index`:
-    /// `BufferPool::import` always allocates into `group.regions(class)[0]` (`rw` in dual-arena
-    /// mode), never across `joint_usage(rw + ro)`.
-    fn import_needs(&self, index: usize, tables: &[(u8, u32, u32)]) -> HashMap<u32, u64> {
-        let mut needs = HashMap::new();
-        let Some(group) = self.groups.get(index) else {
-            return needs;
-        };
-        for &(class, _, count) in tables {
-            let Some(&region) = group.regions(class).first() else {
-                continue;
-            };
-            let arena = self.arena(region);
-            let bytes = u64::from(count).saturating_mul(self.class_block_bytes(class));
-            if bytes > 0 {
-                *needs.entry(arena).or_insert(0) += bytes;
+    /// Per-size-class page demand of currently submitted in-flight imports across both
+    /// cross-replica handoffs and intra-engine group migrations.
+    pub(super) fn in_flight_import_places(&self) -> Places {
+        let mut in_flight = Places::default();
+        for pending in self.handoff.imports.values() {
+            if let Some(transfer) = pending.transfer()
+                && transfer.submitted_at.is_some()
+            {
+                in_flight.add_all(&transfer.places, 1);
             }
         }
-        needs
+        in_flight
+    }
+
+    /// Per-size-class page demand targeting `arena` across all active unsubmitted (room-waiting
+    /// or shortage-parked) `ImportTransfer`s, skipping cancelled cross-replica handoffs whose
+    /// request has already left `Serving`.
+    pub(in crate::scheduler) fn unsubmitted_import_places_in(&self, arena: u32) -> Places {
+        let mut places = Places::default();
+        for pending in self.handoff.imports.values() {
+            match &pending.phase {
+                ImportPhase::Handoff { token, transfer }
+                    if transfer.submitted_at.is_none()
+                        && self.serving.view(token.request()).is_some() =>
+                {
+                    places.add_all(&transfer.places.for_arena(arena), 1);
+                }
+                ImportPhase::Moving {
+                    stage: MoveStage::Importing(transfer),
+                    ..
+                } if transfer.submitted_at.is_none() => {
+                    places.add_all(&transfer.places.for_arena(arena), 1);
+                }
+                _ => {}
+            }
+        }
+        places
+    }
+
+    /// Exact per-size-class page demand per target arena for an `Import`'s `tables` on group
+    /// `index`: `BufferPool::import` always allocates into `group.regions(class)[0]` (`rw` in
+    /// dual-arena mode), never across `joint_usage(rw + ro)`.
+    fn import_places(&self, index: usize, tables: &[(u8, u32, u32)]) -> Places {
+        let mut places = Places::default();
+        for &(class, _, count) in tables {
+            if count > 0
+                && let Some(each) = self.class_places(index, class)
+            {
+                places.add_all(&each, u64::from(count));
+            }
+        }
+        places
+    }
+
+    /// Whether `places` fits right now alongside `in_flight_places` under the native slab
+    /// allocator's per-`(arena, bytes, align)` slot capacity (`Fit::now`), falling back to raw
+    /// per-arena byte subtraction only for custom WebAssembly allocators.
+    fn import_fits_now(
+        &self,
+        places: &Places,
+        needs: &HashMap<u32, u64>,
+        in_flight_places: &Places,
+        in_flight: &HashMap<u32, u64>,
+    ) -> bool {
+        if places.is_empty() {
+            return true;
+        }
+        let mut combined = in_flight_places.clone();
+        combined.add_all(places, 1);
+        if let Some(room_now) = self.room_readonly_places(&combined) {
+            return combined.beyond(&room_now).is_empty();
+        }
+        needs.iter().all(|(&arena, &need)| {
+            let (held, capacity) = self.allocator.usage(arena);
+            let reserved = in_flight.get(&arena).copied().unwrap_or(0);
+            need <= capacity.saturating_sub(held).saturating_sub(reserved)
+        })
     }
 
     /// Wakes shortage-parked imports (both cross-replica handoffs and intra-engine group moves)
@@ -1968,7 +2029,9 @@ impl Scheduler {
     fn import_cannot_fit_settled(
         &self,
         index: usize,
+        places: &Places,
         needs: &HashMap<u32, u64>,
+        in_flight_places: &Places,
         in_flight: &HashMap<u32, u64>,
         pool_rejected: bool,
     ) -> Result<bool, Error> {
@@ -1986,15 +2049,8 @@ impl Scheduler {
         {
             return Ok(false);
         }
-        if !pool_rejected {
-            let fits_now = needs.iter().all(|(&arena, &need)| {
-                let (held, capacity) = self.allocator.usage(arena);
-                let reserved = in_flight.get(&arena).copied().unwrap_or(0);
-                need <= capacity.saturating_sub(held).saturating_sub(reserved)
-            });
-            if fits_now {
-                return Ok(false);
-            }
+        if !pool_rejected && self.import_fits_now(places, needs, in_flight_places, in_flight) {
+            return Ok(false);
         }
         // (a) Single import exceeds total mapped capacity of an arena that cannot expand further:
         // even draining every running request and cached block on the engine can never fit it.
@@ -2219,6 +2275,7 @@ impl Scheduler {
         }
 
         let mut in_flight = self.in_flight_import_needs();
+        let mut in_flight_places = self.in_flight_import_places();
 
         // Collect both cross-replica handoffs (in Serving's priority order) and unsubmitted
         // intra-engine moves (most-progressed first) into one candidate pass.
@@ -2267,6 +2324,7 @@ impl Scheduler {
             owner: OwnerId,
             request: RequestId,
             group: usize,
+            places: Places,
             needs: HashMap<u32, u64>,
             pool_rejected: bool,
         }
@@ -2347,14 +2405,15 @@ impl Scheduler {
                 .get(&owner)
                 .and_then(PendingImport::transfer)
                 .is_some_and(|transfer| {
-                    transfer.needs.iter().all(|(&arena, &need)| {
-                        let (held, capacity) = self.allocator.usage(arena);
-                        let reserved = in_flight.get(&arena).copied().unwrap_or(0);
-                        need <= capacity.saturating_sub(held).saturating_sub(reserved)
-                    })
+                    self.import_fits_now(
+                        &transfer.places,
+                        &transfer.needs,
+                        &in_flight_places,
+                        &in_flight,
+                    )
                 });
             if !fits_now {
-                let (needs, local_import, zero_in_flight) = match self
+                let (places, needs, local_import, zero_in_flight) = match self
                     .handoff
                     .imports
                     .get(&owner)
@@ -2369,11 +2428,11 @@ impl Scheduler {
                             .needs
                             .keys()
                             .all(|arena| in_flight.get(arena).copied().unwrap_or(0) == 0);
-                        (transfer.needs.clone(), local, idle)
+                        (transfer.places.clone(), transfer.needs.clone(), local, idle)
                     }
                     None => continue,
                 };
-                if self.expand_for_import_shortage(&needs, &in_flight) {
+                if self.expand_for_import_shortage(&places, &needs, &in_flight_places, &in_flight) {
                     continue;
                 }
                 // A continuation of the leaving epoch lacks bytes only the leaving epoch holds:
@@ -2403,6 +2462,7 @@ impl Scheduler {
                             owner,
                             request: req_id,
                             group: index,
+                            places,
                             needs: needs.clone(),
                             pool_rejected: false,
                         });
@@ -2438,6 +2498,7 @@ impl Scheduler {
             for (&arena, &bytes) in &transfer.needs {
                 *in_flight.entry(arena).or_insert(0) += bytes;
             }
+            in_flight_places.add_all(&transfer.places, 1);
             transfer.submitted_avail = submitted_avail;
             transfer.submitted_at = Some(now);
             let rpc = transfer.request.clone();
@@ -2474,6 +2535,7 @@ impl Scheduler {
                         owner,
                         request: token.request(),
                         group: pending.home,
+                        places: transfer.places.clone(),
                         needs: transfer.needs.clone(),
                         pool_rejected: true,
                     })
@@ -2487,18 +2549,25 @@ impl Scheduler {
             owner,
             request: req_id,
             group: index,
+            places,
             needs,
             pool_rejected,
         } in short_handoffs
         {
-            let cannot_fit =
-                match self.import_cannot_fit_settled(index, &needs, &in_flight, pool_rejected) {
-                    Ok(v) => v,
-                    Err(error) => {
-                        self.fail(error);
-                        return;
-                    }
-                };
+            let cannot_fit = match self.import_cannot_fit_settled(
+                index,
+                &places,
+                &needs,
+                &in_flight_places,
+                &in_flight,
+                pool_rejected,
+            ) {
+                Ok(v) => v,
+                Err(error) => {
+                    self.fail(error);
+                    return;
+                }
+            };
             if cannot_fit && let Some(pending) = self.handoff.imports.remove(&owner) {
                 if let ImportPhase::Handoff { token, transfer } = pending.phase {
                     if self.is_cross_epoch_request(req_id) {
@@ -2618,46 +2687,66 @@ impl Scheduler {
     }
 
     /// Asks the verified [`DualExpandPolicy`] to expand any dual-arena mutable partner (`rw`)
-    /// whose remaining free bytes fall short of an import's `needs`, whether from `free_pool` or
-    /// by shifting segments across the frontier from `ro` when `ro` holds more than its 1-segment
-    /// floor. Returns `true` while an expansion for any required arena is
-    /// outstanding, including one requested by a concurrent handoff.
+    /// whose per-size-class slab capacity falls short of queued imports and active writable
+    /// working set (coalescing all pending imports and running next-block/checkpoint needs on
+    /// `rw` into one multi-segment expansion flight), whether from `free_pool`, epoch-private
+    /// quota under shared `ro`, or by shifting segments across the frontier from `ro` when `ro`
+    /// holds more than its 1-segment floor. Returns `true` while an expansion for any required
+    /// arena is outstanding, including one requested by a concurrent handoff.
     fn expand_for_import_shortage(
         &mut self,
+        places: &Places,
         needs: &HashMap<u32, u64>,
+        in_flight_places: &Places,
         in_flight: &HashMap<u32, u64>,
     ) -> bool {
         let mut deficits: BTreeMap<u32, u64> = BTreeMap::new();
         for (&arena, &need) in needs {
-            let (held, capacity) = self.allocator.usage(arena);
-            let reserved = in_flight.get(&arena).copied().unwrap_or(0);
-            let avail = capacity.saturating_sub(held).saturating_sub(reserved);
-            let deficit = need.saturating_sub(avail);
-            if deficit == 0 {
+            let Some((rw, ro)) = self.dual_pair(arena) else {
+                continue;
+            };
+            if arena != rw {
                 continue;
             }
-            if let Some((rw, ro)) = self.dual_pair(arena)
-                && arena == rw
-            {
-                let ro_part = match self.arenas.part_bytes_of(ro) {
-                    Ok(part) => part,
+            let ro_part = match self.arenas.part_bytes_of(ro) {
+                Ok(part) => part,
+                Err(error) => {
+                    self.fail(error);
+                    return false;
+                }
+            };
+            let can_grow =
+                match self.can_grow_dual_mutable(rw, ro, self.allocator.bytes(ro) > ro_part) {
+                    Ok(v) => v,
                     Err(error) => {
                         self.fail(error);
                         return false;
                     }
                 };
-                let can_grow =
-                    match self.can_grow_dual_mutable(rw, ro, self.allocator.bytes(ro) > ro_part) {
-                        Ok(v) => v,
-                        Err(error) => {
-                            self.fail(error);
-                            return false;
-                        }
-                    };
-                if can_grow {
-                    let entry = deficits.entry(rw).or_default();
-                    *entry = (*entry).max(deficit);
+            if !can_grow {
+                continue;
+            }
+            let returning_rw = self.dual_rw_returning(rw);
+            let mut single_demand = in_flight_places.for_arena(rw);
+            single_demand.add_all(&places.for_arena(rw), 1);
+            let deficit = match self.dual_rw_slot_deficit_bytes(rw, &single_demand, &returning_rw) {
+                Some(single_deficit) => {
+                    let active_rw = self.dual_rw_active_demand(rw);
+                    let coalesced = self
+                        .dual_rw_slot_deficit_bytes(rw, &active_rw, &returning_rw)
+                        .unwrap_or(0);
+                    single_deficit.max(coalesced)
                 }
+                None => {
+                    let (held, capacity) = self.allocator.usage(arena);
+                    let reserved = in_flight.get(&arena).copied().unwrap_or(0);
+                    let avail = capacity.saturating_sub(held).saturating_sub(reserved);
+                    need.saturating_sub(avail)
+                }
+            };
+            if deficit > 0 {
+                let entry = deficits.entry(rw).or_default();
+                *entry = (*entry).max(deficit);
             }
         }
         for (rw, deficit) in deficits {
@@ -2679,12 +2768,13 @@ impl Scheduler {
     pub(super) fn import_short(&mut self, owner: OwnerId, reclaimed_rollback: bool) {
         let info = self.handoff.imports.get_mut(&owner).and_then(|pending| {
             let index = pending.home;
-            let (is_move, req_id, needs, submitted_avail) = match &mut pending.phase {
+            let (is_move, req_id, places, needs, submitted_avail) = match &mut pending.phase {
                 ImportPhase::Handoff { token, transfer } => {
                     transfer.submitted_at = None;
                     (
                         false,
                         token.request(),
+                        transfer.places.clone(),
                         transfer.needs.clone(),
                         std::mem::take(&mut transfer.submitted_avail),
                     )
@@ -2698,18 +2788,20 @@ impl Scheduler {
                     (
                         true,
                         migrate.request(),
+                        transfer.places.clone(),
                         transfer.needs.clone(),
                         std::mem::take(&mut transfer.submitted_avail),
                     )
                 }
                 _ => return None,
             };
-            Some((is_move, req_id, index, needs, submitted_avail))
+            Some((is_move, req_id, index, places, needs, submitted_avail))
         });
-        let Some((is_move, req_id, index, needs, submitted_avail)) = info else {
+        let Some((is_move, req_id, index, places, needs, submitted_avail)) = info else {
             return;
         };
         let in_flight = self.in_flight_import_needs();
+        let in_flight_places = self.in_flight_import_places();
         // Only fast-retry on `Shortage { rollback_pages }` when rollback strictly increased net
         // available bytes compared to when `Request::Import` was submitted (e.g. `BufferPool`
         // reclaimed unheld `imported_sources` blocks). When `rollback_pages` merely undoes this
@@ -2725,12 +2817,8 @@ impl Scheduler {
                     .unwrap_or(u64::MAX);
                 avail_after > avail_before
             });
-        let fits_now = net_room_gained
-            && needs.iter().all(|(&arena, &need)| {
-                let (held, capacity) = self.allocator.usage(arena);
-                let reserved = in_flight.get(&arena).copied().unwrap_or(0);
-                need <= capacity.saturating_sub(held).saturating_sub(reserved)
-            });
+        let fits_now =
+            net_room_gained && self.import_fits_now(&places, &needs, &in_flight_places, &in_flight);
         if fits_now {
             // `Completion::Undone` / `Completion::Shortage` reclaimed enough tentative pages for
             // an immediate retry of this import alone without broadcast-waking unrelated
@@ -2766,7 +2854,7 @@ impl Scheduler {
                 park: true,
             });
         }
-        if self.expand_for_import_shortage(&needs, &in_flight) {
+        if self.expand_for_import_shortage(&places, &needs, &in_flight_places, &in_flight) {
             return;
         }
         // The group's pre-copy holders stay: each holds what a continuation imports, so giving
@@ -3142,7 +3230,8 @@ impl Scheduler {
         // `BufferPool::import` explicitly returns `from`'s lend (`give_back`) and
         // `Completion::Imported` advances cleanly through `move_imported`.
         let trace = self.requests.get(&id).map_or(0, |entry| entry.input.trace);
-        let needs = self.import_needs(to, &move_tables);
+        let places = self.import_places(to, &move_tables);
+        let needs = places.bytes();
         let import_req = runtime::Request::Import {
             owner,
             tables: std::mem::take(&mut move_tables),
@@ -3158,14 +3247,15 @@ impl Scheduler {
         if let Some(entry) = self.handoff.imports.get_mut(&owner)
             && let ImportPhase::Moving { stage, .. } = &mut entry.phase
         {
-            *stage = MoveStage::Importing(ImportTransfer {
+            *stage = MoveStage::Importing(Box::new(ImportTransfer {
                 request: import_req,
                 began,
                 submitted_at: None,
                 shortage_wait: false,
+                places,
                 needs,
                 submitted_avail: Vec::new(),
-            });
+            }));
         }
         self.submit_roomed_imports();
     }
