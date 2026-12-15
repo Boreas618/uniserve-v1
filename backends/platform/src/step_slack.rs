@@ -204,16 +204,29 @@ pub(crate) struct AdmittedSite {
     available_slack: Option<Duration>,
 }
 
+/// Unpaid serving-time debt for one duty-budgeted [`StepSlack`].
+struct DutyDebt {
+    /// Latest wall instant through which completed online steps have paid down `debt`.
+    credited_through: Instant,
+    /// Remaining serving-time debt owed before over-budget calls may enter again.
+    debt: Duration,
+    /// Bounded wall-clock deadline (`now + debt`) so an idle launcher never stalls indefinitely.
+    deadline: Instant,
+}
+
 #[derive(Default)]
 struct State {
     schedule: Schedule,
     /// The last duration each call site's admitted call held the gate for.
     costs: HashMap<Site, Duration>,
-    /// Unpaid `(credited_through, debt, deadline)` serving-time debt per duty-budgeted `StepSlack`
-    /// ID; paid down only by the non-overlapping wall-clock union of completed online step time
-    /// elapsed strictly after `credited_through` in [`Step::drop`], and bounded in wall-clock time
-    /// by `deadline` so an idle launcher never stalls a background thread indefinitely.
-    debts: HashMap<u64, (Instant, Duration, Instant)>,
+    /// Unpaid serving-time debt per duty-budgeted `StepSlack` ID; paid down only by the
+    /// non-overlapping wall-clock union of completed online step time elapsed strictly after
+    /// `credited_through` in [`Step::drop`], and bounded in wall-clock time by `deadline`.
+    debts: HashMap<u64, DutyDebt>,
+    /// Latest wall instant through which concurrent background calls sharing a `StepSlack` ID
+    /// have already been billed for slack overrun in [`Admitted::left`], preventing N parallel
+    /// threads overlapping the same driver-lock window from multiplying debt by N.
+    overrun_through: HashMap<u64, Instant>,
     /// Latest instant through which in-flight step predictions have already been shifted by a
     /// completed driver call, preventing concurrent calls from double-counting overlap.
     shifted_through: Option<Instant>,
@@ -351,17 +364,17 @@ impl Drop for Step {
             // Advance `credited_through` monotonically so concurrent TP ranks and pipelined steps
             // landing over overlapping wall spans credit only the non-overlapping union of online
             // step time strictly after debt accrual.
-            state.debts.retain(|_, (credited_through, debt, deadline)| {
-                if now >= *deadline {
+            state.debts.retain(|_, entry| {
+                if now >= entry.deadline {
                     return false;
                 }
-                let start = self.issued_at.max(*credited_through);
+                let start = self.issued_at.max(entry.credited_through);
                 let credit = now.saturating_duration_since(start);
                 if !credit.is_zero() {
-                    *credited_through = now;
-                    *debt = debt.saturating_sub(credit);
+                    entry.credited_through = now;
+                    entry.debt = entry.debt.saturating_sub(credit);
                 }
-                !debt.is_zero()
+                !entry.debt.is_zero()
             });
         });
     }
@@ -409,12 +422,24 @@ impl StepSlack {
         self.yields.store(false, Ordering::Release);
         with_state(true, |state| {
             state.debts.remove(&self.id);
+            state.overrun_through.remove(&self.id);
         });
     }
 
     /// Whether background work holding this slack currently yields to online steps.
     pub fn is_yielding(&self) -> bool {
         self.yields.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for StepSlack {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.yields) == 1 {
+            with_state(false, |state| {
+                state.debts.remove(&self.id);
+                state.overrun_through.remove(&self.id);
+            });
+        }
     }
 }
 
@@ -443,26 +468,40 @@ impl Admitted {
             if let (Some(fraction), Some(slack)) =
                 (self.site.duty_fraction, self.site.available_slack)
             {
-                let overrun = held.saturating_sub(slack);
-                if !overrun.is_zero() {
-                    let ratio = (1.0 - fraction) / fraction;
-                    let added =
-                        Duration::from_secs_f64((overrun.as_secs_f64() * ratio).min(3600.0));
-                    if !added.is_zero() {
-                        let entry = state.debts.entry(self.site.slack_id).or_insert((
-                            now,
-                            Duration::ZERO,
-                            now,
-                        ));
-                        let remaining = if now < entry.2 {
-                            entry.1.min(entry.2.saturating_duration_since(now))
-                        } else {
-                            Duration::ZERO
-                        };
-                        let total = remaining.saturating_add(added);
-                        entry.0 = entry.0.max(now);
-                        entry.1 = total;
-                        entry.2 = now + total;
+                let overrun_start = self.entered + slack;
+                if now > overrun_start {
+                    // Bill only the non-overlapping wall-clock union across concurrent threads
+                    // sharing `slack_id` (e.g. parallel multi-rank VMM import workers) so N
+                    // overlapping calls over one driver-lock window accrue 1× debt, not N×.
+                    let prev_through = state.overrun_through.get(&self.site.slack_id).copied();
+                    let effective_start =
+                        prev_through.map_or(overrun_start, |prev| overrun_start.max(prev));
+                    let overrun = now.saturating_duration_since(effective_start);
+                    state
+                        .overrun_through
+                        .insert(self.site.slack_id, prev_through.map_or(now, |p| p.max(now)));
+                    if !overrun.is_zero() {
+                        let ratio = (1.0 - fraction) / fraction;
+                        let added =
+                            Duration::from_secs_f64((overrun.as_secs_f64() * ratio).min(3600.0));
+                        if !added.is_zero() {
+                            let entry = state.debts.entry(self.site.slack_id).or_insert(DutyDebt {
+                                credited_through: now,
+                                debt: Duration::ZERO,
+                                deadline: now,
+                            });
+                            let remaining = if now < entry.deadline {
+                                entry
+                                    .debt
+                                    .min(entry.deadline.saturating_duration_since(now))
+                            } else {
+                                Duration::ZERO
+                            };
+                            let total = remaining.saturating_add(added);
+                            entry.credited_through = entry.credited_through.max(now);
+                            entry.debt = total;
+                            entry.deadline = now + total;
+                        }
                     }
                 }
             }
@@ -511,11 +550,12 @@ pub(crate) fn admit(
         let debt = state
             .debts
             .get(&slack.id)
-            .map(|&(_, debt, deadline)| (debt, deadline));
+            .map(|entry| (entry.debt, entry.deadline));
         let Decision::Wait(until) = state.schedule.decide(now, cost, &arrival, own, debt) else {
             let available_slack = state.schedule.min_slack(now, own);
             if available_slack.is_none() {
                 state.debts.remove(&slack.id);
+                state.overrun_through.remove(&slack.id);
             }
             return Some(AdmittedSite {
                 site,
@@ -943,5 +983,93 @@ mod tests {
             .recv_timeout(Duration::from_secs(1))
             .expect("second call enters once launchers exit");
         caller.join().expect("caller ends");
+    }
+
+    #[test]
+    fn duty_budgeted_slack_deduplicates_concurrent_thread_overruns_by_wall_union() {
+        let _serial = serial();
+        let launcher = Launcher::new();
+        // Duty fraction 0.25 => ratio = 3.0. Eight concurrent threads sharing one `StepSlack` all
+        // hold the gate for ~80ms over the SAME wall-clock span against <= 20ms slack.
+        // Without `overrun_through` union deduplication, 8 x 60ms x 3 = 1,440ms debt would hold
+        // back the follow-up call for > 1.4s. With union deduplication, total debt is only ~180ms.
+        let slack = StepSlack::with_duty_fraction(0.25);
+
+        let step1 = issue(&launcher, Instant::now() + Duration::from_millis(200));
+        let (done_tx, done_rx) = mpsc::channel();
+        let mut workers = Vec::new();
+        for _ in 0..8 {
+            let slack_bg = slack.clone();
+            let tx = done_tx.clone();
+            workers.push(
+                background::spawn(
+                    thread::Builder::new(),
+                    Admission::Slack(slack_bg),
+                    move |background| {
+                        let _first = call(background, Duration::from_millis(80));
+                        let _ = tx.send(());
+                    },
+                )
+                .expect("worker starts"),
+            );
+        }
+        drop(done_tx);
+
+        // Open a tight 20ms slack window and release `step1` so all 8 threads enter concurrently.
+        thread::sleep(Duration::from_millis(15));
+        let step2 = issue(&launcher, Instant::now() + Duration::from_millis(20));
+        drop(step1);
+        for _ in 0..8 {
+            done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("concurrent worker finishes");
+        }
+        for worker in workers {
+            worker.join().expect("worker joins");
+        }
+        drop(step2);
+
+        // Spawn a follow-up call under the same `StepSlack` while the launcher stays active with
+        // short 20ms steps: it must wait at least 80ms (debt > 0) yet enter well before 600ms
+        // (proving 1× ~180ms wall-union debt, NOT 8× ~1,440ms multiplied debt).
+        let follow_slack = slack.clone();
+        let (follow_tx, follow_rx) = mpsc::channel();
+        let follow_started = Instant::now();
+        let follower = background::spawn(
+            thread::Builder::new(),
+            Admission::Slack(follow_slack),
+            move |background| {
+                let entered = call(background, Duration::ZERO);
+                let _ = follow_tx.send(entered);
+            },
+        )
+        .expect("follower starts");
+
+        let mut active = issue(&launcher, Instant::now() + Duration::from_millis(20));
+        assert!(
+            follow_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "follow-up call must still wait for 1× union overrun debt"
+        );
+        let mut entered = None;
+        for _ in 0..30 {
+            if let Ok(ts) = follow_rx.recv_timeout(Duration::from_millis(20)) {
+                entered = Some(ts);
+                break;
+            }
+            drop(active);
+            active = issue(&launcher, Instant::now() + Duration::from_millis(20));
+        }
+        drop(active);
+        drop(launcher);
+        follower.join().expect("follower joins");
+
+        let entered = entered.expect(
+            "follow-up call must enter within ~180ms wall-union debt rather than 8× multiplied debt",
+        );
+        let waited = entered.saturating_duration_since(follow_started);
+        assert!(
+            waited < Duration::from_millis(600),
+            "expected ~180ms 1× union debt wait (not 8× ~1440ms), waited {waited:?}"
+        );
     }
 }
