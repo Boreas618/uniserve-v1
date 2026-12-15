@@ -5415,3 +5415,368 @@ async fn recover_closed_replicas_waits_for_active_loss_recovery_without_stopping
     assert!(leader.updater().in_flight().is_none());
     leader.begin_stopping();
 }
+
+/// Builds a single serving or expert worker group with the given `(host, cuda_ordinal)` ranks.
+fn test_worker_group(
+    id: &str,
+    role: proto::config::WorkerGroupRole,
+    ranks: &[(&str, u32)],
+) -> proto::config::WorkerGroupConfig {
+    proto::config::WorkerGroupConfig {
+        id: proto::config::WorkerGroupId(id.to_owned()),
+        role,
+        copies: 1,
+        ranks: ranks
+            .iter()
+            .map(|(host, ordinal)| proto::config::WorkerRank {
+                host: (*host).to_owned(),
+                device: proto::config::RankDevice::cuda(*ordinal),
+            })
+            .collect(),
+        mem_fraction_static: None,
+        queue_depth: proto::config::DEFAULT_QUEUE_DEPTH,
+        blocks: proto::config::WorkerGroupConfig::single_block("model", ranks.len()),
+    }
+}
+
+/// Builds one engine configuration (and launch args) on `engine_host` with `data_parallel`
+/// schedulers starting at `replica` ordinal and the specified worker groups.
+fn test_engine_launch(
+    replica: u32,
+    engine_host: &str,
+    data_parallel: usize,
+    worker_groups: Vec<proto::config::WorkerGroupConfig>,
+) -> (usize, proto::config::EngineArgs) {
+    let mut config = crate::config::engine_config(&crate::test_support::default_config()).unwrap();
+    config.parallel.engine_host = engine_host.to_owned();
+    config.parallel.data_parallel_size = std::num::NonZeroUsize::new(data_parallel).unwrap();
+    config.parallel.worker_groups = worker_groups;
+    let mut args = proto::config::EngineArgs::new(config);
+    args.replica = replica;
+    (usize::try_from(replica).unwrap(), args)
+}
+
+/// Verifies the exact end-to-end invariant between `BufferPool::owners_of` and
+/// `PrecopySource::target`: every owner in every predecessor serving group that overlaps at least
+/// one starting target engine on the same Storage Server is assigned to exactly one target
+/// scheduler (zero dropped, zero duplicated).
+fn assert_exact_precopy_coverage(
+    serving: &[EngineConfig],
+    starting: &[(usize, proto::config::EngineArgs)],
+    assigned: &[Vec<u32>],
+) {
+    assert_eq!(starting.len(), assigned.len());
+    for (session_idx, pred) in serving.iter().enumerate() {
+        let pred_host = pred.parallel.engine_host.as_str();
+        for (group_idx, group) in pred
+            .parallel
+            .worker_groups
+            .iter()
+            .filter(|g| g.role.serves_requests())
+            .enumerate()
+        {
+            let pred_devs: BTreeSet<(&str, proto::config::RankDevice)> = group
+                .ranks
+                .iter()
+                .map(|r| (r.host.as_str(), r.device))
+                .collect();
+
+            // Simulate `BufferPool::owners_of(target_engine)` for each starting engine.
+            let visible_targets: Vec<usize> = starting
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, args))| {
+                    if args.engine_config.parallel.engine_host != pred_host {
+                        return false;
+                    }
+                    args.engine_config
+                        .parallel
+                        .worker_groups
+                        .iter()
+                        .filter(|g| g.role.serves_requests())
+                        .flat_map(|g| g.ranks.iter())
+                        .any(|r| pred_devs.contains(&(r.host.as_str(), r.device)))
+                })
+                .map(|(pos, _)| pos)
+                .collect();
+
+            if visible_targets.is_empty() {
+                continue;
+            }
+
+            for owner in 0u64..64 {
+                let source = proto::request::wire::PrecopySource {
+                    session: u32::try_from(session_idx + 1).unwrap(),
+                    owner: u64::try_from(group_idx).unwrap() * 1000 + owner,
+                };
+                let mut claimers = Vec::new();
+                for &pos in &visible_targets {
+                    let (_, args) = &starting[pos];
+                    let dp = u32::try_from(args.engine_config.parallel.data_parallel_size.get())
+                        .unwrap();
+                    let targets = &assigned[pos];
+                    for local in 0..dp {
+                        let ordinal = args.replica + local;
+                        if source.target(targets) == Some(ordinal) {
+                            claimers.push(ordinal);
+                        }
+                    }
+                }
+                assert_eq!(
+                    claimers.len(),
+                    1,
+                    "session={} group={} owner={} expected exactly 1 claimer, got {:?} (visible_targets={:?}, assigned={:?})",
+                    source.session,
+                    group_idx,
+                    source.owner,
+                    claimers,
+                    visible_targets,
+                    assigned,
+                );
+            }
+        }
+    }
+}
+
+/// Precopy target assignment matches `BufferPool::owners_of`'s per-group device-overlap scoping
+/// across single-host and multi-host parallel topology transitions, avoiding double-sharding when
+/// a predecessor partitions a host's GPUs into disjoint serving groups (e.g. `DEP4 -> DP4`,
+/// `DP2TP2 -> DP4`, `DP2TP4 -> DP4TP2`, `DP4TP2 -> DP8`).
+#[test]
+fn precopy_targets_partition_by_device_overlap_components() {
+    use proto::config::WorkerGroupRole::{Experts, Model};
+
+    let h0 = "host-0";
+    let h1 = "host-1";
+
+    let tp4 = vec![
+        test_engine_launch(
+            0,
+            h0,
+            1,
+            vec![test_worker_group(
+                "model-0",
+                Model,
+                &[(h0, 0), (h0, 1), (h0, 2), (h0, 3)],
+            )],
+        )
+        .1
+        .engine_config,
+    ];
+    let dep4_launch = test_engine_launch(
+        0,
+        h0,
+        4,
+        vec![
+            test_worker_group("model-0", Model, &[(h0, 0)]),
+            test_worker_group("model-1", Model, &[(h0, 1)]),
+            test_worker_group("model-2", Model, &[(h0, 2)]),
+            test_worker_group("model-3", Model, &[(h0, 3)]),
+            // Dedicated expert group spanning all 4 GPUs does not serve requests and is not
+            // registered as a BufferPool group; it must not merge the four serving components.
+            test_worker_group("experts", Experts, &[(h0, 0), (h0, 1), (h0, 2), (h0, 3)]),
+        ],
+    );
+    let dep4 = vec![dep4_launch.1.engine_config.clone()];
+    let dp4_launches: Vec<_> = (0..4u32)
+        .map(|i| {
+            test_engine_launch(
+                i,
+                h0,
+                1,
+                vec![test_worker_group("model-0", Model, &[(h0, i)])],
+            )
+        })
+        .collect();
+    let dp4: Vec<_> = dp4_launches
+        .iter()
+        .map(|(_, args)| args.engine_config.clone())
+        .collect();
+    let dp2tp2 = vec![
+        test_engine_launch(
+            0,
+            h0,
+            1,
+            vec![test_worker_group("model-0", Model, &[(h0, 0), (h0, 1)])],
+        )
+        .1
+        .engine_config,
+        test_engine_launch(
+            1,
+            h0,
+            1,
+            vec![test_worker_group("model-0", Model, &[(h0, 2), (h0, 3)])],
+        )
+        .1
+        .engine_config,
+    ];
+
+    // 1. TP4 -> DP4: all four targets share the single TP4 group -> [0, 1, 2, 3].
+    let got = precopy_targets_for(&tp4, &dp4_launches).unwrap();
+    assert_eq!(got, vec![vec![0, 1, 2, 3]; 4]);
+    assert_exact_precopy_coverage(&tp4, &dp4_launches, &got);
+
+    // 2. DEP4 -> DP4: four disjoint predecessor serving groups -> [0], [1], [2], [3].
+    let got = precopy_targets_for(&dep4, &dp4_launches).unwrap();
+    assert_eq!(got, vec![vec![0], vec![1], vec![2], vec![3]]);
+    assert_exact_precopy_coverage(&dep4, &dp4_launches, &got);
+
+    // 3. DP2TP2 -> DP4: two predecessor groups -> [0, 1], [0, 1], [2, 3], [2, 3].
+    let got = precopy_targets_for(&dp2tp2, &dp4_launches).unwrap();
+    assert_eq!(got, vec![vec![0, 1], vec![0, 1], vec![2, 3], vec![2, 3]]);
+    assert_exact_precopy_coverage(&dp2tp2, &dp4_launches, &got);
+
+    // 4. DP4 -> DEP4: single target engine with 4 schedulers overlaps all 4 DP4 replicas.
+    let dep4_starting = vec![dep4_launch];
+    let got = precopy_targets_for(&dp4, &dep4_starting).unwrap();
+    assert_eq!(got, vec![vec![0, 1, 2, 3]]);
+    assert_exact_precopy_coverage(&dp4, &dep4_starting, &got);
+
+    // 5. DP4 -> TP4: single target engine with 1 scheduler.
+    let tp4_starting = vec![test_engine_launch(
+        0,
+        h0,
+        1,
+        vec![test_worker_group(
+            "model-0",
+            Model,
+            &[(h0, 0), (h0, 1), (h0, 2), (h0, 3)],
+        )],
+    )];
+    let got = precopy_targets_for(&dp4, &tp4_starting).unwrap();
+    assert_eq!(got, vec![vec![0]]);
+    assert_exact_precopy_coverage(&dp4, &tp4_starting, &got);
+
+    // 6. DP4 -> DP4: four independent 1-to-1 components.
+    let got = precopy_targets_for(&dp4, &dp4_launches).unwrap();
+    assert_eq!(got, vec![vec![0], vec![1], vec![2], vec![3]]);
+    assert_exact_precopy_coverage(&dp4, &dp4_launches, &got);
+
+    // 7. Single-host 8-GPU DP2TP4 -> DP4TP2: two components [0, 1] and [2, 3].
+    let dp2tp4_8gpu = vec![
+        test_engine_launch(
+            0,
+            h0,
+            1,
+            vec![test_worker_group(
+                "model-0",
+                Model,
+                &[(h0, 0), (h0, 1), (h0, 2), (h0, 3)],
+            )],
+        )
+        .1
+        .engine_config,
+        test_engine_launch(
+            1,
+            h0,
+            1,
+            vec![test_worker_group(
+                "model-0",
+                Model,
+                &[(h0, 4), (h0, 5), (h0, 6), (h0, 7)],
+            )],
+        )
+        .1
+        .engine_config,
+    ];
+    let dp4tp2_8gpu_launches: Vec<_> = (0..4u32)
+        .map(|i| {
+            test_engine_launch(
+                i,
+                h0,
+                1,
+                vec![test_worker_group(
+                    "model-0",
+                    Model,
+                    &[(h0, i * 2), (h0, i * 2 + 1)],
+                )],
+            )
+        })
+        .collect();
+    let dp4tp2_8gpu: Vec<_> = dp4tp2_8gpu_launches
+        .iter()
+        .map(|(_, args)| args.engine_config.clone())
+        .collect();
+    let got = precopy_targets_for(&dp2tp4_8gpu, &dp4tp2_8gpu_launches).unwrap();
+    assert_eq!(got, vec![vec![0, 1], vec![0, 1], vec![2, 3], vec![2, 3]]);
+    assert_exact_precopy_coverage(&dp2tp4_8gpu, &dp4tp2_8gpu_launches, &got);
+
+    // 8. Single-host 8-GPU DP4TP2 -> DP8: four components [0, 1], [2, 3], [4, 5], [6, 7].
+    let dp8_launches: Vec<_> = (0..8u32)
+        .map(|i| {
+            test_engine_launch(
+                i,
+                h0,
+                1,
+                vec![test_worker_group("model-0", Model, &[(h0, i)])],
+            )
+        })
+        .collect();
+    let got = precopy_targets_for(&dp4tp2_8gpu, &dp8_launches).unwrap();
+    assert_eq!(
+        got,
+        vec![
+            vec![0, 1],
+            vec![0, 1],
+            vec![2, 3],
+            vec![2, 3],
+            vec![4, 5],
+            vec![4, 5],
+            vec![6, 7],
+            vec![6, 7],
+        ]
+    );
+    assert_exact_precopy_coverage(&dp4tp2_8gpu, &dp8_launches, &got);
+
+    // 9. Multi-host isolation: 2-host TP8 (engine_host = host-0) -> DP2TP4 (host-0 and host-1)
+    // keeps each Storage Server scoped to its own targets, and a target on a host with no
+    // overlapping predecessor falls back to its own ordinals.
+    let tp8_2host = vec![
+        test_engine_launch(
+            0,
+            h0,
+            1,
+            vec![test_worker_group(
+                "model-0",
+                Model,
+                &[
+                    (h0, 0),
+                    (h0, 1),
+                    (h0, 2),
+                    (h0, 3),
+                    (h1, 0),
+                    (h1, 1),
+                    (h1, 2),
+                    (h1, 3),
+                ],
+            )],
+        )
+        .1
+        .engine_config,
+    ];
+    let dp2tp4_2host_launches = vec![
+        test_engine_launch(
+            0,
+            h0,
+            1,
+            vec![test_worker_group(
+                "model-0",
+                Model,
+                &[(h0, 0), (h0, 1), (h0, 2), (h0, 3)],
+            )],
+        ),
+        test_engine_launch(
+            1,
+            h1,
+            1,
+            vec![test_worker_group(
+                "model-0",
+                Model,
+                &[(h1, 0), (h1, 1), (h1, 2), (h1, 3)],
+            )],
+        ),
+    ];
+    let got = precopy_targets_for(&tp8_2host, &dp2tp4_2host_launches).unwrap();
+    assert_eq!(got, vec![vec![0], vec![1]]);
+    assert_exact_precopy_coverage(&tp8_2host, &dp2tp4_2host_launches, &got);
+}

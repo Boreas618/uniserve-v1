@@ -17,7 +17,7 @@
 //!   generation form, inside the serving engines;
 //! - step options: in place, at the engines' next step or immediately in the daemon.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -548,6 +548,135 @@ pub(crate) fn predecessor_serving(
         active_rows,
         precopy_targets: Vec::new(),
     }
+}
+
+/// Finds the union-find root of `node` with path halving.
+fn find_root(parent: &mut [usize], mut node: usize) -> usize {
+    while parent[node] != node {
+        parent[node] = parent[parent[node]];
+        node = parent[node];
+    }
+    node
+}
+
+/// The ordered scheduler ordinals (`precopy_targets`) assigned to each starting target engine in
+/// `starting`, matching the device-overlap scoping of `BufferPool::owners_of`.
+///
+/// Each target engine opens one buffer-pool session on `parallel.engine_host`'s Storage Server and
+/// receives owners from every predecessor serving group on that same Storage Server whose ranks
+/// share at least one `(host, device)` with any serving group of the target engine. Giving every
+/// starting scheduler on a host the same flat list double-shards whenever a predecessor's serving
+/// groups partition the host's GPUs across separate target engines (for example `DEP4 -> DP4`,
+/// `DP2TP2 -> DP4`, `DP2TP4 -> DP4TP2`, or `DP4TP2 -> DP8`), dropping every owner hashed to a
+/// sibling target whose `owners_of` listing never includes that predecessor group.
+///
+/// On each Storage Server (`engine_host`), two starting target engines share predecessor owners if
+/// and only if they lie in the same connected component of the bipartite overlap graph between
+/// starting target engines (represented by the union of their serving groups' `(host, device)`
+/// ranks) and serving predecessor groups (each represented by its own `(host, device)` ranks). Each
+/// target engine receives the sorted scheduler ordinals of its connected component, which reduces
+/// to its own scheduler ordinals when it overlaps no predecessor serving group.
+fn precopy_targets_for(
+    serving: &[EngineConfig],
+    starting: &[(usize, proto::config::EngineArgs)],
+) -> Result<Vec<Vec<u32>>, UpdateError> {
+    let refused = |error: anyhow::Error| UpdateError::Refused(format!("{error:#}"));
+
+    let mut own_ordinals: Vec<Vec<u32>> = Vec::with_capacity(starting.len());
+    let mut target_devices: Vec<BTreeSet<(&str, proto::config::RankDevice)>> =
+        Vec::with_capacity(starting.len());
+    let mut targets_by_host: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+
+    for (pos, (_, args)) in starting.iter().enumerate() {
+        let parallel = &args.engine_config.parallel;
+        let count =
+            u32::try_from(parallel.data_parallel_size.get()).map_err(|e| refused(e.into()))?;
+        let ordinals: Vec<u32> = (0..count).map(|local| args.replica + local).collect();
+        let devices: BTreeSet<(&str, proto::config::RankDevice)> = parallel
+            .worker_groups
+            .iter()
+            .filter(|group| group.role.serves_requests())
+            .flat_map(|group| group.ranks.iter())
+            .map(|rank| (rank.host.as_str(), rank.device))
+            .collect();
+
+        own_ordinals.push(ordinals);
+        target_devices.push(devices);
+        targets_by_host
+            .entry(parallel.engine_host.as_str())
+            .or_default()
+            .push(pos);
+    }
+
+    // Group serving predecessor groups by their Storage Server host (`engine_host`), keeping each
+    // serving group distinct so a multi-scheduler engine (such as DEP4) exposes one device set per
+    // BufferPool group rather than one host-wide union.
+    let mut pred_groups_by_host: BTreeMap<&str, Vec<BTreeSet<(&str, proto::config::RankDevice)>>> =
+        BTreeMap::new();
+    for config in serving {
+        let entry = pred_groups_by_host
+            .entry(config.parallel.engine_host.as_str())
+            .or_default();
+        for group in config
+            .parallel
+            .worker_groups
+            .iter()
+            .filter(|group| group.role.serves_requests())
+        {
+            let devices: BTreeSet<(&str, proto::config::RankDevice)> = group
+                .ranks
+                .iter()
+                .map(|rank| (rank.host.as_str(), rank.device))
+                .collect();
+            if !devices.is_empty() {
+                entry.push(devices);
+            }
+        }
+    }
+
+    let mut parent: Vec<usize> = (0..starting.len()).collect();
+    for (host, target_indices) in &targets_by_host {
+        let Some(pred_groups) = pred_groups_by_host.get(host) else {
+            continue;
+        };
+        for pred_devices in pred_groups {
+            let mut first_overlapping: Option<usize> = None;
+            for &pos in target_indices {
+                if !target_devices[pos].is_disjoint(pred_devices) {
+                    match first_overlapping {
+                        Some(first) => {
+                            let ra = find_root(&mut parent, first);
+                            let rb = find_root(&mut parent, pos);
+                            if ra != rb {
+                                parent[rb] = ra;
+                            }
+                        }
+                        None => first_overlapping = Some(pos),
+                    }
+                }
+            }
+        }
+    }
+
+    let mut component_ordinals: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+    for (pos, ordinals) in own_ordinals.iter().enumerate() {
+        let root = find_root(&mut parent, pos);
+        component_ordinals
+            .entry(root)
+            .or_default()
+            .extend(ordinals.iter().copied());
+    }
+    for ordinals in component_ordinals.values_mut() {
+        ordinals.sort_unstable();
+        ordinals.dedup();
+    }
+
+    Ok((0..starting.len())
+        .map(|pos| {
+            let root = find_root(&mut parent, pos);
+            component_ordinals[&root].clone()
+        })
+        .collect())
 }
 
 /// Each of `replicas` as an epoch change sides it ([`Rollout::of`]): the launch its engine serves
@@ -1503,6 +1632,15 @@ impl Leader {
 
         let launches = epoch_launches(&engine, target_epoch, revision).map_err(refused)?;
         let found = serving_of(&replicas)?;
+        let serving_configs: Vec<EngineConfig> = found
+            .iter()
+            .filter_map(|replica| {
+                replica
+                    .launch
+                    .as_ref()
+                    .map(|launch| launch.engine_config.clone())
+            })
+            .collect();
         let target_count = launches.len();
         let Rollout {
             moved,
@@ -1522,20 +1660,11 @@ impl Leader {
             acc.saturating_add(replica.active_rows())
         });
         let same_replica_count = target_count == replicas.len();
-        // Independent replicas have one scheduler each. An expert union has several
-        // schedulers in one engine. Only starting schedulers on the same storage
-        // server can share its source listing, which uses host-local session ids.
-        let mut targets = std::collections::BTreeMap::<&str, Vec<u32>>::new();
-        for (_, args) in &starting {
-            let parallel = &args.engine_config.parallel;
-            let ordinals = targets.entry(&parallel.engine_host).or_default();
-            let count =
-                u32::try_from(parallel.data_parallel_size.get()).map_err(|e| refused(e.into()))?;
-            ordinals.extend((0..count).map(|local| args.replica + local));
-        }
+        let precopy_targets = precopy_targets_for(&serving_configs, &starting)?;
         let predecessors: Vec<proto::request::wire::Predecessor> = starting
             .iter()
-            .map(|(index, args)| {
+            .zip(precopy_targets)
+            .map(|((index, _), precopy_targets)| {
                 let replica = replicas.get(*index);
                 let predecessor = replica.unwrap_or(&replicas[0]);
                 let served = predecessor.served();
@@ -1561,8 +1690,7 @@ impl Leader {
                     warm_sampled,
                     active_rows,
                 );
-                source.precopy_targets =
-                    targets[args.engine_config.parallel.engine_host.as_str()].clone();
+                source.precopy_targets = precopy_targets;
                 source
             })
             .collect();
