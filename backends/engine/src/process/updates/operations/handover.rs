@@ -793,8 +793,18 @@ impl Region {
 /// The KV regions of the epoch that span `gpu` and can give segments back.
 fn regions_on(parts: &Parts<'_>, gpu: [u8; 16]) -> Result<Vec<Region>> {
     let gpu_groups = parts.binding.groups_on_gpu(gpu);
-    let _held = parts.binding.restructuring_groups(&gpu_groups);
     let (open, opened) = epoch::session(parts.head)?;
+    // Acquire the structural lock for every group spanned by any KV region touching `gpu` in
+    // ascending `GroupId` order so `dual_layout` never reads a multi-group region half-locked.
+    let mut lock_groups: BTreeSet<GroupId> = gpu_groups.iter().copied().collect();
+    for index in epoch::kv_regions(&open) {
+        let groups = epoch::groups_of(&open, index);
+        if gpu_groups.is_empty() || groups.iter().any(|group| gpu_groups.contains(group)) {
+            lock_groups.extend(groups);
+        }
+    }
+    let lock_groups: Vec<GroupId> = lock_groups.into_iter().collect();
+    let _held = parts.binding.restructuring_groups(&lock_groups);
     let dual_mutable = epoch::dual_mutable_regions(&open);
     let retained_regions = reclaim::retained_regions(&open);
     let mut regions = Vec::new();
@@ -998,7 +1008,14 @@ impl Writable {
 
 /// The writable half of `region`'s dual arena, or `None` when `region` is no dual arena's
 /// read-only half.
-fn writable_of(parts: &Parts<'_>, region: &Region) -> Result<Option<Writable>> {
+///
+/// Requires the caller to hold [`Restructuring`] for `region.groups` so cross-rank and cross-host
+/// `dual_layout` snapshots never observe a mid-flight peer grow, shrink, or park.
+fn writable_of(
+    parts: &Parts<'_>,
+    _held: &Restructuring<'_>,
+    region: &Region,
+) -> Result<Option<Writable>> {
     if region.unsegmented {
         return Ok(None);
     }
@@ -1077,7 +1094,7 @@ fn give_back(
 /// slots), so no request holds the return. Returns whether the dual pool's layout changed.
 fn return_unheld(parts: &Parts<'_>, region: &Region) -> Result<bool> {
     let mut held = parts.binding.restructuring_groups(&region.groups);
-    let Some(writable) = writable_of(parts, region)? else {
+    let Some(writable) = writable_of(parts, &held, region)? else {
         return Ok(false);
     };
     if writable.layout.peer_borrowed == 0 {
@@ -1104,23 +1121,30 @@ fn return_unheld(parts: &Parts<'_>, region: &Region) -> Result<bool> {
 
 /// Fences the writable half of `region`'s dual arena ([`Writable::fence_ranges`]) and reads the
 /// requests whose pages block relocation: pages overlapping borrowed slots, plus fixed or
-/// non-relocatable pages in mover slots. `None` when `region` is no dual arena's read-only half
-/// or its writable half borrows none of its handles, so its return waits for nobody.
+/// non-relocatable pages in mover slots. Returns `(tier1_fence, blocked_holders)` where
+/// `tier1_fence` carries the writable peer's `(region, fence_ranges)` whenever `region` is a dual
+/// arena's read-only half and `blocked_holders` is `None` when its writable half borrows none of
+/// its handles.
 ///
 /// The hole fence is sent under the structural lock the layout is read under: a handle the
 /// writable half borrows after the read is mapped only once the fence stands in its scheduler, so
 /// no page lands in any borrowed hole or past the mapped end, while owned slots stay usable.
+#[allow(clippy::type_complexity)]
 fn fence_writable(
     parts: &Parts<'_>,
     region: &Region,
     rw_tail_floors: &BTreeMap<u8, u64>,
-) -> Result<Option<(usize, SegmentHolders)>> {
-    let writable = {
-        let _held = parts.binding.restructuring_groups(&region.groups);
-        let Some(writable) = writable_of(parts, region)? else {
-            return Ok(None);
+) -> Result<(
+    Option<(u8, Vec<(u64, u64)>)>,
+    Option<(usize, SegmentHolders)>,
+)> {
+    let (writable, tier1_fence) = {
+        let held = parts.binding.restructuring_groups(&region.groups);
+        let Some(writable) = writable_of(parts, &held, region)? else {
+            return Ok((None, None));
         };
-        let mut ranges = writable.fence_ranges();
+        let fence_ranges = writable.fence_ranges();
+        let mut ranges = fence_ranges.clone();
         if let Some(&tail_start) = rw_tail_floors.get(&writable.region) {
             ranges.push((tail_start, u64::MAX));
         }
@@ -1128,10 +1152,11 @@ fn fence_writable(
             .inbox(parts)?
             .send(Message::Fence(writable.region, ranges))
             .map_err(|_| stopped(writable.scheduler))?;
-        writable
+        let writable_region = writable.region;
+        (writable, Some((writable_region, fence_ranges)))
     };
     if writable.layout.peer_borrowed == 0 {
-        return Ok(None);
+        return Ok((tier1_fence, None));
     }
     let inbox = writable.inbox(parts)?;
     let borrowed = writable.borrowed_ranges();
@@ -1156,7 +1181,7 @@ fn fence_writable(
             reply,
         }
     })?;
-    Ok(Some((writable.scheduler, found)))
+    Ok((tier1_fence, Some((writable.scheduler, found))))
 }
 
 /// Asks `inbox` and waits for its one reply.
@@ -1559,13 +1584,14 @@ pub(crate) fn describe_release(
         if !takes && !planned.contains_key(&region.number) {
             continue;
         }
-        if let Some(writable) = writable_of(parts, region)? {
+        let (tier1_fence, fenced) = fence_writable(parts, region, &tail_floors)?;
+        if let Some((writable_region, ranges)) = tier1_fence {
             tier1_writable_fences
-                .entry(writable.region)
+                .entry(writable_region)
                 .or_default()
-                .extend(writable.fence_ranges());
+                .extend(ranges);
         }
-        let Some((scheduler, found)) = fence_writable(parts, region, &tail_floors)? else {
+        let Some((scheduler, found)) = fenced else {
             continue;
         };
         if found.foreign {
@@ -1862,13 +1888,17 @@ pub(crate) fn describe_release(
     // read-only peer (`kv_ro`, if any), so neither overwrites the other.
     let mut peer_writable_fences: BTreeMap<u8, Vec<(u64, u64)>> = BTreeMap::new();
     for region in &regions {
-        if lowest.contains_key(&region.number)
-            && let Some(writable) = writable_of(parts, region)?
-        {
-            peer_writable_fences
-                .entry(writable.region)
-                .or_default()
-                .extend(writable.fence_ranges());
+        if lowest.contains_key(&region.number) {
+            let writable = {
+                let held = parts.binding.restructuring_groups(&region.groups);
+                writable_of(parts, &held, region)?
+            };
+            if let Some(writable) = writable {
+                peer_writable_fences
+                    .entry(writable.region)
+                    .or_default()
+                    .extend(writable.fence_ranges());
+            }
         }
     }
     for region in &regions {
@@ -1889,7 +1919,11 @@ pub(crate) fn describe_release(
             .map_err(|_| stopped(region.scheduler))?;
     }
     for region in unplanned {
-        if let Some(writable) = writable_of(parts, region)?
+        let writable = {
+            let held = parts.binding.restructuring_groups(&region.groups);
+            writable_of(parts, &held, region)?
+        };
+        if let Some(writable) = writable
             && !regions.iter().any(|r| r.number == writable.region)
         {
             writable
@@ -2125,7 +2159,7 @@ fn detach_release_tail(
         // from the floor on hold no page: the requests that held one were handed over, its cached
         // blocks there were demoted, and its bound keeps every new page below the floor. A handle
         // it borrowed after its tail was emptied lies above the floor and holds no page either.
-        if let Some(writable) = writable_of(parts, region)?
+        if let Some(writable) = writable_of(parts, &held, region)?
             && writable.layout.peer_borrowed > 0
         {
             let refused = match give_back(parts, &mut held, region, &writable)? {
@@ -2180,8 +2214,8 @@ fn detach_release_tail(
                 .binding
                 .segment_tables(&region.groups, region.number)?,
         );
-        let peer_reborrowed =
-            writable_of(parts, region)?.is_some_and(|writable| writable.layout.peer_borrowed > 0);
+        let peer_reborrowed = writable_of(parts, &held, region)?
+            .is_some_and(|writable| writable.layout.peer_borrowed > 0);
         if !region_grew_while_unlocked(
             layout_before.as_ref(),
             layout_after.as_ref(),
@@ -2280,7 +2314,7 @@ fn detach_release_tail(
     // The writable half's fence follows what the plans still hold of this region (plus any
     // remaining planned tail of the writable half itself): its floor or the end of what it maps
     // now that its own handles are mapped again, or none once no plan holds either.
-    if let Some(writable) = writable_of(parts, region)? {
+    if let Some(writable) = writable_of(parts, &held, region)? {
         let (ro_planned, rw_lowest) = {
             let plans = lock(parts.plans);
             let mut ro_planned = false;
@@ -2373,7 +2407,10 @@ fn region_grew_while_unlocked(
 /// borrowed slots. A running request's blocking page found there is a broken plan, and the
 /// release fails with it rather than wait for a request no command names.
 fn empty_writable_tail(parts: &Parts<'_>, gpu: [u8; 16], region: &Region) -> Result<()> {
-    let Some(writable) = writable_of(parts, region)? else {
+    let Some(writable) = ({
+        let held = parts.binding.restructuring_groups(&region.groups);
+        writable_of(parts, &held, region)?
+    }) else {
         return Ok(());
     };
     if writable.layout.peer_borrowed == 0 {

@@ -4369,3 +4369,230 @@ fn describe_release_superseded_by_wire_later_lift_short_circuits_with_empty_plan
     drop(head);
     drop(server);
 }
+
+/// Regression for E08 `ranks disagree on dual-arena reclaim state`:
+/// Every `writable_of` (`dual_layout`) snapshot inside `handover::describe_release` must hold
+/// `WeightBinding::restructuring_groups(&region.groups)` so a concurrent peer `kv_rw` grow
+/// updating ranks/hosts one by one under `restructuring_groups` can never be observed half-way
+/// through (`peer_mapped: 4 vs 6`).
+#[test]
+fn describe_release_serializes_writable_of_behind_restructuring_during_concurrent_peer_grow() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use storage::protocol::ReleaseStep;
+
+    use super::handover::{self, Parts, Plans};
+    use crate::executor::messages::{
+        DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
+    };
+    use crate::executor::peers::{Liveness, Remote, accept, register};
+    use crate::scheduler::SegmentHolders;
+    use crate::storage::pool::info::{CacheSegment, CacheTable, DualLayout};
+
+    let server = StorageServer::start();
+    let head = head(&server, 1);
+    let _pairs = head.open(two_region_dual_open(1)).unwrap();
+    let (_, opened) = head.session().unwrap();
+    let rw_num = opened.regions[0].0;
+    let ro_num = opened.regions[1].0;
+    let config = testkit::serving::launch().engine_config;
+    let gpu = [0x97_u8; 16];
+
+    type StatedPlan = (Vec<ReleaseStep>, bool, usize);
+
+    let rw_mapped_1 = Arc::new(AtomicU32::new(4));
+    let rw_mapped_2 = Arc::new(AtomicU32::new(4));
+    let stated: Arc<Mutex<Vec<StatedPlan>>> = Arc::default();
+
+    let spawn_peer =
+        |peer_rank: u32, rw_mapped: Arc<AtomicU32>, stated_bg: Arc<Mutex<Vec<StatedPlan>>>| {
+            let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = listener.endpoint().to_string();
+            let thread = std::thread::spawn(move || {
+                let mut channel = register(&address, peer_rank, 1, LONG).unwrap();
+                loop {
+                    let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                        continue;
+                    };
+                    let operation = match request {
+                        MainProcessRequest::Data { operation } => operation,
+                        MainProcessRequest::Close => return,
+                        other => panic!("unexpected peer request: {other:?}"),
+                    };
+                    let cur_rw = rw_mapped.load(Ordering::Acquire);
+                    let cur_ro = 4_u32;
+                    let reply = match &operation {
+                        DataOperation::DeviceRooms { .. } => OperatedReply::DeviceRooms(vec![(
+                            gpu,
+                            crate::process::topology::binding::Room {
+                                quota: 1 << 30,
+                                free: 1 << 30,
+                                elsewhere: 0,
+                                quota_deficit: 0,
+                            },
+                            UNIT_BYTES,
+                        )]),
+                        DataOperation::SegmentTables { region, .. } => {
+                            let mapped = if *region == ro_num { cur_ro } else { cur_rw };
+                            let segments = (0..mapped)
+                                .map(|ordinal| CacheSegment {
+                                    epoch: 1,
+                                    ordinal,
+                                    units: SEGMENT_UNITS,
+                                })
+                                .collect();
+                            OperatedReply::Tables(vec![Some(CacheTable {
+                                segments,
+                                held: mapped,
+                                mapped,
+                            })])
+                        }
+                        DataOperation::DualLayout { region, .. } => {
+                            let (mapped, peer_mapped, peer_region) = if *region == ro_num {
+                                (cur_ro, cur_rw, rw_num)
+                            } else {
+                                (cur_rw, cur_ro, ro_num)
+                            };
+                            OperatedReply::DualLayout(Some(DualLayout {
+                                peer_region,
+                                mapped,
+                                peer_mapped,
+                                peer_borrowed: 0,
+                                peer_borrowed_floor: peer_mapped,
+                                peer_borrowed_slots: Vec::new(),
+                                peer_relocation_aliases: Vec::new(),
+                                parked_owned: 0,
+                                peer_parked_owned: 0,
+                                borrowed_tail: 0,
+                                owned: mapped,
+                                seg_units: SEGMENT_UNITS,
+                            }))
+                        }
+                        DataOperation::ReclaimGpuInfo { .. } => OperatedReply::ReclaimGpuInfo(
+                            crate::storage::client::ReclaimGpuInfo::default(),
+                        ),
+                        DataOperation::ReportReleasePlan {
+                            steps,
+                            complete,
+                            lends,
+                            ..
+                        } => {
+                            stated_bg
+                                .lock()
+                                .unwrap()
+                                .push((steps.clone(), *complete, lends.len()));
+                            OperatedReply::Unit
+                        }
+                        other => panic!("unexpected peer operation: {other:?}"),
+                    };
+                    channel
+                        .deliver(&FromPeer {
+                            id,
+                            response: MainProcessResponse::Operated { reply },
+                        })
+                        .unwrap();
+                }
+            });
+            let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+            let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+            (remote, thread)
+        };
+
+    let (remote1, thread1) = spawn_peer(1, Arc::clone(&rw_mapped_1), Arc::clone(&stated));
+    let (remote2, thread2) = spawn_peer(2, Arc::clone(&rw_mapped_2), Arc::clone(&stated));
+    let binding = Arc::new(WeightBinding::new(
+        Vec::new(),
+        Target::of(&config, BTreeMap::new()),
+        vec![
+            (vec![GROUP], Arc::clone(&remote1)),
+            (vec![GROUP], Arc::clone(&remote2)),
+        ],
+    ));
+    binding.record_peer_gpu(1, gpu);
+    binding.record_peer_gpu(2, gpu);
+
+    let (holders_tx, holders_rx) = crossbeam_channel::bounded::<()>(1);
+    let (torn_tx, torn_rx) = crossbeam_channel::bounded::<()>(1);
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let scheduler = std::thread::spawn(move || {
+        let mut triggered_grow = false;
+        while let Ok(message) = rx.recv() {
+            match message {
+                Message::TailPages(region, _, reply) => {
+                    let _ = reply.send(storage::protocol::TailPages {
+                        arena: u32::from(region),
+                        groups: vec![GROUP],
+                        offsets: Vec::new(),
+                    });
+                }
+                Message::Holders(_, starts, _, reply) => {
+                    if !triggered_grow {
+                        triggered_grow = true;
+                        let _ = holders_tx.send(());
+                        // Wait until the concurrent grow holds `restructuring_groups` with peer 1
+                        // already updated to 6 while peer 2 is still at 4, then let
+                        // `describe_release` advance straight into `fence_writable`/`writable_of`.
+                        let _ = torn_rx.recv_timeout(LONG);
+                    }
+                    let _ = reply.send(vec![SegmentHolders::default(); starts.len()]);
+                }
+                Message::Lends(reply) => {
+                    let _ = reply.send(Vec::new());
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let binding_grow = Arc::clone(&binding);
+    let rw1_grow = Arc::clone(&rw_mapped_1);
+    let rw2_grow = Arc::clone(&rw_mapped_2);
+    let grow_thread = std::thread::spawn(move || {
+        holders_rx.recv_timeout(LONG).unwrap();
+        let _held = binding_grow.restructuring_groups(&[GROUP]);
+        // Torn mid-grow window: peer 1 updated to 6 while peer 2 is still at 4.
+        rw1_grow.store(6, Ordering::Release);
+        torn_tx.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        rw2_grow.store(6, Ordering::Release);
+    });
+
+    let switch_host = Mutex::new(super::reclaim::ReclaimState::default());
+    let plans = Mutex::new(Plans::default());
+    let need = 2 * u64::from(SEGMENT_UNITS) * UNIT_BYTES;
+    let seq = plans.lock().unwrap().record_describe();
+
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let parts = Parts {
+            background,
+            schedulers: std::slice::from_ref(&tx),
+            head: &head,
+            binding: &binding,
+            switch_host: &switch_host,
+            config: &config,
+            plans: &plans,
+        };
+        handover::describe_release(&parts, gpu, need, Some(seq)).expect(
+            "describe_release must serialize behind restructuring_groups without torn read",
+        );
+    });
+
+    grow_thread.join().unwrap();
+    let (steps, _, _) = stated
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("describe_release must state its release plan");
+    assert_eq!(steps.len(), 2);
+
+    drop(tx);
+    scheduler.join().unwrap();
+    drop(binding);
+    remote1.close();
+    remote2.close();
+    thread1.join().unwrap();
+    thread2.join().unwrap();
+    drop(head);
+    drop(server);
+}

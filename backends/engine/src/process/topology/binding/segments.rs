@@ -1173,11 +1173,16 @@ impl WeightBinding {
     }
 
     /// [`Self::segment_tables`] of this process's ranks.
+    ///
+    /// Acquires per-rank `vmm_gates` in ascending rank order so multi-rank table snapshots never
+    /// observe a half-committed `create_of`, `release_of_deferred`, or dual-pool mutation.
     pub(super) fn segment_tables_here(
         &self,
         groups: &[GroupId],
         region: u8,
     ) -> Vec<Option<CacheTable>> {
+        let vmm_gates = self.vmm_gates(Some(groups));
+        let _vmm_guards: Vec<_> = vmm_gates.iter().map(|gate| lock(gate)).collect();
         self.ranks
             .iter()
             .filter(|rank| rank.of(groups))
@@ -1695,6 +1700,8 @@ impl WeightBinding {
         groups: &[GroupId],
         region: u8,
     ) -> Result<Option<(u32, u32, u32, u32)>> {
+        let vmm_gates = self.vmm_gates(Some(groups));
+        let _vmm_guards: Vec<_> = vmm_gates.iter().map(|gate| lock(gate)).collect();
         let mut expected: Option<(u32, u32, u32, u32)> = None;
         for rank in &self.ranks {
             if !rank.of(groups) {
@@ -2116,6 +2123,8 @@ impl WeightBinding {
     }
 
     fn dual_reclaim_info_here(&self, groups: &[GroupId], region: u8) -> Result<Option<DualLayout>> {
+        let vmm_gates = self.vmm_gates(Some(groups));
+        let _vmm_guards: Vec<_> = vmm_gates.iter().map(|gate| lock(gate)).collect();
         let mut expected: Option<DualLayout> = None;
         for rank in &self.ranks {
             if !rank.of(groups) {
