@@ -631,17 +631,26 @@ mod tests {
             ROUTED_MAX_EXPERTS
         );
 
-        // Engram sharded mailbox covers high-concurrency 4-token verify up to c80 (320 tokens)
-        // and spread overlap matches it; router overlap stays at 256 (`kMaxWords = 8` in SMEM).
+        // High-concurrency 4-token speculative verify overlap caps uniformly cover up to c80
+        // (`320` tokens = `10 * 32` router bitmask words = `5 * 64` SharedDown M-tiles).
         const {
             assert!(ENGRAM_SHARDED_MAX_ROWS == 320);
             assert!(ENGRAM_SHARDED_MAX_ROWS >= ENGRAM_FUSED_WKV_MAX_ROWS);
             assert!(hyper::SPREAD_OVERLAP_MAX_TOKENS == 320);
+            assert!(router::ROUTER_ROUTE_ALIGN_MAX_TOKENS == 320);
+            assert!(shared::SHARED_DOWN_OVERLAP_MAX_TOKENS == 320);
+            assert!(shared::SHARED_DOWN_OVERLAP_MAX_TOKENS == 5 * SHARED_OVERLAP_TCGEN05_BM);
+            assert!(moe::SHARED_UP_DSMEM_MAX_ROWS == 320);
         }
         let router_overlap = include_str!("../../kernels/router_overlap_sm100.cu");
         assert_eq!(
-            eval_cuda_expr(cuda_constexpr_rhs(router_overlap, "kMaxWords")) * 32,
-            256
+            eval_cuda_expr(cuda_constexpr_rhs(router_overlap, "kMaxAlignWords")) * 32,
+            router::ROUTER_ROUTE_ALIGN_MAX_TOKENS
+        );
+        let shared_up = include_str!("../../kernels/moe_shared_up_sm100.cu");
+        assert_eq!(
+            eval_cuda_expr(cuda_constexpr_rhs(shared_up, "kSharedUpDsmemMaxRows")),
+            moe::SHARED_UP_DSMEM_MAX_ROWS
         );
     }
 

@@ -258,8 +258,12 @@ pub(crate) fn router_is_overlapped(
         && bias.dtype() == DType::F32)
 }
 
-/// Whether non-TMEM SM100 PDL `route + align` (`RouterOverlap` `phase = 3`) can overlap
-/// `SharedUpSwigluQuant` after cuBLASLt `gate` `Gemm` (`tokens <= 256`, covering BS=32/64).
+/// Maximum tokens served by `router_overlap_sm100.cu` bitmask alignment (`kMaxAlignWords * 32`,
+/// covering decode and 4-token speculative verify batches up to c80 = 320 tokens).
+pub(crate) const ROUTER_ROUTE_ALIGN_MAX_TOKENS: usize = 320;
+
+/// Whether non-TMEM SM100 PDL `route + align` (`RouterOverlap` `phase = 3` / `phase = 4+5`) can
+/// overlap `SharedUpSwigluQuant` (`tokens <= ROUTER_ROUTE_ALIGN_MAX_TOKENS`, covering BS=32..80).
 pub(crate) fn router_route_align_is_overlapped(
     tokens: usize,
     hidden: usize,
@@ -269,7 +273,7 @@ pub(crate) fn router_route_align_is_overlapped(
     held: usize,
     bias: &Tensor,
 ) -> Result<bool> {
-    if tokens == 0 || tokens > 256 || held == 0 || held > 512 {
+    if tokens == 0 || tokens > ROUTER_ROUTE_ALIGN_MAX_TOKENS || held == 0 || held > 512 {
         return Ok(false);
     }
     let grouping = Grouping::new(tokens * top, held);

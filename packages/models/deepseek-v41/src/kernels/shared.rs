@@ -1,6 +1,6 @@
 //! Blackwell `sm_100a` MXFP8 Shared Expert started beside the forward (`SharedUpSwigluQuant` +
 //! `SharedDown -> FP32 shared_out` for `tokens <= 128`, and `SharedDown`-only `20`-CTA `tcgen05`
-//! overlap during `ExpertUp` for `129 <= tokens <= 256`), followed by zero-SMEM PDL `Combine`
+//! overlap during `ExpertUp` for `129 <= tokens <= 320`), followed by zero-SMEM PDL `Combine`
 //! or direct `ExpertDownAccum` accumulation into `shared_out`.
 
 use hlse::compute::{self, Arg, Grid, Source, Started};
@@ -15,9 +15,10 @@ use super::{SHARED_OVERLAP_TCGEN05_BM, is_sm10x};
 /// inside `ExpertUp`.
 pub(crate) const SHARED_OVERLAP_MAX_TOKENS: usize = 2 * SHARED_OVERLAP_TCGEN05_BM;
 
-/// Maximum tokens served by the `SharedDown`-only auxiliary path (`phase = 3`): up to four
-/// `kTcgen05BM` M-tiles (`(SHARED_OVERLAP_MAX_TOKENS + 1)..=SHARED_DOWN_OVERLAP_MAX_TOKENS`).
-const SHARED_DOWN_OVERLAP_MAX_TOKENS: usize = 4 * SHARED_OVERLAP_TCGEN05_BM;
+/// Maximum tokens served by the `SharedDown`-only auxiliary path (`phase = 3`): up to five
+/// `kTcgen05BM` M-tiles (`(SHARED_OVERLAP_MAX_TOKENS + 1)..=SHARED_DOWN_OVERLAP_MAX_TOKENS`,
+/// covering 4-token verify batches up to c80 = 320 tokens).
+pub(crate) const SHARED_DOWN_OVERLAP_MAX_TOKENS: usize = 5 * SHARED_OVERLAP_TCGEN05_BM;
 
 /// Native Blackwell `sm_100a` non-TMEM PDL shared-expert overlap module.
 const SHARED_OVERLAP_SM100: Source = Source::Cuda {
@@ -175,9 +176,9 @@ pub(crate) fn shared_is_overlapped(
         && down_scale.width() == inter / 32)
 }
 
-/// Whether the BS=64 (`129 <= tokens <= 256`) `SharedDown`-only `20`-CTA `tcgen05` overlap path
-/// ([`start_shared_down`] right before `ExpertUp`, waited for before `ExpertDownAccum`) serves
-/// this step.
+/// Whether the BS=64..80 (`129 <= tokens <= 320`) `SharedDown`-only `20`-CTA `tcgen05` overlap
+/// path ([`start_shared_down`] right before `ExpertUp`, waited for before `ExpertDownAccum`)
+/// serves this step.
 pub(crate) fn shared_down_is_overlapped(
     tokens: usize,
     hidden: usize,

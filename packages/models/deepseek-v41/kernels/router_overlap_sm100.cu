@@ -104,6 +104,8 @@ namespace {
 
 constexpr size_t kMaxPartialFloats = 1048576;  // 4.0 MiB L2-resident split-K partial scratch.
 constexpr size_t kCounters = 64;               // The counters' words (256 B).
+constexpr int kMaxAlignWords = 10;             // Covers up to 320 tokens (`10 * 32`, c80 x 4).
+constexpr int32_t kMaxAlignTokens = kMaxAlignWords * 32;
 
 // The split-K scratch of one launch: the launching forward's memory (the call's `partials` and
 // `counters`), so two forwards computing at once (a paired forward) never share partials or
@@ -1562,9 +1564,9 @@ __device__ __forceinline__ void router_align_impl(
     int32_t capacity,
     int32_t block_count) {
   constexpr int kThreads = 512;
-  constexpr int kMaxWords = 8;  // Covers up to 256 tokens (`8 * 32`).
+  constexpr int kMaxWords = kMaxAlignWords;  // Covers up to `kMaxAlignTokens` (320) tokens.
   __shared__ uint32_t s_mask[kMaxWords][512];
-  __shared__ uint16_t s_route_local[256 * kTop];
+  __shared__ uint16_t s_route_local[kMaxWords * 32 * kTop];
 
   const int tid = threadIdx.x;
   for (int i = tid; i < kMaxWords * 512; i += kThreads) {
@@ -2641,7 +2643,9 @@ __device__ __forceinline__ void router_route_align_multi_sk_16w_4w_impl(
     int32_t capacity,
     int32_t block_count,
     float scale) {
-  static_assert(kMaxWords == 8, "16w high-BS route_align_sk targets tokens <= 256 (kMaxWords=8)");
+  static_assert(
+      kMaxWords == kMaxAlignWords,
+      "16w high-BS route_align_sk targets tokens <= kMaxAlignTokens (kMaxAlignWords=10)");
   constexpr int kThreads = 512;
   constexpr int kCand = 4 * kTop;
 
@@ -2865,7 +2869,9 @@ __device__ __forceinline__ void router_route_align_multi_sk_16w_1w_impl(
     int32_t capacity,
     int32_t block_count,
     float scale) {
-  static_assert(kMaxWords == 8, "16w high-BS route_align_sk targets tokens <= 256 (kMaxWords=8)");
+  static_assert(
+      kMaxWords == kMaxAlignWords,
+      "16w high-BS route_align_sk targets tokens <= kMaxAlignTokens (kMaxAlignWords=10)");
   constexpr int kThreads = 512;
 
   union alignas(16) SharedBuf {
@@ -4089,15 +4095,15 @@ DEFINE_ROUTE_ALIGN_MULTI_SK_1W(router_route_align_sk_1w_t3_e128_mw2, 3, 2)
       int32_t block_count,                                                                        \
       float scale) {                                                                              \
     HLSE_PDL_CONSTANT(bias_ptr);                                                              \
-    router_route_align_multi_sk_16w_4w_impl<KTOP, KPT, 8>(                                        \
+    router_route_align_multi_sk_16w_4w_impl<KTOP, KPT, kMaxAlignWords>(                           \
         data_ptr, bias_ptr, done_cnt, routes_ptr, aligned_ptr, tokens, experts, stride_n, splits, \
         first, held, capacity, block_count, scale);                                               \
   }
 
-DEFINE_ROUTE_ALIGN_MULTI_SK_16W_4W(router_route_align_sk_16w_t6_e384_mw8, 6, 3)
-DEFINE_ROUTE_ALIGN_MULTI_SK_16W_4W(router_route_align_sk_16w_t6_e512_mw8, 6, 4)
-DEFINE_ROUTE_ALIGN_MULTI_SK_16W_4W(router_route_align_sk_16w_t3_e384_mw8, 3, 3)
-DEFINE_ROUTE_ALIGN_MULTI_SK_16W_4W(router_route_align_sk_16w_t3_e512_mw8, 3, 4)
+DEFINE_ROUTE_ALIGN_MULTI_SK_16W_4W(router_route_align_sk_16w_t6_e384_mw10, 6, 3)
+DEFINE_ROUTE_ALIGN_MULTI_SK_16W_4W(router_route_align_sk_16w_t6_e512_mw10, 6, 4)
+DEFINE_ROUTE_ALIGN_MULTI_SK_16W_4W(router_route_align_sk_16w_t3_e384_mw10, 3, 3)
+DEFINE_ROUTE_ALIGN_MULTI_SK_16W_4W(router_route_align_sk_16w_t3_e512_mw10, 3, 4)
 #undef DEFINE_ROUTE_ALIGN_MULTI_SK_16W_4W
 
 #define DEFINE_ROUTE_ALIGN_MULTI_SK_16W_1W(NAME, KTOP)                                            \
@@ -4117,13 +4123,13 @@ DEFINE_ROUTE_ALIGN_MULTI_SK_16W_4W(router_route_align_sk_16w_t3_e512_mw8, 3, 4)
       int32_t block_count,                                                                        \
       float scale) {                                                                              \
     HLSE_PDL_CONSTANT(bias_ptr);                                                              \
-    router_route_align_multi_sk_16w_1w_impl<KTOP, 8>(                                             \
+    router_route_align_multi_sk_16w_1w_impl<KTOP, kMaxAlignWords>(                                \
         data_ptr, bias_ptr, done_cnt, routes_ptr, aligned_ptr, tokens, experts, stride_n, splits, \
         first, held, capacity, block_count, scale);                                               \
   }
 
-DEFINE_ROUTE_ALIGN_MULTI_SK_16W_1W(router_route_align_sk_16w_t6_e128_mw8, 6)
-DEFINE_ROUTE_ALIGN_MULTI_SK_16W_1W(router_route_align_sk_16w_t3_e128_mw8, 3)
+DEFINE_ROUTE_ALIGN_MULTI_SK_16W_1W(router_route_align_sk_16w_t6_e128_mw10, 6)
+DEFINE_ROUTE_ALIGN_MULTI_SK_16W_1W(router_route_align_sk_16w_t3_e128_mw10, 3)
 #undef DEFINE_ROUTE_ALIGN_MULTI_SK_16W_1W
 
 #define DEFINE_ROUTE_ALIGN_REDUX_1CTA_M8(NAME, KTOP, KE384)                                       \
@@ -4180,14 +4186,14 @@ DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_1t_t6_e384_mw2, 
 DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_1t_t6_e512_mw2, 6, 1, 2, false)
 DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_1t_t3_e384_mw2, 3, 1, 2, true)
 DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_1t_t3_e512_mw2, 3, 1, 2, false)
-DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_1t_t6_e384_mw8, 6, 1, 8, true)
-DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_1t_t6_e512_mw8, 6, 1, 8, false)
-DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_1t_t3_e384_mw8, 3, 1, 8, true)
-DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_1t_t3_e512_mw8, 3, 1, 8, false)
-DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_4t_t6_e384_mw8, 6, 4, 8, true)
-DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_4t_t6_e512_mw8, 6, 4, 8, false)
-DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_4t_t3_e384_mw8, 3, 4, 8, true)
-DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_4t_t3_e512_mw8, 3, 4, 8, false)
+DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_1t_t6_e384_mw10, 6, 1, kMaxAlignWords, true)
+DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_1t_t6_e512_mw10, 6, 1, kMaxAlignWords, false)
+DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_1t_t3_e384_mw10, 3, 1, kMaxAlignWords, true)
+DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_1t_t3_e512_mw10, 3, 1, kMaxAlignWords, false)
+DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_4t_t6_e384_mw10, 6, 4, kMaxAlignWords, true)
+DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_4t_t6_e512_mw10, 6, 4, kMaxAlignWords, false)
+DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_4t_t3_e384_mw10, 3, 4, kMaxAlignWords, true)
+DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_4t_t3_e512_mw10, 3, 4, kMaxAlignWords, false)
 #undef DEFINE_ROUTE_ALIGN_REDUX_4W_COOP
 
 #define DEFINE_ROUTE_ALIGN_REDUX_1W_E128(NAME, KTOP, KTPC, KMW)                                   \
@@ -4214,10 +4220,10 @@ DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_4t_t3_e512_mw8, 
 
 DEFINE_ROUTE_ALIGN_REDUX_1W_E128(router_route_align_sk_redux_1w_e128_4t_t6_mw2, 6, 4, 2)
 DEFINE_ROUTE_ALIGN_REDUX_1W_E128(router_route_align_sk_redux_1w_e128_4t_t3_mw2, 3, 4, 2)
-DEFINE_ROUTE_ALIGN_REDUX_1W_E128(router_route_align_sk_redux_1w_e128_4t_t6_mw8, 6, 4, 8)
-DEFINE_ROUTE_ALIGN_REDUX_1W_E128(router_route_align_sk_redux_1w_e128_4t_t3_mw8, 3, 4, 8)
-DEFINE_ROUTE_ALIGN_REDUX_1W_E128(router_route_align_sk_redux_1w_e128_16t_t6_mw8, 6, 16, 8)
-DEFINE_ROUTE_ALIGN_REDUX_1W_E128(router_route_align_sk_redux_1w_e128_16t_t3_mw8, 3, 16, 8)
+DEFINE_ROUTE_ALIGN_REDUX_1W_E128(router_route_align_sk_redux_1w_e128_4t_t6_mw10, 6, 4, kMaxAlignWords)
+DEFINE_ROUTE_ALIGN_REDUX_1W_E128(router_route_align_sk_redux_1w_e128_4t_t3_mw10, 3, 4, kMaxAlignWords)
+DEFINE_ROUTE_ALIGN_REDUX_1W_E128(router_route_align_sk_redux_1w_e128_16t_t6_mw10, 6, 16, kMaxAlignWords)
+DEFINE_ROUTE_ALIGN_REDUX_1W_E128(router_route_align_sk_redux_1w_e128_16t_t3_mw10, 3, 16, kMaxAlignWords)
 #undef DEFINE_ROUTE_ALIGN_REDUX_1W_E128
 
 // ============================================================================
@@ -4888,12 +4894,12 @@ void ensure_route_align_max_shared(int device) {
   static hlse_device::DeviceOnce once;
   (void)once.run_on(device, []() -> cudaError_t {
     const void* kFns[] = {
-        reinterpret_cast<const void*>(router_route_align_sk_16w_t6_e384_mw8),
-        reinterpret_cast<const void*>(router_route_align_sk_16w_t6_e512_mw8),
-        reinterpret_cast<const void*>(router_route_align_sk_16w_t3_e384_mw8),
-        reinterpret_cast<const void*>(router_route_align_sk_16w_t3_e512_mw8),
-        reinterpret_cast<const void*>(router_route_align_sk_16w_t6_e128_mw8),
-        reinterpret_cast<const void*>(router_route_align_sk_16w_t3_e128_mw8),
+        reinterpret_cast<const void*>(router_route_align_sk_16w_t6_e384_mw10),
+        reinterpret_cast<const void*>(router_route_align_sk_16w_t6_e512_mw10),
+        reinterpret_cast<const void*>(router_route_align_sk_16w_t3_e384_mw10),
+        reinterpret_cast<const void*>(router_route_align_sk_16w_t3_e512_mw10),
+        reinterpret_cast<const void*>(router_route_align_sk_16w_t6_e128_mw10),
+        reinterpret_cast<const void*>(router_route_align_sk_16w_t3_e128_mw10),
         reinterpret_cast<const void*>(router_route_align_sk_redux_1cta_t6_e384),
         reinterpret_cast<const void*>(router_route_align_sk_redux_1cta_t6_e512),
         reinterpret_cast<const void*>(router_route_align_sk_redux_1cta_t3_e384),
@@ -4902,20 +4908,20 @@ void ensure_route_align_max_shared(int device) {
         reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t6_e512_mw2),
         reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t3_e384_mw2),
         reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t3_e512_mw2),
-        reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t6_e384_mw8),
-        reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t6_e512_mw8),
-        reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t3_e384_mw8),
-        reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t3_e512_mw8),
-        reinterpret_cast<const void*>(router_route_align_sk_redux_4w_4t_t6_e384_mw8),
-        reinterpret_cast<const void*>(router_route_align_sk_redux_4w_4t_t6_e512_mw8),
-        reinterpret_cast<const void*>(router_route_align_sk_redux_4w_4t_t3_e384_mw8),
-        reinterpret_cast<const void*>(router_route_align_sk_redux_4w_4t_t3_e512_mw8),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t6_e384_mw10),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t6_e512_mw10),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t3_e384_mw10),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t3_e512_mw10),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_4w_4t_t6_e384_mw10),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_4w_4t_t6_e512_mw10),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_4w_4t_t3_e384_mw10),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_4w_4t_t3_e512_mw10),
         reinterpret_cast<const void*>(router_route_align_sk_redux_1w_e128_4t_t6_mw2),
         reinterpret_cast<const void*>(router_route_align_sk_redux_1w_e128_4t_t3_mw2),
-        reinterpret_cast<const void*>(router_route_align_sk_redux_1w_e128_4t_t6_mw8),
-        reinterpret_cast<const void*>(router_route_align_sk_redux_1w_e128_4t_t3_mw8),
-        reinterpret_cast<const void*>(router_route_align_sk_redux_1w_e128_16t_t6_mw8),
-        reinterpret_cast<const void*>(router_route_align_sk_redux_1w_e128_16t_t3_mw8),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_1w_e128_4t_t6_mw10),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_1w_e128_4t_t3_mw10),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_1w_e128_16t_t6_mw10),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_1w_e128_16t_t3_mw10),
     };
     bool all_ok = true;
     for (const void* fn : kFns) {
@@ -5446,15 +5452,15 @@ cudaError_t launch_route_align_multi_sk(const hlse_router_overlap_call* call,
       } else if (tokens <= 128) {
         threads = 128;
         grid = dim3(static_cast<unsigned>((tokens + 3) / 4), 1, 1);
-        fn = (top == 6) ? router_route_align_sk_redux_1w_e128_4t_t6_mw8
-                        : router_route_align_sk_redux_1w_e128_4t_t3_mw8;
+        fn = (top == 6) ? router_route_align_sk_redux_1w_e128_4t_t6_mw10
+                        : router_route_align_sk_redux_1w_e128_4t_t3_mw10;
       } else {
-        // BS=64 DSpark (`tokens > 128`): 16 tokens/CTA (`12` CTAs, `512T`) avoids stealing SMs
-        // from concurrent main-stream `SharedUpSwigluQuant` during `phase = 4`.
+        // BS=64..80 DSpark (`tokens > 128`): 16 tokens/CTA (`12..20` CTAs, `512T`) avoids stealing
+        // SMs from concurrent main-stream `SharedUpSwigluQuant` during `phase = 4`.
         threads = 512;
         grid = dim3(static_cast<unsigned>((tokens + 15) / 16), 1, 1);
-        fn = (top == 6) ? router_route_align_sk_redux_1w_e128_16t_t6_mw8
-                        : router_route_align_sk_redux_1w_e128_16t_t3_mw8;
+        fn = (top == 6) ? router_route_align_sk_redux_1w_e128_16t_t6_mw10
+                        : router_route_align_sk_redux_1w_e128_16t_t3_mw10;
       }
     } else if (tokens <= 8) {
       threads = 512;
@@ -5480,23 +5486,23 @@ cudaError_t launch_route_align_multi_sk(const hlse_router_overlap_call* call,
       threads = 128;
       grid = dim3(static_cast<unsigned>(tokens), 1, 1);
       if (top == 6) {
-        fn = (experts <= 384) ? router_route_align_sk_redux_4w_1t_t6_e384_mw8
-                              : router_route_align_sk_redux_4w_1t_t6_e512_mw8;
+        fn = (experts <= 384) ? router_route_align_sk_redux_4w_1t_t6_e384_mw10
+                              : router_route_align_sk_redux_4w_1t_t6_e512_mw10;
       } else {
-        fn = (experts <= 384) ? router_route_align_sk_redux_4w_1t_t3_e384_mw8
-                              : router_route_align_sk_redux_4w_1t_t3_e512_mw8;
+        fn = (experts <= 384) ? router_route_align_sk_redux_4w_1t_t3_e384_mw10
+                              : router_route_align_sk_redux_4w_1t_t3_e512_mw10;
       }
     } else {
-      // BS=64 Target (`tokens > 128`): 4 tokens/CTA (`64` CTAs, `512T`) keeps `router_aux`
-      // lightweight alongside concurrent main-stream `SharedUpSwigluQuant` (`144` CTAs).
+      // BS=64..80 Target (`tokens > 128`): 4 tokens/CTA (`64..80` CTAs, `512T`) keeps `router_aux`
+      // lightweight alongside concurrent main-stream `SharedUpSwigluQuant`.
       threads = 512;
       grid = dim3(static_cast<unsigned>((tokens + 3) / 4), 1, 1);
       if (top == 6) {
-        fn = (experts <= 384) ? router_route_align_sk_redux_4w_4t_t6_e384_mw8
-                              : router_route_align_sk_redux_4w_4t_t6_e512_mw8;
+        fn = (experts <= 384) ? router_route_align_sk_redux_4w_4t_t6_e384_mw10
+                              : router_route_align_sk_redux_4w_4t_t6_e512_mw10;
       } else {
-        fn = (experts <= 384) ? router_route_align_sk_redux_4w_4t_t3_e384_mw8
-                              : router_route_align_sk_redux_4w_4t_t3_e512_mw8;
+        fn = (experts <= 384) ? router_route_align_sk_redux_4w_4t_t3_e384_mw10
+                              : router_route_align_sk_redux_4w_4t_t3_e512_mw10;
       }
     }
     // Every `redux` kernel here but the 1-CTA `tokens <= 8` wide-expert one skips the layout
@@ -5527,22 +5533,22 @@ cudaError_t launch_route_align_multi_sk(const hlse_router_overlap_call* call,
       grid = dim3(static_cast<unsigned>(tokens), 1, 1);
     }
   } else {
-    // BS=32/64 (`65 <= tokens <= 256`): 512-thread 16-warp kernels with `MaxShared` carveout
-    // (64 CTAs Target / 12 CTAs DSpark at BS=64, 4x faster single-CTA deterministic align, and
+    // BS=32..80 (`65 <= tokens <= 320`): 512-thread 16-warp kernels with `MaxShared` carveout
+    // (`64..80` CTAs Target / `12..20` CTAs DSpark, 4x faster single-CTA deterministic align, and
     // zero SMEM carveout drain between `router_gate_tcgen05` and `SharedOverlap` + `ExpertUp`).
     ensure_route_align_max_shared(device);
     threads = 512;
     if (experts <= 128) {
-      fn = (top == 6) ? router_route_align_sk_16w_t6_e128_mw8
-                      : router_route_align_sk_16w_t3_e128_mw8;
+      fn = (top == 6) ? router_route_align_sk_16w_t6_e128_mw10
+                      : router_route_align_sk_16w_t3_e128_mw10;
       grid = dim3(static_cast<unsigned>((tokens + 15) / 16), 1, 1);
     } else {
       if (top == 6) {
-        fn = (experts <= 384) ? router_route_align_sk_16w_t6_e384_mw8
-                              : router_route_align_sk_16w_t6_e512_mw8;
+        fn = (experts <= 384) ? router_route_align_sk_16w_t6_e384_mw10
+                              : router_route_align_sk_16w_t6_e512_mw10;
       } else {
-        fn = (experts <= 384) ? router_route_align_sk_16w_t3_e384_mw8
-                              : router_route_align_sk_16w_t3_e512_mw8;
+        fn = (experts <= 384) ? router_route_align_sk_16w_t3_e384_mw10
+                              : router_route_align_sk_16w_t3_e512_mw10;
       }
       grid = dim3(static_cast<unsigned>((tokens + 3) / 4), 1, 1);
     }
@@ -5951,7 +5957,7 @@ extern "C" int32_t hlse_launch(hlse_router_overlap_call* call, void* raw_stream)
   if (call->tokens <= 0 || call->held <= 0) {
     return 0;
   }
-  if (call->tokens > 256 || call->experts <= 0 || call->experts > 512 ||
+  if (call->tokens > kMaxAlignTokens || call->experts <= 0 || call->experts > 512 ||
       (call->hidden % 32) != 0 || call->held > 512 ||
       call->first < 0 || call->first + call->held > call->experts ||
       (call->top != 3 && call->top != 6) || call->experts < call->top ||

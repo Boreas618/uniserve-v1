@@ -2163,12 +2163,13 @@ int32_t use_shared_up(hlse_shared_up_call* call, void* raw_stream) {
   // Prefer `cluster=(1,1,4)` DSMEM split-K=4 when the full grid (`4 * n_tiles * tiles_m` CTAs)
   // fits in a single wave on the active device's multiprocessors, falling back to `cluster=(1,1,2)`
   // DSMEM split-K=2 when `2 * n_tiles * tiles_m` CTAs fit in a single wave.
+  constexpr int64_t kSharedUpDsmemMaxRows = 320;
   const bool use_c4_dsmem =
       is_split && (call->bm == 32 || call->bm == 64 || call->bm == 128) && (call->rows >= 17) &&
-      (call->rows <= 256) && (call->depth >= 512) && ((call->depth & 511) == 0) && (n_tiles > 0) &&
-      (tiles_m > 0) && (n_tiles * tiles_m * 4LL <= static_cast<int64_t>(sms));
+      (call->rows <= kSharedUpDsmemMaxRows) && (call->depth >= 512) && ((call->depth & 511) == 0) &&
+      (n_tiles > 0) && (tiles_m > 0) && (n_tiles * tiles_m * 4LL <= static_cast<int64_t>(sms));
   const bool use_c2_dsmem = !use_c4_dsmem && is_split && (call->bm == 64) && (call->rows >= 129) &&
-                            (call->rows <= 256) && (call->depth >= 256) &&
+                            (call->rows <= kSharedUpDsmemMaxRows) && (call->depth >= 256) &&
                             ((call->depth & 255) == 0) && (n_tiles > 0) && (tiles_m > 0) &&
                             (n_tiles * tiles_m * 2LL <= static_cast<int64_t>(sms));
 

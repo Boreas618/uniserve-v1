@@ -1012,6 +1012,11 @@ operator! {
 
 struct SharedUpSwigluQuantKernel;
 
+/// Maximum rows routed through single-kernel fused `cluster=(1,1,4)` / `cluster=(1,1,2)` DSMEM
+/// split-K `SharedUpSwigluQuant` (covers 4-token verify batches up to c80 = 320 tokens whenever
+/// the cluster grid fits a single wave on the device's multiprocessors).
+pub(crate) const SHARED_UP_DSMEM_MAX_ROWS: usize = 320;
+
 impl Kernel<SharedUpSwigluQuant> for SharedUpSwigluQuantKernel {
     fn launch(&self, a: SharedUpSwigluQuantArgs<'_>) -> Result<()> {
         let rows = a.codes.len();
@@ -1036,8 +1041,8 @@ impl Kernel<SharedUpSwigluQuant> for SharedUpSwigluQuantKernel {
         let max_ctas = 3 * sms;
 
         // Match `bm` to row count (avoiding wasted padding at `rows <= 16`, using `bm = 64`
-        // for `65..=128`, and using `bm = 128` for `129..=256` when `cluster=(1,1,4)` DSMEM
-        // split-K=4 fits in a single wave on the device's multiprocessors).
+        // for `65..=128`, and using `bm = 128` for `129..=SHARED_UP_DSMEM_MAX_ROWS` when
+        // `cluster=(1,1,4)` DSMEM split-K=4 fits in a single wave on the device's multiprocessors).
         let bm = if rows <= 8 {
             8
         } else if rows <= 16 {
@@ -1046,7 +1051,7 @@ impl Kernel<SharedUpSwigluQuant> for SharedUpSwigluQuantKernel {
             32
         } else if rows <= 128 {
             64
-        } else if rows <= 256
+        } else if rows <= SHARED_UP_DSMEM_MAX_ROWS
             && depth >= 512
             && depth.is_multiple_of(512)
             && n_tiles * rows.div_ceil(128) * 4 <= sms
