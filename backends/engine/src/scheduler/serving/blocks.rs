@@ -442,9 +442,7 @@ impl Scheduler {
             self.send_migrations();
         }
         self.flush_deferred_lends();
-        if self.blocks.publishes.is_empty() {
-            self.note_publish_drained();
-        }
+        self.note_publish_drained();
     }
 
     /// `Map`: the cached prefix an admission (or a resumption) continues from: a `Pin` of each
@@ -2735,7 +2733,12 @@ impl Scheduler {
                     let coalesced = self
                         .dual_rw_slot_deficit_bytes(rw, &active_rw, &returning_rw)
                         .unwrap_or(0);
-                    single_deficit.max(coalesced)
+                    let base = single_deficit.max(coalesced);
+                    if base > 0 {
+                        self.dual_rw_expand_bytes(rw, base, &returning_rw)
+                    } else {
+                        0
+                    }
                 }
                 None => {
                     let (held, capacity) = self.allocator.usage(arena);

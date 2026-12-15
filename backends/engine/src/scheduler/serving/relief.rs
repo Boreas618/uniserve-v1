@@ -907,7 +907,7 @@ impl Scheduler {
 
     /// Requests dual-arena `rw` expansion from the shared free pool, donor `ro`, or epoch-private
     /// quota whenever a shortage targets a mutable half of a dual-arena pair.
-    fn expand_dual_mutable_for_shortage(
+    pub(in crate::scheduler) fn expand_dual_mutable_for_shortage(
         &mut self,
         index: usize,
         target: &Places,
@@ -930,7 +930,10 @@ impl Scheduler {
                 let (ro_held, ro_size) = self.allocator.usage(ro);
                 let ro_reclaimable = ro_size.saturating_sub(ro_held).saturating_add(unheld_bytes);
                 if self.can_grow_dual_mutable(rw, ro, ro_size > 0 && ro_reclaimable > 0)? {
-                    self.expand_arena(rw, bytes);
+                    let target_bytes = self.places_deficit_bytes(rw, target).max(bytes);
+                    let returning_rw = self.dual_rw_returning(rw);
+                    let lack_bytes = self.dual_rw_expand_bytes(rw, target_bytes, &returning_rw);
+                    self.expand_arena(rw, lack_bytes);
                 }
             }
         }

@@ -714,19 +714,21 @@ impl Scheduler {
                             // epoch-private quota under shared `ro`, or by shifting the frontier
                             // `ro -> rw` when unshared `ro` has room to give up.
                             //
-                            // Size the expansion to the exact whole-cell slab requirement of both
-                            // `wanted` and the live unplaced per-size-class demand on `rw`
-                            // (scheduled batches, pending imports, shortage-waiting requests, and
-                            // waiting continuations), coalescing concurrent deficits into one
-                            // multi-segment flight.
+                            // Size an already-triggered expansion to the exact whole-cell slab
+                            // requirement of `wanted`, live unplaced demand, and the retained
+                            // writable working set (`writable_next_block_places`, strictly within
+                            // `RwToRo`'s `rw_keep < rw_high` floor), coalescing concurrent and
+                            // next-wave deficits into one multi-segment flight.
                             let wanted_bytes = self.places_deficit_bytes(rw, &wanted);
                             let returning_rw = self.dual_rw_returning(rw);
                             let active_rw = self.dual_rw_active_demand(rw);
                             let working_deficit = self
                                 .dual_rw_slot_deficit_bytes(rw, &active_rw, &returning_rw)
                                 .unwrap_or(0);
-                            let lack_bytes = wanted_bytes.max(working_deficit);
-                            if lack_bytes > 0 {
+                            let min_lack = wanted_bytes.max(working_deficit);
+                            if min_lack > 0 {
+                                let lack_bytes =
+                                    self.dual_rw_expand_bytes(rw, min_lack, &returning_rw);
                                 self.expand_arena(rw, lack_bytes);
                             }
                         }
@@ -823,7 +825,10 @@ impl Scheduler {
                     };
                     if can_grow {
                         let lack = match slot_deficit_opt {
-                            Some(deficit) => deficit,
+                            Some(deficit) if deficit > 0 => {
+                                self.dual_rw_expand_bytes(rw, deficit, &returning_rw)
+                            }
+                            Some(_) => 0,
                             None if step_demand > 0 => {
                                 let steady =
                                     match self.dual_steady_rw_headroom_bytes(rw, step_demand) {
@@ -1340,6 +1345,28 @@ impl Scheduler {
         let room_now = self.room_readonly_places(&rw_demand)?;
         let deficit = rw_demand.beyond(&room_now).beyond(returning);
         Some(self.places_deficit_bytes(rw, &deficit))
+    }
+
+    /// Coalesced byte deficit for an already-triggered writable dual-arena (`rw`) expansion.
+    ///
+    /// Keeps the expansion trigger strictly gated on real unplaced demand (`dual_rw_active_demand`
+    /// or a concrete allocation/import shortage) so steady state never oscillates, while sizing
+    /// any triggered flight to cover the full retained working-set deficit
+    /// (`writable_next_block_places`, including upcoming overwritten checkpoints). Because
+    /// `writable_next_block_places(rw) ⊆ dual_rw_reserve_bytes(rw)`, the resulting expansion stays
+    /// strictly below `RwToRo`'s `rw_keep < rw_high` threshold while collapsing serial 1-segment
+    /// ramps into a single multi-segment flight.
+    pub(in crate::scheduler) fn dual_rw_expand_bytes(
+        &self,
+        rw: u32,
+        min_deficit: u64,
+        returning: &Places,
+    ) -> u64 {
+        let retain = self.writable_next_block_places(rw);
+        let retain_deficit = self
+            .dual_rw_slot_deficit_bytes(rw, &retain, returning)
+            .unwrap_or(0);
+        min_deficit.max(retain_deficit)
     }
 
     /// Dual-arena context classes on group `index` targeting their immutable partner (`ro`), each

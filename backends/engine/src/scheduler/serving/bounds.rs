@@ -239,6 +239,12 @@ pub(in crate::scheduler) struct Bound {
     /// declaring `Bounded::Held` before `Hold::Retiring` frees deferred behind those batches
     /// arrive, without blocking `approach_bounds` from retrying `SetTarget` on copy completions.
     compact_retiring_until: BTreeMap<runtime::GroupId, u64>,
+    /// One-shot watermark of `blocks.publishes.next_id()` snapshotted when a [`BoundMode::Compact`]
+    /// bound on a dual-arena immutable partner (`kv_ro`) clamped the allocator to `bytes`
+    /// (`begin_bound`): only pre-bound publishes (`pub_id < compact_publish_before`) could have
+    /// allocated pages at or above `bytes`; later publishes allocate strictly below `bytes` and
+    /// must not stall or reset `CompactState::Probing`. Cleared to `0` once drained.
+    compact_publish_before: u64,
     /// Event-driven compaction phase for [`BoundMode::Compact`]; `None` for all other modes.
     compact: Option<CompactState>,
     /// In-flight intra-arena compaction moves on `arena`, cleared once the worker reports
@@ -716,6 +722,7 @@ impl Scheduler {
             yielded_owners: BTreeSet::new(),
             deferred_until: BTreeMap::new(),
             compact_retiring_until: BTreeMap::new(),
+            compact_publish_before: 0,
             compact: None,
             moving: MovingSet::default(),
             move_readers: HashSet::new(),
@@ -749,6 +756,14 @@ impl Scheduler {
             !mode.yields() && !matches!(mode, BoundMode::Compact) && self.tier.stores_any();
         let started_block_id = self.blocks.catalogue.next_id();
         let is_compact = matches!(mode, BoundMode::Compact);
+        let compact_publish_before = if is_compact
+            && self.dual_pair(arena).is_some_and(|(_, ro)| ro == arena)
+            && !self.blocks.publishes.is_empty()
+        {
+            self.blocks.publishes.next_id()
+        } else {
+            0
+        };
         self.arenas.bounds.push(Bound {
             arena,
             bytes,
@@ -767,6 +782,7 @@ impl Scheduler {
             yielded_owners: BTreeSet::new(),
             deferred_until: BTreeMap::new(),
             compact_retiring_until: BTreeMap::new(),
+            compact_publish_before,
             compact: is_compact.then_some(CompactState::Resizing),
             moving: MovingSet::default(),
             move_readers: HashSet::new(),
@@ -2211,9 +2227,10 @@ impl Scheduler {
         }
     }
 
-    /// Notes that all in-flight dual-arena `Commit`/`Publish` promotions (`blocks.publishes`)
-    /// have completed, waking any active [`BoundMode::Compact`] bound on a dual-arena immutable
-    /// half (`kv_ro`) so it retries `SetTarget` immediately.
+    /// Notes that dual-arena `Commit`/`Publish` promotions (`blocks.publishes`) progressed, waking
+    /// any active [`BoundMode::Compact`] bound on a dual-arena immutable half (`kv_ro`) whose
+    /// pre-bound publish watermark (`compact_publish_before`) has just drained so it retries
+    /// `SetTarget` immediately without waiting for unrelated post-bound low-address publishes.
     ///
     /// Does not emit `expand_donor_freed(ro)` unconditionally when no `Compact` bound is waiting:
     /// routine steady-state `Commit`s on unrelated requests must not clear a genuine `DonorPinned`
@@ -2236,7 +2253,15 @@ impl Scheduler {
         let mut need_approach = false;
         for &ro in &ro_arenas {
             for bound in &mut self.arenas.bounds {
-                if bound.arena == ro && bound.compact.is_some() {
+                if bound.arena == ro
+                    && bound.compact.is_some()
+                    && bound.compact_publish_before > 0
+                    && !self
+                        .blocks
+                        .publishes
+                        .has_pending_before(bound.compact_publish_before)
+                {
+                    bound.compact_publish_before = 0;
                     bound.freed = true;
                     if matches!(bound.compact, Some(CompactState::Probing { .. })) {
                         bound.compact = Some(CompactState::Preparing);
@@ -2338,8 +2363,16 @@ impl Scheduler {
             let pending_releases = groups_of_arena
                 .iter()
                 .any(|&(_, gid)| self.pair.has_pending_releases_for_group(gid));
-            let pending_publishes = self.dual_pair(arena).is_some_and(|(_, ro)| ro == arena)
-                && !self.blocks.publishes.is_empty();
+            let pending_publishes = if self.dual_pair(arena).is_some_and(|(_, ro)| ro == arena) {
+                let watermark = self.arenas.bounds[index].compact_publish_before;
+                let still_pending = self.blocks.publishes.has_pending_before(watermark);
+                if !still_pending && watermark > 0 {
+                    self.arenas.bounds[index].compact_publish_before = 0;
+                }
+                still_pending
+            } else {
+                false
+            };
             let pending_compact_retires = self.arenas.bounds[index]
                 .compact_retiring_until
                 .iter()
@@ -3804,6 +3837,7 @@ mod tests {
             yielded_owners: std::collections::BTreeSet::new(),
             deferred_until: std::collections::BTreeMap::new(),
             compact_retiring_until: std::collections::BTreeMap::new(),
+            compact_publish_before: 0,
             compact: None,
             moving: MovingSet::default(),
             move_readers: std::collections::HashSet::new(),
@@ -3843,6 +3877,7 @@ mod tests {
             yielded_owners: std::collections::BTreeSet::new(),
             deferred_until: std::collections::BTreeMap::new(),
             compact_retiring_until: std::collections::BTreeMap::new(),
+            compact_publish_before: 0,
             compact: None,
             moving: MovingSet::default(),
             move_readers: std::collections::HashSet::new(),
@@ -5979,6 +6014,7 @@ mod tests {
             yielded_owners: std::collections::BTreeSet::new(),
             deferred_until: std::collections::BTreeMap::new(),
             compact_retiring_until: std::collections::BTreeMap::new(),
+            compact_publish_before: 0,
             compact: None,
             moving: MovingSet::default(),
             move_readers: std::collections::HashSet::new(),
@@ -6005,6 +6041,7 @@ mod tests {
             yielded_owners: std::collections::BTreeSet::new(),
             deferred_until: std::collections::BTreeMap::new(),
             compact_retiring_until: std::collections::BTreeMap::new(),
+            compact_publish_before: 0,
             compact: None,
             moving: MovingSet::default(),
             move_readers: std::collections::HashSet::new(),
@@ -6180,5 +6217,291 @@ mod tests {
         );
         sched.step();
         assert!(!sched.tier.has_pending_listings());
+    }
+
+    /// Regression for `#1412` (`S6` `BoundMode::Compact` publish watermark):
+    /// a `BoundMode::Compact` bound on dual-arena `kv_ro` must wait only for publishes already in
+    /// flight BEFORE `begin_bound` clamped the allocator (`pub_id < compact_publish_before`). Once
+    /// those pre-bound publishes finish, continuous post-bound low-address publishes (`pub_id >=
+    /// compact_publish_before`, guaranteed `< bound_bytes`) must NOT stall or reset
+    /// `CompactState::Probing`.
+    #[test]
+    fn compact_bound_waits_only_for_pre_bound_publishes_not_post_bound_publishes() {
+        let part = PAGE;
+        let (mut sched, mut pool, submitted, stamped) = make_dual_scheduler(8, 2);
+        finish_initial_listing(&mut sched, &mut pool);
+        sched.policy.budget.prefix_caching = true;
+
+        // Helper that runs a 24-token prefill with `max_und_tokens` through `Message::Output`,
+        // leaving its `Request::Commit` unanswered in `sched.blocks.publishes` and returning the
+        // commit id.
+        let start_unanswered_commit = |sched: &mut Scheduler,
+                                       pool: &mut QueuePair,
+                                       req_id: u64,
+                                       slot: u32,
+                                       max_und_tokens: usize,
+                                       prompt: Vec<u32>|
+         -> PoolRequestId {
+            let mut req = gen_request(req_id, prompt);
+            if let proto::request::Request::Generation(ref mut body) = req {
+                body.max_und_tokens = max_und_tokens;
+            }
+            sched.apply(Message::AddRequest(
+                req,
+                NonZeroU32::new(16).unwrap(),
+                Vec::new(),
+            ));
+            let batch = loop {
+                sched.step();
+                if let Some(batch) = submitted.lock().unwrap().pop() {
+                    break batch;
+                }
+                let reqs = drain_requests(pool);
+                assert!(!reqs.is_empty(), "expected Attach or Grow for req {req_id}");
+                for (id, req) in reqs {
+                    match req {
+                        PoolRequest::Attach { .. } => {
+                            push_completion(pool, id, Completion::Attached { slot });
+                        }
+                        PoolRequest::Grow { items, .. } => {
+                            for (owner, reaches) in items {
+                                let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                                let blocks: Vec<(u8, u32, Vec<Page>)> = reaches
+                                    .iter()
+                                    .flat_map(|&(class, through)| {
+                                        (0..through).map(move |at| {
+                                            (
+                                                class,
+                                                at,
+                                                vec![Page {
+                                                    arena: 0,
+                                                    offset: (u64::from(slot) * 4 + u64::from(at))
+                                                        * PAGE,
+                                                    bytes: PAGE,
+                                                }],
+                                            )
+                                        })
+                                    })
+                                    .collect();
+                                push_completion(
+                                    pool,
+                                    id,
+                                    Completion::Place {
+                                        owner,
+                                        through,
+                                        blocks,
+                                    },
+                                );
+                            }
+                        }
+                        PoolRequest::SetTarget { arena: 1, bytes } if bytes == part => {
+                            push_completion(pool, id, Completion::Resized { bytes: 2 * part });
+                        }
+                        PoolRequest::Lease { .. }
+                        | PoolRequest::Detach { .. }
+                        | PoolRequest::Release { .. } => {
+                            push_completion(pool, id, Completion::Done);
+                        }
+                        _ => {}
+                    }
+                }
+            };
+            sched.apply(Message::Output(
+                batch,
+                Ok(BatchOutput {
+                    calls: vec![CallOutput {
+                        status: CallStatus::Ok,
+                        error_code: None,
+                        error_message: None,
+                        tokens: vec![99],
+                        committed: 24,
+                        token_logprobs: Vec::new(),
+                        prompt_logprobs: Vec::new(),
+                        media_output: None,
+                    }],
+                    timing: TimingCounters::default(),
+                    forward_stats: None,
+                }),
+            ));
+            sched.step();
+            flush_stamped(sched, &stamped);
+            sched.pair.post().unwrap();
+            let mut commit_id = None;
+            for (id, req) in drain_requests(pool) {
+                match req {
+                    PoolRequest::Commit { .. } => commit_id = Some(id),
+                    PoolRequest::SetTarget { arena: 1, bytes } if bytes == part => {
+                        push_completion(pool, id, Completion::Resized { bytes: 2 * part });
+                    }
+                    PoolRequest::Lease { .. }
+                    | PoolRequest::Detach { .. }
+                    | PoolRequest::Release { .. } => {
+                        push_completion(pool, id, Completion::Done);
+                    }
+                    _ => {}
+                }
+            }
+            commit_id.expect("prefill crossing block boundary must submit Request::Commit")
+        };
+
+        // Mark both `kv_ro` (arena 1) pages occupied so the tail stays at 2 units.
+        let held_pages: Vec<storage::runtime::Page> = (0u64..2)
+            .map(|i| storage::runtime::Page {
+                arena: 1,
+                offset: i * PAGE,
+                bytes: PAGE,
+            })
+            .collect();
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Upcall {
+                question: 1,
+                migrate: false,
+                arena: Some(1),
+                demands: Vec::new(),
+                held: Some(held_pages),
+            },
+        );
+        sched.step();
+        let _ = drain_requests(&mut pool);
+
+        // 1. Start a PRE-BOUND publish (`req 1`, `max_und_tokens = 1`) BEFORE
+        //    `Message::Bound(1, 1, Compact)`.
+        let pre_commit_id = start_unanswered_commit(&mut sched, &mut pool, 1, 0, 1, vec![1u32; 24]);
+        assert!(!sched.blocks.publishes.is_empty());
+
+        // Start `BoundMode::Compact` on `kv_ro` (arena 1).
+        let (bound_tx, bound_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(
+            1,
+            1,
+            None,
+            crate::scheduler::BoundMode::Compact,
+            bound_tx,
+        ));
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Lease { .. }
+                | PoolRequest::Detach { .. }
+                | PoolRequest::Release { .. } => push_completion(&mut pool, id, Completion::Done),
+                PoolRequest::SetTarget { arena: 1, bytes } if bytes == part => {
+                    push_completion(&mut pool, id, Completion::Resized { bytes: 2 * part });
+                }
+                _ => {}
+            }
+        }
+        // While the PRE-BOUND publish is still unanswered, `Compact` must NOT launch a probing
+        // carrier batch.
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::SetTarget { arena: 1, bytes } if bytes == part => {
+                    push_completion(&mut pool, id, Completion::Resized { bytes: 2 * part });
+                }
+                PoolRequest::Lease { .. }
+                | PoolRequest::Detach { .. }
+                | PoolRequest::Release { .. } => push_completion(&mut pool, id, Completion::Done),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            submitted.lock().unwrap().len(),
+            0,
+            "Compact bound must wait while a pre-bound publish is still in flight"
+        );
+        assert!(bound_rx.try_recv().is_err());
+
+        // 2. Start a POST-BOUND publish (`req 2`, `max_und_tokens = 4` so it remains active with
+        //    no pending `Detach`/`Release`) AFTER `begin_bound` clamped the allocator.
+        let _post_commit_id =
+            start_unanswered_commit(&mut sched, &mut pool, 2, 1, 4, vec![2u32; 24]);
+
+        // 3. Complete ONLY the PRE-BOUND commit while the POST-BOUND commit remains in flight
+        //    (`!sched.blocks.publishes.is_empty()`). `Compact` must immediately retry `SetTarget`,
+        //    enter `Probing`, launch its carrier, and settle as `Bounded::Held` without waiting
+        //    for `_post_commit_id`.
+        push_completion(&mut pool, pre_commit_id, Completion::Committed);
+        for _ in 0..8 {
+            sched.step();
+            flush_stamped(&mut sched, &stamped);
+            sched.pair.post().unwrap();
+            let hot = drain_requests(&mut pool);
+            let mut cold = Vec::new();
+            let mut cold_rec = Vec::new();
+            while pool
+                .next_request_on(storage::queue::Lane::Cold, &mut cold_rec)
+                .unwrap()
+            {
+                cold.push(PoolRequest::decode(&cold_rec).unwrap());
+            }
+            for (id, req) in hot {
+                match req {
+                    PoolRequest::SetTarget { arena: 1, bytes } if bytes == part => {
+                        push_completion(&mut pool, id, Completion::Resized { bytes: 2 * part });
+                    }
+                    PoolRequest::Lease { .. }
+                    | PoolRequest::Detach { .. }
+                    | PoolRequest::Release { .. } => {
+                        push_completion(&mut pool, id, Completion::Done);
+                    }
+                    PoolRequest::Evict { keys } => {
+                        let n = keys.len();
+                        push_completion(&mut pool, id, Completion::Evicted { keys });
+                        for _ in 0..n {
+                            sched.blocks.reserve.arrived([(1, PAGE)], |_| None);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for (id, req) in cold {
+                if let PoolRequest::Evict { keys } = req {
+                    let n = keys.len();
+                    let mut comp = Vec::new();
+                    Completion::Evicted { keys }.encode(id, &mut comp);
+                    let _ = pool.complete_on(storage::queue::Lane::Cold, &comp);
+                    for _ in 0..n {
+                        sched.blocks.reserve.arrived([(1, PAGE)], |_| None);
+                    }
+                }
+            }
+            if !submitted.lock().unwrap().is_empty() {
+                break;
+            }
+        }
+        assert!(
+            !sched.blocks.publishes.is_empty(),
+            "post-bound publish must still be in flight"
+        );
+        assert!(
+            !submitted.lock().unwrap().is_empty(),
+            "Compact bound must launch its Probing carrier immediately once pre-bound publishes \
+             drain, even while post-bound publishes remain in flight"
+        );
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Upcall {
+                question: 2,
+                migrate: true,
+                arena: Some(1),
+                demands: Vec::new(),
+                held: None,
+            },
+        );
+        sched.step();
+        match bound_rx.try_recv() {
+            Ok(Bounded::Held { reach, .. }) => assert_eq!(reach, 2),
+            other => panic!(
+                "Compact bound must settle immediately despite in-flight post-bound publish, \
+                 got {other:?}"
+            ),
+        }
+        assert!(
+            !sched.blocks.publishes.is_empty(),
+            "post-bound publish remains tracked until its own Commit answers"
+        );
     }
 }
