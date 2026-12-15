@@ -1590,6 +1590,18 @@ impl RequestEvents {
                 lock_entry(&self.entry).record_commit(num_computed_tokens);
                 None
             }
+            Event::Scheduled { .. } => {
+                // `Event::Scheduled` on the destination engine is emitted strictly after
+                // `Request::Import` lands and releases the source lend (`serving/mod.rs`).
+                // Settling `resuming_handoff` here unblocks the per-link `HandoffGate` sliding
+                // window as soon as the transfer completes rather than waiting an extra decode
+                // step for the destination's first generated token.
+                let settled = std::mem::take(&mut lock_entry(&self.entry).resuming_handoff);
+                if settled && let Some(wal) = &self.wal {
+                    wal.notify_handoff_settled();
+                }
+                self.unrepeated(event)
+            }
             event => self.unrepeated(event),
         }
     }

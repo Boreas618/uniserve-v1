@@ -4417,6 +4417,404 @@ async fn program_swap_pipelines_live_decode_handoffs_one_per_link_and_cancels_on
     leader.shutdown().await.unwrap();
 }
 
+/// Builds a two-replica swap fixture with explicit physical link-window parameters and a live
+/// `Observer` pre-populated with `dest_free_positions` reported by Replica 1 (epoch 2).
+fn handoff_window_fixture(
+    launches: [u64; 2],
+    engine_id_bases: [u64; 2],
+    tp_size: usize,
+    queue_depth: usize,
+    max_num_batched_tokens: usize,
+    dest_free_positions: u64,
+) -> (Leader, [ScriptedSwapReplica; 2]) {
+    let policy = Arc::new(std::sync::Mutex::new(SwapRoutePolicy::Unified));
+    let next_policy = Arc::new(std::sync::Mutex::new(Some(SwapRoutePolicy::PdSplit {
+        prefills: 1,
+    })));
+    let replicas = [
+        spawn_swap_replica_with(
+            launches[0],
+            1,
+            engine_id_bases[0],
+            Arc::clone(&policy),
+            Arc::clone(&next_policy),
+            true,
+            SwapReplicaOptions::default(),
+        ),
+        spawn_swap_replica_with(
+            launches[1],
+            2,
+            engine_id_bases[1],
+            Arc::clone(&policy),
+            Arc::clone(&next_policy),
+            true,
+            SwapReplicaOptions::default(),
+        ),
+    ];
+    let clients: Vec<Option<Arc<EngineClient>>> = replicas
+        .iter()
+        .map(|r| Some(Arc::clone(&r.client)))
+        .collect();
+
+    let mut options = crate::test_support::default_config();
+    options.checkpoint.model = Some(crate::test_support::SERVED_MODEL.to_owned());
+    options.checkpoint.served_model_name = Some(crate::test_support::SERVED_MODEL.to_owned());
+    options.engine.mem_fraction_static = Some(0.7);
+    options.engine.max_num_batched_tokens = std::num::NonZeroUsize::new(max_num_batched_tokens);
+    options.engine.max_running_requests = std::num::NonZeroUsize::new(64).unwrap();
+    options.placement.tensor_parallel_size = std::num::NonZeroUsize::new(tp_size).unwrap();
+    options.placement.device.queue_depth = std::num::NonZeroUsize::new(queue_depth).unwrap();
+    options.service.logging = crate::config::LoggingConfig {
+        log_requests: false,
+        log_stats: false,
+        ..crate::config::LoggingConfig::default()
+    };
+
+    let observer = Arc::new(Observer::new(observe_span(&options)));
+    observer.record(
+        2,
+        0,
+        &proto::report::SchedulerStats {
+            device_pages: proto::report::Pages {
+                used: 0,
+                capacity: 256,
+                reclaimable: 0,
+                positions: dest_free_positions,
+            },
+            ..Default::default()
+        },
+    );
+    let (updater, epochs) = crate::test_support::test_updater_with_epochs();
+    let leader = Leader::new_optional(
+        clients,
+        &options,
+        crate::config::ModelKind::Chat,
+        observer,
+        crate::test_support::recorder(),
+        updater,
+        epochs,
+    )
+    .unwrap();
+    (leader, replicas)
+}
+
+fn generating_with_prompt_len(prompt_len: usize) -> proto::request::Request {
+    let mut request = generating();
+    if let proto::request::Request::Generation(ref mut gen_req) = request {
+        gen_req.prompt_token_ids = (1..=prompt_len).map(|i| i as u32).collect();
+    }
+    request
+}
+
+/// Pipelined sliding-window handoff admission and admission-time (`Event::Scheduled`) settlement:
+/// - With `tp=2, queue_depth=2` (`max_in_flight=4`), `max_num_batched_tokens=16`
+///   (`step_envelope=32`), and destination `free_positions=15`, `token_budget = min(32, 15) = 15`.
+/// - Four active `gen > 0` decodes of 5 KV tokens each (`prompt=4, gen=1`) MUST pipeline 3 in
+///   Wave 0 (`3 * 5 = 15 <= 15`) and hold the 4th (`20 > 15`).
+/// - As soon as request #0 migrates to Replica 1 and Replica 1 emits `Event::Scheduled` (import
+///   landed, BEFORE any `TextToken` is produced), the sliding window MUST immediately settle
+///   request #0 and dispatch Wave 1 for request #3, while suppressing any duplicate
+///   `Event::Scheduled` toward request #0's consumer stream.
+#[tokio::test(flavor = "multi_thread")]
+async fn program_swap_handoff_gate_pipelines_within_token_window_and_settles_on_scheduled() {
+    let launches = [97, 98];
+    let (leader, replicas) = handoff_window_fixture(launches, [17_000, 18_000], 2, 2, 16, 15);
+
+    let mut streams = Vec::new();
+    let mut locals = Vec::new();
+    for _ in 0..4 {
+        let (mut stream, coords) = leader
+            .submit_routed(generating_with_prompt_len(4), Some((0, 0)), None)
+            .await
+            .expect("submit active decode on replica 0");
+        assert_eq!(coords.0, 0);
+        let (local, transfer) = replicas[0]
+            .submitted_tx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert!(!transfer);
+        replicas[0]
+            .emit
+            .send((local, vec![scheduled(), tokens(0, 1).pop().unwrap()]))
+            .unwrap();
+        assert!(matches!(
+            stream.recv().await,
+            Some(proto::request::Event::Scheduled { .. })
+        ));
+        assert!(matches!(
+            stream.recv().await,
+            Some(proto::request::Event::TextToken { .. })
+        ));
+        streams.push(stream);
+        locals.push(local);
+    }
+
+    assert_eq!(
+        run_program_swap(&leader, 2, "window-pipeline-1p1d", &launches).await,
+        Stage::Committed
+    );
+    let (mut wave0_handoff, wave0_keep) = replicas[0]
+        .set_transfers
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Wave 0 pipelines the 3 decodes fitting inside token_budget=15");
+    wave0_handoff.sort_unstable();
+    assert!(wave0_keep.is_empty());
+    assert_eq!(wave0_handoff, vec![17_000, 17_001, 17_002]);
+    assert!(
+        replicas[0]
+            .set_transfers
+            .recv_timeout(Duration::from_millis(50))
+            .is_err(),
+        "4th decode (20 > 15 tokens) must wait until an in-flight handoff settles"
+    );
+
+    // Migrate request #0 (`17_000`) to Replica 1. Until Replica 1 emits `Event::Scheduled`
+    // (past import), Wave 1 must still hold request #3.
+    replicas[0]
+        .emit
+        .send((
+            locals[0],
+            vec![proto::request::Event::Migratable {
+                cause: proto::request::MigrationCause::Handoff,
+                denoised_steps: 0,
+                stored_layout: Vec::new(),
+                lend: None,
+            }],
+        ))
+        .unwrap();
+    let mut s0 = streams.remove(0);
+    let s0_task = tokio::spawn(async move { s0.recv().await });
+    let (r1_local0, r1_transfer0) = replicas[1]
+        .submitted_tx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("continuation of request #0 submitted to Replica 1");
+    assert!(!r1_transfer0);
+    assert!(
+        replicas[0]
+            .set_transfers
+            .recv_timeout(Duration::from_millis(50))
+            .is_err(),
+        "Wave 1 must wait while request #0 is still importing on Replica 1"
+    );
+
+    // Emit ONLY `Event::Scheduled` (no `TextToken` yet): handoff settles immediately past import,
+    // releasing Wave 1 (`17_003`) without waiting for destination's first generated token.
+    replicas[1]
+        .emit
+        .send((r1_local0, vec![scheduled()]))
+        .unwrap();
+    assert_eq!(
+        replicas[0]
+            .set_transfers
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Wave 1 dispatches 4th decode immediately on Event::Scheduled"),
+        (vec![17_003], Vec::new()),
+    );
+
+    // Confirm consumer stream did NOT receive a duplicate `Event::Scheduled`: `s0_task` must
+    // still be waiting until a real `TextToken` arrives on destination.
+    assert!(
+        !s0_task.is_finished(),
+        "continuation Event::Scheduled must be suppressed from consumer stream"
+    );
+    replicas[1]
+        .emit
+        .send((r1_local0, vec![tokens(10, 1).pop().unwrap()]))
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), s0_task)
+            .await
+            .expect("request #0 emits next token on destination")
+            .unwrap(),
+        Some(proto::request::Event::TextToken { .. })
+    ));
+
+    leader.shutdown().await.unwrap();
+}
+
+/// Long-context safety & liveness bound:
+/// When a request's KV length (`prompt=40, gen=1` -> 41 tokens) exceeds the destination's step
+/// envelope (`max_num_batched_tokens * queue_depth = 16 * 2 = 32`), even with ample destination
+/// free KV headroom (`1_000_000`) and `max_in_flight = 8`, the link window MUST still admit 1
+/// request at a time for forward progress and hold the second until the first settles.
+#[tokio::test(flavor = "multi_thread")]
+async fn program_swap_handoff_gate_clamps_long_context_to_one_in_flight() {
+    let launches = [99, 100];
+    let (leader, replicas) =
+        handoff_window_fixture(launches, [19_000, 20_000], 4, 2, 16, 1_000_000);
+
+    let mut streams = Vec::new();
+    let mut locals = Vec::new();
+    for _ in 0..2 {
+        let (mut stream, coords) = leader
+            .submit_routed(generating_with_prompt_len(40), Some((0, 0)), None)
+            .await
+            .expect("submit long-context decode on replica 0");
+        assert_eq!(coords.0, 0);
+        let (local, transfer) = replicas[0]
+            .submitted_tx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert!(!transfer);
+        replicas[0]
+            .emit
+            .send((local, vec![scheduled(), tokens(0, 1).pop().unwrap()]))
+            .unwrap();
+        let _ = stream.recv().await;
+        let _ = stream.recv().await;
+        streams.push(stream);
+        locals.push(local);
+    }
+
+    assert_eq!(
+        run_program_swap(&leader, 2, "long-context-1p1d", &launches).await,
+        Stage::Committed
+    );
+    assert_eq!(
+        replicas[0]
+            .set_transfers
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Wave 0 admits 1 oversized decode for liveness"),
+        (vec![19_000], Vec::new()),
+    );
+    assert!(
+        replicas[0]
+            .set_transfers
+            .recv_timeout(Duration::from_millis(50))
+            .is_err(),
+        "second oversized decode (41 + 41 > 32) must wait for first to settle"
+    );
+
+    replicas[0]
+        .emit
+        .send((
+            locals[0],
+            vec![proto::request::Event::Migratable {
+                cause: proto::request::MigrationCause::Handoff,
+                denoised_steps: 0,
+                stored_layout: Vec::new(),
+                lend: None,
+            }],
+        ))
+        .unwrap();
+    let mut s0 = streams.remove(0);
+    let s0_task = tokio::spawn(async move { s0.recv().await });
+    let (r1_local0, _) = replicas[1]
+        .submitted_tx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("continuation of long-context request #0 submitted to Replica 1");
+    replicas[1]
+        .emit
+        .send((r1_local0, vec![scheduled()]))
+        .unwrap();
+    assert_eq!(
+        replicas[0]
+            .set_transfers
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Wave 1 dispatches second oversized decode after first settles"),
+        (vec![19_001], Vec::new()),
+    );
+
+    s0_task.abort();
+    drop(streams);
+    leader.shutdown().await.unwrap();
+}
+
+/// Parallel-channel concurrency cap on tiny prompts:
+/// When `token_budget` is abundant (`8192 * 2 = 16384`, `dest_free = 100_000`) and tiny decodes
+/// carry only 5 tokens each, the link window MUST still cap concurrent in-flight handoffs at
+/// `tp_size * queue_depth` (`1 * 2 = 2`) and refill one slot at a time as prior handoffs settle.
+#[tokio::test(flavor = "multi_thread")]
+async fn program_swap_handoff_gate_caps_concurrency_by_parallel_channels_on_tiny_prompts() {
+    let launches = [101, 102];
+    let (leader, replicas) =
+        handoff_window_fixture(launches, [21_000, 22_000], 1, 2, 8_192, 100_000);
+
+    let mut streams = Vec::new();
+    let mut locals = Vec::new();
+    for _ in 0..4 {
+        let (mut stream, coords) = leader
+            .submit_routed(generating_with_prompt_len(4), Some((0, 0)), None)
+            .await
+            .expect("submit tiny decode on replica 0");
+        assert_eq!(coords.0, 0);
+        let (local, transfer) = replicas[0]
+            .submitted_tx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert!(!transfer);
+        replicas[0]
+            .emit
+            .send((local, vec![scheduled(), tokens(0, 1).pop().unwrap()]))
+            .unwrap();
+        let _ = stream.recv().await;
+        let _ = stream.recv().await;
+        streams.push(stream);
+        locals.push(local);
+    }
+
+    assert_eq!(
+        run_program_swap(&leader, 2, "channel-cap-1p1d", &launches).await,
+        Stage::Committed
+    );
+    let (mut wave0_handoff, wave0_keep) = replicas[0]
+        .set_transfers
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Wave 0 caps tiny decodes at tp_size * queue_depth = 2");
+    wave0_handoff.sort_unstable();
+    assert!(wave0_keep.is_empty());
+    assert_eq!(wave0_handoff, vec![21_000, 21_001]);
+    assert!(
+        replicas[0]
+            .set_transfers
+            .recv_timeout(Duration::from_millis(50))
+            .is_err(),
+        "remaining tiny decodes must wait while 2 channels are occupied"
+    );
+
+    // Settling 1 in-flight handoff opens exactly 1 channel -> dispatches `[21_002]` and holds `21_003`.
+    replicas[0]
+        .emit
+        .send((
+            locals[0],
+            vec![proto::request::Event::Migratable {
+                cause: proto::request::MigrationCause::Handoff,
+                denoised_steps: 0,
+                stored_layout: Vec::new(),
+                lend: None,
+            }],
+        ))
+        .unwrap();
+    let mut s0 = streams.remove(0);
+    let s0_task = tokio::spawn(async move { s0.recv().await });
+    let (r1_local0, _) = replicas[1]
+        .submitted_tx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("continuation of tiny request #0 submitted to Replica 1");
+    replicas[1]
+        .emit
+        .send((r1_local0, vec![scheduled()]))
+        .unwrap();
+    assert_eq!(
+        replicas[0]
+            .set_transfers
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Wave 1 refills exactly one freed channel"),
+        (vec![21_002], Vec::new()),
+    );
+    assert!(
+        replicas[0]
+            .set_transfers
+            .recv_timeout(Duration::from_millis(50))
+            .is_err(),
+        "4th decode must still wait while 2 channels (`21_001`, `21_002`) remain occupied"
+    );
+
+    s0_task.abort();
+    drop(streams);
+    leader.shutdown().await.unwrap();
+}
+
 /// Regression for Round 1 P1-3 (`SetTransfer` RPC failure):
 /// When `SetTransfer(handoff)` fails on Replica 0 during Wave 0 with multiple active `gen > 0`
 /// decodes queued on `(0 -> 1)`:
