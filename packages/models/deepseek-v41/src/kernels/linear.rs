@@ -203,10 +203,20 @@ fn validate_sm100_scale_pitch(
     Ok((a_scale_swizzled, s_pitch))
 }
 
+/// Maximum rows routed through native full-PDL `BlockLinear` (`op=0/4/7`) for shallow and
+/// wide-deep dense MXFP8 projections on Blackwell (`sm_100+`): covers 4-token speculative verify
+/// batches up to c80 (`320` tokens) without falling back to cuBLASLt `Mxfp8Gemm`.
+pub(crate) const BLOCK_LINEAR_MAX_ROWS: usize = 320;
+
 /// Chooses the `cluster=(1,1,4)` DSMEM split-K=4 tile height (`op=7`), capped at `<= 28` clusters
 /// so 1-CTA/SM clusters never spill into a 2nd GPC wave or starve concurrent overlap work.
-fn select_sm100_c4_bm(rows: usize, columns: usize, depth: usize, sms: usize) -> Option<usize> {
-    if !(17..=256).contains(&rows)
+pub(super) fn select_sm100_c4_bm(
+    rows: usize,
+    columns: usize,
+    depth: usize,
+    sms: usize,
+) -> Option<usize> {
+    if !(17..=BLOCK_LINEAR_MAX_ROWS).contains(&rows)
         || depth < 1536
         || !depth.is_multiple_of(512)
         || columns < 1024

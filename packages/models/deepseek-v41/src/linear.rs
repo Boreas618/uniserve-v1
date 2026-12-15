@@ -357,17 +357,17 @@ impl BlockScaled {
         let depth = codes.width() / groups.max(1);
         // On Blackwell sm_100+, route dense 128-aligned BF16 MXFP8 projections through native
         // full-PDL `BlockLinear` (consuming 1D 128x4 pre-swizzled `a_scale` natively with zero
-        // transpose) up to `rows <= 256` for shallow single-pass shapes (`depth <= 2048`: `wq_b`,
-        // `wo_b`, `indexer.wq_b` -> 0 splits, 0 partials, full PDL across BS=1..64) and for wide
-        // deep `wq_kv` (`depth > 2048`, `features >= 1024`, `depth % 512 == 0` -> 4-CTA DSMEM
-        // cluster split-K=4 `BM=32/64/128` across BS=16..64 with 0 partials and full PDL),
+        // transpose) up to `rows <= BLOCK_LINEAR_MAX_ROWS` (`320`, covering BS=1..80 4-token
+        // verify) for shallow single-pass shapes (`depth <= 2048`: `wq_b`, `wo_b`, `indexer.wq_b`
+        // -> 0 splits, 0 partials, full PDL) and for wide deep shapes (`depth > 2048`,
+        // `features >= 1024`, `depth % 512 == 0`: `wq_kv`, `engram.wkv_quarter`, `dspark.main_proj`),
         // keeping `rows <= 64` for narrow deep shapes (`indexer.wk`) and reserving 2SM cuBLASLt
         // `Mxfp8Gemm` for prefill.
         let max_block_linear_rows = if is_sm10x().unwrap_or(false) {
             let shallow = depth <= 2048;
             let wide_deep = self.features() >= 1024 && depth.is_multiple_of(512);
             if shallow || wide_deep {
-                256usize
+                crate::kernels::BLOCK_LINEAR_MAX_ROWS
             } else {
                 64usize
             }

@@ -641,6 +641,7 @@ mod tests {
             assert!(shared::SHARED_DOWN_OVERLAP_MAX_TOKENS == 320);
             assert!(shared::SHARED_DOWN_OVERLAP_MAX_TOKENS == 5 * SHARED_OVERLAP_TCGEN05_BM);
             assert!(moe::SHARED_UP_DSMEM_MAX_ROWS == 320);
+            assert!(BLOCK_LINEAR_MAX_ROWS == 320);
         }
         let router_overlap = include_str!("../../kernels/router_overlap_sm100.cu");
         assert_eq!(
@@ -748,6 +749,23 @@ mod tests {
         // Publish (`max_bm = 64`) never returns BM=128 even when rows > 64 on wide SM counts.
         let (pub_bm, _) = linear::select_sm100_tcgen05_schedule(1, 96, 5120, 2048, true, 64, 256);
         assert!(matches!(pub_bm, 32 | 64));
+
+        // High-concurrency c68/c72/c80 (`272/288/320` tokens): single-pass BM=128 on `wo_b` and
+        // `wq_b`, and `c4_dsmem` (`op=7`) covers `<= 28` clusters up to `BLOCK_LINEAR_MAX_ROWS`.
+        for rows in [272usize, 288, 320] {
+            assert_eq!(
+                linear::select_sm100_tcgen05_schedule(1, rows, 5120, 2048, true, 128, 148),
+                (128, 1)
+            );
+            assert_eq!(
+                linear::select_sm100_tcgen05_schedule(1, rows, 8192, 1280, true, 128, 148),
+                (128, 1)
+            );
+            assert_eq!(linear::select_sm100_c4_bm(rows, 1152, 5120, 148), Some(128));
+            assert_eq!(linear::select_sm100_c4_bm(rows, 1792, 5120, 148), None);
+        }
+        assert_eq!(linear::select_sm100_c4_bm(256, 1792, 5120, 148), Some(128));
+        assert_eq!(linear::select_sm100_c4_bm(321, 1152, 5120, 148), None);
 
         // Triton and BF16 fallback schedules derive split-K dynamically from `sms`.
         let (_, _, _, _, _, triton_splits_small) =
