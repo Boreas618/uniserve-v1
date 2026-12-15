@@ -1031,6 +1031,7 @@ impl EpochLoop {
             slack.stop();
         }
         self.announce(true);
+        self.publish_idle_tail_trimmer();
         // The admission pause: from the promotion to the moment every scheduler was sent
         // `Resume`, after which each admits at its next step; the opening alone, as every start
         // settled its memory before it parked.
@@ -1077,6 +1078,46 @@ impl EpochLoop {
         // requests it serves: its baseline suite waits until no request runs or waits, or
         // until an update needs it.
         self.spawn_sanitizer();
+    }
+
+    /// Publishes this live serving epoch's voluntary strictly-unheld KV tail trimmer in
+    /// [`ActiveEpochs`] so a preparing successor can request idle tail trimming before parking
+    /// without invoking Storage Server reclaim or request handover. Holds only weak references to
+    /// `WeightBinding`, `Plans`, and `ReclaimState`, and is cleared/drained on drain and teardown.
+    fn publish_idle_tail_trimmer(&self) {
+        let Some(engine) = self.engine.as_ref() else {
+            return;
+        };
+        let Some(head) = engine.execution.head.clone() else {
+            return;
+        };
+        let schedulers = engine.inboxes();
+        if schedulers.is_empty() {
+            return;
+        }
+        let binding = Arc::downgrade(&engine.execution.binding);
+        let plans = Arc::downgrade(&self.storage.plans);
+        let switch_host = Arc::downgrade(&self.storage.switch_host);
+        let cancel = Arc::clone(&self.cancel);
+        let mut pred_ctx = crate::process::control::host::EpochContext::current();
+        pred_ctx.step_slack = None;
+        let trimmer: crate::process::control::host::IdleTailTrimmer =
+            Arc::new(move |background, needed_by_gpu| {
+                if cancel.is_cancelled() {
+                    return Ok(crate::process::control::host::IdleTrimResult::default());
+                }
+                let (Some(binding), Some(plans), Some(switch_host)) =
+                    (binding.upgrade(), plans.upgrade(), switch_host.upgrade())
+                else {
+                    return Ok(crate::process::control::host::IdleTrimResult::default());
+                };
+                if lock(&plans).is_active() || lock(&switch_host).has_active_reclaim() {
+                    return Ok(crate::process::control::host::IdleTrimResult::default());
+                }
+                let _ctx = pred_ctx.enter();
+                epoch::trim_unheld_kv_tail(background, &schedulers, &head, &binding, needed_by_gpu)
+            });
+        crate::process::control::host::publish_idle_tail_trimmer(trimmer);
     }
 
     /// Creates the lightweight on-demand sanitizer handle, where every later generation update is
@@ -1400,6 +1441,7 @@ impl EpochLoop {
         // connection, so a request that moves never finds this engine serving. The requests the
         // gate holds were never admitted, and go back to the daemon for the engine that serves.
         self.announce(false);
+        crate::process::control::host::clear_idle_tail_trimmer();
         self.hand_back_held();
 
         let Some(engine) = self.engine.as_ref() else {

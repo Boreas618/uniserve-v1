@@ -564,6 +564,17 @@ pub(crate) enum DataOperation {
         groups: Vec<GroupId>,
         chunks: Vec<u32>,
     },
+    /// Reports every peer GPU of `groups` whose live unreclaimed room (`cache_room`) does not
+    /// currently hold unmapped step-page chunk `chunk`, mapped to the total chunk bytes required
+    /// on that GPU (`WeightBinding::step_chunk_shortfalls_here`). Responds with
+    /// [`OperatedReply::Room`]; an empty map means every rank of `groups` on this peer fits
+    /// `chunk` without entering Storage Server reclaim.
+    StepChunkShortfalls { groups: Vec<GroupId>, chunk: u32 },
+    /// Non-disruptively maps step-page chunk `chunk` on the peer's ranks of `groups` only when
+    /// every rank's live unreclaimed `cache_room` still holds `chunk`
+    /// (`WeightBinding::premap_step_chunk_here_if_room`), refusing immediately with `Error::Quota`
+    /// without invoking Storage Server reclaim otherwise. Responds with [`OperatedReply::Count`].
+    PreMapStepChunkIfRoom { groups: Vec<GroupId>, chunk: u32 },
     /// Unmaps and releases step-page chunks `chunks` on the peer's ranks of `groups`, which no
     /// request of the epoch holds a slot row in any more
     /// (`WeightBinding::release_step_chunks_here`). Responds with the devices freed and the most
@@ -1627,6 +1638,14 @@ mod link_tests {
             DataOperation::MapStepChunks {
                 groups: vec![GroupId(0)],
                 chunks: vec![0, 3],
+            },
+            DataOperation::StepChunkShortfalls {
+                groups: vec![GroupId(0)],
+                chunk: 1,
+            },
+            DataOperation::PreMapStepChunkIfRoom {
+                groups: vec![GroupId(0)],
+                chunk: 1,
             },
             DataOperation::ReleaseStepChunks {
                 groups: vec![GroupId(1)],

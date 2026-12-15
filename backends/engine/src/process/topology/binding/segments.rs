@@ -2708,45 +2708,184 @@ impl WeightBinding {
         self.map_step_tasks(background, tasks, false).map(|_| ())
     }
 
-    /// Best-effort pre-mapping of the exact leading step-page chunks `chunks` for `groups`, here
-    /// and on every peer, off the worker threads before parking (`ready_promotion`).
+    /// Reports every local GPU of `groups` whose live unreclaimed room (`cache_room`) does not
+    /// currently hold unmapped step-page chunk `chunk`, mapped to the total chunk bytes required
+    /// on that GPU. An empty map means every local rank of `groups` either already maps `chunk` or
+    /// fits it in live unreclaimed quota and free device memory without entering Storage Server
+    /// reclaim.
+    pub(crate) fn step_chunk_shortfalls_here(
+        &self,
+        groups: &[GroupId],
+        chunk: u32,
+    ) -> Result<BTreeMap<[u8; 16], u64>> {
+        let chunk_idx = chunk as usize;
+        let mut needed_by_device: BTreeMap<DeviceId, ([u8; 16], Room, u64)> = BTreeMap::new();
+        for rank in &self.ranks {
+            if !rank.of(groups) {
+                continue;
+            }
+            let Some(cache) = rank.cache.as_ref() else {
+                continue;
+            };
+            let Some(handle) = lock(cache).step_grow_handle() else {
+                continue;
+            };
+            if chunk_idx >= handle.total_chunks() || handle.is_mapped(chunk_idx) {
+                continue;
+            }
+            let _worker = rank.worker()?;
+            let length = handle.chunk_lengths()[chunk_idx];
+            match needed_by_device.entry(rank.device) {
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    entry.get_mut().2 = entry.get().2.saturating_add(length);
+                }
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let gpu = rank.device_uuid()?;
+                    let room = cache_room(rank)?;
+                    entry.insert((gpu, room, length));
+                }
+            }
+        }
+        let mut shortfalls = BTreeMap::new();
+        for (gpu, room, needed) in needed_by_device.into_values() {
+            if room.shortfall(needed) > 0 {
+                shortfalls
+                    .entry(gpu)
+                    .and_modify(|existing: &mut u64| *existing = existing.saturating_add(needed))
+                    .or_insert(needed);
+            }
+        }
+        Ok(shortfalls)
+    }
+
+    /// Reports every local and peer GPU of `groups` whose live unreclaimed room (`cache_room`)
+    /// does not currently hold unmapped step-page chunk `chunk`, mapped to the total chunk bytes
+    /// required on that GPU.
+    pub(crate) fn step_chunk_shortfalls(
+        &self,
+        groups: &[GroupId],
+        chunk: u32,
+    ) -> Result<BTreeMap<[u8; 16], u64>> {
+        let responses = self.ask_peers(Some(groups), || DataOperation::StepChunkShortfalls {
+            groups: groups.to_vec(),
+            chunk,
+        })?;
+        let here = self.step_chunk_shortfalls_here(groups, chunk);
+        let peers = collect_replies(responses, |reply| match reply {
+            OperatedReply::Room(room) => Ok(room),
+            other => Err(other),
+        });
+        let (mut shortfalls, peers) = both(here, peers)?;
+        for peer_shortfalls in peers {
+            for (gpu, needed) in peer_shortfalls {
+                shortfalls
+                    .entry(gpu)
+                    .and_modify(|existing| *existing = existing.saturating_add(needed))
+                    .or_insert(needed);
+            }
+        }
+        Ok(shortfalls)
+    }
+
+    /// Non-disruptive pre-mapping of the exact leading step-page chunks `chunks` for `groups`,
+    /// here and on every peer, off the worker threads before parking (`ready_promotion`).
     ///
-    /// Unlike [`Self::grow_step_pages_bounded`], which pre-filters against currently unreclaimed
-    /// local room so opportunistic background growth never forces predecessor KV eviction, this
-    /// invokes exact private chunk reservations (`handle.map`) for only the named leading chunks
-    /// needed to back active migrating requests. When unreclaimed GPU room is below one chunk,
-    /// the Storage Server's non-blocking epoch-scoped reclaim (`EpochPrivate::apply_delta`)
-    /// reclaims from older epochs if possible and immediately returns `Error::Quota` otherwise;
-    /// quota refusals stop pre-mapping further chunks for `groups` cleanly without failing
-    /// promotion.
-    pub(crate) fn premap_step_chunks(
+    /// Before mapping each chunk, verifies that EVERY local and peer rank of `groups` fits the
+    /// chunk in its live unreclaimed `cache_room` (`step_chunk_shortfalls`). When any GPU has a
+    /// shortfall, invokes `try_make_room` once so an in-process serving predecessor can
+    /// voluntarily release strictly-unheld (`past_running == 0 && past_unowned == 0`) KV tail
+    /// segments, then re-checks `step_chunk_shortfalls`. If any rank still lacks room, stops
+    /// cleanly without ever calling `handle.map` — guaranteeing zero Storage Server `ReclaimQueue`
+    /// / `HandoverBook` / `Event::Hand` disruption to a serving predecessor before `Promote` and
+    /// zero asymmetric partial-rank mappings.
+    pub(crate) fn premap_step_chunks_if_room(
         &self,
         background: &Background,
         groups: &[GroupId],
         chunks: &[u32],
+        mut try_make_room: impl FnMut(
+            &BTreeMap<[u8; 16], u64>,
+        )
+            -> anyhow::Result<crate::process::control::host::IdleTrimResult>,
     ) -> Result<u32> {
         let mut total_mapped = 0u32;
         for &chunk in chunks {
-            let responses = self.ask_peers(Some(groups), || DataOperation::MapStepChunks {
-                groups: groups.to_vec(),
-                chunks: vec![chunk],
-            })?;
-            let here = self.premap_step_chunk_here(background, groups, chunk);
+            let mut shortfalls = self.step_chunk_shortfalls(groups, chunk)?;
+            if !shortfalls.is_empty() {
+                let trim = match try_make_room(&shortfalls) {
+                    Ok(outcome) => outcome,
+                    Err(error) if crate::error::has_partial_unmap(&error) => {
+                        return Err(Error::Fatal(format!("{error:#}")));
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            ?groups,
+                            chunk,
+                            error = %format!("{error:#}"),
+                            "voluntary predecessor idle-tail trim did not complete; deferring \
+                             step-chunk pre-mapping"
+                        );
+                        crate::process::control::host::IdleTrimResult::default()
+                    }
+                };
+                if trim.freed_bytes > 0 || trim.already_satisfied {
+                    shortfalls = self.step_chunk_shortfalls(groups, chunk)?;
+                }
+                if !shortfalls.is_empty() {
+                    let max_needed_bytes = shortfalls.values().copied().max().unwrap_or(0);
+                    tracing::info!(
+                        ?groups,
+                        chunk,
+                        shortfall_gpus = shortfalls.len(),
+                        max_needed_bytes,
+                        "deferring pre-mapping of leading step-page chunk because unreclaimed \
+                         GPU room does not hold it yet"
+                    );
+                    break;
+                }
+            }
+
+            let responses =
+                self.ask_peers(Some(groups), || DataOperation::PreMapStepChunkIfRoom {
+                    groups: groups.to_vec(),
+                    chunk,
+                })?;
+            let here = self.premap_step_chunk_here_if_room(background, groups, chunk);
             let peers = collect_replies(responses, |reply| match reply {
-                OperatedReply::Unit => Ok(()),
+                OperatedReply::Count(mapped) => Ok(mapped),
                 other => Err(other),
             });
-            let (here_mapped, here_quota) = here?;
-            total_mapped = total_mapped.saturating_add(here_mapped);
-            let peer_quota = match peers {
-                Ok(_) => false,
+            let here_quota = match here {
+                Ok(mapped) => {
+                    total_mapped = total_mapped.saturating_add(mapped);
+                    false
+                }
                 Err(error) if error.is_quota() => {
                     tracing::info!(
                         ?groups,
                         chunk,
                         error = %error,
-                        "deferring pre-mapping of leading step-page chunk on peer because GPU \
-                         quota does not hold it yet"
+                        "deferring pre-mapping of leading step-page chunk locally after live \
+                         room changed"
+                    );
+                    true
+                }
+                Err(error) => return Err(error),
+            };
+            let peer_quota = match peers {
+                Ok(counts) => {
+                    for mapped in counts {
+                        total_mapped = total_mapped.saturating_add(mapped);
+                    }
+                    false
+                }
+                Err(error) if error.is_quota() => {
+                    tracing::info!(
+                        ?groups,
+                        chunk,
+                        error = %error,
+                        "deferring pre-mapping of leading step-page chunk on peer because live \
+                         GPU room does not hold it yet"
                     );
                     true
                 }
@@ -2759,15 +2898,23 @@ impl WeightBinding {
         Ok(total_mapped)
     }
 
-    /// Local ranks' side of [`Self::premap_step_chunks`] for one leading chunk: skips ranks that
-    /// already map `chunk` (avoiding wasted allocations on asymmetric ranks) and maps missing
-    /// ranks best-effort so `Error::Quota` defers cleanly without failing promotion.
-    fn premap_step_chunk_here(
+    /// Local ranks' side of [`Self::premap_step_chunks_if_room`] for one leading chunk: re-checks
+    /// live unreclaimed `cache_room` across all local ranks of `groups` BEFORE calling
+    /// `handle.map`, returning `Error::Quota` immediately without entering Storage Server reclaim
+    /// if room tightened concurrently.
+    pub(crate) fn premap_step_chunk_here_if_room(
         &self,
         background: &Background,
         groups: &[GroupId],
         chunk: u32,
-    ) -> Result<(u32, bool)> {
+    ) -> Result<u32> {
+        let shortfalls = self.step_chunk_shortfalls_here(groups, chunk)?;
+        if !shortfalls.is_empty() {
+            return Err(Error::Quota(format!(
+                "unreclaimed GPU room does not hold step-page chunk {chunk} on {} device(s)",
+                shortfalls.len()
+            )));
+        }
         let chunk_idx = chunk as usize;
         let mut tasks = Vec::new();
         for (index, rank) in self.ranks.iter().enumerate() {
@@ -2780,13 +2927,19 @@ impl WeightBinding {
             let Some(handle) = lock(cache).step_grow_handle() else {
                 continue;
             };
-            if handle.is_mapped(chunk_idx) {
+            if chunk_idx >= handle.total_chunks() || handle.is_mapped(chunk_idx) {
                 continue;
             }
             let _worker = rank.worker()?;
             tasks.push((index, handle, vec![chunk_idx]));
         }
-        self.map_step_tasks_with_quota(background, tasks, true)
+        let (mapped, hit_quota) = self.map_step_tasks_with_quota(background, tasks, true)?;
+        if hit_quota {
+            return Err(Error::Quota(format!(
+                "step-page chunk {chunk} deferred on local quota during mapping"
+            )));
+        }
+        Ok(mapped)
     }
 
     /// Maps the chunks of each `(rank index, handle, chunks)` task on a thread of its own. With
