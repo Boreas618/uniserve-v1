@@ -552,9 +552,10 @@ impl CopyEngine {
     }
 
     /// Submits background same-device and cross-device P2P [`Pitched`] copies on each destination
-    /// device's persistent low-priority copy stream, gating driver submission calls through
-    /// [`crate::driver_gate::enter_driver_op`] in bounded [`COPY_BATCH_CAPACITY`] row/op waves so
-    /// background weight derivation never stalls concurrent online serving steps.
+    /// device's persistent low-priority copy stream in bounded [`COPY_BATCH_CAPACITY`] row/op waves
+    /// so background weight derivation never stalls concurrent online serving steps. Context-explicit
+    /// `cuMemcpyPeerAsync` / `cuMemcpy3DPeerAsync` fallbacks execute without holding process-wide
+    /// `driver_gate` Side B.
     pub fn submit_background<A: Access>(
         &self,
         background: &Background,

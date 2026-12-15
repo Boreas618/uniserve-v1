@@ -108,6 +108,150 @@ impl Drop for DrainOnError {
     }
 }
 
+/// Low-level peer-copy submission interface for context-explicit fallback cross-device DMA
+/// (`cuMemcpyPeerAsync` / `cuMemcpy3DPeerAsync`) when a source VMM mapping does not grant peer
+/// access to the destination device.
+trait PeerCopySubmit {
+    /// Submits one contiguous 1D peer copy (`cuMemcpyPeerAsync`) on `stream`.
+    ///
+    /// # Safety
+    /// Both operand ranges must lie inside validated leases pinned until `stream` completes, and
+    /// both device contexts must remain retained for the duration of the call.
+    unsafe fn submit_peer_linear(
+        &self,
+        dst_address: u64,
+        dst_ctx: crate::driver::Handle,
+        src_address: u64,
+        src_ctx: crate::driver::Handle,
+        bytes: usize,
+        stream: crate::driver::Handle,
+    ) -> Result<()>;
+
+    /// Submits one 2D/3D strided peer copy (`cuMemcpy3DPeerAsync`) on `stream`.
+    ///
+    /// # Safety
+    /// Both strided operand ranges in `params` must lie inside validated leases pinned until
+    /// `stream` completes, and both device contexts must remain retained for the duration of the
+    /// call.
+    unsafe fn submit_peer_strided(
+        &self,
+        params: &sys::CUDA_MEMCPY3D_PEER,
+        stream: crate::driver::Handle,
+    ) -> Result<()>;
+}
+
+impl PeerCopySubmit for crate::driver::Driver {
+    unsafe fn submit_peer_linear(
+        &self,
+        dst_address: u64,
+        dst_ctx: crate::driver::Handle,
+        src_address: u64,
+        src_ctx: crate::driver::Handle,
+        bytes: usize,
+        stream: crate::driver::Handle,
+    ) -> Result<()> {
+        self.check(
+            // SAFETY: forwarded from `PeerCopySubmit::submit_peer_linear`.
+            unsafe {
+                self.memcpy_peer_async(dst_address, dst_ctx, src_address, src_ctx, bytes, stream)
+            },
+            "cuMemcpyPeerAsync",
+        )
+    }
+
+    unsafe fn submit_peer_strided(
+        &self,
+        params: &sys::CUDA_MEMCPY3D_PEER,
+        stream: crate::driver::Handle,
+    ) -> Result<()> {
+        self.check(
+            // SAFETY: forwarded from `PeerCopySubmit::submit_peer_strided`.
+            unsafe { self.memcpy_3d_peer_async(params, stream) },
+            "cuMemcpy3DPeerAsync",
+        )
+    }
+}
+
+/// Submits fallback cross-device 1D (`cuMemcpyPeerAsync`) and 2D/3D strided
+/// (`cuMemcpy3DPeerAsync`) copies on a dedicated copy stream.
+///
+/// Intentionally takes no [`Background`] / `driver_gate` Side B token: these calls enqueue
+/// asynchronous DMA on an independent copy stream without mutating VMM page tables or triggering
+/// GPU TLB shootdowns. Holding process-wide `driver_gate` Side B here would let CUDA driver-mutex
+/// contention (for example during concurrent `cuLibraryLoadData`) cascade into blocking foreground
+/// `collective_submit` across every GPU in the process.
+///
+/// # Safety
+/// Every operand in `peer_linear` and `peer_strided` must remain pinned by live leases until
+/// `stream` completes, and every context handle returned by `src_ctx_for` as well as `dst_ctx`
+/// must remain retained for the duration of the call.
+unsafe fn submit_peer_fallback_copies<A: Access, S: PeerCopySubmit>(
+    submit: &S,
+    dst_ctx: crate::driver::Handle,
+    stream: crate::driver::Handle,
+    src_ctx_for: impl Fn(DeviceId) -> crate::driver::Handle,
+    peer_linear: &[(DeviceId, Pitched<A>)],
+    peer_strided: &[(DeviceId, Pitched<A>)],
+) -> Result<()> {
+    for (src_device, op) in peer_linear {
+        let bytes = op.total_bytes();
+        let src_ctx = src_ctx_for(*src_device);
+        // SAFETY: forwarded from caller contract.
+        unsafe {
+            submit.submit_peer_linear(
+                op.dst_address(),
+                dst_ctx,
+                op.src_address(),
+                src_ctx,
+                bytes,
+                stream,
+            )?;
+        }
+    }
+
+    for (src_device, op) in peer_strided {
+        let src_ctx = src_ctx_for(*src_device);
+        let params = sys::CUDA_MEMCPY3D_PEER {
+            srcMemoryType: sys::CU_MEMORYTYPE_DEVICE,
+            srcDevice: op.src_address(),
+            srcContext: src_ctx.cast(),
+            srcPitch: if op.height > 1 {
+                op.source_pitch
+            } else {
+                op.width
+            },
+            srcHeight: if op.depth > 1 {
+                op.source_layer
+            } else {
+                op.height
+            },
+            dstMemoryType: sys::CU_MEMORYTYPE_DEVICE,
+            dstDevice: op.dst_address(),
+            dstContext: dst_ctx.cast(),
+            dstPitch: if op.height > 1 {
+                op.destination_pitch
+            } else {
+                op.width
+            },
+            dstHeight: if op.depth > 1 {
+                op.destination_layer
+            } else {
+                op.height
+            },
+            WidthInBytes: op.width,
+            Height: op.height,
+            Depth: op.depth,
+            ..Default::default()
+        };
+        // SAFETY: forwarded from caller contract.
+        unsafe {
+            submit.submit_peer_strided(&params, stream)?;
+        }
+    }
+
+    Ok(())
+}
+
 /// Intra-process same-context CUDA copy backend reusing one least-priority background stream and
 /// one normal-priority critical copy stream per device, routing same-device and peer-accessible
 /// cross-device copies through [`CopyBatch`] (`cuMemcpyBatchAsync_v2`) / [`PitchedBatch`]
@@ -341,73 +485,21 @@ impl CudaCopyBackend {
                     held.push(op.destination.clone().into_held());
                 }
 
-                // Fallback cross-device contiguous 1D copies when source VMM access does not
-                // include `dst_device`: explicit context-aware `cuMemcpyPeerAsync`.
-                for (src_device, op) in peer_linear {
-                    let bytes = op.total_bytes();
-                    let src_ctx = &src_contexts[&src_device];
-                    let _gate = background
-                        .map(|bg| crate::driver_gate::enter_driver_op(bg, "cuMemcpyPeerAsync"));
-                    drv.check(
-                        // SAFETY: both peer operands lie inside validated `Lease`s held by
-                        // `held` until `CopyTicket` completes; both contexts are retained.
-                        unsafe {
-                            drv.memcpy_peer_async(
-                                op.dst_address(),
-                                dst_ctx.raw(),
-                                op.src_address(),
-                                src_ctx.raw(),
-                                bytes,
-                                stream.handle(),
-                            )
-                        },
-                        "cuMemcpyPeerAsync",
-                    )?;
-                }
-
-                // Fallback cross-device 2D/3D strided copies when source VMM access does not
-                // include `dst_device`: explicit context-aware `cuMemcpy3DPeerAsync`.
-                for (src_device, op) in peer_strided {
-                    let src_ctx = &src_contexts[&src_device];
-                    let params = sys::CUDA_MEMCPY3D_PEER {
-                        srcMemoryType: sys::CU_MEMORYTYPE_DEVICE,
-                        srcDevice: op.src_address(),
-                        srcContext: src_ctx.raw().cast(),
-                        srcPitch: if op.height > 1 {
-                            op.source_pitch
-                        } else {
-                            op.width
-                        },
-                        srcHeight: if op.depth > 1 {
-                            op.source_layer
-                        } else {
-                            op.height
-                        },
-                        dstMemoryType: sys::CU_MEMORYTYPE_DEVICE,
-                        dstDevice: op.dst_address(),
-                        dstContext: dst_ctx.raw().cast(),
-                        dstPitch: if op.height > 1 {
-                            op.destination_pitch
-                        } else {
-                            op.width
-                        },
-                        dstHeight: if op.depth > 1 {
-                            op.destination_layer
-                        } else {
-                            op.height
-                        },
-                        WidthInBytes: op.width,
-                        Height: op.height,
-                        Depth: op.depth,
-                        ..Default::default()
-                    };
-                    let _gate = background
-                        .map(|bg| crate::driver_gate::enter_driver_op(bg, "cuMemcpy3DPeerAsync"));
-                    drv.check(
-                        // SAFETY: both strided peer operands lie inside validated `Lease`s held by
-                        // `held` until completion; both contexts are retained.
-                        unsafe { drv.memcpy_3d_peer_async(&params, stream.handle()) },
-                        "cuMemcpy3DPeerAsync",
+                // Fallback cross-device 1D (`cuMemcpyPeerAsync`) and 2D/3D strided
+                // (`cuMemcpy3DPeerAsync`) copies when source VMM access does not include
+                // `dst_device`. Submitted directly without `driver_gate` Side B.
+                //
+                // SAFETY: all peer operand leases were pushed into `held` above and stay pinned
+                // until `CopyTicket` completes (or `drain` parks them on error); `dst_ctx` and all
+                // `src_contexts` remain retained for the call.
+                unsafe {
+                    submit_peer_fallback_copies(
+                        drv,
+                        dst_ctx.raw(),
+                        stream.handle(),
+                        |src_device| src_contexts[&src_device].raw(),
+                        &peer_linear,
+                        &peer_strided,
                     )?;
                 }
             }
@@ -547,9 +639,9 @@ impl CudaCopyBackend {
     }
 
     /// Submits already-coalesced, row-sliced background `ops` in bounded [`COPY_BATCH_CAPACITY`]
-    /// waves, gating driver submission calls through [`crate::driver_gate::enter_driver_op`] and
-    /// draining each intermediate wave outside `driver_gate` so copy-engine pushbuffers never
-    /// stall online serving steps.
+    /// waves, draining each intermediate wave outside `driver_gate` so copy-engine pushbuffers
+    /// never stall online serving steps. Context-explicit `cuMemcpyPeerAsync` /
+    /// `cuMemcpy3DPeerAsync` fallbacks execute without acquiring process-wide `driver_gate` Side B.
     pub(super) fn submit_background<A: Access>(
         &self,
         background: &Background,
@@ -863,5 +955,227 @@ mod tests {
         let rt = CudaRuntime::open_deferred(&config).expect("open deferred CUDA runtime");
         assert_eq!(rt.devices(), &[DeviceId(0), DeviceId(2), DeviceId(1)]);
         assert_eq!(rt.kind(), DeviceKind::Cuda);
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct RecordedLinearPeerCopy {
+        dst_address: u64,
+        dst_ctx: usize,
+        src_address: u64,
+        src_ctx: usize,
+        bytes: usize,
+        stream: usize,
+    }
+
+    #[derive(Debug, Default)]
+    struct RecordedPeerSubmissions {
+        linear: Mutex<Vec<RecordedLinearPeerCopy>>,
+        strided: Mutex<Vec<(sys::CUDA_MEMCPY3D_PEER, usize)>>,
+        fail_on_strided: bool,
+    }
+
+    impl PeerCopySubmit for RecordedPeerSubmissions {
+        unsafe fn submit_peer_linear(
+            &self,
+            dst_address: u64,
+            dst_ctx: crate::driver::Handle,
+            src_address: u64,
+            src_ctx: crate::driver::Handle,
+            bytes: usize,
+            stream: crate::driver::Handle,
+        ) -> Result<()> {
+            lock(&self.linear).push(RecordedLinearPeerCopy {
+                dst_address,
+                dst_ctx: dst_ctx as usize,
+                src_address,
+                src_ctx: src_ctx as usize,
+                bytes,
+                stream: stream as usize,
+            });
+            Ok(())
+        }
+
+        unsafe fn submit_peer_strided(
+            &self,
+            params: &sys::CUDA_MEMCPY3D_PEER,
+            stream: crate::driver::Handle,
+        ) -> Result<()> {
+            if self.fail_on_strided {
+                return Err(crate::Error::invalid(
+                    "injected cuMemcpy3DPeerAsync failure",
+                ));
+            }
+            lock(&self.strided).push((*params, stream as usize));
+            Ok(())
+        }
+    }
+
+    fn test_lease(owner: &Arc<()>, address: u64, bytes: usize) -> crate::Lease {
+        let range = crate::DeviceRange::new(crate::DevicePtr::from_address(address), bytes);
+        // SAFETY: pure-CPU test lease never dereferenced on any device.
+        unsafe { crate::Lease::new(Arc::clone(owner), range) }
+    }
+
+    #[test]
+    fn peer_fallback_copies_bypass_driver_gate_while_preserving_1d_and_3d_descriptors() {
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let src_owner = Arc::new(());
+            let dst_owner = Arc::new(());
+            let dst_ctx = 0xD000_usize as crate::driver::Handle;
+            let src_ctx_1 = 0x5100_usize as crate::driver::Handle;
+            let src_ctx_2 = 0x5200_usize as crate::driver::Handle;
+            let stream = 0xCAFE_usize as crate::driver::Handle;
+
+            let linear_op = Pitched::linear(
+                test_lease(&dst_owner, 0x2000_0000, 4096),
+                test_lease(&src_owner, 0x1000_0000, 4096),
+            )
+            .expect("valid 1D op");
+            let single_row_2d = Pitched {
+                destination: test_lease(&dst_owner, 0x2010_0000, 256),
+                destination_pitch: 512,
+                destination_layer: 1,
+                source: test_lease(&src_owner, 0x1010_0000, 256),
+                source_pitch: 1024,
+                source_layer: 1,
+                width: 256,
+                height: 1,
+                depth: 1,
+            };
+            let multi_row_2d = Pitched {
+                destination: test_lease(&dst_owner, 0x2020_0000, 3 * 512 + 256),
+                destination_pitch: 512,
+                destination_layer: 4,
+                source: test_lease(&src_owner, 0x1020_0000, 3 * 1024 + 256),
+                source_pitch: 1024,
+                source_layer: 4,
+                width: 256,
+                height: 4,
+                depth: 1,
+            };
+            let strided_3d = Pitched {
+                destination: test_lease(&dst_owner, 0x2030_0000, 2 * 6 * 512),
+                destination_pitch: 512,
+                destination_layer: 6,
+                source: test_lease(&src_owner, 0x1030_0000, 2 * 8 * 1024),
+                source_pitch: 1024,
+                source_layer: 8,
+                width: 256,
+                height: 3,
+                depth: 2,
+            };
+
+            let peer_linear = vec![(DeviceId(1), linear_op)];
+            let peer_strided = vec![
+                (DeviceId(1), single_row_2d),
+                (DeviceId(2), multi_row_2d),
+                (DeviceId(2), strided_3d),
+            ];
+            let recorder = RecordedPeerSubmissions::default();
+
+            // Hold foreground `driver_gate` Side A (`GroupMode::Eager`) on the calling thread so
+            // any accidental `driver_gate::enter_driver_op` inside peer-copy submission fails
+            // immediately with `GateError::DriverOpWhileSubmit`.
+            {
+                let _foreground_group =
+                    crate::driver_gate::GroupHold::enter(crate::driver_gate::GroupMode::Eager);
+                assert_eq!(
+                    crate::driver_gate::try_enter_driver_op(background, "cuLibraryLoadData").err(),
+                    Some(crate::driver_gate::GateError::DriverOpWhileSubmit),
+                    "cuLibraryLoadData and VMM mutations must remain gated behind driver_gate Side B"
+                );
+
+                // SAFETY: pure-CPU recorder never dereferences pointers or device handles.
+                unsafe {
+                    submit_peer_fallback_copies(
+                        &recorder,
+                        dst_ctx,
+                        stream,
+                        |dev| match dev {
+                            DeviceId(1) => src_ctx_1,
+                            DeviceId(2) => src_ctx_2,
+                            other => panic!("unexpected source device {other:?}"),
+                        },
+                        &peer_linear,
+                        &peer_strided,
+                    )
+                    .expect("peer fallback copies must not acquire driver_gate Side B");
+                }
+            }
+
+            let linear = lock(&recorder.linear);
+            assert_eq!(
+                linear.as_slice(),
+                &[RecordedLinearPeerCopy {
+                    dst_address: 0x2000_0000,
+                    dst_ctx: 0xD000,
+                    src_address: 0x1000_0000,
+                    src_ctx: 0x5100,
+                    bytes: 4096,
+                    stream: 0xCAFE,
+                }]
+            );
+            drop(linear);
+
+            let strided = lock(&recorder.strided);
+            assert_eq!(strided.len(), 3);
+
+            // height == 1, depth == 1 -> pitches clamp to width and heights to 1.
+            let (p0, s0) = strided[0];
+            assert_eq!(s0, 0xCAFE);
+            assert_eq!(p0.srcMemoryType, sys::CU_MEMORYTYPE_DEVICE);
+            assert_eq!(p0.dstMemoryType, sys::CU_MEMORYTYPE_DEVICE);
+            assert_eq!(p0.srcDevice, 0x1010_0000);
+            assert_eq!(p0.dstDevice, 0x2010_0000);
+            assert_eq!(p0.srcContext as usize, 0x5100);
+            assert_eq!(p0.dstContext as usize, 0xD000);
+            assert_eq!(p0.srcPitch, 256);
+            assert_eq!(p0.dstPitch, 256);
+            assert_eq!(p0.srcHeight, 1);
+            assert_eq!(p0.dstHeight, 1);
+            assert_eq!(p0.WidthInBytes, 256);
+            assert_eq!(p0.Height, 1);
+            assert_eq!(p0.Depth, 1);
+
+            // height > 1, depth == 1 -> explicit row pitches, height == op.height.
+            let (p1, _) = strided[1];
+            assert_eq!(p1.srcContext as usize, 0x5200);
+            assert_eq!(p1.srcPitch, 1024);
+            assert_eq!(p1.dstPitch, 512);
+            assert_eq!(p1.srcHeight, 4);
+            assert_eq!(p1.dstHeight, 4);
+            assert_eq!(p1.WidthInBytes, 256);
+            assert_eq!(p1.Height, 4);
+            assert_eq!(p1.Depth, 1);
+
+            // depth > 1 -> explicit layer heights (`source_layer` / `destination_layer`).
+            let (p2, _) = strided[2];
+            assert_eq!(p2.srcPitch, 1024);
+            assert_eq!(p2.dstPitch, 512);
+            assert_eq!(p2.srcHeight, 8);
+            assert_eq!(p2.dstHeight, 6);
+            assert_eq!(p2.WidthInBytes, 256);
+            assert_eq!(p2.Height, 3);
+            assert_eq!(p2.Depth, 2);
+            drop(strided);
+
+            // Error propagation on strided peer failure.
+            let failing = RecordedPeerSubmissions {
+                fail_on_strided: true,
+                ..Default::default()
+            };
+            // SAFETY: pure-CPU recorder never dereferences pointers or device handles.
+            let err = unsafe {
+                submit_peer_fallback_copies(
+                    &failing,
+                    dst_ctx,
+                    stream,
+                    |_| src_ctx_1,
+                    &[],
+                    &peer_strided[..1],
+                )
+            };
+            assert!(matches!(err, Err(crate::Error::InvalidArgument(_))));
+        });
     }
 }
