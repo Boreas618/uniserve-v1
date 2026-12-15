@@ -268,7 +268,7 @@ impl Serving {
             }
         }
         let mut none: Vec<(usize, usize)> = Vec::new();
-        let _ = self.drain_contexts(request, slot, group, 0, &mut none);
+        let drained = self.drain_contexts(request, slot, group, 0, &mut none);
         let runs = match self.contexts.reqs[slot].state {
             RequestState::Running => true,
             _ => false,
@@ -320,6 +320,8 @@ impl Serving {
 
         // The record is staged from the host through its last token.
         e.prompt = staged;
+        e.reach = drained.reach;
+        e.checkpoint_interval = self.checkpoint_interval;
         let ghost before = *self;
         self.put_entry(slot, Some(e));
         proof {

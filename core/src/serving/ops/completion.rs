@@ -873,9 +873,19 @@ impl Serving {
         let m = self.contexts.reqs[slot].steps[0].committed_pos;
         let bound = self.contexts.reqs[slot].steps[0].bound;
         let held = self.contexts.reqs[slot].steps.len();
-        // A request that writes nothing, or any request while publication is paused, takes no
-        // snapshot.
-        let snapshots = if self.contexts.reqs[slot].no_write || !self.contexts.publishing {
+        // A request that writes nothing, or any request while publication is paused, or a step
+        // between `checkpoint_interval` multiples before the prompt's end / reusable boundaries,
+        // takes no snapshot.
+        let (prompt_len, reach, interval) = if slot < self.entries.len() {
+            match &self.entries[slot] {
+                Some(e) => (e.prompt, e.reach, e.checkpoint_interval),
+                None => (0, 0, self.checkpoint_interval),
+            }
+        } else {
+            (0, 0, self.checkpoint_interval)
+        };
+        let take_snap = should_snapshot(n, m, prompt_len, reach, self.contexts.block_size, interval);
+        let snapshots = if self.contexts.reqs[slot].no_write || !self.contexts.publishing || !take_snap {
             Vec::new()
         } else {
             copy_vec(&self.snapshots)

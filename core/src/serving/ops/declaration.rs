@@ -177,6 +177,41 @@ impl Serving {
         }
     }
 
+    /// Updates the periodic overwritten-context checkpoint interval (`>= 1`) and refreshes every
+    /// idle entry (no steps in flight) so `Grow` and `Commit` remain synchronized.
+    pub(super) fn set_checkpoint_interval(&mut self, interval: usize)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let clamped = if interval == 0 { 1 } else { interval };
+        let ghost pre = *self;
+        self.checkpoint_interval = clamped;
+        proof {
+            lemma_same_links(pre, *self, Set::empty());
+        }
+        let n = self.entries.len();
+        let mut slot: usize = 0;
+        while slot < n
+            invariant
+                self.spec_inv(),
+                n == self.entries@.len(),
+                0 <= slot <= n,
+            decreases n - slot,
+        {
+            let idle = slot < self.contexts.reqs.len() && self.contexts.reqs[slot].steps.len() == 0;
+            if idle && self.entries[slot].is_some() {
+                let ghost before = *self;
+                self.refresh_checkpoint_interval(slot);
+                proof {
+                    lemma_same_marks(before, *self, Set::empty());
+                }
+            }
+            slot = slot + 1;
+        }
+    }
+
     /// Marks (`fenced == true`) or unmarks (`fenced == false`) cached block `keys` in `group`
     /// inside `Contexts` without disturbing any running request or link invariant.
     pub(super) fn set_fenced(&mut self, group: GroupId, keys: Vec<Key>, fenced: bool)

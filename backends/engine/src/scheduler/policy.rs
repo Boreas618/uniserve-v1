@@ -147,8 +147,11 @@ impl Scheduler {
         self.allocator.set_fuel(fuel);
         self.allocator
             .set_copy_budget(self.policy.budget.copy_budget);
-        self.allocator
-            .set_checkpoint_interval(tuning.checkpoint_interval.get());
+        let checkpoint_interval = tuning.checkpoint_interval.get();
+        self.allocator.set_checkpoint_interval(checkpoint_interval);
+        self.take(Input::SetCheckpointInterval {
+            interval: checkpoint_interval as usize,
+        });
     }
 
     /// A generation's switch, commit or rollback at a boundary of the scheduler: the batches

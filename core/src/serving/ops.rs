@@ -77,6 +77,8 @@ pub(crate) struct Drained {
     /// The cells a `Withdrawn` or a `Committed` left unreleased (`dropped`): only a reservation
     /// the pool had not placed reserved them, and the pool holds them until it answers it.
     pub(crate) dropped: Vec<(usize, usize)>,
+    /// Deepest appended-context prefix reach reported by `CtxOutput::Admitted` (or `0` when none).
+    pub(crate) reach: usize,
 }
 
 /// `post` agrees with `pre` on everything the agreements read.
@@ -306,7 +308,7 @@ impl Serving {
             final(self).aside@ == old(self).aside@,
             final(self).ids == old(self).ids,
     {
-        let mut drained = Drained { picked: Vec::new(), reclaimed: false, dropped: Vec::new() };
+        let mut drained = Drained { picked: Vec::new(), reclaimed: false, dropped: Vec::new(), reach: 0 };
         let n = self.contexts.outputs.len();
         let mut i: usize = 0;
         while i < n
@@ -328,6 +330,7 @@ impl Serving {
         {
             match self.contexts.take_output() {
                 Some(CtxOutput::Admitted { prefix, reach, mapped, live, cloned, .. }) => {
+                    drained.reach = reach;
                     self.emit(Output::Map(Map { request: id, slot, group, prefix, reach, blocks: mapped, live, cloned }));
                 },
                 Some(CtxOutput::Picked { base, top, reserve, .. }) => {
@@ -469,6 +472,37 @@ impl Serving {
         match self.take_entry(slot) {
             Some(mut e) => {
                 e.function = function;
+                self.put_entry(slot, Some(e));
+            },
+            None => {},
+        }
+    }
+
+    /// Synchronizes `slot`'s entry `checkpoint_interval` with [`Serving::checkpoint_interval`] at
+    /// an idle step boundary (no steps in flight) so a live `SetCheckpointInterval` takes effect
+    /// cleanly on the next step without causing `Grow` and `Commit` to disagree.
+    pub(super) fn refresh_checkpoint_interval(&mut self, slot: usize)
+        requires
+            old(self).wf(),
+            slot < old(self).entries@.len(),
+        ensures
+            final(self).wf(),
+            Self::spec_same_machines(*old(self), *final(self)),
+            spec_same_marks(*old(self), *final(self)),
+            spec_same_answers(*old(self), *final(self)),
+            forall|s: int| 0 <= s < old(self).entries@.len() && s != slot ==>
+                #[trigger] final(self).entries@[s] == old(self).entries@[s],
+            old(self).entries@[slot as int] is Some ==> {
+                let a = old(self).entries@[slot as int].unwrap();
+                let b = final(self).entries@[slot as int].unwrap();
+                &&& b.handoff == a.handoff
+                &&& b.unanswered == a.unanswered
+            },
+    {
+        let interval = self.checkpoint_interval;
+        match self.take_entry(slot) {
+            Some(mut e) => {
+                e.checkpoint_interval = interval;
                 self.put_entry(slot, Some(e));
             },
             None => {},
@@ -723,6 +757,7 @@ impl Serving {
             Input::Resume { request } => self.resume(request),
             Input::Replace { computation, decls, snapshots } => self.replace(computation, decls, snapshots),
             Input::SetPublishing { publishing } => self.set_publishing(publishing),
+            Input::SetCheckpointInterval { interval } => self.set_checkpoint_interval(interval),
             Input::SetFenced { group, keys, fenced } => self.set_fenced(group, keys, fenced),
             Input::MoveGroup { request, group } => self.move_group(request, group),
             Input::Drain { deadline, lend, fallback, wave_limit } => {
@@ -884,6 +919,54 @@ impl Serving {
     /// Inputs that answered or reported nothing `Serving` asked for, or that a machine refused.
     pub fn refusals(&self) -> u64 {
         self.refused
+    }
+
+    /// Active periodic overwritten-context checkpoint interval in token positions (`>= 1`).
+    pub fn checkpoint_interval(&self) -> usize {
+        self.checkpoint_interval
+    }
+
+    /// Table position (`k >= 1`, where `k * block_size` is the boundary token position) of the
+    /// overwritten recurrent-state checkpoint that a step `[base, top)` of `request` takes, or `0`
+    /// when the step takes no checkpoint.
+    ///
+    /// Shares the exact verified [`should_snapshot`] predicate used by `Serving::land_row` so
+    /// `Request::Grow`, `Request::Import`, room accounting, and `Contexts::commit` always agree.
+    pub fn checkpoint_position(&self, request: RequestId, base: usize, top: usize) -> u32 {
+        if !self.contexts.publishing || self.snapshots.is_empty() {
+            return 0;
+        }
+        let Some(&slot) = self.ids.get(&request) else {
+            return 0;
+        };
+        let Some(entry) = self.entries.get(slot).and_then(|e| e.as_ref()) else {
+            return 0;
+        };
+        let Some(context) = self.contexts.requests().get(slot) else {
+            return 0;
+        };
+        if context.no_write {
+            return 0;
+        }
+        let block = self.contexts.block_size;
+        if block == 0
+            || !should_snapshot(
+                base,
+                top,
+                entry.prompt,
+                entry.reach,
+                block,
+                entry.checkpoint_interval,
+            )
+        {
+            return 0;
+        }
+        let crossed = top / block;
+        if crossed > u32::MAX as usize {
+            u32::MAX
+        } else {
+            crossed as u32
+        }
     }
 
     /// The request's facts as the model's `next` reads them, while it runs.

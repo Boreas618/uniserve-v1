@@ -705,3 +705,117 @@ fn the_text_after_an_image_rotates_on_from_its_logical_positions() {
     assert_eq!(decode.columns.rows.cache_positions, [14]);
     assert_eq!(decode.columns.rows.positions, [10]);
 }
+
+/// Regression for 247x GDN checkpoint bloat under chunked prefill in dual-arena mode (`[kv_rw,
+/// kv_ro]`): with `checkpoint_interval = 64` and `chunk = 8` (`BLOCK = 4`), a 65-token prompt
+/// spanning 9 prefill chunks must allocate and commit ONLY 1 overwritten checkpoint at position 64
+/// (`at = 16`) — never intermediate checkpoints at 8, 16, 24, 32, 40, 48, 56 — and a follow-up
+/// continuation sharing that prefix must hit that single checkpoint with zero recompute.
+#[test]
+fn checkpoint_interval_elides_intermediate_overwritten_snapshots_in_dual_arena_and_preserves_continuation_hits()
+ {
+    let mut harness = Deployment::tokens()
+        .cache(&[
+            (ContextDecl::append(), BLOCK),
+            (ContextDecl::overwrite(), BLOCK),
+        ])
+        .kv_units(128)
+        .dual_arena(128)
+        .kv_limit(256)
+        .batch(8, 32)
+        .chunk(8)
+        .checkpoint_interval(64)
+        .build();
+
+    // 1. 65-token prompt (16 full blocks + 1 token, across 9 chunks of 8 tokens):
+    //    must commit ONLY 1 overwritten checkpoint (`class == 1`, `at == 16`, token 64), and zero
+    //    intermediate `Grow` reaches (`at > 0 && at != 16`).
+    let first = harness.submit(token(1, 65, 1));
+    harness.settle(300);
+    assert!(
+        harness.finished_with(first, FinishReason::MaxTokens),
+        "{}",
+        harness.summary()
+    );
+    let taken = harness.taken();
+    let gdn_commits: Vec<u32> = taken
+        .iter()
+        .filter_map(|req| match req {
+            Request::Commit { class: 1, at, .. } => Some(*at),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        gdn_commits,
+        vec![16],
+        "65-token prompt under checkpoint_interval=64 must commit exactly 1 GDN checkpoint at 64 (at=16), got {gdn_commits:?}"
+    );
+    let gdn_grow_checkpoints: Vec<u32> = taken
+        .iter()
+        .flat_map(|req| match req {
+            Request::Grow { items, .. } => items
+                .iter()
+                .flat_map(|(_, reaches)| {
+                    reaches.iter().filter_map(|&(class, through)| {
+                        (class == 1 && through > 0).then_some(through)
+                    })
+                })
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+        .collect();
+    assert_eq!(
+        gdn_grow_checkpoints,
+        vec![16],
+        "Grow must request only the single GDN checkpoint at 64 (at=16), got {gdn_grow_checkpoints:?}"
+    );
+
+    // 2. Continuation prompt (`[65-token prefix] + [8 new tokens]`) must hit the single GDN
+    //    checkpoint at 64 (`StateCopy { position: 16 }`) with zero recompute of tokens 0..64.
+    let mut cont_tokens = prompt(1, 65);
+    cont_tokens.extend(prompt(99, 8));
+    let mut cont = token(2, cont_tokens.len() as u32, 1);
+    cont.prompt_token_ids = cont_tokens;
+    let cont = harness.submit(cont);
+    harness.settle(300);
+    assert!(
+        harness.finished_with(cont, FinishReason::MaxTokens),
+        "{}",
+        harness.summary()
+    );
+    let first_prefill = harness.batches_of_function(cont, "prefill").remove(0);
+    let slot = first_prefill.columns.rows.calls[0].slot;
+    assert_eq!(first_prefill.columns.rows.cache_positions[0], 64);
+    assert_eq!(
+        first_prefill.columns.state_copies,
+        [StateCopy { slot, position: 16 }],
+        "continuation must restore the single GDN checkpoint at position 64 (column 16)"
+    );
+
+    // 3. Exact block-multiple prompt (`64` tokens, unique prefix) under `checkpoint_interval = 64`:
+    //    must skip all intermediate chunks (`8..56`) and keep only `last = 60` (`at = 15`) and
+    //    `prompt = 64` (`at = 16`), so both an identical reissue (hits 60) and a continuation
+    //    (hits 64) succeed with 100% cache hit.
+    let before_exact = harness.taken().len();
+    let exact = harness.submit(token(3, 64, 1));
+    harness.settle(300);
+    assert!(
+        harness.finished_with(exact, FinishReason::MaxTokens),
+        "{}",
+        harness.summary()
+    );
+    let exact_gdn_commits: Vec<u32> = harness
+        .taken()
+        .into_iter()
+        .skip(before_exact)
+        .filter_map(|req| match req {
+            Request::Commit { class: 1, at, .. } => Some(at),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        exact_gdn_commits,
+        vec![15, 16],
+        "exact 64-token prompt under checkpoint_interval=64 must commit only last=60 (15) and prompt=64 (16), got {exact_gdn_commits:?}"
+    );
+}

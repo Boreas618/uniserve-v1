@@ -455,6 +455,10 @@ pub enum Input {
     /// skip snapshots and `KeepTail` so untrusted trial computation never enters the shared
     /// prefix cache.
     SetPublishing { publishing: bool },
+    /// Updates the periodic overwritten-context checkpoint interval (in token positions, clamped to
+    /// `>= 1`). Takes effect immediately for idle requests and at the next step boundary with no
+    /// steps in flight so every step's `Grow` and `Commit` agree on whether a snapshot is taken.
+    SetCheckpointInterval { interval: usize },
     /// Marks (`fenced == true`) or unmarks (`fenced == false`) cached block `keys` in `group` as
     /// fenced so new admissions/resumptions do not map blocks inside a fenced arena byte range
     /// while resident blocks outside the fence stay readable and existing holders stay untouched.
@@ -1449,6 +1453,15 @@ pub(crate) struct Entry {
     /// The positions a step stages from the host: the prompt's, or the record's when the request
     /// was last resumed.
     pub(crate) prompt: usize,
+    /// Deepest block-aligned appended-context prefix reach reported by `Contexts::Admitted` on the
+    /// most recent admission or resumption (`0` when none). Used together with `prompt` and
+    /// `checkpoint_interval` by [`should_snapshot`] so branch-point splits take a snapshot.
+    pub(crate) reach: usize,
+    /// Periodic overwritten-context checkpoint interval (in token positions, `>= 1`) active for
+    /// this request's current in-flight step(s), captured from [`Serving::checkpoint_interval`] on
+    /// admission, resumption, or at an idle step boundary so `Grow` and `Commit` never disagree
+    /// across a live retune.
+    pub(crate) checkpoint_interval: usize,
     /// Why the record ended, once it did.
     pub(crate) ended: Option<End>,
     /// Whether the request's newest `Contexts` step is a reservation of the pending answer, not
@@ -1636,6 +1649,10 @@ pub struct Serving {
     pub(crate) aside: Vec<(Work, Planned, u32)>,
     /// The overwritten contexts a commit snapshots at the block boundary it crosses.
     pub(crate) snapshots: Vec<usize>,
+    /// Periodic overwritten-context checkpoint interval in token positions (`>= 1`). Commits of
+    /// overwritten contexts take a snapshot at multiples of this interval, at the prompt's end and
+    /// deepest reusable boundary, at a shared-prefix branch reach, and during decode.
+    pub(crate) checkpoint_interval: usize,
     /// The number the next question is put under.
     pub(crate) asked: u64,
     /// Whether the scheduler admits nothing (it is draining).
@@ -2046,6 +2063,61 @@ impl Serving {
     }
 }
 
+/// Whether a step covering `[base, through)` of a request whose staged prompt ends at `prompt`
+/// (with prefix-cache appended reach `reach`) takes an overwritten recurrent-state checkpoint at
+/// the last whole block boundary `boundary = (through / block_size) * block_size`:
+///
+/// - Never when `block_size == 0` or the step crosses no block boundary (`boundary == 0` or
+///   `boundary <= base`).
+/// - Always at or past the prompt's end (`through >= prompt`: final prompt checkpoint and decode
+///   checkpoints, which the scheduler supersedes immediately so each decoding request keeps at
+///   most one).
+/// - At the prompt's deepest reusable block boundary `last = (prompt - 1) / block_size *
+///   block_size` (for identical reissues when `prompt` is a multiple of `block_size`).
+/// - At a shared-prefix branch boundary `reach` (`reach > 0 && boundary == reach`) where prompt
+///   chunking split the step specifically to populate a missing overwritten snapshot.
+/// - Whenever `boundary` is an exact multiple of `checkpoint_interval` (`>= 1`).
+pub fn should_snapshot(
+    base: usize,
+    through: usize,
+    prompt: usize,
+    reach: usize,
+    block_size: usize,
+    checkpoint_interval: usize,
+) -> bool {
+    if block_size == 0 {
+        return false;
+    }
+    let crossed = through / block_size;
+    proof {
+        assert((through / block_size) * block_size <= through) by (nonlinear_arith)
+            requires block_size > 0;
+    }
+    let boundary = crossed * block_size;
+    if boundary == 0 || boundary <= base {
+        return false;
+    }
+    let interval = if checkpoint_interval == 0 { 1 } else { checkpoint_interval };
+    if through >= prompt {
+        return true;
+    }
+    if prompt > 0 {
+        let prev = prompt - 1;
+        proof {
+            assert((prev / block_size) * block_size <= prev) by (nonlinear_arith)
+                requires block_size > 0;
+        }
+        let last = (prev / block_size) * block_size;
+        if last > 0 && boundary == last {
+            return true;
+        }
+    }
+    if reach > 0 && boundary == reach {
+        return true;
+    }
+    boundary % interval == 0
+}
+
 /// `items` in the reverse order: popping the result yields them in their order.
 pub(crate) fn reversed<T>(items: Vec<T>) -> (res: Vec<T>)
     ensures
@@ -2185,6 +2257,7 @@ impl Serving {
             pending: None,
             aside: Vec::new(),
             snapshots,
+            checkpoint_interval: 1,
             asked: 0,
             cordoned: false,
             deadline: None,
