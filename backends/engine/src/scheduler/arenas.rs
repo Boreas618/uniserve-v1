@@ -997,10 +997,18 @@ impl Scheduler {
 
     /// Pre-handover working-set check for `ro_region`: before `handover::describe_release` fences
     /// `kv_ro`, asks `DualExpandPolicy` (the single verified expansion entry point) for an
-    /// expansion flight covering any current per-size-class `writable_next_block_places` slot
-    /// deficit on the paired `kv_rw`. Returns `Some((target, donor, units, flight_id))` for the
-    /// handover thread to execute synchronously before reading and fencing `kv_ro`, or `None` when
-    /// `kv_rw` already holds its active working set or expansion is not currently admissible.
+    /// Before `handover::describe_release` fences a dual-arena `kv_ro` region (`ro_region`),
+    /// checks whether its paired writable `kv_rw` needs headroom to absorb active next-block
+    /// allocations and transient concurrency surges across the multi-second handover fence, and
+    /// if so asks the verified [`DualExpandPolicy`] for a synchronous expansion flight.
+    ///
+    /// Covers both per-size-class slab slot deficits (every writable size class matching
+    /// [`Self::dual_rw_reserve_bytes`], preventing small-class free bytes from masking zero free
+    /// cells in large recurrent-state classes) and the verified steady-state headroom cushion
+    /// [`Self::dual_steady_rw_headroom_bytes`] (`rw_headroom_units`, strictly `2 * quantum` below
+    /// `RwToRo`'s `rw_high` hysteresis floor). Returns `None` when `kv_rw` is idle with no
+    /// deferred shortage, already holds its required slots and headroom, or expansion is not
+    /// currently admissible.
     pub(in crate::scheduler) fn provision_dual_writable(
         &mut self,
         ro_region: u8,
@@ -1016,11 +1024,32 @@ impl Scheduler {
         if self.arenas.fences.contains_key(&rw) || self.arenas.fences.contains_key(&ro) {
             return None;
         }
-        let places = self.writable_next_block_places(rw);
+        let next_block = self.writable_next_block_places(rw);
+        let (rw_held, rw_cap) = self.allocator.occupied_usage(rw);
+        let has_active_work = rw_held > 0 || !next_block.is_empty();
         let returning = self.dual_rw_returning(rw);
-        let deficit_bytes = self
-            .dual_rw_slot_deficit_bytes(rw, &places, &returning)
-            .unwrap_or(0)
+        let rw_reserve_bytes = self.dual_rw_reserve_bytes(rw);
+        let (slot_deficit, headroom_deficit) = if has_active_work {
+            let demand = self.dual_rw_reserve_places(rw);
+            let slot_deficit = self
+                .dual_rw_slot_deficit_bytes(rw, &demand, &returning)
+                .unwrap_or(0);
+            let steady_headroom = self
+                .dual_steady_rw_headroom_bytes(rw, rw_reserve_bytes)
+                .ok()?;
+            let rw_returning_bytes = returning.bytes().get(&rw).copied().unwrap_or(0);
+            let rw_effective_free = rw_cap
+                .saturating_sub(rw_held)
+                .saturating_add(rw_returning_bytes);
+            (
+                slot_deficit,
+                steady_headroom.saturating_sub(rw_effective_free),
+            )
+        } else {
+            (0, 0)
+        };
+        let deficit_bytes = slot_deficit
+            .max(headroom_deficit)
             .max(self.deferred_shortage_bytes(rw));
         if deficit_bytes == 0 {
             return None;
@@ -1028,10 +1057,9 @@ impl Scheduler {
         let rw_part = self.arenas.part_bytes_of(rw).ok()?;
         let missing_units =
             u32::try_from(deficit_bytes.div_ceil(rw_part).max(1)).unwrap_or(u32::MAX);
-        let (rw_held, _) = self.allocator.occupied_usage(rw);
         let rw_held_units = u32::try_from(rw_held.div_ceil(rw_part)).unwrap_or(u32::MAX);
         let rw_reserve_units =
-            u32::try_from(self.dual_rw_reserve_bytes(rw).div_ceil(rw_part)).unwrap_or(u32::MAX);
+            u32::try_from(rw_reserve_bytes.div_ceil(rw_part)).unwrap_or(u32::MAX);
 
         self.arenas.expand.take(ExpandInput::RequestExpand {
             target_arena: rw,

@@ -3097,3 +3097,192 @@ fn urgent_set_target_preempts_active_cold_list_and_resumes_list_cursor_losslessl
     assert_eq!(fixture.pool.active_maintenance_kind(), 0);
     fixture.checked();
 }
+
+/// Regression for urgent-vs-urgent FIFO starvation in `BufferPool::step_maintenance`: when a
+/// large multi-block urgent shrinking `Request::SetTarget` on one arena (`UNITS`) runs alongside
+/// a small urgent `Request::SetTarget` on another arena (`APART`), `step_maintenance` must
+/// round-robin between peer urgent items after each slice so the small shrink completes promptly
+/// rather than waiting for the large shrink to finish 100%, while keeping all urgent items
+/// strictly ahead of any preempted cold-lane `Maintenance::List`.
+#[test]
+fn urgent_set_target_round_robins_across_peer_urgent_shrinks_ahead_of_cold_list() {
+    use crate::buffer_pool::{Input, Output};
+    use crate::machine::Machine;
+
+    let mut fixture = Fixture::apart(10);
+
+    // Populate `UNITS` (PREFILL / QUEUE) with 8 cached blocks (offsets 0..8 * PAGE).
+    fixture.attach(1, PREFILL);
+    assert_eq!(fixture.allocate(1, 0, 8).len(), 8);
+    for pos in 0..8u32 {
+        let mut raw = [0u8; 32];
+        raw[0] = 0x71;
+        raw[1..5].copy_from_slice(&pos.to_le_bytes());
+        let id = fixture.submit(
+            QUEUE,
+            Request::Commit {
+                owner: OwnerId(1),
+                class: KV,
+                at: pos,
+                key: Key(raw),
+                tokens: 1,
+                after: Vec::new(),
+            },
+        );
+        assert_eq!(fixture.response(id), Some(Completion::Committed));
+    }
+    assert_eq!(fixture.detach(1, Vec::new()), Some(Completion::Done));
+
+    // Populate `APART` (DECODE / APART_QUEUE) with 3 cached blocks (offsets 0..3 * PAGE).
+    let on_apart = |fixture: &mut Fixture, request: Request| {
+        let id = fixture.submit(APART_QUEUE, request);
+        fixture.response(id)
+    };
+    assert!(matches!(
+        on_apart(
+            &mut fixture,
+            Request::Attach {
+                owner: OwnerId(2),
+                group: DECODE,
+            }
+        ),
+        Some(Completion::Attached { .. })
+    ));
+    let stamp = fixture.pool.group_completed(SERVING, DECODE).unwrap() + 1;
+    assert!(matches!(
+        on_apart(
+            &mut fixture,
+            Request::Grow {
+                group: DECODE,
+                stamp,
+                items: vec![(OwnerId(2), vec![(KV, 3)])],
+            }
+        ),
+        Some(Completion::Place { .. })
+    ));
+    for pos in 0..3u32 {
+        let mut raw = [0u8; 32];
+        raw[0] = 0x72;
+        raw[1..5].copy_from_slice(&pos.to_le_bytes());
+        assert_eq!(
+            on_apart(
+                &mut fixture,
+                Request::Commit {
+                    owner: OwnerId(2),
+                    class: KV,
+                    at: pos,
+                    key: Key(raw),
+                    tokens: 1,
+                    after: Vec::new(),
+                }
+            ),
+            Some(Completion::Committed)
+        );
+    }
+    assert_eq!(
+        on_apart(
+            &mut fixture,
+            Request::Detach {
+                owner: OwnerId(2),
+                after: Vec::new(),
+            }
+        ),
+        Some(Completion::Done)
+    );
+
+    // Start a cold-lane `Request::List` and step 1 entry so it is mid-scan.
+    let list_id = RequestId(fixture.number + 1);
+    fixture.number += 1;
+    Machine::take(
+        &mut fixture.pool,
+        Input::Request {
+            queue: QUEUE,
+            id: list_id,
+            request: Request::List,
+            budget: 0,
+        },
+    );
+    Machine::take(&mut fixture.pool, Input::StepMaintenance { budget: 1 });
+    while fixture.pool.next().is_some() {}
+    assert_eq!(fixture.pool.active_maintenance_kind(), 3);
+
+    // Enqueue a large urgent shrink on `UNITS` (6 blocks past target 2 * PAGE) FIRST,
+    // followed by a small urgent shrink on `APART` (1 block past target 2 * PAGE).
+    let large_shrink_id = RequestId(fixture.number + 1);
+    fixture.number += 1;
+    Machine::take(
+        &mut fixture.pool,
+        Input::Request {
+            queue: QUEUE,
+            id: large_shrink_id,
+            request: Request::SetTarget {
+                arena: u32::from(UNITS),
+                bytes: 2 * PAGE,
+            },
+            budget: 1,
+        },
+    );
+    let small_shrink_id = RequestId(fixture.number + 1);
+    fixture.number += 1;
+    Machine::take(
+        &mut fixture.pool,
+        Input::Request {
+            queue: APART_QUEUE,
+            id: small_shrink_id,
+            request: Request::SetTarget {
+                arena: u32::from(APART),
+                bytes: 2 * PAGE,
+            },
+            budget: 0,
+        },
+    );
+    assert!(fixture.pool.has_urgent_maintenance());
+
+    let mut completion_order: Vec<(usize, RequestId)> = Vec::new();
+    let mut large_resized = None;
+    let mut small_resized = None;
+    let mut listed_count = None;
+    let mut step = 0usize;
+    while fixture.pool.has_pending_maintenance() {
+        step += 1;
+        Machine::take(&mut fixture.pool, Input::StepMaintenance { budget: 1 });
+        while let Some(output) = fixture.pool.next() {
+            if let Output::Completion { id, completion, .. } = output {
+                match completion {
+                    Completion::Resized { bytes } if id == large_shrink_id => {
+                        completion_order.push((step, id));
+                        large_resized = Some(bytes);
+                    }
+                    Completion::Resized { bytes } if id == small_shrink_id => {
+                        completion_order.push((step, id));
+                        small_resized = Some(bytes);
+                    }
+                    Completion::Listing { keys } if id == list_id => {
+                        completion_order.push((step, id));
+                        listed_count = Some(keys.len());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let order_ids: Vec<RequestId> = completion_order.iter().map(|&(_, id)| id).collect();
+    assert_eq!(
+        order_ids,
+        vec![small_shrink_id, large_shrink_id, list_id],
+        "small peer urgent SetTarget must complete via round-robin strictly before large urgent SetTarget and cold List: {completion_order:?}"
+    );
+    assert!(
+        completion_order[0].0 <= 4 && completion_order[1].0 >= 8,
+        "small peer urgent SetTarget (2 tail blocks across 2 round-robin queues) must finish within 4 budget-1 slices while large SetTarget is still mid-shrink: {completion_order:?}"
+    );
+    assert_eq!(small_resized, Some(2 * PAGE));
+    assert_eq!(large_resized, Some(2 * PAGE));
+    assert!(
+        listed_count.is_some_and(|n| n >= 1),
+        "preempted cold List must still finish with surviving cached keys: {listed_count:?}"
+    );
+    assert_eq!(fixture.pool.active_maintenance_kind(), 0);
+    fixture.checked();
+}
