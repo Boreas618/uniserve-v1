@@ -603,41 +603,64 @@ pub(crate) fn at_halt<T>(
     done
 }
 
-/// Returns the index of the first segment in `table` that lies strictly past the half-open unit
-/// interval `[0, reserved + units)` — equivalently, the number of leading segments in `table`
-/// required to cover both `[0, reserved)` (such as `ImmutableArena`'s padding-gather page at
-/// `VA_ARENA_BASE + 0`) and `units` usable units past `reserved`.
+/// Minimum number of leading segments that must remain mapped for device region `index` while its
+/// epoch is live.
+///
+/// Every segmented base-VA device KV region (`tier == Medium::Device`, referenced by a KV class,
+/// and NOT an epoch-private `unsegmented` `kv_rw` region) maps `VA_ARENA_BASE + 0` at segment 0.
+/// Captured CUDA graphs and KV kernels read page 0 (`VA_ARENA_BASE + 0`) whenever a padding or
+/// idle row evaluates `NO_PAGE -> 0`, even though `topology/ranks/layout.rs` numbers usable KV
+/// pages from unit 0 (`region.reserved == 0`). Keeping segment 0 mapped (`min_live_segments == 1`)
+/// preserves `VA_ARENA_BASE + 0` across shrink, reclaim, handover, rollback, and promotion, while
+/// epoch-private `kv_rw` (located past the guard page at `mut_va_start`) and `Medium::Host`
+/// regions return `0` and release all segments cleanly when `reserved == 0 && units == 0`.
+pub(in crate::process::updates) fn min_live_segments(open: &Open, index: usize) -> usize {
+    let base_va_kv = kv_regions(open).contains(&index)
+        && !super::dual_arena::dual_mutable_regions(open).contains(&index);
+    usize::from(base_va_kv)
+}
+
+/// Returns the index of the first segment in `table` that lies strictly past both the half-open
+/// unit interval `[0, reserved + units)` and the structural live-segment floor `min_segments`
+/// (from [`min_live_segments`]).
 ///
 /// Using exact `start >= reserved + units` (never `start.max(reserved) >= reserved + units`)
-/// retains every segment intersecting `[0, reserved)` even when `units == 0` (so a living epoch
-/// never unmaps segment 0 of a `reserved > 0` region), while still returning `0` when
-/// `reserved == 0 && units == 0` (so epoch-private regions such as `kv_rw` release all segments
-/// cleanly without special-case constants).
+/// combined with `.max(min_segments.min(table.len()))` retains every segment intersecting
+/// `[0, reserved)` and segment 0 of every base-VA device KV region (`VA_ARENA_BASE + 0`, even when
+/// `reserved == 0`), while still returning `0` when `reserved == 0 && min_segments == 0 && units == 0`
+/// (such as epoch-private `kv_rw`).
 pub(in crate::process::updates) fn segments_covering(
     table: &[(storage::Segment, u32, u32)],
     reserved: u32,
     units: u32,
+    min_segments: usize,
 ) -> usize {
     let end = reserved.saturating_add(units);
-    table
+    let covered = table
         .iter()
         .position(|&(_, start, _)| start >= end)
-        .unwrap_or(table.len())
+        .unwrap_or(table.len());
+    covered.max(min_segments.min(table.len()))
 }
 
-/// Returns the number of leading segments required to cover `[0, reserved + units)`, enforcing
-/// the `NoUnboundedDetach` lower bound for `DualPool::detach`.
+/// Returns the number of leading segments required to cover `[0, reserved + units)` and satisfy
+/// the live-segment floor `min_segments` (from [`min_live_segments`]), enforcing the
+/// `NoUnboundedDetach` lower bound for `DualPool::detach`.
 pub(in crate::process::updates) fn bounded_mapped_segments(
     table: &[(storage::Segment, u32, u32)],
     reserved: u32,
     units: u32,
+    min_segments: usize,
 ) -> u32 {
     let end = reserved.saturating_add(units);
     let table_end = table
         .last()
         .map_or(0, |&(_, start, seg_units)| start.saturating_add(seg_units));
+    let min_u32 = u32::try_from(min_segments).unwrap_or(u32::MAX);
     if end <= table_end {
-        u32::try_from(segments_covering(table, reserved, units)).unwrap_or(u32::MAX)
+        u32::try_from(segments_covering(table, reserved, units, min_segments))
+            .unwrap_or(u32::MAX)
+            .max(min_u32)
     } else {
         let tail_units = table
             .last()
@@ -646,5 +669,6 @@ pub(in crate::process::updates) fn bounded_mapped_segments(
         u32::try_from(table.len())
             .unwrap_or(u32::MAX)
             .saturating_add(extra)
+            .max(min_u32)
     }
 }

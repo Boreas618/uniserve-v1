@@ -240,16 +240,6 @@ impl Node {
         self.seen(epoch).segments[0].clone()
     }
 
-    /// The segment table of the KV planes' memory space as observed by opening a reader session
-    /// with an explicit custom `layout` (for example an unreserved `reserved == 0` region).
-    pub(in crate::process) fn segments_seen_with(&self, layout: Open) -> Segments {
-        let head = head(&self.server, layout.epoch);
-        head.open(layout).unwrap();
-        let opened = head.session().unwrap().1.clone();
-        head.close().unwrap();
-        opened.segments[0].clone()
-    }
-
     /// The units in the region of the KV planes, the most its blocks can take: what a session of
     /// the same layout, of epoch `epoch`, opened now is responded to.
     pub(in crate::process) fn units_seen(&self, epoch: u64) -> u32 {

@@ -411,6 +411,7 @@ pub(super) struct ReclaimCandidate {
     pub(super) unsegmented: bool,
     pub(super) scheduler: usize,
     pub(super) reserved: u32,
+    pub(super) min_segments: usize,
     pub(super) part_bytes: u64,
     pub(super) table: Vec<(storage::Segment, u32, u32)>,
     pub(super) groups: Vec<storage::runtime::GroupId>,
@@ -865,6 +866,7 @@ fn reclaim_claimed_regions(
                 continue;
             }
             let scheduler = epoch::scheduler_of(&open, &opened, number)?;
+            let min_segments = epoch::min_live_segments(&open, index);
             candidates.push(ReclaimCandidate {
                 index,
                 name: stated.name.clone(),
@@ -873,6 +875,7 @@ fn reclaim_claimed_regions(
                 unsegmented,
                 scheduler,
                 reserved: stated.reserved,
+                min_segments,
                 part_bytes: stated.part_bytes,
                 table,
                 groups,
@@ -928,17 +931,25 @@ fn reclaim_claimed_regions(
             candidate.reach_bytes = u64::from(tail.reach).saturating_mul(part);
             candidate.running_reach_bytes = u64::from(tail.running_reach).saturating_mul(part);
             let tail_start = unshared_tail_start(&candidate.table, region_shared);
-            let free_from =
-                epoch::segments_covering(&candidate.table, candidate.reserved, tail.reach)
-                    .max(tail_start);
+            let free_from = epoch::segments_covering(
+                &candidate.table,
+                candidate.reserved,
+                tail.reach,
+                candidate.min_segments,
+            )
+            .max(tail_start);
             let free_units: u64 = candidate.table[free_from..]
                 .iter()
                 .map(|&(_, _, units)| u64::from(units))
                 .sum();
             candidate.immediately_free_bytes = free_units.saturating_mul(candidate.unit_bytes);
-            let unpinned_from =
-                epoch::segments_covering(&candidate.table, candidate.reserved, tail.running_reach)
-                    .max(tail_start);
+            let unpinned_from = epoch::segments_covering(
+                &candidate.table,
+                candidate.reserved,
+                tail.running_reach,
+                candidate.min_segments,
+            )
+            .max(tail_start);
             let unpinned_units: u64 = candidate.table[unpinned_from..]
                 .iter()
                 .map(|&(_, _, units)| u64::from(units))
@@ -1141,6 +1152,7 @@ fn reclaim_claimed_regions(
                 &candidate.table,
                 candidate.reserved,
                 safe_units,
+                candidate.min_segments,
             ))
             .filter(|&pos| pos >= 1 && pos < candidate.table.len());
             if let Some(pos) = partial_pos {
@@ -1167,6 +1179,7 @@ fn reclaim_claimed_regions(
                                 &candidate.table,
                                 candidate.reserved,
                                 reached_units,
+                                candidate.min_segments,
                             );
                             let release_from = pos.max(bounded as usize);
                             if release_from < candidate.table.len() {
@@ -1268,8 +1281,13 @@ fn reclaim_claimed_regions(
                     safe_units = state.running_reach.saturating_add(1);
                 }
                 let unpinned_pos = Some(
-                    epoch::segments_covering(&candidate.table, candidate.reserved, safe_units)
-                        .max(first),
+                    epoch::segments_covering(
+                        &candidate.table,
+                        candidate.reserved,
+                        safe_units,
+                        candidate.min_segments,
+                    )
+                    .max(first),
                 )
                 .filter(|&pos| {
                     pos >= unshared_tail_start(&candidate.table, region_shared)
@@ -1323,6 +1341,7 @@ fn reclaim_claimed_regions(
                                     &candidate.table,
                                     candidate.reserved,
                                     reached_units,
+                                    candidate.min_segments,
                                 );
                                 let release_from = pos.max(bounded as usize);
                                 if release_from < candidate.table.len() {
@@ -1467,6 +1486,7 @@ fn reclaim_claimed_regions(
                     &candidate.table,
                     candidate.reserved,
                     reached_units,
+                    candidate.min_segments,
                 );
                 let release_from = first.max(bounded as usize);
                 (release_from < candidate.table.len()).then_some((release_from, bounded))
@@ -1811,6 +1831,7 @@ fn reclaim_claimed_regions(
                             &candidate.table,
                             candidate.reserved,
                             reached_units,
+                            candidate.min_segments,
                         );
                         let release_from = first.max(bounded as usize);
                         if release_from < candidate.table.len() {

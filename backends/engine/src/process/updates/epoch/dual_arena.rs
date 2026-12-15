@@ -10,7 +10,10 @@ use storage::Segment;
 use storage::runtime::{GroupId, Medium, Open, Opened, Segments};
 
 use super::growth::{grant_held_with_blocked, withdraw_from};
-use super::rpc::{ask, groups_of, index_of, mapped_units, receive, scheduler_of, session, stopped};
+use super::rpc::{
+    ask, groups_of, index_of, mapped_units, min_live_segments, receive, scheduler_of, session,
+    stopped,
+};
 use crate::process::topology::binding::{DualPoolSnapshot, Released, Restructuring, WeightBinding};
 use crate::scheduler::{self, Message};
 use crate::storage::client::StorageClient;
@@ -1775,7 +1778,7 @@ pub(in crate::process::updates) fn return_peer_borrowed_tail(
         });
     }
 
-    let (peer_scheduler, peer_reserved, peer_part_bytes, peer_retained) = {
+    let (peer_scheduler, peer_reserved, peer_min_segs, peer_part_bytes, peer_retained) = {
         let (open, opened) = session(head)?;
         let peer_sched = scheduler_of(&open, &opened, info.peer_region).unwrap_or(target.scheduler);
         let dual_mutable = dual_mutable_regions(&open);
@@ -1788,8 +1791,9 @@ pub(in crate::process::updates) fn return_peer_borrowed_tail(
             .map_or((0, target.part_bytes), |region| {
                 (region.reserved, region.part_bytes)
             });
+        let peer_min = peer_idx.map_or(0, |idx| min_live_segments(&open, idx));
         let peer_ret = peer_idx.map_or(target.unsegmented, |idx| !dual_mutable.contains(&idx));
-        (peer_sched, peer_res, peer_part.max(1), peer_ret)
+        (peer_sched, peer_res, peer_min, peer_part.max(1), peer_ret)
     };
     let peer_inbox = schedulers
         .get(peer_scheduler)
@@ -1809,11 +1813,12 @@ pub(in crate::process::updates) fn return_peer_borrowed_tail(
             options.is_cancelled,
         );
     }
-    let min_reserved_segs = if peer_reserved > 0 {
+    let min_reserved_segs = (if peer_reserved > 0 {
         peer_reserved.div_ceil(info.seg_units.max(1))
     } else {
         0
-    };
+    })
+    .max(u32::try_from(peer_min_segs).unwrap_or(u32::MAX));
     let target_peer_segs = info
         .peer_borrowed_floor
         .max(min_reserved_segs)

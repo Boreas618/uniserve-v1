@@ -18,7 +18,8 @@ use super::dual_arena::{
 use super::growth::{restore_reserved_segments, state_growth, withdraw_from};
 use super::rpc::{
     ask, ask_resizes, bounded_mapped_segments, groups_of, index_of, kv_regions, mapped_units,
-    reached, receive, resume, scheduler_of, segments_covering, session, stopped, unshared_kv_units,
+    min_live_segments, reached, receive, resume, scheduler_of, segments_covering, session, stopped,
+    unshared_kv_units,
 };
 use crate::process::topology::binding::{Released, WeightBinding};
 use crate::scheduler::Message;
@@ -96,7 +97,7 @@ pub(crate) fn release(
     region: u8,
     units: u32,
 ) -> Result<(Released, u64)> {
-    let (index, unsegmented, reserved, part_bytes, groups) = {
+    let (index, unsegmented, reserved, min_segments, part_bytes, groups) = {
         let (open, opened) = session(head)?;
         let index = index_of(&opened, region)?;
         let stated = open
@@ -104,11 +105,13 @@ pub(crate) fn release(
             .get(index)
             .context("the session states no such region")?;
         let unsegmented = dual_mutable_regions(&open).contains(&index);
+        let min_segments = min_live_segments(&open, index);
         let groups = groups_of(&open, index);
         (
             index,
             unsegmented,
             stated.reserved,
+            min_segments,
             stated.part_bytes,
             groups,
         )
@@ -122,7 +125,7 @@ pub(crate) fn release(
         region_segment_table(&open, &opened, binding, index, region, &groups)?
     };
 
-    let bounded_mapped = bounded_mapped_segments(&table, reserved, units);
+    let bounded_mapped = bounded_mapped_segments(&table, reserved, units, min_segments);
 
     let mut dual_info: Option<crate::storage::pool::info::DualLayout> = None;
     let mut owned_before_dual: Option<(u32, u32)> = None;
@@ -239,7 +242,7 @@ pub(crate) fn release(
     }
 
     let (from, mut released) = {
-        let first = segments_covering(&table, reserved, units);
+        let first = segments_covering(&table, reserved, units, min_segments);
 
         let (from, withdrawn) = if unsegmented {
             (first, Ok(()))
@@ -1816,17 +1819,21 @@ pub(crate) fn promote(
             .context("reserving what the ranks hold in their devices' quotas")?;
         opening.reserve_ms = elapsed_ms(began);
 
+        // Ensure every base-VA device KV region (`VA_ARENA_BASE + 0`, including production
+        // `kv_ro` / single-arena `kv` with `reserved == 0`) and any `reserved > 0` region maps
+        // its leading segment(s) BEFORE `grow_step_pages` can consume remaining GPU quota.
+        let mut blocked_grants = BTreeSet::new();
+        restore_reserved_segments(background, head, binding, None, &mut blocked_grants, true)
+            .context("restoring the promoted engine's reserved leading segments")?;
+
         binding
             .grow_step_pages(background)
             .context("pre-mapping the promoted engine's step pages")?;
+    } else {
+        let mut blocked_grants = BTreeSet::new();
+        restore_reserved_segments(background, head, binding, None, &mut blocked_grants, true)
+            .context("restoring the promoted engine's reserved leading segments")?;
     }
-
-    // Ensure every `reserved > 0` device KV region (in particular `ImmutableArena` segment 0 at
-    // `VA_ARENA_BASE + 0`) maps its reserved leading prefix before `ask_resizes` and `resume`
-    // open admission, refusing to serve with an unmapped padding-gather page.
-    let mut blocked_grants = BTreeSet::new();
-    restore_reserved_segments(background, head, binding, None, &mut blocked_grants, true)
-        .context("restoring the promoted engine's reserved leading segments")?;
 
     let began = Instant::now();
     let (resizing, wait_before_resume) = ask_resizes(background, schedulers, head, binding)

@@ -304,6 +304,7 @@ pub(crate) fn shrink_for_limits(
                 }
 
                 let scheduler = epoch::scheduler_of(&open, &opened, number)?;
+                let min_segments = epoch::min_live_segments(&open, index);
                 let kept = start.saturating_sub(stated.reserved);
                 releases.push((
                     index,
@@ -314,6 +315,7 @@ pub(crate) fn shrink_for_limits(
                     first,
                     kept,
                     stated.reserved,
+                    min_segments,
                     table,
                     groups,
                     unsegmented,
@@ -340,6 +342,7 @@ pub(crate) fn shrink_for_limits(
             first,
             kept,
             reserved,
+            min_segments,
             table,
             groups,
             unsegmented,
@@ -485,9 +488,12 @@ pub(crate) fn shrink_for_limits(
                 // from the layout as it is now.
                 dual_info = binding.dual_layout(&groups, number)?;
                 match bounded.first() {
-                    Some(Bounded::Reached(reached_units)) => {
-                        epoch::bounded_mapped_segments(&table, reserved, *reached_units)
-                    }
+                    Some(Bounded::Reached(reached_units)) => epoch::bounded_mapped_segments(
+                        &table,
+                        reserved,
+                        *reached_units,
+                        min_segments,
+                    ),
                     None => u32::try_from(first).unwrap_or(u32::MAX),
                     Some(Bounded::Held {
                         units,

@@ -917,6 +917,7 @@ struct Region {
     name: String,
     scheduler: usize,
     reserved: u32,
+    min_segments: usize,
     part_bytes: u64,
     groups: Vec<storage::runtime::GroupId>,
     /// The bytes one unit of the region takes on the GPU.
@@ -1038,6 +1039,7 @@ fn regions_on(parts: &Parts<'_>, gpu: [u8; 16]) -> Result<Vec<Region>> {
             name: stated.name.clone(),
             scheduler: epoch::scheduler_of(&open, &opened, number)?,
             reserved: stated.reserved,
+            min_segments: epoch::min_live_segments(&open, index),
             part_bytes: stated.part_bytes,
             groups,
             unit_bytes,
@@ -2460,7 +2462,12 @@ fn detach_release_tail(
             break (reached, layout_after);
         }
     };
-    let bounded_mapped = epoch::bounded_mapped_segments(&region.table, region.reserved, reached);
+    let bounded_mapped = epoch::bounded_mapped_segments(
+        &region.table,
+        region.reserved,
+        reached,
+        region.min_segments,
+    );
     tracing::info!(
         gpu = %platform::DeviceUuid(gpu),
         region = region.number,

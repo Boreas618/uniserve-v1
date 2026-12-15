@@ -2949,6 +2949,7 @@ fn a_tail_whose_reservation_is_refused_demotes_and_preempts_nothing() {
             unsegmented: false,
             scheduler: 0,
             reserved: 0,
+            min_segments: 1,
             part_bytes: UNIT_BYTES,
             table: vec![(segment(0), 0, 16), (segment(1), 16, 16)],
             groups: vec![G0],
@@ -3592,10 +3593,11 @@ fn stage1_standing_handoff_lends_defer_to_stage2_yielding_bound_and_reclaim_tail
     });
 }
 
-/// Regression for the `start.max(reserved) >= end` interval defect in reclaim accounting and
-/// partial tail release: when `reserved = 1` and `reach == 0` / `running_reach == 0`, segment 0
-/// (`[0, seg_units)`) holds the reserved padding-gather unit `[0, 1)` and must NEVER be counted as
-/// free/unpinned reclaimable memory or returned as a partial release start.
+/// Regression for the `start.max(reserved) >= end` interval defect and production `reserved == 0`
+/// base-VA `kv_ro` live-segment floor in reclaim accounting and partial tail release: when
+/// `reserved == 1` OR `min_segments == 1` (production `layout.rs:250` `kv_ro` at
+/// `VA_ARENA_BASE + 0`) and `reach == 0` / `running_reach == 0`, segment 0 (`[0, seg_units)`) must
+/// NEVER be counted as free/unpinned reclaimable memory or returned as a partial release start.
 #[test]
 fn reclaim_interval_bounds_preserve_reserved_segment_zero_when_reach_is_zero() {
     let seg = |ordinal: u32| storage::Segment { epoch: 1, ordinal };
@@ -3604,15 +3606,17 @@ fn reclaim_interval_bounds_preserve_reserved_segment_zero_when_reach_is_zero() {
         .map(|ord| (seg(ord), ord * seg_units, seg_units))
         .collect();
 
-    // Only segment 0 mapped (`table[..1]`) with `reserved = 1`, `reach = 0`:
-    // segment 0 covers `[0, 1)` so `free_from == 1` (`0` free/unpinned units).
+    // Only segment 0 mapped (`table[..1]`) with `reserved = 1` OR production `reserved = 0,
+    // min_segments = 1` (`kv_ro` at `VA_ARENA_BASE + 0`), `reach = 0`: `free_from == 1`.
     let single = &table[..1];
-    assert_eq!(epoch::segments_covering(single, 1, 0), 1);
-    assert_eq!(epoch::bounded_mapped_segments(single, 1, 0), 1);
+    assert_eq!(epoch::segments_covering(single, 1, 0, 1), 1);
+    assert_eq!(epoch::bounded_mapped_segments(single, 1, 0, 1), 1);
+    assert_eq!(epoch::segments_covering(single, 0, 0, 1), 1);
+    assert_eq!(epoch::bounded_mapped_segments(single, 0, 0, 1), 1);
 
-    // 3 segments mapped with `reserved = 1`, `reach = 0`, `tail_start = 0` (even without the
-    // `tail_start >= 1` clamp, `segments_covering` starts strictly at segment 1):
-    let free_from = epoch::segments_covering(&table, 1, 0);
+    // 3 segments mapped with production `kv_ro` (`reserved = 0`, `min_segments = 1`), `reach = 0`:
+    // segment 0 is preserved, so only segments 1 and 2 (`2 * seg_units`) are free.
+    let free_from = epoch::segments_covering(&table, 0, 0, 1);
     assert_eq!(free_from, 1);
     let free_units: u64 = table[free_from..]
         .iter()
@@ -3621,12 +3625,12 @@ fn reclaim_interval_bounds_preserve_reserved_segment_zero_when_reach_is_zero() {
     assert_eq!(
         free_units,
         2 * u64::from(seg_units),
-        "only segments 1 and 2 are free; segment 0 holds reserved [0, 1)"
+        "only segments 1 and 2 are free; segment 0 holds VA_ARENA_BASE + 0"
     );
 
-    // Contrast with `reserved = 0` (`kv_rw`): `reach = 0` covers 0 segments so all 3 segments
-    // are free.
-    let unreserved_from = epoch::segments_covering(&table, 0, 0);
+    // Contrast with epoch-private `kv_rw` (`reserved = 0`, `min_segments = 0`): `reach = 0`
+    // covers 0 segments so all 3 segments are free.
+    let unreserved_from = epoch::segments_covering(&table, 0, 0, 0);
     assert_eq!(unreserved_from, 0);
     let unreserved_units: u64 = table[unreserved_from..]
         .iter()
