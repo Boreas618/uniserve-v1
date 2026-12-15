@@ -35,8 +35,8 @@ pub(crate) use demand::answer_demand;
 #[cfg(test)]
 pub(super) use dual_arena::dual_pair_sessions;
 pub(crate) use dual_arena::{
-    ExpandRequest, dual_mutable_regions, expand_arena, region_segment_table,
-    release_overflow_dual_rw, release_parked_dual_segments,
+    ExpandRequest, dual_mutable_regions, expand_arena, expand_arena_with_fence,
+    region_segment_table, release_overflow_dual_rw, release_parked_dual_segments,
 };
 pub(super) use dual_arena::{
     PeerReturnOptions, PeerReturnTarget, PeerTailReturn, TailWait, return_peer_borrowed_tail,

@@ -491,6 +491,30 @@ pub(crate) fn expand_arena(
     reclaim_active: bool,
     request: ExpandRequest,
 ) -> Result<()> {
+    expand_arena_with_fence(
+        background,
+        inbox,
+        head,
+        binding,
+        reclaim_active,
+        false,
+        request,
+    )
+}
+
+/// Same as [`expand_arena`], except `donor_fenced = true` indicates an active handover release
+/// plan currently owns `donor`: `target` (`kv_rw`) may still map its own already-parked
+/// `Mutable` free-pool segments without touching `donor`, and cancels cleanly before any
+/// cross-frontier or donor-table operation if no `Mutable`-owned free segments remain.
+pub(crate) fn expand_arena_with_fence(
+    background: &Background,
+    inbox: &Sender<Message>,
+    head: &StorageClient,
+    binding: &WeightBinding,
+    reclaim_active: bool,
+    donor_fenced: bool,
+    request: ExpandRequest,
+) -> Result<()> {
     let ExpandRequest {
         target,
         donor,
@@ -618,11 +642,18 @@ pub(crate) fn expand_arena(
                 .dual_layout(&groups, ro_num)?
                 .map_or(free_segs, |info| info.parked_owned);
             want_segs.min(free_segs).min(ro_parked)
+        } else if donor_fenced {
+            // While `kv_ro` is under an active handover release plan, map only `Mutable`-owned
+            // parked handles so we never touch `kv_ro`'s segment table or `Immutable` handles.
+            let rw_parked = binding
+                .dual_layout(&groups, rw_num)?
+                .map_or(0, |info| info.parked_owned);
+            want_segs.min(free_segs).min(rw_parked)
         } else {
             want_segs.min(free_segs)
         };
         if map_segs == 0 {
-            cancel_local(None, false);
+            cancel_local(None, donor_fenced);
             return Ok(());
         }
         let mapped =
@@ -652,6 +683,7 @@ pub(crate) fn expand_arena(
         // withdraw any unmapped `kv_ro` tail from `BufferPool::segments` and rehome them to
         // `Mutable` immediately so `peer_borrowed(Immutable)` returns to `0`.
         if !target_is_ro
+            && !donor_fenced
             && ro_sessions <= 1
             && let Some(ro_index) = ro_idx
             && let Some(ro_info) = binding.dual_layout(&groups, ro_num)?
@@ -711,6 +743,11 @@ pub(crate) fn expand_arena(
             ro_num,
             "expanded dual arena from free pool"
         );
+        return Ok(());
+    }
+
+    if donor_fenced {
+        cancel_local(Some((free_units, init_pool_version)), true);
         return Ok(());
     }
 

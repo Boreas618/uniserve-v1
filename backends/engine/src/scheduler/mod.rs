@@ -344,6 +344,11 @@ pub enum Message {
         movers: Vec<(u64, u64, u64)>,
         reply: Sender<bool>,
     },
+    /// Before `handover::describe_release` fences a dual-arena `kv_ro` region `u8`, asks the
+    /// scheduler's `DualExpandPolicy` for an expansion flight covering any current per-size-class
+    /// `writable_next_block_places` slot deficit on its paired `kv_rw` so the handover thread can
+    /// provision `kv_rw` synchronously before locking `kv_ro`.
+    ProvisionDualWritable(u8, Sender<Option<(u8, u8, u32, ExpandFlightId)>>),
     /// No release plan currently stands on any GPU of this epoch: every arena fence is lifted,
     /// while the terminals of handed requests stay held until the switch ends
     /// ([`Scheduler::unfence`]).
@@ -480,6 +485,7 @@ impl Message {
             Self::StepChunksFailed(..) => "StepChunksFailed",
             Self::SlotHolders(..) => "SlotHolders",
             Self::Fence(..) => "Fence",
+            Self::ProvisionDualWritable(..) => "ProvisionDualWritable",
             Self::Relocate { .. } => "Relocate",
             Self::RelocatePages { .. } => "RelocatePages",
             Self::RelocateHolders { .. } => "RelocateHolders",
@@ -1376,6 +1382,9 @@ impl Scheduler {
                 let _ = reply.send(self.slot_holders(group));
             }
             Message::Fence(region, ranges) => self.set_fence(region, ranges),
+            Message::ProvisionDualWritable(ro_region, reply) => {
+                let _ = reply.send(self.provision_dual_writable(ro_region));
+            }
             Message::Relocate {
                 region,
                 new_units,

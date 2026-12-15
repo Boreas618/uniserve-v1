@@ -12422,6 +12422,111 @@ fn fenced_dual_arena_suppresses_expand_arena_until_unfence() {
     ));
 }
 
+/// Regression for S7 front (`07:24:18`/`07:24:22` 7 boundary preempts + `1,217ms` ITL):
+/// 1. When only `kv_ro` (arena 1) is fenced for handover and `free_units > 0`, unfenced `kv_rw`
+///    (arena 0) may expand strictly up to `free_units` from the shared free pool without touching
+///    fenced `kv_ro`, whereas fencing `kv_rw` itself still blocks expansion.
+/// 2. Before `handover::describe_release` fences `kv_ro`, `Message::ProvisionDualWritable(1)`
+///    allocates a `DualExpandPolicy` flight covering `kv_rw`'s active `writable_next_block_places`
+///    slot deficit; once `kv_ro` is fenced, `ProvisionDualWritable(1)` returns `None`.
+#[test]
+fn fenced_kv_ro_allows_kv_rw_free_pool_expansion_and_provision_dual_writable_sizes_before_fence() {
+    let (mut sched, mut pool, out_rx, stamped) = make_dual_scheduler_stamped(2, 6);
+    sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+    sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+    sched.policy.config.max_running_requests = 8;
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    while out_rx.try_recv().is_ok() {}
+
+    // 1. Report 1 parked free-pool unit via `Message::PoolFree` and fence ONLY `kv_ro` (arena 1):
+    //    `kv_rw` (arena 0) must emit a free-pool expansion clamped to 1 unit without touching `ro`,
+    //    while `kv_ro` itself remains blocked.
+    sched.apply(Message::PoolFree(0, 1, 1));
+    sched.apply(Message::Fence(1, vec![(PAGE, u64::MAX)]));
+    assert!(
+        !sched.expand_arena(1, PAGE),
+        "fenced kv_ro must still refuse expansion"
+    );
+    assert!(
+        sched.expand_arena(0, 4 * PAGE),
+        "unfenced kv_rw must expand from parked free_pool even while kv_ro is fenced"
+    );
+    match out_rx.try_recv() {
+        Ok(Output::ExpandArena {
+            target: 0,
+            donor: 1,
+            units: 1,
+            flight_id,
+        }) => {
+            // Cancel the flight cleanly to reset `in_flight` and clear `free_units` to 0.
+            sched.apply(Message::CancelExpand {
+                target: 0,
+                flight_id,
+                free_units: Some((0, 2)),
+                donor_pinned: false,
+            });
+        }
+        other => panic!("expected ExpandArena clamped to 1 free unit, got {other:?}"),
+    }
+
+    // With `free_units == 0` and `kv_ro` still fenced, `kv_rw` must NOT touch fenced `kv_ro`.
+    assert!(
+        !sched.expand_arena(0, PAGE),
+        "kv_rw must not migrate from fenced kv_ro once free_pool is 0"
+    );
+
+    // Fencing `kv_rw` itself blocks even free-pool expansion.
+    sched.apply(Message::PoolFree(0, 1, 3));
+    sched.apply(Message::Fence(0, vec![(PAGE, u64::MAX)]));
+    assert!(
+        !sched.expand_arena(0, PAGE),
+        "fenced kv_rw must refuse expansion even when free_pool > 0"
+    );
+    sched.apply(Message::Unfence);
+    sched.apply(Message::PoolFree(0, 0, 4));
+    while out_rx.try_recv().is_ok() {}
+
+    // 2. Admit two active requests into `kv_rw` (`2 * PAGE`) while `kv_ro` is fenced so both
+    //    pages of `kv_rw` are held by running requests and no automatic expansion has started yet.
+    //    While `kv_ro` is fenced, `Message::ProvisionDualWritable(1)` must return `None`.
+    sched.apply(Message::Fence(1, vec![(PAGE, u64::MAX)]));
+    for req_id in [77u64, 78u64] {
+        sched.apply(Message::AddRequest(
+            slot_test_request(req_id, vec![req_id as u32; 16], None),
+            std::num::NonZeroU32::new(64).unwrap(),
+            Vec::new(),
+        ));
+    }
+    let mut seen = Admissions::default();
+    pump_admissions(&mut sched, &mut pool, &stamped, &mut seen, 20);
+    assert_eq!(
+        seen.attached.len(),
+        2,
+        "both requests must be attached and running on kv_rw"
+    );
+    let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::ProvisionDualWritable(1, reply_tx));
+    assert_eq!(
+        reply_rx.try_recv(),
+        Ok(None),
+        "ProvisionDualWritable must return None while kv_ro is already fenced"
+    );
+
+    // Lifting `kv_ro`'s fence via empty `Message::Fence(1, vec![])` must restore expansion;
+    // `ProvisionDualWritable(1)` must now return a `DualExpandPolicy` flight covering `kv_rw`'s
+    // active `writable_next_block_places` slot deficit BEFORE the next handover fences `kv_ro`.
+    sched.apply(Message::Fence(1, Vec::new()));
+    let (prov_tx, prov_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::ProvisionDualWritable(1, prov_tx));
+    let flight = prov_rx
+        .try_recv()
+        .expect("ProvisionDualWritable must reply synchronously");
+    assert!(
+        matches!(flight, Some((0, 1, units, _)) if units >= 1),
+        "ProvisionDualWritable must return an expansion flight for kv_rw deficit before fence, got {flight:?}"
+    );
+}
+
 /// Regression for P0 #2 (`handover::describe_release` Tier 1 tail compaction): while a release
 /// plan's `Message::Fence` stands on `kv_ro` at `[floor_bytes, u64::MAX)`, issuing
 /// `Message::Bound(1, kept, None, BoundMode::Compact)` must evacuate held pages past `floor_bytes`

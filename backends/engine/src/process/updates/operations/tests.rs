@@ -3423,6 +3423,9 @@ fn a_read_only_tail_is_held_by_the_writable_floor_and_released_after_its_hand_ov
                         offsets,
                     });
                 }
+                Message::ProvisionDualWritable(_, reply) => {
+                    let _ = reply.send(None);
+                }
                 Message::RelocateHolders { region, reply, .. } => {
                     let found = SegmentHolders {
                         holders: if region == rw_num && held() {
@@ -3794,6 +3797,9 @@ fn describe_release_and_release_reclaim_private_kv_rw_tail_when_kv_ro_is_fully_s
                         offsets: Vec::new(),
                     });
                 }
+                Message::ProvisionDualWritable(_, reply) => {
+                    let _ = reply.send(None);
+                }
                 Message::Holders(_, starts, _, reply) => {
                     let _ = reply.send(vec![SegmentHolders::default(); starts.len()]);
                 }
@@ -4074,6 +4080,9 @@ fn describe_release_prefers_unshared_kv_ro_over_private_kv_rw_when_ro_covers_nee
                         offsets: Vec::new(),
                     });
                 }
+                Message::ProvisionDualWritable(_, reply) => {
+                    let _ = reply.send(None);
+                }
                 Message::Holders(region, starts, _, reply) => {
                     if region == rw_num {
                         rw_queried_bg.store(true, Ordering::SeqCst);
@@ -4303,6 +4312,9 @@ fn describe_release_superseded_by_wire_later_lift_short_circuits_with_empty_plan
                         groups: vec![GROUP],
                         offsets: Vec::new(),
                     });
+                }
+                Message::ProvisionDualWritable(_, reply) => {
+                    let _ = reply.send(None);
                 }
                 Message::Holders(_, starts, _, reply) => {
                     let _ = reply.send(vec![SegmentHolders::default(); starts.len()]);
@@ -4542,6 +4554,9 @@ fn describe_release_serializes_writable_of_behind_restructuring_during_concurren
                         groups: vec![GROUP],
                         offsets: Vec::new(),
                     });
+                }
+                Message::ProvisionDualWritable(_, reply) => {
+                    let _ = reply.send(None);
                 }
                 Message::Holders(_, starts, _, reply) => {
                     if !triggered_grow {

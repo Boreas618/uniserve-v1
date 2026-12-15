@@ -1282,6 +1282,48 @@ fn return_unheld(parts: &Parts<'_>, region: &Region) -> Result<bool> {
     ))
 }
 
+/// Before `describe_release` fences a dual-arena `kv_ro` region (`region`), satisfies any active
+/// per-size-class `writable_next_block_places` slot deficit on its paired `kv_rw` via the
+/// scheduler's `DualExpandPolicy` so `kv_rw` does not enter a multi-second handover fence with
+/// zero free slots in a large slab class (such as 64 MiB recurrent state) and trigger boundary
+/// preemptions. Returns whether `kv_rw` expanded and `regions_on` must be refreshed.
+fn provision_dual_writable(parts: &Parts<'_>, region: &Region) -> Result<bool> {
+    if region.unsegmented {
+        return Ok(false);
+    }
+    let writable_sched = {
+        let held = parts.binding.restructuring_groups(&region.groups);
+        writable_of(parts, &held, region)?.map(|w| w.scheduler)
+    };
+    let Some(scheduler) = writable_sched else {
+        return Ok(false);
+    };
+    let inbox = parts
+        .schedulers
+        .get(scheduler)
+        .ok_or_else(|| stopped(scheduler))?;
+    let Some((target, donor, units, flight_id)) = ask_one(inbox, scheduler, |reply| {
+        Message::ProvisionDualWritable(region.number, reply)
+    })?
+    else {
+        return Ok(false);
+    };
+    epoch::expand_arena(
+        parts.background,
+        inbox,
+        parts.head,
+        parts.binding,
+        true,
+        epoch::ExpandRequest {
+            target,
+            donor,
+            units,
+            flight_id,
+        },
+    )?;
+    Ok(true)
+}
+
 /// Fences the writable half of `region`'s dual arena ([`Writable::fence_ranges`]) and reads the
 /// requests whose pages block relocation: pages overlapping borrowed slots, plus fixed or
 /// non-relocatable pages in mover slots. Returns `(tier1_fence, blocked_holders)` where
@@ -1534,6 +1576,7 @@ pub(crate) fn describe_release(
         }
         let mut returned = false;
         for region in &regions {
+            returned |= provision_dual_writable(parts, region)?;
             returned |= return_unheld(parts, region)?;
         }
         let regions = if returned {

@@ -2268,12 +2268,13 @@ impl Deployment {
         withdrawn
     }
 
-    pub(super) fn cached_blocks(
+    pub(super) fn step_cached_blocks(
         &self,
         client: ClientId,
-        pages: storage::protocol::TailPages,
-    ) -> Vec<storage::protocol::CachedBlock> {
-        pages.resolve(&self.pool, client)
+        cursor: &mut storage::protocol::TailPagesCursor,
+        budget: usize,
+    ) -> bool {
+        cursor.step(&self.pool, client, budget)
     }
 
     /// The authoritative segment table, active-writer peer mapped cap, and open session count of
@@ -3416,7 +3417,7 @@ impl Deployment {
 ///   carries an oversized quantum into a heavier item (such as `ConvergeTarget`);
 /// - otherwise scales proportionally to target at most half of `remaining`, clamped to
 ///   `[1, quantum * 2]`, so slices taper down as the deadline approaches instead of overshooting.
-fn next_maintenance_quantum(
+pub(super) fn next_maintenance_quantum(
     quantum: usize,
     step_elapsed: Duration,
     remaining: Duration,

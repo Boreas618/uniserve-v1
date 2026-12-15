@@ -453,6 +453,15 @@ pub(in crate::scheduler) struct TierState {
     /// [`Scheduler::forget_detached_tier_blocks`] passes during one detach never enqueue the same
     /// digest twice while it awaits incremental drain.
     pending_forget_tier_queued: HashSet<hlse_core::key::Key, FastBuildHasher>,
+    /// Background/maintenance `Completion::Stored` results deferred out of the pre-dispatch
+    /// completion drain while online requests are active, digested post-dispatch in
+    /// `AdaptivePacer` slices bounded by [`Scheduler::background_deadline`].
+    pub(in crate::scheduler::serving) pending_stored: VecDeque<(Key, StoreEnd)>,
+    /// Cumulative wall/CPU digestion duration and key count observed by
+    /// `advance_pending_stored` during the current online `DemoteUnheld` offload, used to
+    /// derive the per-half-step CPU key capacity for subsequent waves without magic constants.
+    pub(in crate::scheduler) stored_cpu_elapsed: Duration,
+    pub(in crate::scheduler) stored_cpu_keys: usize,
 }
 
 impl TierState {
@@ -488,6 +497,25 @@ impl TierState {
             pending_listings: VecDeque::new(),
             pending_forget_tier: VecDeque::new(),
             pending_forget_tier_queued: HashSet::with_hasher(FastBuildHasher),
+            pending_stored: VecDeque::new(),
+            stored_cpu_elapsed: Duration::ZERO,
+            stored_cpu_keys: 0,
+        }
+    }
+
+    /// Records a measured `advance_pending_stored` slice so `demote_wave_limit` derives the
+    /// scheduler's CPU digestion capacity per half-step directly from measured throughput.
+    pub(in crate::scheduler) fn record_stored_cpu(&mut self, keys: usize, elapsed: Duration) {
+        self.stored_cpu_keys = self.stored_cpu_keys.saturating_add(keys);
+        self.stored_cpu_elapsed = self.stored_cpu_elapsed.saturating_add(elapsed);
+    }
+
+    /// Resets the measured `DemoteUnheld` completion throughput once no `DemoteUnheld` offload
+    /// or deferred `Completion::Stored` queue remains active.
+    pub(in crate::scheduler) fn maybe_reset_stored_cpu(&mut self) {
+        if self.demoting_unheld.is_empty() && self.pending_stored.is_empty() {
+            self.stored_cpu_elapsed = Duration::ZERO;
+            self.stored_cpu_keys = 0;
         }
     }
 
@@ -1632,11 +1660,12 @@ impl Scheduler {
         Some(u64::try_from(bytes).unwrap_or(u64::MAX).max(1))
     }
 
-    /// Whether any deferred background maintenance (`TailDemand`, `Completion::Listing`,
-    /// detached-host `ForgetTier`, or `DemoteUnheld`) has work immediately ready to advance on the
-    /// next scheduler step.
+    /// Whether any deferred background maintenance (`TailDemand`, `Completion::Stored`,
+    /// `Completion::Listing`, detached-host `ForgetTier`, or `DemoteUnheld`) has work immediately
+    /// ready to advance on the next scheduler step.
     pub(in crate::scheduler) fn has_ready_background(&self) -> bool {
         !self.tier.pending_tail_demands.is_empty()
+            || !self.tier.pending_stored.is_empty()
             || !self.tier.pending_listings.is_empty()
             || !self.tier.pending_forget_tier.is_empty()
             || self.has_ready_demote_unheld()
@@ -1664,6 +1693,12 @@ impl Scheduler {
         if !self.tier.pending_tail_demands.is_empty() {
             self.advance_tail_demands(deadline, should_yield);
         }
+        if !self.tier.pending_stored.is_empty()
+            && deadline.is_none_or(|limit| Instant::now() < limit)
+            && !should_yield()
+        {
+            posted_work |= self.advance_pending_stored(deadline, should_yield);
+        }
         if !self.tier.pending_listings.is_empty()
             && deadline.is_none_or(|limit| Instant::now() < limit)
             && !should_yield()
@@ -1683,6 +1718,7 @@ impl Scheduler {
             posted_work |= self.advance_demote_unheld(deadline, should_yield);
         }
         self.reply_to_demote();
+        self.tier.maybe_reset_stored_cpu();
         posted_work
     }
 
