@@ -14237,4 +14237,41 @@ fn rw_donor_pinned_ignores_below_tail_and_floor_frees_then_wakes_on_tail_clear_a
         sched.arenas.expand.donor_pinned(0),
         "freeing a page at the 1-segment kv_rw floor must not clear donor_pinned(rw)"
     );
+
+    // Case 4: multi-segment `kv_rw` whose tail segment is ALREADY empty when
+    // `CancelExpand(donor_pinned=true)` latches (e.g. `ro + rw + free < max_dual`, donor fence,
+    // or quota refusal). Freeing a low-offset page in segment 0 MUST NOT clear `donor_pinned(0)`
+    // or emit a spurious `ExpandArena(1, 0)` (edge-triggered, never level-triggered).
+    let HybridDualFixture {
+        mut sched,
+        mut pool,
+        out_rx,
+        seg,
+        kv_page,
+        ..
+    } = make_hybrid_dual_scheduler(6, 244);
+    let low_only = Page {
+        arena: 0,
+        offset: 0,
+        bytes: kv_page,
+    };
+    place_rw_pages(&mut sched, &mut pool, 4, vec![low_only]);
+    assert!(
+        sched.allocator.reach(0).0 <= 5 * seg,
+        "tail segment 5 is already empty before pinning donor"
+    );
+    pin_writable_donor(&mut sched, &out_rx);
+    assert!(sched.arenas.expand.donor_pinned(0));
+    while out_rx.try_recv().is_ok() {}
+    sched.handle_freed(&[low_only]);
+    assert!(
+        sched.arenas.expand.donor_pinned(0),
+        "low-offset free in kv_rw when tail segment was already empty must not clear donor_pinned(rw)"
+    );
+    assert!(
+        !out_rx
+            .try_iter()
+            .any(|out| matches!(out, Output::ExpandArena { target: 1, .. })),
+        "low-offset free on empty-tail pinned kv_rw must not emit a spurious RwToRo ExpandArena"
+    );
 }

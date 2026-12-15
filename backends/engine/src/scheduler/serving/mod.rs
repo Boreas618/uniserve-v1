@@ -2823,11 +2823,13 @@ impl Scheduler {
         // a pinned donor tail, without waking on below-tail frees that cannot shrink a segment:
         // - For `rw` (which shrinks via non-evicting `TailWait::Immediate`): always mark queued
         //   relocation carriers on any freed page (low-offset holes accept relocated tail blocks),
-        //   but emit `expand_donor_freed(rw)` only once `rw` spans more than its 1-segment floor
-        //   (`rw_bytes > rw_seg_bytes`) AND its post-free high-water reach has dropped out of the
-        //   tail physical segment (`reach(rw) <= rw_bytes - rw_seg_bytes`). Otherwise steady-state
-        //   block publishes in `kv_rw` spin `ExpandArena -> dual_layout -> InspectTail ->
-        //   CancelExpand(donor_pinned)` at ~45 Hz while live decode slots still pin the tail.
+        //   but emit `expand_donor_freed(rw)` only on the tail-clearing edge — `rw` spans more
+        //   than its 1-segment floor (`rw_bytes > rw_seg_bytes`), the freed page itself lay inside
+        //   the tail physical segment (`page.offset + page.bytes > rw_bytes - rw_seg_bytes`), AND
+        //   the post-free high-water reach dropped out of that tail segment (`reach(rw) <=
+        //   rw_bytes - rw_seg_bytes`). Checking only `reach(rw)` spins `ExpandArena ->
+        //   CancelExpand(donor_pinned)` on every low-offset block free whenever `donor_pinned` was
+        //   latched while the tail was already empty (e.g., `ro + rw + free < max_dual`).
         // - For `ro` (which shrinks via `BoundMode::Compact`): emit `expand_donor_freed(ro)` only
         //   when a freed page lies past the held bound of a previous `BoundMode::Compact` refusal
         //   (for instance a retiring tail page whose `Hold::Retiring` deferred release completed
@@ -2849,9 +2851,18 @@ impl Scheduler {
                         })
                         .unwrap_or_else(|| self.part(rw));
                     let rw_bytes = self.allocator.bytes(rw);
-                    let tail_segment_free = rw_bytes > rw_seg_bytes
-                        && self.allocator.reach(rw).0 <= rw_bytes.saturating_sub(rw_seg_bytes);
-                    (tail_segment_free, true)
+                    let tail_bound = rw_bytes.saturating_sub(rw_seg_bytes);
+                    // Edge-triggered: wake `donor_pinned(rw)` only when a freed page actually
+                    // resided inside `kv_rw`'s tail physical segment AND this batch dropped
+                    // `reach(rw)` out of that tail segment. Checking the post-free level alone
+                    // (`reach(rw) <= tail_bound`) spins `expand_donor_freed(rw)` on every
+                    // low-offset free whenever `CancelExpand(donor_pinned=true)` was latched
+                    // while the tail was already empty (e.g., `ro + rw + free < max_dual`,
+                    // donor fence, or quota refusal).
+                    let tail_segment_cleared = rw_bytes > rw_seg_bytes
+                        && page.offset.saturating_add(page.bytes) > tail_bound
+                        && self.allocator.reach(rw).0 <= tail_bound;
+                    (tail_segment_cleared, true)
                 }
                 Some((_, ro)) if page.arena == ro => (
                     self.arenas
