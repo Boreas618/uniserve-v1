@@ -902,11 +902,13 @@ impl Scheduler {
         if self.arenas.fences.contains_key(&rw) || self.arenas.fences.contains_key(&ro) {
             return Ok(false);
         }
-        // Coalesce concurrent waiting shortage demand across all requests on `kv_rw` so a post-
-        // promote surge emits one multi-segment `ExpandArena` flight instead of N serial 1-segment
-        // flights.
+        // Coalesce concurrent waiting shortage demand across requests parked in shortage wait on
+        // `kv_rw` so a post-promote surge emits one multi-segment `ExpandArena` flight instead of
+        // N serial 1-segment flights, without counting normal in-flight grows that already fit in
+        // `kv_rw` (which would over-expand past `rw_high` and trigger `RoToRw <-> RwToRo`
+        // ping-pong).
         let effective_missing = if target == rw {
-            missing_bytes.max(self.live_shortage_bytes(rw))
+            missing_bytes.max(self.deferred_shortage_bytes(rw))
         } else {
             missing_bytes
         };

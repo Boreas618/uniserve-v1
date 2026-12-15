@@ -1938,15 +1938,15 @@ impl Sessions {
             Reserved::Short(unreserved) => unreserved,
         };
         let lacking = units - unreserved;
-        if admitted.is_none() && lacking <= in_range {
+        let already_admitted = admitted.unwrap_or(0);
+        if lacking > already_admitted && lacking <= in_range {
             return Ok(HostReservation::Grows {
                 units: lacking,
                 bytes: u64::from(lacking).saturating_mul(unit_here),
             });
         }
-        // The units past the growth the limit and the range allow, or the admitted units allow
-        // once the lacking units outgrew them.
-        let short = lacking.saturating_sub(if admitted.is_some() { grow } else { in_range });
+        // The units past the growth the limit and the range allow.
+        let short = lacking.saturating_sub(in_range);
         tracing::info!(
             deployment,
             region,

@@ -1218,31 +1218,60 @@ impl EpochLoop {
                 )
             },
             move |result, proc: &mut EpochLoop, _| {
-                if let Err(error) = result {
-                    if crate::error::has_partial_unmap(&error) {
-                        let reason = format!(
-                            "partial VMM unmap divergence during dual-arena expansion \
-                             (target={target}, donor={donor}): {error:#}"
-                        );
-                        tracing::error!(scheduler, target, donor, units, ?flight_id, %reason);
-                        proc.fail(
-                            reason.clone(),
-                            lifecycle::fault(proto::process::FaultKind::Release, reason, None),
-                        );
-                    } else {
-                        tracing::warn!(
-                            scheduler,
-                            target,
-                            donor,
-                            units,
-                            ?flight_id,
-                            error = %format!("{error:#}"),
-                            "dual-arena expansion failed"
-                        );
-                    }
-                }
+                proc.finish_expand_arena(scheduler, target, donor, units, flight_id, result);
             },
         ));
+    }
+
+    pub(super) fn finish_expand_arena(
+        &mut self,
+        scheduler: usize,
+        target: u8,
+        donor: u8,
+        units: u32,
+        flight_id: crate::scheduler::ExpandFlightId,
+        result: Result<()>,
+    ) {
+        if let Err(error) = result {
+            if crate::error::has_partial_unmap(&error) {
+                let reason = format!(
+                    "partial VMM unmap divergence during dual-arena expansion \
+                     (target={target}, donor={donor}): {error:#}"
+                );
+                tracing::error!(scheduler, target, donor, units, ?flight_id, %reason);
+                self.fail(
+                    reason.clone(),
+                    lifecycle::fault(proto::process::FaultKind::Release, reason, None),
+                );
+            } else {
+                tracing::warn!(
+                    scheduler,
+                    target,
+                    donor,
+                    units,
+                    ?flight_id,
+                    error = %format!("{error:#}"),
+                    "dual-arena expansion failed"
+                );
+                // Always clear `DualExpandPolicy::in_flight` on non-partial-unmap failure so any
+                // early `?` error path inside `epoch::expand_arena` cannot leave the pair
+                // permanently wedged in `InFlight`. Duplicate cancellations for an already-settled
+                // `flight_id` are ignored by `DualExpandPolicy`.
+                if let Some(inbox) = self
+                    .engine
+                    .as_ref()
+                    .and_then(|e| e.schedulers.threads.get(scheduler))
+                    .map(|t| &t.inbox)
+                {
+                    let _ = inbox.send(crate::scheduler::Message::CancelExpand {
+                        target,
+                        flight_id,
+                        free_units: None,
+                        donor_pinned: false,
+                    });
+                }
+            }
+        }
     }
 
     /// Handles a scheduler's `Output::Demand { region, bytes, baseline }` on the operations

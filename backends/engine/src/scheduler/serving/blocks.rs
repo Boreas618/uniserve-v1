@@ -2632,18 +2632,13 @@ impl Scheduler {
             let (held, capacity) = self.allocator.usage(arena);
             let reserved = in_flight.get(&arena).copied().unwrap_or(0);
             let avail = capacity.saturating_sub(held).saturating_sub(reserved);
+            let deficit = need.saturating_sub(avail);
+            if deficit == 0 {
+                continue;
+            }
             if let Some((rw, ro)) = self.dual_pair(arena)
                 && arena == rw
             {
-                // Include active writable working-set reserve when sizing `kv_rw` for arriving
-                // handoffs so a burst of decode continuations onto a newly converted decode GPU
-                // expands enough segments for both the imports and running decode streams in one
-                // flight instead of leaving `rw_free == 0` right after landing.
-                let rw_reserve = self.dual_rw_reserve_bytes(rw);
-                let deficit = need.saturating_add(rw_reserve).saturating_sub(avail);
-                if deficit == 0 {
-                    continue;
-                }
                 let ro_part = match self.arenas.part_bytes_of(ro) {
                     Ok(part) => part,
                     Err(error) => {

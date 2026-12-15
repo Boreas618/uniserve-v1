@@ -316,7 +316,7 @@ impl ExclusiveStorage for StorageClient {
                     continue;
                 }
                 if let Some(key) = key {
-                    missing.push((plane_idx, part_idx, *key));
+                    missing.push((plane_idx, part_idx, part_idx, *key));
                 } else {
                     storage.create_segment_local_pooled(
                         background,
@@ -337,7 +337,7 @@ impl ExclusiveStorage for StorageClient {
             .collect();
         if missing.len() > 1 {
             let mut by_gpu: BTreeMap<[u8; 16], u64> = BTreeMap::new();
-            for &(plane_idx, part_idx, _) in &missing {
+            for &(plane_idx, part_idx, _, _) in &missing {
                 let gpu = self.gpu(configs[plane_idx].device)?;
                 let bytes = configs[plane_idx].parts[part_idx].length as u64;
                 let entry = by_gpu.entry(gpu).or_insert(0);
@@ -658,14 +658,14 @@ impl ExclusiveStorage for StorageClient {
         Ok(())
     }
 
-    fn restore_segments(
+    fn restore_segments_at(
         &self,
         background: &Background,
         config: &SegmentedConfig<'_>,
         storage: &Storage,
-        segments: &[usize],
+        pairs: &[(usize, usize)],
     ) -> Result<()> {
-        self.restore_many(background, &[(config, storage)], segments)
+        self.restore_many_at(background, &[(config, storage)], pairs)
     }
 
     fn restore_many(
@@ -674,122 +674,9 @@ impl ExclusiveStorage for StorageClient {
         restores: &[(&SegmentedConfig<'_>, &Storage)],
         segments: &[usize],
     ) -> Result<()> {
-        if restores.is_empty() || segments.is_empty() {
-            return Ok(());
-        }
-
-        // Validate retained segment epochs and intra-batch ordinal uniqueness before allocating
-        // any local segments or touching CUDA so fresh `Allocate`/`Put` calls can never publish
-        // under a predecessor epoch or duplicate an ordinal (`ExclusivePutExists` / `Repeated`).
-        for &(config, _) in restores {
-            let mut batch_ordinals = BTreeSet::new();
-            for &part_idx in segments {
-                let part = config.parts.get(part_idx).ok_or_else(|| {
-                    Error::Invariant(format!(
-                        "restore_many for {} referenced out-of-bounds part {part_idx} (parts={})",
-                        config.name,
-                        config.parts.len()
-                    ))
-                })?;
-                if part.kind == platform::SegmentKind::Guard || !part.is_retained() {
-                    continue;
-                }
-                if part.segment.epoch != self.inner.epoch {
-                    return Err(Error::Invariant(format!(
-                        "refusing to publish fresh segment {} (part {part_idx}, ordinal {}) \
-                         under foreign epoch {} from epoch {}",
-                        config.name, part.segment.ordinal, part.segment.epoch, self.inner.epoch
-                    )));
-                }
-                if !batch_ordinals.insert((part.column, part.segment.ordinal)) {
-                    return Err(Error::Invariant(format!(
-                        "refusing to publish duplicate segment {}#{} / ordinal {} (part \
-                         {part_idx}) within one restore batch in epoch {}",
-                        config.name, part.column, part.segment.ordinal, self.inner.epoch
-                    )));
-                }
-            }
-        }
-
-        let mut local_txn = restore_local_segments_with(
-            restores,
-            segments,
-            |storage, part_idx, length| {
-                storage.create_segment_local_pooled(background, part_idx, self.inner.epoch, length)
-            },
-            |storage, parts| {
-                if let Some(device) = storage.device() {
-                    let unexposed = StreamFence::unexposed(device);
-                    if let Ok(permit) = storage.prepare_unmap(parts, true, &unexposed)
-                        && let Ok(pending) = storage.release_segments(background, permit)
-                    {
-                        pending.into_detached();
-                    }
-                }
-            },
-        )?;
-
-        let mut gpus = Vec::with_capacity(restores.len());
-        let mut requests = Vec::with_capacity(restores.len() * segments.len());
-        let mut keys = Vec::with_capacity(restores.len() * segments.len());
-        for (plane_idx, &(config, _)) in restores.iter().enumerate() {
-            let gpu = self.gpu(config.device)?;
-            gpus.push(gpu);
-            for &part_idx in segments {
-                let part = &config.parts[part_idx];
-                if part.kind == platform::SegmentKind::Guard || !part.is_retained() {
-                    continue;
-                }
-                let key = self.part_key(config.name, part, &gpu)?;
-                requests.push((plane_idx, part_idx, key));
-                keys.push(key);
-            }
-        }
-        if !requests.is_empty() {
-            self.wait_in_flight_releases();
-            // After all deferred releases finish, `local.taken` holds the exact set of exclusive
-            // keys still retained by this rank; refuse any collision before issuing `Allocate`/`Put`
-            // so Storage Server never sees an invalid `ExclusivePutExists`.
-            let local = lock(&self.inner.local);
-            for &(plane_idx, part_idx, key) in &requests {
-                if local.taken.contains(&key) {
-                    let (config, _) = restores[plane_idx];
-                    let part = &config.parts[part_idx];
-                    return Err(Error::Invariant(format!(
-                        "refusing to publish already-retained segment {}#{}/{} (part {part_idx}, \
-                         epoch {})",
-                        config.name, part.column, part.segment.ordinal, part.segment.epoch
-                    )));
-                }
-            }
-        }
-        self.create_and_publish_segments(background, restores, &requests)?;
-
-        let mut registrations = Vec::with_capacity(requests.len());
-        {
-            let mut local = lock(&self.inner.local);
-            for &(plane_idx, part_idx, key) in &requests {
-                let (config, storage) = restores[plane_idx];
-                let gpu = gpus[plane_idx];
-                if let Some(arc_storage) = local
-                    .storages
-                    .get(&storage.address())
-                    .and_then(Weak::upgrade)
-                {
-                    let part_len = config.parts[part_idx].length as u64;
-                    registrations.push((arc_storage, part_idx, key, gpu, part_len));
-                }
-            }
-            local.taken.extend(keys.iter().copied());
-            local.retained.extend(keys);
-        }
-        local_txn.committed = true;
-        for (storage, index, key, gpu, bytes) in registrations {
-            storage.register_segment_buffer(&self.inner.buffers, index, key, gpu, bytes);
-        }
-        Ok(())
+        let pairs: Vec<(usize, usize)> = segments.iter().map(|&idx| (idx, idx)).collect();
+        self.restore_many_at(background, restores, &pairs)
     }
-
     fn import_existing_segments(
         &self,
         background: &Background,
@@ -913,6 +800,130 @@ impl ExclusiveStorage for StorageClient {
     }
 }
 
+impl StorageClient {
+    fn restore_many_at(
+        &self,
+        background: &Background,
+        restores: &[(&SegmentedConfig<'_>, &Storage)],
+        pairs: &[(usize, usize)],
+    ) -> Result<()> {
+        if restores.is_empty() || pairs.is_empty() {
+            return Ok(());
+        }
+
+        // Validate retained segment epochs and intra-batch ordinal uniqueness before allocating
+        // any local segments or touching CUDA so fresh `Allocate`/`Put` calls can never publish
+        // under a predecessor epoch or duplicate an ordinal (`ExclusivePutExists` / `Repeated`).
+        for &(config, _) in restores {
+            let mut batch_ordinals = BTreeSet::new();
+            for &(part_idx, _) in pairs {
+                let part = config.parts.get(part_idx).ok_or_else(|| {
+                    Error::Invariant(format!(
+                        "restore_many for {} referenced out-of-bounds part {part_idx} (parts={})",
+                        config.name,
+                        config.parts.len()
+                    ))
+                })?;
+                if part.kind == platform::SegmentKind::Guard || !part.is_retained() {
+                    continue;
+                }
+                if part.segment.epoch != self.inner.epoch {
+                    return Err(Error::Invariant(format!(
+                        "refusing to publish fresh segment {} (part {part_idx}, ordinal {}) \
+                         under foreign epoch {} from epoch {}",
+                        config.name, part.segment.ordinal, part.segment.epoch, self.inner.epoch
+                    )));
+                }
+                if !batch_ordinals.insert((part.column, part.segment.ordinal)) {
+                    return Err(Error::Invariant(format!(
+                        "refusing to publish duplicate segment {}#{} / ordinal {} (part \
+                         {part_idx}) within one restore batch in epoch {}",
+                        config.name, part.column, part.segment.ordinal, self.inner.epoch
+                    )));
+                }
+            }
+        }
+
+        let mut local_txn = restore_local_segments_with(
+            restores,
+            pairs,
+            |storage, vmm_slot, length| {
+                storage.create_segment_local_pooled(background, vmm_slot, self.inner.epoch, length)
+            },
+            |storage, vmm_slots| {
+                if let Some(device) = storage.device() {
+                    let unexposed = StreamFence::unexposed(device);
+                    if let Ok(permit) = storage.prepare_unmap(vmm_slots, true, &unexposed)
+                        && let Ok(pending) = storage.release_segments(background, permit)
+                    {
+                        pending.into_detached();
+                    }
+                }
+            },
+        )?;
+
+        let mut gpus = Vec::with_capacity(restores.len());
+        let mut requests = Vec::with_capacity(restores.len() * pairs.len());
+        let mut keys = Vec::with_capacity(restores.len() * pairs.len());
+        for (plane_idx, &(config, _)) in restores.iter().enumerate() {
+            let gpu = self.gpu(config.device)?;
+            gpus.push(gpu);
+            for &(part_idx, vmm_slot) in pairs {
+                let part = &config.parts[part_idx];
+                if part.kind == platform::SegmentKind::Guard || !part.is_retained() {
+                    continue;
+                }
+                let key = self.part_key(config.name, part, &gpu)?;
+                requests.push((plane_idx, part_idx, vmm_slot, key));
+                keys.push(key);
+            }
+        }
+        if !requests.is_empty() {
+            self.wait_in_flight_releases();
+            // After all deferred releases finish, `local.taken` holds the exact set of exclusive
+            // keys still retained by this rank; refuse any collision before issuing `Allocate`/`Put`
+            // so Storage Server never sees an invalid `ExclusivePutExists`.
+            let local = lock(&self.inner.local);
+            for &(plane_idx, part_idx, _, key) in &requests {
+                if local.taken.contains(&key) {
+                    let (config, _) = restores[plane_idx];
+                    let part = &config.parts[part_idx];
+                    return Err(Error::Invariant(format!(
+                        "refusing to publish already-retained segment {}#{}/{} (part {part_idx}, \
+                         epoch {})",
+                        config.name, part.column, part.segment.ordinal, part.segment.epoch
+                    )));
+                }
+            }
+        }
+        self.create_and_publish_segments(background, restores, &requests)?;
+
+        let mut registrations = Vec::with_capacity(requests.len());
+        {
+            let mut local = lock(&self.inner.local);
+            for &(plane_idx, part_idx, vmm_slot, key) in &requests {
+                let (config, storage) = restores[plane_idx];
+                let gpu = gpus[plane_idx];
+                if let Some(arc_storage) = local
+                    .storages
+                    .get(&storage.address())
+                    .and_then(Weak::upgrade)
+                {
+                    let part_len = config.parts[part_idx].length as u64;
+                    registrations.push((arc_storage, vmm_slot, key, gpu, part_len));
+                }
+            }
+            local.taken.extend(keys.iter().copied());
+            local.retained.extend(keys);
+        }
+        local_txn.committed = true;
+        for (storage, vmm_slot, key, gpu, bytes) in registrations {
+            storage.register_segment_buffer(&self.inner.buffers, vmm_slot, key, gpu, bytes);
+        }
+        Ok(())
+    }
+}
+
 /// Maps into `storage`, a segmented storage whose retained part `index` is named by
 /// `keys[index]`, every part `found` holds the descriptor of, all at once
 /// (`Storage::import_segments`), and returns which parts were mapped.
@@ -975,7 +986,7 @@ impl<'a, S, FRelease: FnMut(&'a S, Vec<usize>)> Drop for LocalSegmentsTxn<'a, S,
 /// already-created segment in `0..k`.
 fn restore_local_segments_with<'a, S, FCreate, FRelease>(
     restores: &[(&SegmentedConfig<'_>, &'a S)],
-    segments: &[usize],
+    pairs: &[(usize, usize)],
     mut create: FCreate,
     release: FRelease,
 ) -> Result<LocalSegmentsTxn<'a, S, FRelease>>
@@ -991,13 +1002,13 @@ where
     for &(config, storage) in restores {
         let entry_idx = local_txn.created.len();
         local_txn.created.push((storage, Vec::new()));
-        for &part_idx in segments {
+        for &(part_idx, vmm_slot) in pairs {
             let part = &config.parts[part_idx];
             if part.kind == platform::SegmentKind::Guard || part.is_retained() {
                 continue;
             }
-            create(storage, part_idx, part.length)?;
-            local_txn.created[entry_idx].1.push(part_idx);
+            create(storage, vmm_slot, part.length)?;
+            local_txn.created[entry_idx].1.push(vmm_slot);
         }
     }
     Ok(local_txn)
@@ -1103,7 +1114,7 @@ mod tests {
         let released: RefCell<Vec<(usize, Vec<usize>)>> = RefCell::new(Vec::new());
         let err = restore_local_segments_with(
             &[(&cfg0, &plane0)],
-            &[0, 1, 2, 3],
+            &[(0, 0), (1, 1), (2, 2), (3, 3)],
             |_, idx, _| {
                 if idx == 2 {
                     Err(Error::State("simulated quota exhausted at seg 2"))
@@ -1123,7 +1134,7 @@ mod tests {
         let released: RefCell<Vec<(usize, Vec<usize>)>> = RefCell::new(Vec::new());
         let err = restore_local_segments_with(
             &[(&cfg0, &plane0), (&cfg1, &plane1)],
-            &[0, 1, 2],
+            &[(0, 0), (1, 1), (2, 2)],
             |&plane, idx, _| {
                 if plane == 1 && idx == 1 {
                     Err(Error::State("simulated quota exhausted on plane 1 seg 1"))
@@ -1143,7 +1154,7 @@ mod tests {
         {
             let mut txn = restore_local_segments_with(
                 &[(&cfg0, &plane0)],
-                &[0, 1],
+                &[(0, 0), (1, 1)],
                 |_, _, _| Ok(()),
                 |&plane, parts| released.borrow_mut().push((plane, parts)),
             )

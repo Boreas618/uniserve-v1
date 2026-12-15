@@ -838,7 +838,7 @@ impl StorageClient {
         &self,
         background: &Background,
         planes: &[(&SegmentedConfig<'_>, &Storage)],
-        requests: &[(usize, usize, Key)],
+        requests: &[(usize, usize, usize, Key)],
     ) -> Result<()> {
         if requests.is_empty() {
             return Ok(());
@@ -852,7 +852,7 @@ impl StorageClient {
             let batch_gpu = if requests.len() > 1 {
                 let first_gpu = self.gpu(planes[requests[0].0].0.device)?;
                 let mut same_gpu = true;
-                for &(plane_idx, _, _) in &requests[1..] {
+                for &(plane_idx, _, _, _) in &requests[1..] {
                     if self.gpu(planes[plane_idx].0.device)? != first_gpu {
                         same_gpu = false;
                         break;
@@ -871,13 +871,13 @@ impl StorageClient {
                 for chunk in requests.chunks(service::frame::MAX_DESCRIPTORS) {
                     let sizes: Vec<u64> = chunk
                         .iter()
-                        .map(|&(plane_idx, part_idx, _)| {
+                        .map(|&(plane_idx, part_idx, _, _)| {
                             planes[plane_idx].0.parts[part_idx].length as u64
                         })
                         .collect();
                     let segments: Vec<Option<Segment>> = chunk
                         .iter()
-                        .map(|&(plane_idx, part_idx, _)| {
+                        .map(|&(plane_idx, part_idx, _, _)| {
                             let part = &planes[plane_idx].0.parts[part_idx];
                             Some(Segment {
                                 epoch: part.segment.epoch,
@@ -895,7 +895,7 @@ impl StorageClient {
                     // even a subsequent local validation error releases all of them.
                     let storage_ids: Vec<u64> = allocated.iter().map(|&(id, _, _)| id).collect();
                     let base_idx = txn.push_allocated_ids(&storage_ids);
-                    for (offset, (&(plane_idx, part_idx, key), (_, _, descriptor))) in
+                    for (offset, (&(plane_idx, part_idx, vmm_slot, key), (_, _, descriptor))) in
                         chunk.iter().zip(allocated).enumerate()
                     {
                         let (config, _) = planes[plane_idx];
@@ -913,11 +913,11 @@ impl StorageClient {
                         );
                         tensor.storage = storage_idx;
                         txn.push_tensor(tensor);
-                        granted_by_plane[plane_idx].push((part_idx, descriptor));
+                        granted_by_plane[plane_idx].push((vmm_slot, descriptor));
                     }
                 }
             } else {
-                for &(plane_idx, part_idx, key) in requests {
+                for &(plane_idx, part_idx, vmm_slot, key) in requests {
                     let (config, _) = planes[plane_idx];
                     let gpu = self.gpu(config.device)?;
                     let part = &config.parts[part_idx];
@@ -944,7 +944,7 @@ impl StorageClient {
                     );
                     tensor.storage = storage_idx;
                     txn.push_tensor(tensor);
-                    granted_by_plane[plane_idx].push((part_idx, descriptor));
+                    granted_by_plane[plane_idx].push((vmm_slot, descriptor));
                 }
             }
 
@@ -954,10 +954,10 @@ impl StorageClient {
                 }
                 let imports: Vec<(usize, &OwnedFd)> = granted
                     .iter()
-                    .map(|(part_idx, descriptor)| (*part_idx, descriptor))
+                    .map(|(vmm_slot, descriptor)| (*vmm_slot, descriptor))
                     .collect();
                 planes[plane_idx].1.import_segments(background, &imports)?;
-                txn.record_mapped(plane_idx, granted.iter().map(|(part_idx, _)| *part_idx));
+                txn.record_mapped(plane_idx, granted.iter().map(|(vmm_slot, _)| *vmm_slot));
             }
             Ok(())
         })();

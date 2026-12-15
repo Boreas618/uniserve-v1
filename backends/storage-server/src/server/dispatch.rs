@@ -704,47 +704,44 @@ impl Server {
                 }
                 self.session_claim(deployment, epoch, claim)?;
                 let asked = (region.as_str(), *units, *limit);
-                match self
-                    .sessions
-                    .reserve_host(id, (deployment, epoch), asked, None)?
-                {
-                    HostReservation::Reserved(handling) => Ok(handling),
-                    HostReservation::Grows {
-                        units: lacking,
-                        bytes,
-                    } => {
-                        // The host admits the growth's memory first, making room among the host
-                        // regions no session names; what it cannot admit is the reservation's
-                        // shortfall.
-                        if let Err((_, refusal)) = self.admit_host(bytes) {
-                            tracing::info!(
-                                deployment,
-                                region,
-                                lacking,
-                                bytes,
-                                refusal,
-                                "the host admits no growth a reservation of host region units needs"
-                            );
-                            return Ok(Handling::Response(
-                                Response::HostShort {
-                                    units: lacking,
+                // Loop monotonically while a concurrent store or sibling GPU reservation consumes
+                // unreserved free host units between pass 1 (`admit_host`) and pass 2
+                // (`reserve_host`): `lacking` strictly increases toward `*units` (bounded by
+                // `in_range`), so this converges in finite steps without spurious `HostShort`.
+                let mut admitted: Option<u32> = None;
+                loop {
+                    match self
+                        .sessions
+                        .reserve_host(id, (deployment, epoch), asked, admitted)?
+                    {
+                        HostReservation::Reserved(handling) => return Ok(handling),
+                        HostReservation::Grows {
+                            units: lacking,
+                            bytes,
+                        } => {
+                            debug_assert!(admitted.is_none_or(|prev| lacking > prev));
+                            // The host admits the growth's memory first, making room among the
+                            // host regions no session names; what it cannot admit is the
+                            // reservation's shortfall.
+                            if let Err((_, refusal)) = self.admit_host(bytes) {
+                                tracing::info!(
+                                    deployment,
+                                    region,
+                                    lacking,
                                     bytes,
-                                },
-                                Vec::new(),
-                            ));
-                        }
-                        match self.sessions.reserve_host(
-                            id,
-                            (deployment, epoch),
-                            asked,
-                            Some(lacking),
-                        )? {
-                            HostReservation::Reserved(handling) => Ok(handling),
-                            HostReservation::Grows { .. } => {
-                                unreachable!(
-                                    "a reservation asked with admitted units grows or is refused"
-                                )
+                                    refusal,
+                                    "the host admits no growth a reservation of host region units \
+                                     needs"
+                                );
+                                return Ok(Handling::Response(
+                                    Response::HostShort {
+                                        units: lacking,
+                                        bytes,
+                                    },
+                                    Vec::new(),
+                                ));
                             }
+                            admitted = Some(lacking);
                         }
                     }
                 }
