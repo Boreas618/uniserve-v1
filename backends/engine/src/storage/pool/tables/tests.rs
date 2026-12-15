@@ -2027,3 +2027,31 @@ fn moved_repoint_resolves_destination_through_carried_translations() {
         )
         .expect("both old rw pages are no longer named after carried resolution");
 }
+
+#[test]
+fn put_shared_page_across_many_holders_keeps_every_holder_read_only() {
+    let mut tables = host_tables();
+    let shared = kv_block(ARENA, 0);
+
+    // Owner 1 gets sole private ownership of `shared` (`writable == true`).
+    attach(&mut tables, 1, 1);
+    place(&mut tables, (1, 1), vec![(KV, 0, shared.clone())]).unwrap();
+    assert!(tables.writable(1, KV, 0));
+
+    // Sharing `shared` across 4 more owners (covering `1 -> 2` and `2 -> 3 -> 4 -> 5` in
+    // `PageTable::put`) must clear owner 1's writable bit on `1 -> 2` and keep every holder
+    // read-only (`writable == false`) thereafter.
+    for owner in 2..=5 {
+        let slot = owner as u32;
+        attach(&mut tables, owner, slot);
+        place(&mut tables, (owner, slot), vec![(KV, 0, shared.clone())]).unwrap();
+        for existing in 1..=owner {
+            let existing_slot = existing as u32;
+            assert!(
+                !tables.writable(existing_slot, KV, 0),
+                "holder {existing} must be read-only once {owner} holders share the block"
+            );
+            assert_eq!(tables.pages(existing_slot, KV, 0), shared);
+        }
+    }
+}

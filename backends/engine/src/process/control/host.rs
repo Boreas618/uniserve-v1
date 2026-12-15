@@ -723,6 +723,58 @@ impl ActiveEpochs {
             .collect()
     }
 
+    /// Returns all live serving scheduler inboxes of the newest predecessor epoch for
+    /// `target_key`'s deployment (regardless of weight or KV-dtype compatibility), aggregating
+    /// sibling DP replica engines in deterministic `pred_engine` order.
+    pub(crate) fn latest_predecessor_schedulers(
+        &self,
+        target_key: &EpochKey,
+    ) -> Vec<Sender<crate::scheduler::Message>> {
+        type EngineSchedulers =
+            std::collections::BTreeMap<u64, Vec<Sender<crate::scheduler::Message>>>;
+        let guard = lock(&self.entries);
+        let (target_deployment, target_epoch, _) = target_key;
+        let mut latest: Option<(u64, EngineSchedulers)> = None;
+        for ((deployment, pred_epoch, pred_engine), entry) in &*guard {
+            if deployment != target_deployment
+                || *pred_epoch == *target_epoch
+                || entry.schedulers.is_empty()
+            {
+                continue;
+            }
+            match &mut latest {
+                Some((best_epoch, _)) if *pred_epoch < *best_epoch => {}
+                Some((best_epoch, engines)) if *pred_epoch == *best_epoch => {
+                    engines.insert(*pred_engine, entry.schedulers.clone());
+                }
+                _ => {
+                    let mut engines = std::collections::BTreeMap::new();
+                    engines.insert(*pred_engine, entry.schedulers.clone());
+                    latest = Some((*pred_epoch, engines));
+                }
+            }
+        }
+        latest
+            .map(|(_, engines)| engines.into_values().flatten().collect())
+            .unwrap_or_default()
+    }
+
+    /// Counts how many live in-process engine instances are registered for `target_key`'s
+    /// `(deployment, epoch)` (at least `1`). Multi-DP deployments host one engine per DP replica
+    /// under the same `(deployment, epoch)`, so dividing deployment-wide predecessor concurrency by
+    /// this count avoids over-sizing each replica's pre-mapped step-page chunks.
+    pub(crate) fn target_epoch_engines(&self, target_key: &EpochKey) -> usize {
+        let guard = lock(&self.entries);
+        let (target_deployment, target_epoch, _) = target_key;
+        guard
+            .keys()
+            .filter(|(deployment, epoch, _)| {
+                deployment == target_deployment && *epoch == *target_epoch
+            })
+            .count()
+            .max(1)
+    }
+
     /// Whether running-request KV pre-copy (`precopy_beside`) is numerically valid against the
     /// live in-process predecessor epochs of `target_key`'s deployment.
     ///
@@ -1163,6 +1215,30 @@ pub(crate) fn compatible_predecessor_schedulers()
             return Vec::new();
         };
         active.compatible_predecessors(key)
+    })
+}
+
+/// Returns all live serving scheduler inboxes of the newest in-process predecessor epoch for the
+/// calling epoch's deployment (regardless of weight or KV-dtype compatibility).
+pub(crate) fn latest_predecessor_schedulers() -> Vec<Sender<crate::scheduler::Message>> {
+    CURRENT_CONTEXT.with(|cell| {
+        let ctx = cell.borrow();
+        let (Some(active), Some(key)) = (&ctx.active_epochs, &ctx.epoch_key) else {
+            return Vec::new();
+        };
+        active.latest_predecessor_schedulers(key)
+    })
+}
+
+/// Counts how many live in-process engine instances are registered for the calling epoch's
+/// `(deployment, epoch)` (at least `1`).
+pub(crate) fn target_epoch_engines() -> usize {
+    CURRENT_CONTEXT.with(|cell| {
+        let ctx = cell.borrow();
+        let (Some(active), Some(key)) = (&ctx.active_epochs, &ctx.epoch_key) else {
+            return 1;
+        };
+        active.target_epoch_engines(key)
     })
 }
 
@@ -3487,5 +3563,64 @@ mod tests {
             PrefixCompatibility::of(&cfg_fp8),
         );
         assert!(!active.predecessor_kv_compatible(&target_diff_kv_dtype));
+    }
+
+    #[test]
+    fn active_epochs_latest_predecessor_and_target_engines_cover_dp_and_incompatible() {
+        let active = ActiveEpochs::default();
+
+        let mut cfg_v1 = test_launch(1, 1).engine_config;
+        cfg_v1.model.model = "/models/qwen3-v1".to_owned();
+        cfg_v1.kv_cache.prefix_caching = false;
+        let compat_v1 = PrefixCompatibility::of(&cfg_v1);
+
+        // Older epoch 1 (single engine) and newest predecessor epoch 2 (2 DP engines, different
+        // weights/dtype from target epoch 3), plus an unrelated deployment at epoch 99.
+        let old_key = ("dep-step".to_owned(), 1, 1);
+        active.register(old_key.clone(), compat_v1.clone());
+        let (old_tx, _old_rx) = crossbeam_channel::unbounded();
+        active.publish_schedulers(&old_key, vec![old_tx]);
+
+        let mut dp_rxs = Vec::new();
+        for engine in [10_u64, 11] {
+            let key = ("dep-step".to_owned(), 2, engine);
+            active.register(key.clone(), compat_v1.clone());
+            let (tx, rx) = crossbeam_channel::unbounded();
+            active.publish_schedulers(&key, vec![tx]);
+            dp_rxs.push(rx);
+        }
+
+        let other_dep = ("dep-other".to_owned(), 99, 99);
+        active.register(other_dep.clone(), compat_v1);
+        let (other_tx, _other_rx) = crossbeam_channel::unbounded();
+        active.publish_schedulers(&other_dep, vec![other_tx]);
+
+        // Register 3 sibling DP target engines under `(dep-step, epoch=3)` with different weights.
+        let mut cfg_v2 = cfg_v1;
+        cfg_v2.model.model = "/models/qwen3-v2".to_owned();
+        let compat_v2 = PrefixCompatibility::of(&cfg_v2);
+        for engine in [20_u64, 21, 22] {
+            active.register(("dep-step".to_owned(), 3, engine), compat_v2.clone());
+        }
+
+        let target_key = ("dep-step".to_owned(), 3, 20);
+        let latest = active.latest_predecessor_schedulers(&target_key);
+        assert_eq!(
+            latest.len(),
+            2,
+            "must merge only newest predecessor epoch's DP engines even when weights differ"
+        );
+        for (sender, rx) in latest.iter().zip(&dp_rxs) {
+            let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+            sender
+                .send(crate::scheduler::Message::ActiveRequests(reply_tx))
+                .expect("send ActiveRequests");
+            match rx.try_recv() {
+                Ok(crate::scheduler::Message::ActiveRequests(tx)) => tx.send(7).unwrap(),
+                other => panic!("expected ActiveRequests, got {other:?}"),
+            }
+            assert_eq!(reply_rx.try_recv(), Ok(7));
+        }
+        assert_eq!(active.target_epoch_engines(&target_key), 3);
     }
 }

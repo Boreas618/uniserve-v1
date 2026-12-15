@@ -2708,6 +2708,87 @@ impl WeightBinding {
         self.map_step_tasks(background, tasks, false).map(|_| ())
     }
 
+    /// Best-effort pre-mapping of the exact leading step-page chunks `chunks` for `groups`, here
+    /// and on every peer, off the worker threads before parking (`ready_promotion`).
+    ///
+    /// Unlike [`Self::grow_step_pages_bounded`], which pre-filters against currently unreclaimed
+    /// local room so opportunistic background growth never forces predecessor KV eviction, this
+    /// invokes exact private chunk reservations (`handle.map`) for only the named leading chunks
+    /// needed to back active migrating requests. When unreclaimed GPU room is below one chunk,
+    /// the Storage Server's non-blocking epoch-scoped reclaim (`EpochPrivate::apply_delta`)
+    /// reclaims from older epochs if possible and immediately returns `Error::Quota` otherwise;
+    /// quota refusals stop pre-mapping further chunks for `groups` cleanly without failing
+    /// promotion.
+    pub(crate) fn premap_step_chunks(
+        &self,
+        background: &Background,
+        groups: &[GroupId],
+        chunks: &[u32],
+    ) -> Result<u32> {
+        let mut total_mapped = 0u32;
+        for &chunk in chunks {
+            let responses = self.ask_peers(Some(groups), || DataOperation::MapStepChunks {
+                groups: groups.to_vec(),
+                chunks: vec![chunk],
+            })?;
+            let here = self.premap_step_chunk_here(background, groups, chunk);
+            let peers = collect_replies(responses, |reply| match reply {
+                OperatedReply::Unit => Ok(()),
+                other => Err(other),
+            });
+            let (here_mapped, here_quota) = here?;
+            total_mapped = total_mapped.saturating_add(here_mapped);
+            let peer_quota = match peers {
+                Ok(_) => false,
+                Err(error) if error.is_quota() => {
+                    tracing::info!(
+                        ?groups,
+                        chunk,
+                        error = %error,
+                        "deferring pre-mapping of leading step-page chunk on peer because GPU \
+                         quota does not hold it yet"
+                    );
+                    true
+                }
+                Err(error) => return Err(error),
+            };
+            if here_quota || peer_quota {
+                break;
+            }
+        }
+        Ok(total_mapped)
+    }
+
+    /// Local ranks' side of [`Self::premap_step_chunks`] for one leading chunk: skips ranks that
+    /// already map `chunk` (avoiding wasted allocations on asymmetric ranks) and maps missing
+    /// ranks best-effort so `Error::Quota` defers cleanly without failing promotion.
+    fn premap_step_chunk_here(
+        &self,
+        background: &Background,
+        groups: &[GroupId],
+        chunk: u32,
+    ) -> Result<(u32, bool)> {
+        let chunk_idx = chunk as usize;
+        let mut tasks = Vec::new();
+        for (index, rank) in self.ranks.iter().enumerate() {
+            if !rank.of(groups) {
+                continue;
+            }
+            let Some(cache) = rank.cache.as_ref() else {
+                continue;
+            };
+            let Some(handle) = lock(cache).step_grow_handle() else {
+                continue;
+            };
+            if handle.is_mapped(chunk_idx) {
+                continue;
+            }
+            let _worker = rank.worker()?;
+            tasks.push((index, handle, vec![chunk_idx]));
+        }
+        self.map_step_tasks_with_quota(background, tasks, true)
+    }
+
     /// Maps the chunks of each `(rank index, handle, chunks)` task on a thread of its own. With
     /// `best_effort`, a rank whose quota runs out keeps the chunks it mapped and reports them;
     /// otherwise the refusal is the error.
@@ -2717,10 +2798,23 @@ impl WeightBinding {
         tasks: Vec<(usize, crate::storage::pool::StepGrowHandle, Vec<usize>)>,
         best_effort: bool,
     ) -> Result<u32> {
+        self.map_step_tasks_with_quota(background, tasks, best_effort)
+            .map(|(mapped, _)| mapped)
+    }
+
+    /// Like [`Self::map_step_tasks`], also reporting whether any rank hit a best-effort quota
+    /// deferral.
+    fn map_step_tasks_with_quota(
+        &self,
+        background: &Background,
+        tasks: Vec<(usize, crate::storage::pool::StepGrowHandle, Vec<usize>)>,
+        best_effort: bool,
+    ) -> Result<(u32, bool)> {
         if tasks.is_empty() {
-            return Ok(0);
+            return Ok((0, false));
         }
         let mut total_mapped = 0u32;
+        let mut hit_quota = false;
         let mut failure = None;
         let slot_ctx = crate::process::control::host::EpochContext::current();
         std::thread::scope(|scope| {
@@ -2733,9 +2827,10 @@ impl WeightBinding {
                     let gauge = self.kv_gauge(index);
                     let slot_ctx = slot_ctx.clone();
                     let rank_id = rank.rank;
-                    background.spawn_in(scope, move |background| -> Result<u32> {
+                    background.spawn_in(scope, move |background| -> Result<(u32, bool)> {
                         let _ctx = slot_ctx.enter();
                         let mut mapped = 0u32;
+                        let mut rank_quota = false;
                         for chunk in chunks {
                             let done = platform::reclaim::relaxed(|| {
                                 handle.map(background, &[chunk], Some(&stream))
@@ -2750,6 +2845,7 @@ impl WeightBinding {
                                         "deferring the step-page chunks the GPU quota does not \
                                          hold yet"
                                     );
+                                    rank_quota = true;
                                     break;
                                 }
                                 Err(error) => return Err(error),
@@ -2760,7 +2856,7 @@ impl WeightBinding {
                         {
                             publish(gauge.as_deref(), &lock(cache));
                         }
-                        Ok(mapped)
+                        Ok((mapped, rank_quota))
                     })
                 })
                 .collect();
@@ -2771,14 +2867,17 @@ impl WeightBinding {
                     ))
                 });
                 match ended {
-                    Ok(n) => total_mapped = total_mapped.saturating_add(n),
+                    Ok((n, rank_quota)) => {
+                        total_mapped = total_mapped.saturating_add(n);
+                        hit_quota |= rank_quota;
+                    }
                     Err(error) => crate::error::merge_error(&mut failure, error),
                 }
             }
         });
         match failure {
             Some(error) => Err(error),
-            None => Ok(total_mapped),
+            None => Ok((total_mapped, hit_quota)),
         }
     }
 
