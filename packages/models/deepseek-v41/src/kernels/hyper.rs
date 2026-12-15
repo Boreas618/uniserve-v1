@@ -1356,10 +1356,15 @@ pub(crate) fn narrow_spread_split(tokens: usize, width: usize) -> Result<(usize,
     Ok((width.div_ceil(chunk), chunk))
 }
 
+/// Maximum tokens served by the auxiliary-stream hyper-connection spread (`hc_mix_bt16_sm100`
+/// and `hc_mix_weights_warp_sm100`): covers decode and 4-token speculative verify batches up to
+/// 80 concurrent requests (`320` tokens = 20 token tiles of 16, keeping the FP32 weight matrix
+/// L2-resident while aux CTAs finish ahead of the join).
+pub(crate) const SPREAD_OVERLAP_MAX_TOKENS: usize = 320;
+
 /// Whether `tokens` rows of `x` take the non-TMEM auxiliary-stream spread: Blackwell, four
-/// hyper-connection streams (24 mixes), a hidden width of whole 128-channel runs, and at most 256
-/// tokens (covering decode and speculative verify batches up to 16 token tiles of 16, where the
-/// FP32 weight matrix stays L2-resident and aux CTAs finish well before the join).
+/// hyper-connection streams (24 mixes), a hidden width of whole 128-channel runs, and at most
+/// [`SPREAD_OVERLAP_MAX_TOKENS`] tokens.
 pub(crate) fn spread_is_overlapped(
     tokens: usize,
     width: usize,
@@ -1367,7 +1372,7 @@ pub(crate) fn spread_is_overlapped(
     x: &Tensor,
     weight: &Tensor,
 ) -> Result<bool> {
-    if tokens == 0 || tokens > 256 {
+    if tokens == 0 || tokens > SPREAD_OVERLAP_MAX_TOKENS {
         return Ok(false);
     }
     let hc = HyperStreams::from_sinkhorn_mixes(mixes);

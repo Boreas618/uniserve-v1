@@ -362,8 +362,14 @@ impl EngramPlan {
         let hashes = hashing.hashes(tokens);
         let history = hashing.history()?;
         let lookup_all = Tensor::temporary(&[layers.len() * tokens, wkv_in], DType::Bf16);
-        let q_codes = Tensor::temporary(&[tokens, wkv_in], DType::Fp8);
-        let q_scales = Tensor::temporary(&[tokens, wkv_in / 32], DType::E8m0);
+        let (q_codes, q_scales) = if tokens <= ENGRAM_FUSED_WKV_MAX_ROWS {
+            (
+                Tensor::temporary(&[tokens, wkv_in], DType::Fp8),
+                Tensor::temporary(&[tokens, wkv_in / 32], DType::E8m0),
+            )
+        } else {
+            (Tensor::unbound(), Tensor::unbound())
+        };
         let layer_ids = layers.iter().map(|&(id, _)| id).collect();
         Ok(Some(Self {
             layer_ids,

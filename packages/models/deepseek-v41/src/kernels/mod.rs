@@ -154,8 +154,11 @@ pub(crate) const ENGRAM_MAX_LAYERS: usize = 4;
 pub(crate) const ENGRAM_PREFETCH_MAX_ROWS: usize = 8;
 /// Maximum batch tokens using fused `tcgen05` `quant + wkv_quarter + multimem_publish`.
 pub(crate) const ENGRAM_FUSED_WKV_MAX_ROWS: usize = 64;
-/// Maximum batch tokens served by the TP-sharded symmetric Engram mailbox.
-pub(crate) const ENGRAM_SHARDED_MAX_ROWS: usize = 64;
+/// Maximum batch tokens served by the TP-sharded symmetric Engram mailbox: covers speculative
+/// verification batches up to 80 concurrent 4-token requests (`320` tokens; `<= 64` uses fused
+/// `op = 1`, `65..=320` computes the `1/TP` quarter via `BlockLinear`/`Mxfp8Gemm` and publishes
+/// through `op = 3`).
+pub(crate) const ENGRAM_SHARDED_MAX_ROWS: usize = 320;
 /// Layers ahead of a late Engram layer to fork its side-stream WKV quarter + publish.
 pub(crate) const ENGRAM_LATE_LEAD: usize = 4;
 /// Control state stride per Engram layer in `mailbox.local`
@@ -626,6 +629,19 @@ mod tests {
         assert_eq!(
             eval_cuda_expr(cuda_constexpr_rhs(routed, "kMaxExperts")),
             ROUTED_MAX_EXPERTS
+        );
+
+        // Engram sharded mailbox covers high-concurrency 4-token verify up to c80 (320 tokens)
+        // and spread overlap matches it; router overlap stays at 256 (`kMaxWords = 8` in SMEM).
+        const {
+            assert!(ENGRAM_SHARDED_MAX_ROWS == 320);
+            assert!(ENGRAM_SHARDED_MAX_ROWS >= ENGRAM_FUSED_WKV_MAX_ROWS);
+            assert!(hyper::SPREAD_OVERLAP_MAX_TOKENS == 320);
+        }
+        let router_overlap = include_str!("../../kernels/router_overlap_sm100.cu");
+        assert_eq!(
+            eval_cuda_expr(cuda_constexpr_rhs(router_overlap, "kMaxWords")) * 32,
+            256
         );
     }
 

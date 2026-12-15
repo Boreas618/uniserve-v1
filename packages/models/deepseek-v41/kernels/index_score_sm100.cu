@@ -338,7 +338,8 @@ __device__ __forceinline__ bool same_req_table_4pt(
 }
 #endif
 
-#if defined(HLSE_KERNEL_INDEX_SCORE_FULL) || defined(HLSE_KERNEL_INDEX_SCORE_CAND)
+#if defined(HLSE_KERNEL_INDEX_SCORE_FULL) || defined(HLSE_KERNEL_INDEX_SCORE_FULL_MC) || \
+    defined(HLSE_KERNEL_INDEX_SCORE_CAND)
 __device__ __forceinline__ int32_t find_request(
     const int32_t* __restrict__ offsets, int32_t requests, int32_t token) {
   int32_t lo = 0, hi = requests - 1;
@@ -2172,12 +2173,13 @@ dsv41_index_score_full_blkmax_mc_sm100(
   __shared__ int32_t s_grp_range[2];
   __shared__ int32_t s_vis[4];
   __shared__ int32_t s_req_range[2];
-  __shared__ int32_t s_meta[4];
+  __shared__ int32_t s_meta[5];
 
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
   const bool per_token_rows = (requests == tokens);
+  const bool chunked_groups = (tokens > 4 * requests);
   const int32_t toks_i = static_cast<int32_t>(tokens);
   const int32_t reqs_i = static_cast<int32_t>(requests);
   const int32_t num_groups = per_token_rows ? ((reqs_i + 3) >> 2) : reqs_i;
@@ -2212,9 +2214,12 @@ dsv41_index_score_full_blkmax_mc_sm100(
   if (tid == 32) {
     int32_t q_lo = static_cast<int32_t>(q_offset);
     int32_t q_hi = min(q_lo + static_cast<int32_t>(q_count), toks_i);
-    if (q_lo >= q_hi || num_groups <= 0) {
+    if (q_lo >= q_hi || reqs_i <= 0) {
       s_grp_range[0] = 0;
       s_grp_range[1] = 0;
+    } else if (chunked_groups) {
+      s_grp_range[0] = 0;
+      s_grp_range[1] = (q_hi - q_lo + 3) >> 2;
     } else if (per_token_rows) {
       s_grp_range[0] = min(q_lo >> 2, num_groups);
       s_grp_range[1] = min((q_hi + 3) >> 2, num_groups);
@@ -2257,12 +2262,17 @@ dsv41_index_score_full_blkmax_mc_sm100(
     if (tid == 0) {
       int32_t q_lo = static_cast<int32_t>(q_offset);
       int32_t q_hi = min(q_lo + static_cast<int32_t>(q_count), toks_i);
-      int32_t req_start = per_token_rows ? (grp * 4) : ld_global_i32(offsets_ptr + grp);
-      int32_t req_end = per_token_rows
-                            ? min(grp * 4 + 4, toks_i)
-                            : ((grp + 1 < reqs_i) ? ld_global_i32(offsets_ptr + grp + 1) : toks_i);
-      s_req_range[0] = max(req_start, q_lo);
-      s_req_range[1] = min(req_end, q_hi);
+      if (chunked_groups) {
+        s_req_range[0] = q_lo + grp * 4;
+        s_req_range[1] = min(q_lo + grp * 4 + 4, q_hi);
+      } else {
+        int32_t req_start = per_token_rows ? (grp * 4) : ld_global_i32(offsets_ptr + grp);
+        int32_t req_end = per_token_rows
+                              ? min(grp * 4 + 4, toks_i)
+                              : ((grp + 1 < reqs_i) ? ld_global_i32(offsets_ptr + grp + 1) : toks_i);
+        s_req_range[0] = max(req_start, q_lo);
+        s_req_range[1] = min(req_end, q_hi);
+      }
     }
     __syncthreads();
     const int32_t req_r_lo = s_req_range[0];
@@ -2272,9 +2282,15 @@ dsv41_index_score_full_blkmax_mc_sm100(
       if (tid == 0) {
         int32_t rem = min(4, req_r_hi - t0);
         int32_t g_cnt = 1;
+        int32_t req_id = per_token_rows ? t0 : grp;
         int64_t slot0 = ld_global_i64(slots_ptr + t0);
         int32_t pos0 = ld_global_i32(positions_ptr + t0);
-        if (!per_token_rows) {
+        if (chunked_groups && !per_token_rows) {
+          req_id = find_request(offsets_ptr, reqs_i, t0);
+          int32_t req_end =
+              (req_id + 1 < reqs_i) ? ld_global_i32(offsets_ptr + req_id + 1) : toks_i;
+          g_cnt = min(rem, req_end - t0);
+        } else if (!per_token_rows) {
           g_cnt = rem;
         } else if (slot0 >= 0 && pos0 >= 0) {
           const int32_t* tab0 = tables_ptr + static_cast<int64_t>(t0) * pitch;
@@ -2323,6 +2339,7 @@ dsv41_index_score_full_blkmax_mc_sm100(
         s_meta[1] = g_cnt;
         s_meta[2] = s_start;
         s_meta[3] = s_end;
+        s_meta[4] = req_id;
       }
       if (tid == 32) {
         for (int s = 0; s < STAGES; ++s) {
@@ -2414,7 +2431,7 @@ dsv41_index_score_full_blkmax_mc_sm100(
                 (reinterpret_cast<uintptr_t>(tmap_ws_ptr) + 127ULL) & ~127ULL) +
             static_cast<size_t>(blockIdx.x) * 128;
         const int32_t* req_table =
-            tables_ptr + static_cast<int64_t>(per_token_rows ? t0 : grp) * pitch;
+            tables_ptr + static_cast<int64_t>(per_token_rows ? t0 : s_meta[4]) * pitch;
         const uint8_t* plane_u8 = reinterpret_cast<const uint8_t*>(src_plane_ptr);
         const int64_t row_bytes = width * 2;
         int stage = 0;
@@ -2481,7 +2498,7 @@ dsv41_index_score_full_blkmax_mc_sm100(
         const uint32_t mb_full = smem_u32(&s_mbars[0]);
         const uint32_t mb_emp = smem_u32(&s_mbars[STAGES]);
         const int32_t* req_table =
-            tables_ptr + static_cast<int64_t>(per_token_rows ? t0 : grp) * pitch;
+            tables_ptr + static_cast<int64_t>(per_token_rows ? t0 : s_meta[4]) * pitch;
         const uint8_t* plane_u8 = reinterpret_cast<const uint8_t*>(src_plane_ptr);
         const int64_t row_bytes = width * 2;
         const int64_t sc_off = key_off * 2 + 64;

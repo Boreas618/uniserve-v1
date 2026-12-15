@@ -835,6 +835,16 @@ fn can_aux_compress(
         && planes[s.pool_sc_plane].dtype() == DType::Bf16
 }
 
+/// Whether to row-shard replicated indexer work evenly across TP ranks.
+///
+/// Requires `ranks > 1`, `tokens >= 8 * ranks` (strictly disjoint from
+/// [`Indexer::starts_weights_early`], which runs only when `tokens < 8 * ranks`, while avoiding
+/// 8x all-gather overhead on small batches), and `tokens` divisible by `4 * ranks` so every rank
+/// owns a whole number of 4-token query groups (`shard_len = tokens / ranks`).
+fn should_shard_indexer(can_shard_path: bool, ranks: usize, tokens: usize) -> bool {
+    can_shard_path && ranks > 1 && tokens >= 8 * ranks && tokens.is_multiple_of(4 * ranks)
+}
+
 /// An indexer layer's head weights (`indexer.weights_proj` of `x`, `[tokens, heads]` BF16)
 /// started beside the forward before `wq_kv` ([`Indexer::starts_weights_early`]): `weights` is
 /// readable once `started` is waited for.
@@ -880,7 +890,6 @@ impl Indexer {
             let src_plane = &planes[source.src_plane];
             (src_plane.shape()[1], src_plane.width())
         };
-        let requests = batch.offsets.len().saturating_sub(1);
         let sm100 = is_sm10x()?;
         let use_blkmax = sm100
             && self.heads == 32
@@ -892,15 +901,14 @@ impl Indexer {
             && matches!(source.ratio, 1 | 2)
             && source.capacity.is_multiple_of(8)
             && (source.key_off * 2).is_multiple_of(16)
-            && (plane_width * 2).is_multiple_of(16)
-            && tokens <= 4 * requests;
+            && (plane_width * 2).is_multiple_of(16);
 
-        // Row-shard replicated indexer work across TP ranks on high-batch multi-request
-        // Decode/Verify batches (`tokens >= 32 * ranks`, i.e. BS>=32 on TP4, preserving 4-token
-        // request-group alignment while avoiding 8x NCCL `all_gather` overhead at BS<=16). Each
-        // rank scores and selects its contiguous `[shard_off .. shard_off + shard_len)` slice,
-        // keeping layer-20 candidate block lists rank-local and all-gathering only the compact
-        // `I32` top-K selection `[tokens, topk]`.
+        // Row-shard replicated indexer work across TP ranks on both high-batch Decode/Verify and
+        // Prefill batches (`tokens >= 8 * ranks`, preserving 4-token query-group alignment while
+        // avoiding 8x all-gather overhead on small batches where `tokens < 8 * ranks`). Each rank
+        // scores and selects its contiguous `[shard_off .. shard_off + shard_len)` slice, keeping
+        // layer-20 candidate block lists rank-local and gathering only the compact `I32` top-K
+        // selection `[tokens, topk]`.
         let can_shard_path = match self.uses_candidates {
             true => {
                 sm100
@@ -913,11 +921,7 @@ impl Indexer {
             }
             false => use_blkmax,
         };
-        let sharded = can_shard_path
-            && self.ranks > 1
-            && tokens.is_multiple_of(4 * self.ranks)
-            && tokens >= 8 * self.ranks
-            && tokens <= 4 * requests;
+        let sharded = should_shard_indexer(can_shard_path, self.ranks, tokens);
         let shard_len = if sharded { tokens / self.ranks } else { tokens };
         let shard_off = if sharded { self.rank * shard_len } else { 0 };
 
@@ -1557,6 +1561,51 @@ impl AttentionMetadata<'_> {
             slots: &self.slots,
             positions: self.positions,
             offsets: self.offsets,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_shard_indexer;
+
+    #[test]
+    fn indexer_sharding_covers_prefill_and_verify_without_overlapping_early_weights() {
+        // TP1 never shards.
+        assert!(!should_shard_indexer(true, 1, 4096));
+
+        // TP4: threshold is 8 * 4 = 32 tokens, aligned to 4 * 4 = 16 tokens.
+        assert!(!should_shard_indexer(true, 4, 0));
+        assert!(!should_shard_indexer(true, 4, 16));
+        assert!(!should_shard_indexer(true, 4, 28));
+        assert!(should_shard_indexer(true, 4, 32));
+        // High-batch decode/verify (c32..c80 x 4 tokens) and prefill buckets (512, 2048, 4096).
+        for tokens in [128, 256, 288, 320, 512, 2048, 4096] {
+            assert!(
+                should_shard_indexer(true, 4, tokens),
+                "expected TP4 sharding at tokens={tokens}"
+            );
+            assert!(
+                should_shard_indexer(true, 8, tokens),
+                "expected TP8 sharding at tokens={tokens}"
+            );
+        }
+        // Ragged token counts not divisible by `4 * ranks` stay unsharded.
+        assert!(!should_shard_indexer(true, 4, 4097));
+        assert!(!should_shard_indexer(true, 4, 40));
+        // Unavailable kernel path disables sharding.
+        assert!(!should_shard_indexer(false, 4, 4096));
+
+        // Strict mutual exclusion with `Indexer::starts_weights_early` (`tokens < 8 * ranks`).
+        for ranks in [2usize, 4, 8] {
+            for tokens in 0..=(16 * ranks) {
+                let early_eligible = tokens > 0 && tokens < 8 * ranks;
+                let sharded = should_shard_indexer(true, ranks, tokens);
+                assert!(
+                    !(early_eligible && sharded),
+                    "ranks={ranks} tokens={tokens} cannot be both early-weights and sharded"
+                );
+            }
         }
     }
 }

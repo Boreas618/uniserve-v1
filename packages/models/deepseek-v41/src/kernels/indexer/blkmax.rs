@@ -103,6 +103,51 @@ impl Op for IndexScoreFullBlockMax {
     }
 }
 
+/// Compute `(splits, grid_blocks)` for `dsv41_index_score_full_blkmax_mc_sm100` targeting a
+/// `2 * sms` wave (`2 CTAs/SM`).
+///
+/// On Decode/Verify (`tokens <= 4 * requests`), groups match request boundaries (or 4-token groups
+/// when `requests == tokens`). On Prefill (`tokens > 4 * requests`), the kernel switches to
+/// `chunked_groups` of 4 contiguous tokens (`q_count.div_ceil(4)` groups) so few-request prefill
+/// chunks saturate all SMs instead of clamping `active_groups` to `requests`.
+pub(crate) fn blkmax_launch_grid(
+    requests: usize,
+    tokens: usize,
+    q_count: usize,
+    sms: usize,
+) -> (usize, usize) {
+    let wave = (2 * sms).max(1);
+    if tokens > 4 * requests {
+        let active_groups = q_count.div_ceil(4).max(1);
+        let splits = (wave / active_groups).clamp(1, 64);
+        let grid_blocks = (active_groups * splits).clamp(1, wave);
+        return (splits, grid_blocks);
+    }
+
+    let total_groups = if requests == tokens {
+        tokens.div_ceil(4)
+    } else {
+        requests
+    }
+    .max(1);
+    let active_groups = if q_count >= tokens {
+        total_groups
+    } else {
+        total_groups
+            .saturating_mul(q_count)
+            .div_ceil(tokens.max(1))
+            .clamp(1, total_groups)
+    };
+    let splits = (wave / active_groups).clamp(1, 64);
+    let work_groups = if active_groups >= total_groups {
+        total_groups
+    } else {
+        (active_groups + 2).min(total_groups)
+    };
+    let grid_blocks = (work_groups * splits).clamp(1, wave);
+    (splits, grid_blocks)
+}
+
 fn launch_index_score_full_blkmax(a: IndexScoreFullBlockMaxShardedArgs<'_>) -> Result<()> {
     let IndexScoreFullBlockMaxShardedArgs {
         q_codes,
@@ -132,33 +177,11 @@ fn launch_index_score_full_blkmax(a: IndexScoreFullBlockMaxShardedArgs<'_>) -> R
     let max_blocks = blk_max.width();
 
     let sms = device_sms()?;
-    let per_token = requests == tokens;
-    let total_groups = if per_token {
-        requests.div_ceil(4)
-    } else {
-        requests
-    }
-    .max(1);
-    let active_groups = if q_count >= tokens {
-        total_groups
-    } else {
-        total_groups
-            .saturating_mul(q_count)
-            .div_ceil(tokens.max(1))
-            .clamp(1, total_groups)
-    };
     // 14-warp 2-CTAs/SM (`256` TMEM cols, `STAGES=3`, `69,632 B` SMEM, <= 64 regs, 0 spills,
     // `2 * sms` split-K parallelism) beats 22-warp 1-CTA/SM across all BS=1..64 (-37% at BS=64,
     // -36% at BS=32 on GB200).
     let cons_warps = 8usize;
-    let wave = 2 * sms;
-    let splits = (wave / active_groups).clamp(1, wave);
-    let work_groups = if q_count >= tokens {
-        total_groups
-    } else {
-        (active_groups + 2).min(total_groups)
-    };
-    let grid_blocks = (work_groups * splits).clamp(1, wave);
+    let (splits, grid_blocks) = blkmax_launch_grid(requests, tokens, q_count, sms);
     let total_pages = src_plane.len();
     let mut tmap_ws = Tensor::temporary(&[(grid_blocks + 1) * 128], DType::U8);
     let module = compute::module(
@@ -773,4 +796,31 @@ pub(super) fn register() {
         "",
         SelectCandidateBlocksBlockMaxShardedKernel,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::blkmax_launch_grid;
+
+    #[test]
+    fn blkmax_grid_preserves_decode_and_saturates_prefill() {
+        let sms = 148;
+        // Decode / 4-token verify (`tokens <= 4 * requests`): exact match with prior schedule.
+        // c64 verify on TP4 (`requests=64, tokens=256, q_count=64`): active_groups=16, splits=18.
+        assert_eq!(blkmax_launch_grid(64, 256, 64, sms), (18, 296));
+        // c1 verify unsharded (`requests=1, tokens=4, q_count=4`): active_groups=1, splits=64.
+        assert_eq!(blkmax_launch_grid(1, 4, 4, sms), (64, 64));
+        // c32 decode (`requests=32, tokens=32, q_count=32`): total_groups=8, splits=37.
+        assert_eq!(blkmax_launch_grid(32, 32, 32, sms), (37, 296));
+
+        // Prefill (`tokens > 4 * requests`): uses `q_count.div_ceil(4)` chunked 4-token groups.
+        // 4K prefill on TP4 at 128K (`q_chunk=512`, `requests=4`): active_groups=128, splits=2, 256 CTAs.
+        assert_eq!(blkmax_launch_grid(4, 4096, 512, sms), (2, 256));
+        // 4K prefill on TP4 at 4K (`q_count=1024`, `requests=1`): active_groups=256, splits=1, 256 CTAs.
+        assert_eq!(blkmax_launch_grid(1, 4096, 1024, sms), (1, 256));
+        // 512-token prefill on TP4 (`q_count=128`, `requests=1`): active_groups=32, splits=9, 288 CTAs.
+        assert_eq!(blkmax_launch_grid(1, 512, 128, sms), (9, 288));
+        // Tiny 64-token single-request prefill: active_groups=16, splits=18, 288 CTAs.
+        assert_eq!(blkmax_launch_grid(1, 64, 64, sms), (18, 288));
+    }
 }
