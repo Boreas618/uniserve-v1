@@ -514,12 +514,18 @@ impl Scheduler {
         let home = self.requests.homes.get(&id).copied().unwrap_or(0);
         // A request that resumed (a handoff's import, or a continuation whose admission found
         // its blocks) with every position but its last sampled token computed, and that has made
-        // no call here, feeds that token to a decode as the engine that sampled it would have:
-        // the same numerical path, not a one-token ingest of the prompt kernels, whose other
-        // rounding changes every later token's logits. A speculating group still ingests it:
-        // the call that ends a prompt proposes the drafts its first verification reads.
-        let resumed = drafts == 0
-            && view.in_flight == 0
+        // no call here, feeds that token to the group's progress function as the engine that
+        // sampled it would have: the same numerical path, not a one-token ingest of the prompt
+        // kernels, whose other rounding changes every later token's logits.
+        //
+        // On a speculating group (`drafts > 0`), routing directly to the verification function
+        // (`count = 1`, `NO_PROPOSAL` in trailing future slots) co-schedules the continuation
+        // inside the active verification batch rather than interrupting every decoding stream
+        // with a solo 1-token prefill graph: `core` clamps `bound = 1 <= prompt - computed`,
+        // `prepare_inputs` marks trailing slots inactive (`real = false`), `accept` commits
+        // position 0 under every acceptance rule (greedy, sampled, block, synthetic), and the
+        // drafter writes the drafter cache and proposes step 2's drafts in that same step.
+        let resumed = view.in_flight == 0
             && view.computed.saturating_add(1) == view.prompt
             && self.requests.get(&id).is_some_and(|entry| {
                 !entry.input.generated_token_ids.is_empty() && !entry.cursor.seen
@@ -561,7 +567,8 @@ impl Scheduler {
         // step width (`positions`), defaulting to verification when the deployment drafts.
         let step = |positions: Option<u32>| {
             if resumed {
-                progress_for(1)
+                let width = if drafts > 0 { 1 + drafts } else { 1 };
+                progress_for(width)
             } else if issued < view.prompt {
                 capacity.ingest_function()
             } else {

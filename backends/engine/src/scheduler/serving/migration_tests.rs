@@ -84,14 +84,18 @@ struct TwoGroupFixture {
 
 impl TwoGroupFixture {
     fn new(lease: Option<Duration>) -> Self {
-        Self::build(lease, true)
+        Self::build(lease, true, 0)
     }
 
     fn new_attention_only(lease: Option<Duration>) -> Self {
-        Self::build(lease, false)
+        Self::build(lease, false, 0)
     }
 
-    fn build(lease: Option<Duration>, hybrid: bool) -> Self {
+    fn new_speculating(drafts: usize) -> Self {
+        Self::build(Some(Duration::from_secs(30)), false, drafts)
+    }
+
+    fn build(lease: Option<Duration>, hybrid: bool, draft_tokens: usize) -> Self {
         let mut pool_pair = QueuePair::create(1 << 20, 1).expect("QueuePair::create");
         let sched_pair =
             QueuePair::open(pool_pair.duplicate().expect("QueuePair::duplicate"), true)
@@ -214,15 +218,28 @@ impl TwoGroupFixture {
                 host_tier: false,
                 ..proto::config::KvCacheConfig::default()
             });
-            cap.functions.insert("prefill".to_owned(), 8);
-            cap.functions.insert("decode".to_owned(), 8);
-            cap.buckets = CapturedShapes::from(vec![
-                Shape::prefill(8, 64, StepMode::PREFILL_GREEDY),
-                Shape::prefill(8, 64, StepMode::PREFILL_WRITE),
-                Shape::prefill(8, 64, StepMode::PREFILL_OUTPUT),
-                Shape::decode(8, true),
-                Shape::decode(8, false),
-            ]);
+            if draft_tokens > 0 {
+                let stride = 1 + draft_tokens as u32;
+                cap.functions.insert("forward".to_owned(), 8);
+                cap.functions.insert("verify".to_owned(), 8);
+                cap.buckets = CapturedShapes::from(vec![
+                    Shape::step("forward", StepMode::PREFILL_GREEDY, 8, 64),
+                    Shape::step("forward", StepMode::PREFILL_WRITE, 8, 64),
+                    Shape::step("forward", StepMode::PREFILL_OUTPUT, 8, 64),
+                    Shape::step("verify", StepMode::DECODE_GREEDY, 8, 8 * stride),
+                    Shape::step("verify", StepMode::DECODE_SAMPLED, 8, 8 * stride),
+                ]);
+            } else {
+                cap.functions.insert("prefill".to_owned(), 8);
+                cap.functions.insert("decode".to_owned(), 8);
+                cap.buckets = CapturedShapes::from(vec![
+                    Shape::prefill(8, 64, StepMode::PREFILL_GREEDY),
+                    Shape::prefill(8, 64, StepMode::PREFILL_WRITE),
+                    Shape::prefill(8, 64, StepMode::PREFILL_OUTPUT),
+                    Shape::decode(8, true),
+                    Shape::decode(8, false),
+                ]);
+            }
             cap.cache_groups = if hybrid {
                 vec![(ContextDecl::append(), 16), (ContextDecl::overwrite(), 16)]
             } else {
@@ -263,6 +280,7 @@ impl TwoGroupFixture {
             SchedulerConfig {
                 max_running_requests: 16,
                 lease,
+                draft_tokens,
                 ..Default::default()
             },
             GenerationLimits {
@@ -3022,4 +3040,481 @@ fn mixed_in_place_and_new_commit_publish_marks_in_place_and_commits_only_tail() 
             "published block {id} must be marked held in catalogue"
         );
     }
+}
+
+/// Regression for PD speculative handoff (`serving/mod.rs:521`):
+/// On a speculating group (`drafts = 3`), a `P -> D` handoff continuation that arrives with all
+/// prompt positions imported and only its last generated token uncomputed (`computed + 1 == prompt`)
+/// MUST co-schedule directly into the active `"verify"` batch (`count = 1`, `NO_PROPOSAL` trailing
+/// slots) alongside running decode streams (`count = 4`) rather than interrupting decode with a
+/// solo 1-token `"forward"` prefill graph. On step 2 it immediately expands to full `count = 4`.
+#[test]
+fn resumed_handoff_on_speculating_group_co_schedules_in_verify_batch_without_solo_prefill() {
+    let mut fix = TwoGroupFixture::new_speculating(3);
+    let root = fix.sched.lend_root_for_test(0);
+
+    let answer_pool = |fix: &mut TwoGroupFixture| {
+        for (pid, req) in fix.drain_pool_requests() {
+            match req {
+                PoolRequest::Attach { group, .. } => {
+                    let g = group.0 as usize;
+                    let slot = fix.next_slot[g];
+                    fix.next_slot[g] += 1;
+                    fix.push_completion(pid, Completion::Attached { slot });
+                }
+                PoolRequest::Import { .. } => {
+                    fix.push_completion(pid, Completion::Imported { pages: Vec::new() });
+                }
+                PoolRequest::Grow { items, .. } => {
+                    for (o, reaches) in items {
+                        // Real pool places whole 16-token blocks, so a grow reaching position 20
+                        // places the entire block `16..32`.
+                        let raw = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                        let through = raw.div_ceil(16) * 16;
+                        fix.push_completion(
+                            pid,
+                            Completion::Place {
+                                owner: o,
+                                blocks: Vec::new(),
+                                through,
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+
+    // 1. Submit Request 1 (fresh prompt of 10 tokens inside 16-token block 0) on group 0 and
+    //    finish its prefill so it enters `"verify"` with room inside block 0 (`10..16`).
+    fix.sched.apply(Message::AddRequest(
+        Request::Generation(Box::new(GenerationRequest {
+            request_id: RequestId(1),
+            prompt_token_ids: (10..20).collect(),
+            multimodal_inputs: Default::default(),
+            sampling: SamplingParams::default(),
+            max_und_tokens: 16,
+            priority: 0,
+            cache: CachePolicy::default(),
+            generated_token_ids: Vec::new(),
+            adapter: 0,
+            transfer: false,
+            lend: None,
+            extras: Default::default(),
+            trace: 0,
+        })),
+        std::num::NonZeroU32::new(64).expect("nonzero window"),
+        Vec::new(),
+    ));
+    let mut prefill_done = false;
+    for _ in 0..8 {
+        fix.sched.step();
+        answer_pool(&mut fix);
+        for batch in fix.take_batches() {
+            assert_eq!(batch.function.as_ref(), "forward");
+            assert_eq!(batch.shape.mode, StepMode::PREFILL_GREEDY);
+            assert_eq!(batch.requests, vec![RequestId(1)]);
+            fix.sched.apply(Message::Output(
+                batch,
+                Ok(BatchOutput {
+                    calls: vec![CallOutput {
+                        status: CallStatus::Ok,
+                        tokens: vec![500],
+                        token_logprobs: Vec::new(),
+                        prompt_logprobs: Vec::new(),
+                        committed: 10,
+                        error_message: None,
+                        error_code: None,
+                        media_output: None,
+                    }],
+                    timing: TimingCounters::default(),
+                    forward_stats: None,
+                }),
+            ));
+            prefill_done = true;
+        }
+        if prefill_done {
+            break;
+        }
+    }
+    assert!(prefill_done, "fresh prompt must complete prefill first");
+    assert_eq!(fix.sched.requests.homes.get(&RequestId(1)), Some(&0));
+
+    // 2. Submit Request 2 as a P -> D handoff continuation directly onto group 0 (prompt=32,
+    //    generated=[900], lent=32 -> `computed = 32, prompt = 33`, 1 token pending). Also submit
+    //    a dummy on group 1 first if round-robin would pick group 1; here we pin via `home = 0`
+    //    by routing Request 2 when group 1 already holds a request or letting round-robin land on
+    //    group 0 after Request 1 (group 0) and Request 99 (group 1).
+    fix.sched.apply(Message::AddRequest(
+        Request::Generation(Box::new(GenerationRequest {
+            request_id: RequestId(99),
+            prompt_token_ids: (200..216).collect(),
+            multimodal_inputs: Default::default(),
+            sampling: SamplingParams::default(),
+            max_und_tokens: 16,
+            priority: 0,
+            cache: CachePolicy::default(),
+            generated_token_ids: Vec::new(),
+            adapter: 0,
+            transfer: false,
+            lend: None,
+            extras: Default::default(),
+            trace: 0,
+        })),
+        std::num::NonZeroU32::new(64).expect("nonzero window"),
+        Vec::new(),
+    ));
+    fix.sched.apply(Message::AddRequest(
+        Request::Generation(Box::new(GenerationRequest {
+            request_id: RequestId(2),
+            prompt_token_ids: (100..132).collect(),
+            multimodal_inputs: Default::default(),
+            sampling: SamplingParams::default(),
+            max_und_tokens: 16,
+            priority: 0,
+            cache: CachePolicy::default(),
+            generated_token_ids: vec![900],
+            adapter: 0,
+            transfer: false,
+            lend: Some(proto::request::Lend {
+                endpoint: Some("10.0.0.2:9000".to_owned()),
+                session: 99,
+                owner: 702,
+                tokens: 32,
+                root: Some(root),
+            }),
+            extras: Default::default(),
+            trace: 0,
+        })),
+        std::num::NonZeroU32::new(64).expect("nonzero window"),
+        Vec::new(),
+    ));
+
+    // Let Request 1 launch one verify batch (`10..14`) and hold BOTH it in flight and Request 2's
+    // `Import` completion until both are ready. Then land Request 1's batch (`committed = 1` ->
+    // `computed = 11`) and Request 2's `Import` (`computed = 32, prompt = 33`) before the next
+    // `step()` so BOTH Request 1 (4-token verify) and Request 2 (1-token resumed handoff) enter
+    // the exact same scheduler `Decision` on group 0.
+    let mut held_r1: Option<ScheduleOutput> = None;
+    let mut r2_import_pid: Option<PoolRequestId> = None;
+    for _ in 0..8 {
+        fix.sched.step();
+        for (pid, req) in fix.drain_pool_requests() {
+            match req {
+                PoolRequest::Attach { group, .. } => {
+                    let g = group.0 as usize;
+                    let slot = fix.next_slot[g];
+                    fix.next_slot[g] += 1;
+                    fix.push_completion(pid, Completion::Attached { slot });
+                }
+                PoolRequest::Import { .. } => {
+                    assert!(
+                        r2_import_pid.is_none(),
+                        "expected single Import for Request 2"
+                    );
+                    r2_import_pid = Some(pid);
+                }
+                PoolRequest::Grow { items, .. } => {
+                    for (o, reaches) in items {
+                        let raw = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                        let through = raw.div_ceil(16) * 16;
+                        fix.push_completion(
+                            pid,
+                            Completion::Place {
+                                owner: o,
+                                blocks: Vec::new(),
+                                through,
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        for batch in fix.take_batches() {
+            if batch.group == GroupId(0) {
+                assert_eq!(batch.function.as_ref(), "verify");
+                if batch.requests == vec![RequestId(1)] && held_r1.is_none() {
+                    held_r1 = Some(batch);
+                } else {
+                    panic!(
+                        "unexpected group-0 batch before Request 2 import settled: {} {:?}",
+                        batch.function, batch.requests
+                    );
+                }
+            }
+        }
+        if r2_import_pid.is_some() && held_r1.is_some() {
+            break;
+        }
+    }
+    let r2_import_pid = r2_import_pid.expect("Request 2 Import must be submitted");
+    let r1_batch = held_r1.expect("Request 1 must have a verify batch in flight");
+    fix.sched.apply(Message::Output(
+        r1_batch,
+        Ok(BatchOutput {
+            calls: vec![CallOutput {
+                status: CallStatus::Ok,
+                tokens: vec![501],
+                token_logprobs: Vec::new(),
+                prompt_logprobs: Vec::new(),
+                committed: 1,
+                error_message: None,
+                error_code: None,
+                media_output: None,
+            }],
+            timing: TimingCounters::default(),
+            forward_stats: None,
+        }),
+    ));
+    fix.push_completion(r2_import_pid, Completion::Imported { pages: Vec::new() });
+
+    let mut g0_verify: Option<ScheduleOutput> = None;
+    for _ in 0..8 {
+        fix.sched.step();
+        answer_pool(&mut fix);
+        for batch in fix.take_batches() {
+            if batch.group != GroupId(0) {
+                continue;
+            }
+            assert_eq!(
+                batch.function.as_ref(),
+                "verify",
+                "resumed handoff continuation on speculating group must NEVER emit a solo \
+                 `forward` prefill batch; got {} ({:?}) for {:?}",
+                batch.function,
+                batch.shape.mode,
+                batch.requests
+            );
+            assert_eq!(batch.shape.mode, StepMode::DECODE_GREEDY);
+            g0_verify = Some(batch);
+            break;
+        }
+        if g0_verify.is_some() {
+            break;
+        }
+    }
+
+    assert_eq!(fix.sched.requests.homes.get(&RequestId(2)), Some(&0));
+    let batch = g0_verify.expect("Request 2 must join group 0's verify batch");
+    batch.check().expect("mixed verify batch must pass check()");
+    assert!(
+        batch.requests.contains(&RequestId(1)) && batch.requests.contains(&RequestId(2)),
+        "Request 1 (4-token verify) and Request 2 (1-token resumed handoff) must co-schedule in \
+         one verify batch, got {:?}",
+        batch.requests
+    );
+
+    let r1_idx = batch
+        .requests
+        .iter()
+        .position(|&id| id == RequestId(1))
+        .unwrap();
+    let r2_idx = batch
+        .requests
+        .iter()
+        .position(|&id| id == RequestId(2))
+        .unwrap();
+    let span_of = |row: usize| -> usize {
+        let offsets = &batch.columns.rows.query_offsets;
+        (offsets[row + 1] - offsets[row]) as usize
+    };
+    assert_eq!(
+        span_of(r1_idx),
+        4,
+        "running decode row verifies 1 + 3 drafts"
+    );
+    assert_eq!(
+        span_of(r2_idx),
+        1,
+        "resumed handoff row runs 1 token (`last_token`) inside the shared verify batch"
+    );
+    let r2_tok_idx = batch.columns.rows.query_offsets[r2_idx] as usize;
+    assert_eq!(batch.columns.input_ids[r2_tok_idx], 900);
+    assert_eq!(batch.columns.rows.positions[r2_tok_idx], 32);
+    assert_eq!(batch.columns.rows.cache_positions[r2_tok_idx], 32);
+    assert!(
+        batch
+            .new_slots
+            .iter()
+            .any(|ns| ns.slot == batch.columns.rows.calls[r2_idx].slot),
+        "resumed handoff row must initialize its NewSlot on destination"
+    );
+
+    // Verify runner bucket matching accepts the mixed `[4, 1]` verify batch under a stride-4 bucket.
+    let longest = batch
+        .columns
+        .rows
+        .query_offsets
+        .windows(2)
+        .map(|span| u32::try_from(span[1] - span[0]).unwrap_or(0))
+        .max()
+        .unwrap_or(1);
+    let eff = Shape::step(
+        batch.shape.function.clone(),
+        batch.shape.mode,
+        batch.columns.calls() as u32,
+        batch.columns.calls() as u32 * longest,
+    );
+    assert_eq!(eff.function.as_ref(), "verify");
+    assert_eq!(eff.mode, StepMode::DECODE_GREEDY);
+    assert_eq!(eff.rows, 2);
+    assert_eq!(eff.tokens, 8);
+    let bucket = crate::runner::buckets::Bucket::step("verify", StepMode::DECODE_GREEDY, 8, 32);
+    assert!(
+        bucket.holds(&eff),
+        "stride-4 verify bucket must hold mixed [4, 1] verify batch"
+    );
+
+    // 3. Complete the mixed verify batch: Request 1 commits 3 tokens, Request 2 commits 1 token
+    //    (and its drafter installs 3 proposals for Step 2). Confirm Step 2 promotes Request 2 to
+    //    full `span = 4` (`1 + 3` drafts) inside `"verify"`!
+    let mut calls = vec![
+        CallOutput {
+            status: CallStatus::Ok,
+            tokens: Vec::new(),
+            token_logprobs: Vec::new(),
+            prompt_logprobs: Vec::new(),
+            committed: 0,
+            error_message: None,
+            error_code: None,
+            media_output: None,
+        };
+        2
+    ];
+    calls[r1_idx].tokens = vec![510, 511, 512];
+    calls[r1_idx].committed = 3;
+    calls[r2_idx].tokens = vec![901];
+    calls[r2_idx].committed = 1;
+    let verify_rows_before = fix
+        .sched
+        .obs
+        .stats
+        .worker_forward_stats
+        .as_ref()
+        .map_or(0, |s| s.spec_verify_rows);
+    fix.sched.apply(Message::Output(
+        batch,
+        Ok(BatchOutput {
+            calls,
+            timing: TimingCounters::default(),
+            forward_stats: None,
+        }),
+    ));
+    let verify_rows_after = fix
+        .sched
+        .obs
+        .stats
+        .worker_forward_stats
+        .as_ref()
+        .map_or(0, |s| s.spec_verify_rows);
+    assert_eq!(
+        verify_rows_after - verify_rows_before,
+        1,
+        "count=1 resumed handoff row must not be counted as a 3-draft rejection in spec_verify_rows"
+    );
+
+    let mut step2_batch: Option<ScheduleOutput> = None;
+    for _ in 0..8 {
+        fix.sched.step();
+        answer_pool(&mut fix);
+        for next in fix.take_batches() {
+            if next.group == GroupId(0) && next.requests.contains(&RequestId(2)) {
+                step2_batch = Some(next);
+                break;
+            }
+        }
+        if step2_batch.is_some() {
+            break;
+        }
+    }
+    let step2 = step2_batch.expect("Request 2 must advance to Step 2 verify");
+    assert_eq!(step2.function.as_ref(), "verify");
+    let r2_step2 = step2
+        .requests
+        .iter()
+        .position(|&id| id == RequestId(2))
+        .unwrap();
+    let r2_step2_span = (step2.columns.rows.query_offsets[r2_step2 + 1]
+        - step2.columns.rows.query_offsets[r2_step2]) as usize;
+    assert_eq!(
+        r2_step2_span, 4,
+        "on Step 2 after its first verify step proposed drafts, Request 2 must run full 1+3 verify"
+    );
+}
+
+/// Partial-prefix continuation (`computed + 1 < prompt`) and fresh prompts (`generated == []`) on
+/// a speculating group MUST still use the ingest function (`"forward"`), never `"verify"`.
+#[test]
+fn partial_prefix_continuation_on_speculating_group_still_uses_ingest() {
+    let mut fix = TwoGroupFixture::new_speculating(3);
+    let root = fix.sched.lend_root_for_test(0);
+
+    // Partial lend: prompt=32, generated=[900], lent=16 -> `computed=16, prompt=33` (17 uncomputed).
+    fix.sched.apply(Message::AddRequest(
+        Request::Generation(Box::new(GenerationRequest {
+            request_id: RequestId(1),
+            prompt_token_ids: (100..132).collect(),
+            multimodal_inputs: Default::default(),
+            sampling: SamplingParams::default(),
+            max_und_tokens: 16,
+            priority: 0,
+            cache: CachePolicy::default(),
+            generated_token_ids: vec![900],
+            adapter: 0,
+            transfer: false,
+            lend: Some(proto::request::Lend {
+                endpoint: Some("10.0.0.2:9000".to_owned()),
+                session: 99,
+                owner: 701,
+                tokens: 16,
+                root: Some(root),
+            }),
+            extras: Default::default(),
+            trace: 0,
+        })),
+        std::num::NonZeroU32::new(64).expect("nonzero window"),
+        Vec::new(),
+    ));
+
+    let mut seen = None;
+    for _ in 0..8 {
+        fix.sched.step();
+        for (pid, req) in fix.drain_pool_requests() {
+            match req {
+                PoolRequest::Attach { group, .. } => {
+                    let g = group.0 as usize;
+                    let slot = fix.next_slot[g];
+                    fix.next_slot[g] += 1;
+                    fix.push_completion(pid, Completion::Attached { slot });
+                }
+                PoolRequest::Import { .. } => {
+                    fix.push_completion(pid, Completion::Imported { pages: Vec::new() });
+                }
+                PoolRequest::Grow { items, .. } => {
+                    for (o, reaches) in items {
+                        let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                        fix.push_completion(
+                            pid,
+                            Completion::Place {
+                                owner: o,
+                                blocks: Vec::new(),
+                                through,
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(batch) = fix.take_batches().into_iter().next() {
+            seen = Some(batch);
+            break;
+        }
+    }
+    let batch = seen.expect("partial-prefix continuation must emit an ingest batch");
+    assert_eq!(batch.function.as_ref(), "forward");
+    assert_eq!(batch.shape.mode, StepMode::PREFILL_GREEDY);
+    assert_eq!(batch.columns.tokens(), 17);
 }
