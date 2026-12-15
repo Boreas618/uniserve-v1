@@ -4841,8 +4841,7 @@ fn grow_round_and_promote_restore_missing_reserved_segment_before_serving_or_rw_
         );
 
         let (tx, rx) = crossbeam_channel::unbounded();
-        let saw_resume = Arc::new(AtomicBool::new(false));
-        let saw_resume_bg = Arc::clone(&saw_resume);
+        let (resumed_tx, resumed_rx) = crossbeam_channel::unbounded();
         let sched = std::thread::spawn(move || {
             while let Ok(msg) = rx.recv() {
                 match msg {
@@ -4859,12 +4858,17 @@ fn grow_round_and_promote_restore_missing_reserved_segment_before_serving_or_rw_
                         });
                     }
                     Message::Resume => {
-                        saw_resume_bg.store(true, Ordering::Release);
+                        let _ = resumed_tx.send(());
                     }
                     _ => {}
                 }
             }
         });
+        let drain_sched = || {
+            let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+            tx.send(Message::InspectTail(ro_num, 0, reply_tx)).unwrap();
+            reply_rx.recv_timeout(LONG).unwrap();
+        };
 
         // Case 1: `grow_round` when `kv_ro` segment 0 cannot fit (`allow_ro_fit = false`) stays
         // opportunistic (never calls `CreateSegments`/reclaim) and must NOT steal quota into
@@ -4904,8 +4908,9 @@ fn grow_round_and_promote_restore_missing_reserved_segment_before_serving_or_rw_
             "{err:#}"
         );
         assert_eq!(*created_targets.lock().unwrap(), vec![(ro_num, Some(1))]);
+        drain_sched();
         assert!(
-            !saw_resume.load(Ordering::Acquire),
+            resumed_rx.try_recv().is_err(),
             "failed promote must never send Resume"
         );
         assert!(
@@ -4936,7 +4941,10 @@ fn grow_round_and_promote_restore_missing_reserved_segment_before_serving_or_rw_
             vec!["create_ro", "grow_step_pages"],
             "promote must restore kv_ro segment 0 BEFORE GrowStepPages consumes quota"
         );
-        assert!(saw_resume.load(Ordering::Acquire));
+        resumed_rx
+            .recv_timeout(LONG)
+            .expect("tight-quota promote must send Resume");
+        assert!(resumed_rx.try_recv().is_err());
 
         // Case 4: reset `ro_held = 0, ro_mapped = 0`; once local room exists (`allow_ro_fit =
         // true`), `grow_round` restores `kv_ro` segment 0 strictly BEFORE growing `kv_rw`.
@@ -4972,7 +4980,6 @@ fn grow_round_and_promote_restore_missing_reserved_segment_before_serving_or_rw_
         *free_slots.lock().unwrap() = 0;
         allow_ro_fit.store(false, Ordering::Release);
         park_ro_create.store(true, Ordering::Release);
-        saw_resume.store(false, Ordering::Release);
         created_targets.lock().unwrap().clear();
         promote_ops.lock().unwrap().clear();
         super::promote(
@@ -4992,7 +4999,10 @@ fn grow_round_and_promote_restore_missing_reserved_segment_before_serving_or_rw_
             vec!["create_ro", "map_free_ro", "grow_step_pages"],
             "promote must create, map parked free handle, then GrowStepPages"
         );
-        assert!(saw_resume.load(Ordering::Acquire));
+        resumed_rx
+            .recv_timeout(LONG)
+            .expect("parked-handle promote must send Resume");
+        assert!(resumed_rx.try_recv().is_err());
 
         drop(tx);
         sched.join().unwrap();
