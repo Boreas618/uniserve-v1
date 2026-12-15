@@ -321,6 +321,47 @@ impl Scheduler {
         Some((block, class))
     }
 
+    /// Returns the context class needing one host unit for `cached` on `group`, or `None` when
+    /// no host copy is needed.
+    ///
+    /// When `include_held` is `true` (switch-time offload reservation), a block resolved from
+    /// `BufferPool` that is not yet present in local `Contexts` (for example, awaiting an
+    /// in-flight `PendingListing` or `Completion::Committed`) is counted under its authoritative
+    /// `cached.class` if that class belongs to this scheduler, so the reservation never
+    /// undercounts blocks that become visible in `Contexts` before `DemoteUnheld` runs.
+    fn tail_demand_class(
+        &self,
+        group: usize,
+        cached: &storage::protocol::CachedBlock,
+        include_held: bool,
+    ) -> Option<u8> {
+        let contexts = self.serving.contexts();
+        let digest = hlse_core::key::Key(cached.key.0);
+        if contexts.has_tier_block(&digest) {
+            return None;
+        }
+        match contexts
+            .shared_entry(group, &digest)
+            .and_then(|shared| shared.id.map(|block| (shared, block)))
+        {
+            Some((shared, block)) => {
+                if !include_held && contexts.holder_count(group, &digest) != 0 {
+                    return None;
+                }
+                if self.blocks.catalogue.is_superseded_or_tail(block) {
+                    return None;
+                }
+                self.arenas.contexts.get(shared.ctx).copied()
+            }
+            None if include_held => self
+                .arenas
+                .contexts
+                .contains(&cached.class)
+                .then_some(cached.class),
+            None => None,
+        }
+    }
+
     /// `Message::TailDemand`: the host copies, per context class, that the tail past a reclaim
     /// bound needs before its pages can be given back, from its published blocks as the pool
     /// resolved them by address: each block [`Self::host_copy_needed`] states, once. An unheld
@@ -334,7 +375,6 @@ impl Scheduler {
         blocks: &[storage::protocol::CachedBlock],
         include_held: bool,
     ) -> Vec<u32> {
-        let contexts = self.serving.contexts();
         let mut counts = Vec::new();
         let mut seen: HashSet<Key, FastBuildHasher> =
             HashSet::with_capacity_and_hasher(blocks.len(), FastBuildHasher);
@@ -358,12 +398,7 @@ impl Scheduler {
                 last_group = Some((cached.group, idx));
                 idx
             };
-            if !include_held
-                && contexts.holder_count(group, &hlse_core::key::Key(cached.key.0)) != 0
-            {
-                continue;
-            }
-            let Some((_, class)) = self.host_copy_needed(group, cached.key) else {
+            let Some(class) = self.tail_demand_class(group, cached, include_held) else {
                 continue;
             };
             let class = usize::from(class);
@@ -454,16 +489,8 @@ impl Scheduler {
                         pending.last_group = Some((cached.group, idx));
                         idx
                     };
-                    if !pending.include_held
-                        && self
-                            .serving
-                            .contexts()
-                            .holder_count(group, &hlse_core::key::Key(cached.key.0))
-                            != 0
-                    {
-                        continue;
-                    }
-                    let Some((_, class)) = self.host_copy_needed(group, cached.key) else {
+                    let Some(class) = self.tail_demand_class(group, cached, pending.include_held)
+                    else {
                         continue;
                     };
                     let class = usize::from(class);

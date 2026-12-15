@@ -615,54 +615,74 @@ fn save_tail<'a>(
         Message::TailDemand(Arc::clone(&blocks), true, reply)
     })?
     .remove(0);
-    let reservations = match super::host::reserve_switch_host(background, ctx, &demand)? {
+    let mut reservations = match super::host::reserve_switch_host(background, ctx, &demand)? {
         Ok(reservations) => reservations,
         Err(missing) => return Ok(Err(missing)),
     };
-    if !ctx.is_cancelled() && !blocks.is_empty() {
-        demote_tail(
-            ctx,
+    if !ctx.is_cancelled()
+        && !blocks.is_empty()
+        && let Err(missing) = demote_tail(
+            (background, ctx),
             inbox,
-            candidate,
-            kept,
-            tail,
+            (candidate, kept, tail),
             &blocks,
-            reservations.reservations(),
-        )?;
+            &mut reservations,
+        )?
+    {
+        return Ok(Err(missing));
     }
     Ok(Ok((keys, reservations)))
 }
 
 /// Stores on the host the published blocks past `kept` units of the candidate's region that no
 /// running request holds, a drain's lent requests' blocks included, and evicts them from the
-/// device; fails when the host could not keep one of them.
-fn demote_tail(
-    ctx: &ReleaseContext<'_>,
+/// device; renews reservations if concurrent host-cache drift reports a `shortfall`, returning
+/// `Ok(Err(missing))` when the host lacks bytes for that renewal and failing when the host could
+/// not keep a block.
+fn demote_tail<'a>(
+    (background, ctx): (&Background, &ReleaseContext<'a>),
     inbox: &Sender<Message>,
-    candidate: &ReclaimCandidate,
-    kept: u32,
-    tail: &crate::scheduler::TailState,
+    (candidate, kept, tail): (&ReclaimCandidate, u32, &crate::scheduler::TailState),
     blocks: &Arc<[storage::protocol::CachedBlock]>,
-    reservations: Reservations,
-) -> Result<()> {
+    reservations: &mut HostReservations<'a>,
+) -> Result<std::result::Result<(), u64>> {
     let region = candidate.number;
     let offload_started = Instant::now();
-    let demoted = ask(std::slice::from_ref(inbox), |reply| {
-        Message::DemoteUnheld(region, Arc::clone(blocks), reservations.clone(), reply)
-    })?
-    .into_iter()
-    .next()
-    .unwrap_or_default();
-    if let Some(failure) = &demoted.unkept
-        && !ctx.is_cancelled()
-    {
-        anyhow::bail!(
-            "the host could not keep the cached blocks beyond unit {kept} of region {region}: \
-             {failure}"
-        );
+    let mut total_blocks = 0u32;
+    let mut total_bytes = 0u64;
+    loop {
+        let reserved = reservations.reservations();
+        let demoted = ask(std::slice::from_ref(inbox), |reply| {
+            Message::DemoteUnheld(region, Arc::clone(blocks), reserved.clone(), reply)
+        })?
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+        if let Some(failure) = &demoted.unkept
+            && !ctx.is_cancelled()
+        {
+            anyhow::bail!(
+                "the host could not keep the cached blocks beyond unit {kept} of region {region}: \
+                 {failure}"
+            );
+        }
+        total_blocks = total_blocks.saturating_add(demoted.blocks);
+        total_bytes = total_bytes.saturating_add(demoted.bytes);
+        if ctx.is_cancelled() || reserved.pairs().is_empty() {
+            break;
+        }
+        let needs: Vec<(u8, u32)> = (0u8..)
+            .zip(demoted.shortfall)
+            .filter(|&(_, units)| units > 0)
+            .collect();
+        if needs.is_empty() {
+            break;
+        }
+        if let Err(missing) = super::host::renew_switch_host(background, ctx, reservations, &needs)?
+        {
+            return Ok(Err(missing));
+        }
     }
-    let total_blocks = demoted.blocks;
-    let total_bytes = demoted.bytes;
     if total_blocks > 0 {
         let offload_ms = offload_started.elapsed().as_secs_f64() * 1e3;
         let lower_bound_ms = ctx
@@ -682,5 +702,5 @@ fn demote_tail(
             "demoted unheld cached KV blocks for switch reclaim"
         );
     }
-    Ok(())
+    Ok(Ok(()))
 }

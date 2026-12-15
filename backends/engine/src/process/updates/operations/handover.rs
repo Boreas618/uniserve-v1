@@ -2735,30 +2735,39 @@ fn demote_pages(
     // while `reserve_host` registers host memory or while online-paced `DemoteUnheld` classifies
     // slices—never outrun the exact reservation and fail with `Shortage { owner: None }`. Any
     // units left unused by blocks that remain held are returned immediately on `drop(reservations)`.
-    let demand = ask_one(inbox, scheduler, |reply| {
+    let mut demand = ask_one(inbox, scheduler, |reply| {
         Message::TailDemand(Arc::clone(&blocks), true, reply)
     })?;
-    if is_cancelled() {
-        return Ok(false);
-    }
-    let reservations = reserve_host(parts, gpu, &demand, is_cancelled)?;
-    if is_cancelled() {
+    loop {
+        if is_cancelled() {
+            return Ok(false);
+        }
+        let reservations = reserve_host(parts, gpu, &demand, is_cancelled)?;
+        if is_cancelled() {
+            drop(reservations);
+            return Ok(false);
+        }
+        let reserved = reservations.reservations();
+        let demoted = ask_one(inbox, scheduler, |reply| {
+            Message::DemoteUnheld(number, Arc::clone(&blocks), reserved.clone(), reply)
+        })?;
         drop(reservations);
-        return Ok(false);
+        if let Some(failure) = &demoted.unkept {
+            if is_cancelled() {
+                return Ok(false);
+            }
+            bail!(
+                "the host could not keep the cached blocks no request holds {where_desc}: {failure}"
+            );
+        }
+        if is_cancelled() {
+            return Ok(false);
+        }
+        if demoted.shortfall.iter().all(|&units| units == 0) || reserved.pairs().is_empty() {
+            return Ok(true);
+        }
+        demand = demoted.shortfall;
     }
-    let demoted = ask_one(inbox, scheduler, |reply| {
-        Message::DemoteUnheld(
-            number,
-            Arc::clone(&blocks),
-            reservations.reservations(),
-            reply,
-        )
-    })?;
-    drop(reservations);
-    if let Some(failure) = &demoted.unkept {
-        bail!("the host could not keep the cached blocks no request holds {where_desc}: {failure}");
-    }
-    Ok(true)
 }
 
 /// Reserves in each class's switch-time host region the exact `units[class]` the hand over or

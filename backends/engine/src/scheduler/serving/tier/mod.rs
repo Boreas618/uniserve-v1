@@ -252,6 +252,9 @@ pub(in crate::scheduler) struct DemoteUnheld {
     pub(super) blocks: u32,
     pub(super) bytes: u64,
     pub(super) by_class: Vec<u32>,
+    /// Per-context-class count of live unheld blocks deferred because this pass's reservation
+    /// reached its granted unit cap.
+    pub(super) shortfall: Vec<u32>,
 }
 
 /// A `Message::EvictHost` under way: the keys whose host copies the pool was asked to drop

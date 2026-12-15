@@ -409,6 +409,11 @@ pub struct DemotedUnheld {
     /// Per-context-class count of blocks stored in this pass, so `ReclaimState` tracks exact
     /// cumulative host occupancy across multi-step switch reclaims.
     pub by_class: Vec<u32>,
+    /// Per-context-class count of live unheld blocks that could not be submitted because this
+    /// pass's host reservation reached its granted unit limit (`remaining == 0`). Non-empty only
+    /// when a concurrent state change (e.g. `EvictHost`) caused live unheld demand to exceed the
+    /// initial reservation; callers renew reservations for `shortfall` and run one follow-up pass.
+    pub shortfall: Vec<u32>,
 }
 
 /// What leaves the scheduler's thread, on its one channel (vLLM's `EngineCoreOutputs`).
