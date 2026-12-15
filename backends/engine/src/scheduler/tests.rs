@@ -12939,21 +12939,21 @@ fn in_flight_submitted_handoff_import_does_not_preempt_local_decode_while_dual_e
     );
 }
 
+struct HybridDualFixture {
+    sched: Scheduler,
+    pool: QueuePair,
+    out_rx: crossbeam_channel::Receiver<Output>,
+    stamped: Arc<Mutex<Vec<Request>>>,
+    seg: u64,
+    small_page: u64,
+    kv_page: u64,
+    state_page: u64,
+}
+
 /// Builds a hybrid Qwen3.6-like dual-arena scheduler (`kv_rw` arena 0, `kv_ro` arena 1) with three
 /// distinct writable page sizes (`128 KiB`, `1.25 MiB`, and `64.39 MiB` overwritten state) in
 /// `256 MiB` segments (`4` `64.39 MiB` slab cells per segment).
-fn make_hybrid_dual_scheduler(
-    rw_segs: u32,
-    ro_segs: u32,
-) -> (
-    Scheduler,
-    QueuePair,
-    crossbeam_channel::Receiver<Output>,
-    u64,
-    u64,
-    u64,
-    u64,
-) {
+fn make_hybrid_dual_scheduler(rw_segs: u32, ro_segs: u32) -> HybridDualFixture {
     const SEG: u64 = 256 * 1024 * 1024;
     const SMALL_PAGE: u64 = 128 * 1024;
     const KV_PAGE: u64 = 1_310_720;
@@ -13065,6 +13065,10 @@ fn make_hybrid_dual_scheduler(
         host_tier: false,
         ..proto::config::KvCacheConfig::default()
     });
+    cap.cache_groups = vec![
+        (hlse_core::contexts::ContextDecl::append(), 64),
+        (hlse_core::contexts::ContextDecl::overwrite(), 1),
+    ];
     cap.functions.insert("prefill".to_owned(), 32);
     cap.functions.insert("decode".to_owned(), 32);
     cap.buckets = CapturedShapes::from(vec![
@@ -13084,6 +13088,8 @@ fn make_hybrid_dual_scheduler(
     )
     .remove(0);
     let (out_tx, out_rx) = crossbeam_channel::unbounded();
+    let executor = RecordingExecutor::default();
+    let stamped = Arc::clone(&executor.stamped);
     let mut sched = Scheduler::new(
         SchedulerConfig::default(),
         GenerationLimits {
@@ -13096,14 +13102,23 @@ fn make_hybrid_dual_scheduler(
         engine,
         vec![(group_cfg, cap)],
         built_in(),
-        Box::new(RecordingExecutor::default()),
+        Box::new(executor),
         out_tx,
         Arc::new(Generations::new(1, 1)),
         tuned(),
     )
     .expect("hybrid dual-arena scheduler builds on CPU");
     finish_initial_listing(&mut sched, &mut pool, Vec::new());
-    (sched, pool, out_rx, SEG, SMALL_PAGE, KV_PAGE, STATE_PAGE)
+    HybridDualFixture {
+        sched,
+        pool,
+        out_rx,
+        stamped,
+        seg: SEG,
+        small_page: SMALL_PAGE,
+        kv_page: KV_PAGE,
+        state_page: STATE_PAGE,
+    }
 }
 
 /// Helper: populates hybrid `kv_rw` (`arena 0`, `rw_segs` segments of `256 MiB`, `4 * rw_segs`
@@ -13193,8 +13208,15 @@ fn handoff_continuation_req(
 /// emit `Output::ExpandArena(kv_rw <- kv_ro)` based on per-size-class slab capacity.
 #[test]
 fn hybrid_import_detects_zero_large_class_slots_despite_small_class_free_bytes() {
-    let (mut sched, mut pool, out_rx, _seg, small_page, kv_page, state_page) =
-        make_hybrid_dual_scheduler(4, 246);
+    let HybridDualFixture {
+        mut sched,
+        mut pool,
+        out_rx,
+        small_page,
+        kv_page,
+        state_page,
+        ..
+    } = make_hybrid_dual_scheduler(4, 246);
 
     // Fill all 16 `64.39 MiB` slab cells of the 4-segment `kv_rw` (1 small + 1 KV + 14 state):
     // 0 free state slots and 0 uncarved cells, yet > 128 MiB of logical free bytes inside the two
@@ -13268,8 +13290,15 @@ fn hybrid_import_detects_zero_large_class_slots_despite_small_class_free_bytes()
 /// flight rather than dripping 1 segment at a time.
 #[test]
 fn hybrid_coalesced_ro_to_rw_expands_full_multi_segment_working_set_in_one_flight() {
-    let (mut sched, mut pool, out_rx, _seg, small_page, kv_page, state_page) =
-        make_hybrid_dual_scheduler(4, 246);
+    let HybridDualFixture {
+        mut sched,
+        mut pool,
+        out_rx,
+        small_page,
+        kv_page,
+        state_page,
+        ..
+    } = make_hybrid_dual_scheduler(4, 246);
 
     // Fill all 16 slab cells of the 4-segment `kv_rw` (0 free state slots, 0 free cells).
     populate_hybrid_rw_cells(
@@ -13368,8 +13397,15 @@ fn hybrid_coalesced_ro_to_rw_expands_full_multi_segment_working_set_in_one_fligh
 /// stripping `kv_rw` below its live import working set.
 #[test]
 fn dual_rw_reserve_and_writable_unmet_retain_pending_imports_and_waiting_continuations() {
-    let (mut sched, mut pool, _out_rx, seg, small_page, kv_page, state_page) =
-        make_hybrid_dual_scheduler(6, 244);
+    let HybridDualFixture {
+        mut sched,
+        mut pool,
+        seg,
+        small_page,
+        kv_page,
+        state_page,
+        ..
+    } = make_hybrid_dual_scheduler(6, 244);
 
     // Idle baseline: 3 distinct writable classes -> 3 whole 256 MiB segments, `writable_unmet`
     // false so idle surplus yields freely to `kv_ro`.
@@ -13441,5 +13477,181 @@ fn dual_rw_reserve_and_writable_unmet_retain_pending_imports_and_waiting_continu
         sched.grow_immutable(1, seg, sched.dual_rw_reserve_bytes(0)),
         super::arenas::ImmutableGrowth::Evict,
         "grow_immutable must not strip kv_rw via RwToRo while pending imports need those state cells"
+    );
+}
+
+/// Regression for `#1373` strict non-overlapping `RoToRw` / `RwToRo` hysteresis:
+/// with 8 active writing hybrid decode requests holding live `64.39 MiB` recurrent-state pages
+/// (so `upcoming_overwritten_checkpoint_places` demands 8 future state cells = 2 segments) while
+/// `kv_rw` holds 4 free state cells (1 segment) and zero unplaced `Grow`/import demand:
+/// - proactive `refill()` must emit ZERO `RoToRw` expansions (`D_expand` excludes hypothetical
+///   simultaneous future checkpoints so `RoToRw` never inflates `kv_rw` into `RwToRo`'s threshold),
+/// - `dual_rw_reserve_bytes` and `writable_unmet` must still retain full checkpoint headroom and
+///   refuse `RwToRo` (`D_expand ⊂ D_retain`), proving a strict zero-oscillation deadband.
+#[test]
+fn hybrid_ro_to_rw_and_rw_to_ro_satisfy_strict_non_overlapping_hysteresis() {
+    let HybridDualFixture {
+        mut sched,
+        mut pool,
+        out_rx,
+        stamped,
+        seg,
+        small_page,
+        kv_page,
+        state_page,
+    } = make_hybrid_dual_scheduler(6, 244);
+    sched.policy.budget.prefix_caching = true;
+
+    // Admit 8 writing decode requests (16 prompt tokens each -> all 8 fit in one 256-token prefill
+    // batch and within 6 segments' 24 state cells during `write = true` admission), settle their
+    // `Attach` + initial `Grow` so every request holds its live overwritten stray `(class=1,
+    // pos=0)` with zero in-flight `Grow`s.
+    let mut next_slot = 0u32;
+    for i in 0..8u64 {
+        let mut req = gen_req(400 + i, 16, false);
+        if let proto::request::Request::Generation(ref mut body) = req {
+            body.cache.write = true;
+        }
+        sched.apply(Message::AddRequest(
+            req,
+            std::num::NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+    }
+    let count_live_writers = |sched: &Scheduler| {
+        (0..8u64)
+            .filter(|&i| {
+                sched
+                    .requests
+                    .get(&proto::request::RequestId(400 + i))
+                    .is_some_and(|e| e.binding.writes && e.binding.strays.contains(&(1, 0)))
+            })
+            .count()
+    };
+    for _ in 0..100 {
+        sched.step();
+        flush_stamped(&mut sched, &stamped);
+        let reqs = drain_requests(&mut pool);
+        let empty = reqs.is_empty();
+        for (id, req) in reqs {
+            match req {
+                Request::Attach { .. } => {
+                    let slot = next_slot;
+                    next_slot += 1;
+                    push_completion(&mut pool, id, Completion::Attached { slot });
+                }
+                Request::Grow { items, .. } => {
+                    for (owner, reaches) in items {
+                        let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                        let mut blocks = Vec::new();
+                        for &(class, reach) in &reaches {
+                            if class == 1 {
+                                for pos in 0..=reach {
+                                    blocks.push((
+                                        1,
+                                        pos,
+                                        vec![Page {
+                                            arena: 0,
+                                            offset: 0,
+                                            bytes: state_page,
+                                        }],
+                                    ));
+                                }
+                            } else {
+                                for pos in 0..reach {
+                                    blocks.push((
+                                        0,
+                                        pos,
+                                        vec![
+                                            Page {
+                                                arena: 0,
+                                                offset: 0,
+                                                bytes: small_page,
+                                            },
+                                            Page {
+                                                arena: 0,
+                                                offset: state_page,
+                                                bytes: kv_page,
+                                            },
+                                        ],
+                                    ));
+                                }
+                            }
+                        }
+                        push_completion(
+                            &mut pool,
+                            id,
+                            Completion::Place {
+                                owner,
+                                through,
+                                blocks,
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        if count_live_writers(&sched) == 8 && sched.control.growing_is_empty() {
+            break;
+        }
+        if empty {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert_eq!(
+        count_live_writers(&sched),
+        8,
+        "all 8 hybrid decode requests must hold their live overwritten state page"
+    );
+    // Populate `kv_rw` (6 segments = 24 cells) with 1 small + 1 KV + 18 state cells (20 occupied,
+    // 4 free state cells = 1 segment free, strictly below the 8 upcoming checkpoints = 2 segments).
+    populate_hybrid_rw_cells(
+        &mut sched, &mut pool, 1, small_page, kv_page, state_page, 18,
+    );
+    let _ = out_rx.try_iter().count();
+
+    assert_eq!(
+        sched
+            .upcoming_overwritten_checkpoint_places(0)
+            .get(&(0, state_page, 64)),
+        8,
+        "8 active writing decode requests must report 8 upcoming overwritten checkpoints"
+    );
+    assert!(
+        sched.dual_rw_active_demand(0).is_empty(),
+        "with zero unplaced Grow/import demand, dual_rw_active_demand must stay empty"
+    );
+
+    // 1. Proactive `refill()` must NOT emit `RoToRw` despite 4 free cells < 8 upcoming checkpoints.
+    sched.refill();
+    assert!(
+        out_rx.try_iter().all(|out| !matches!(
+            out,
+            Output::ExpandArena {
+                target: 0,
+                donor: 1,
+                ..
+            }
+        )),
+        "proactive refill must not fire RoToRw for hypothetical simultaneous future checkpoints"
+    );
+
+    // 2. Simultaneously, `RwToRo` retention (`dual_rw_reserve_bytes` + `writable_unmet`) MUST still
+    //    protect all 8 upcoming checkpoints (`ceil(8 / 4) = 2` state segments + 1 small + 1 KV =
+    //    `4 * seg`) and refuse shrinking `kv_rw` into `kv_ro`.
+    assert_eq!(
+        sched.dual_rw_reserve_bytes(0),
+        4 * seg,
+        "dual_rw_reserve_bytes must keep full 8-checkpoint retention across RwToRo"
+    );
+    assert!(
+        sched.writable_unmet(0, seg, 1),
+        "writable_unmet must refuse RwToRo while 8 upcoming checkpoints exceed post-shrink cells"
+    );
+    assert_eq!(
+        sched.grow_immutable(1, seg, sched.dual_rw_reserve_bytes(0)),
+        super::arenas::ImmutableGrowth::Evict,
+        "grow_immutable must refuse RwToRo inside the non-overlapping hysteresis deadband"
     );
 }

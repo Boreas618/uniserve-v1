@@ -2645,14 +2645,15 @@ impl Scheduler {
     ///   `handoff.imports`),
     /// - active unsubmitted / shortage-waiting `handoff.imports` (`Handoff` and `Moving`
     ///   transfers),
-    /// - requests parked in shortage wait (`Serving::is_shortage_waiting`),
-    /// - waiting continuations queued in `self.requests.waiting` (`lend.is_some()`), and
-    /// - upcoming overwritten-context checkpoints for active writing requests.
+    /// - requests parked in shortage wait (`Serving::is_shortage_waiting`), and
+    /// - waiting continuations queued in `self.requests.waiting` (`lend.is_some()`).
     ///
-    /// Unlike [`Self::writable_next_block_places`], excludes post-commit future appended blocks on
-    /// top of in-flight prefill `Grow`s whose full blocks publish into `kv_ro` upon commit, so
-    /// proactive `RoToRw` expansion fires only for real slab-class pressure rather than evicting
-    /// `kv_ro` ahead of a prefill that fits cleanly in `rw`.
+    /// Strictly narrower than [`Self::writable_next_block_places`] (which additionally retains
+    /// future next-block appended pages and every active writing request's upcoming overwritten
+    /// checkpoint to guard `RwToRo` shrinkage). Excluding hypothetical simultaneous future
+    /// checkpoints from the proactive `RoToRw` trigger establishes a physics-derived
+    /// non-overlapping deadband (`D_expand ⊂ D_retain < rw_keep < rw_high`) so `RoToRw` never
+    /// inflates `kv_rw` past `RwToRo`'s threshold and oscillates across block boundaries.
     pub(in crate::scheduler) fn dual_rw_active_demand(&self, rw: u32) -> Places {
         let mut demand = Places::default();
         for index in 0..self.groups.len() {
@@ -2664,7 +2665,6 @@ impl Scheduler {
         demand.add_all(&self.unsubmitted_import_places_in(rw), 1);
         demand.add_all(&self.deferred_shortage_places(rw), 1);
         demand.add_all(&self.waiting_continuation_places_in(rw), 1);
-        demand.add_all(&self.upcoming_overwritten_checkpoint_places(rw), 1);
         demand
     }
 
