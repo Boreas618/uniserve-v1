@@ -551,25 +551,6 @@ impl TierState {
         !self.listing.is_empty() || !self.pending_listings.is_empty()
     }
 
-    /// Whether any in-flight or mid-reconciliation pool `List` will forget evicted device blocks
-    /// (`Listing::Shrunk`, `Listing::Catalogue { forget: true, .. }`, or a post-drain relisting
-    /// `Listing::Arrival`), excluding purely additive `Listing::Catalogue { forget: false, .. }`
-    /// refreshes such as temporary switch-host attachment.
-    pub(in crate::scheduler) fn has_pending_forgetting_listings(&self) -> bool {
-        self.listing.iter().any(|entry| match entry {
-            Listing::Shrunk => true,
-            Listing::Catalogue { forget, .. } => *forget,
-            Listing::Arrival { .. } => self.relist,
-        }) || self
-            .pending_listings
-            .iter()
-            .any(|pending| match pending.kind {
-                PendingListingKind::Shrunk => true,
-                PendingListingKind::Catalogue { forget, .. } => forget,
-                PendingListingKind::Arrival { relist, .. } => relist,
-            })
-    }
-
     /// Whether request `id` is currently waiting for an emitted arrival `List` (either in flight
     /// with the pool or mid-reconciliation in [`Self::pending_listings`]).
     pub(in crate::scheduler) fn is_awaiting_arrival_list(

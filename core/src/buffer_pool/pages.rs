@@ -1570,6 +1570,11 @@ impl BufferPool {
 
     /// Computes the exact arena conflict scope of `request` on `queue` for [`crate::PoolGate`]
     /// per-arena deferral and bypass decisions.
+    ///
+    /// Every [`crate::storage::Request`] variant is matched exhaustively so non-allocating or
+    /// arena-scoped operations never silently fall back to [`crate::pool_gate::RequestArenas::All`]
+    /// and collapse per-arena isolation during a concurrent shrinking `SetTarget` on another arena
+    /// (for example `kv_ro` shrinking while `kv_rw` serves online `Grow`/`Import`/`Release` steps).
     pub fn request_arenas(
         &self,
         queue: QueueId,
@@ -1580,7 +1585,8 @@ impl BufferPool {
     {
         let client = queue.0;
         match request {
-            crate::storage::Request::SetTarget { arena, .. } => {
+            crate::storage::Request::SetTarget { arena, .. }
+            | crate::storage::Request::Lease { arena } => {
                 let mut v: Vec<u32> = Vec::with_capacity(1);
                 v.push(*arena);
                 crate::pool_gate::RequestArenas::Only(v)
@@ -1698,7 +1704,147 @@ impl BufferPool {
                     crate::pool_gate::RequestArenas::All
                 }
             }
-            _ => crate::pool_gate::RequestArenas::All,
+            crate::storage::Request::Clone { owner, class, .. }
+            | crate::storage::Request::Load { owner, class, .. }
+            | crate::storage::Request::Replicate { owner, class, .. } => {
+                let group = match self.workload.owners_find(client, *owner) {
+                    Some(oidx) => self.workload.owners.val_at(oidx).group,
+                    None => return crate::pool_gate::RequestArenas::All,
+                };
+                match self.workload.region(client, group, *class) {
+                    Ok(r) => {
+                        let mut v: Vec<u32> = Vec::with_capacity(1);
+                        v.push(r as u32);
+                        crate::pool_gate::RequestArenas::Only(v)
+                    }
+                    Err(_) => crate::pool_gate::RequestArenas::All,
+                }
+            }
+            crate::storage::Request::Store { group, keys, .. } => {
+                if self.workload.groups_find(client, *group).is_none() {
+                    return crate::pool_gate::RequestArenas::All;
+                }
+                let mut arenas: Vec<u32> = Vec::new();
+                let mut i: usize = 0;
+                while i < keys.len()
+                    invariant
+                        self.inv(),
+                        0 <= i <= keys@.len(),
+                    decreases keys@.len() - i,
+                {
+                    if let Some(cidx) = self.store.cache.find(&keys[i]) {
+                        let class = self.store.cache.val_at(cidx).class;
+                        let r_opt = if let Some(ro) =
+                            self.workload.immutable_region(client, *group, class)
+                        {
+                            Some(ro as u32)
+                        } else if let Ok(r) = self.workload.region(client, *group, class) {
+                            Some(r as u32)
+                        } else {
+                            None
+                        };
+                        if let Some(r) = r_opt {
+                            let mut seen = false;
+                            let mut k: usize = 0;
+                            while k < arenas.len()
+                                invariant
+                                    0 <= k <= arenas@.len(),
+                                decreases arenas@.len() - k,
+                            {
+                                if arenas[k] == r {
+                                    seen = true;
+                                    break;
+                                }
+                                k = k + 1;
+                            }
+                            if !seen {
+                                arenas.push(r);
+                            }
+                        }
+                    }
+                    i = i + 1;
+                }
+                crate::pool_gate::RequestArenas::Only(arenas)
+            }
+            crate::storage::Request::Release { owner, class, .. } => {
+                let group = match self.workload.owners_find(client, *owner) {
+                    Some(oidx) => self.workload.owners.val_at(oidx).group,
+                    None => return crate::pool_gate::RequestArenas::Only(Vec::new()),
+                };
+                match self.workload.region(client, group, *class) {
+                    Ok(r) => {
+                        let mut v: Vec<u32> = Vec::with_capacity(1);
+                        v.push(r as u32);
+                        crate::pool_gate::RequestArenas::Only(v)
+                    }
+                    Err(_) => crate::pool_gate::RequestArenas::Only(Vec::new()),
+                }
+            }
+            crate::storage::Request::Detach { owner, .. }
+            | crate::storage::Request::Lend { owner, .. } => {
+                let group = match self.workload.owners_find(client, *owner) {
+                    Some(oidx) => self.workload.owners.val_at(oidx).group,
+                    None => return crate::pool_gate::RequestArenas::Only(Vec::new()),
+                };
+                let gidx = match self.workload.groups_find(client, group) {
+                    Some(i) => i,
+                    None => return crate::pool_gate::RequestArenas::Only(Vec::new()),
+                };
+                let grp = self.workload.groups.val_at(gidx);
+                let mut arenas: Vec<u32> = Vec::new();
+                arenas.push(grp.slots as u32);
+                let mut c: usize = 0;
+                while c < grp.regions.len()
+                    invariant
+                        0 <= c <= grp.regions@.len(),
+                    decreases grp.regions@.len() - c,
+                {
+                    if grp.regions[c].len() > 0 {
+                        // Primary mutable region (`regions[c][0]` = `kv_rw`): preserves causal
+                        // ordering behind `kv_rw` `Import`/`SetTarget` without conflicting with
+                        // concurrent `kv_ro` (`regions[c][1]`) shrinks.
+                        let r = grp.regions[c][0] as u32;
+                        let mut seen = false;
+                        let mut k: usize = 0;
+                        while k < arenas.len()
+                            invariant
+                                0 <= k <= arenas@.len(),
+                            decreases arenas@.len() - k,
+                        {
+                            if arenas[k] == r {
+                                seen = true;
+                                break;
+                            }
+                            k = k + 1;
+                        }
+                        if !seen {
+                            arenas.push(r);
+                        }
+                    }
+                    c = c + 1;
+                }
+                crate::pool_gate::RequestArenas::Only(arenas)
+            }
+            // Non-allocating completion, host-only, and metadata requests never allocate device
+            // KV/slot pages or raise any arena extent; per-owner causality against deferred
+            // requests is enforced independently by `PoolGate::owners_conflict`.
+            crate::storage::Request::Finish { .. }
+            | crate::storage::Request::Save { .. }
+            | crate::storage::Request::Restore { .. }
+            | crate::storage::Request::Prefetch { .. }
+            | crate::storage::Request::EvictHost { .. }
+            | crate::storage::Request::List
+            | crate::storage::Request::Owners
+            | crate::storage::Request::Take { .. }
+            | crate::storage::Request::SwapOut { .. }
+            | crate::storage::Request::Admission { .. }
+            | crate::storage::Request::Seal { .. } => {
+                crate::pool_gate::RequestArenas::Only(Vec::new())
+            }
+            crate::storage::Request::Evict { .. }
+            | crate::storage::Request::Reply { .. }
+            | crate::storage::Request::Moved { .. }
+            | crate::storage::Request::Instance => crate::pool_gate::RequestArenas::All,
         }
     }
 
