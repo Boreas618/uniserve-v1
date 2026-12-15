@@ -13760,3 +13760,195 @@ fn hybrid_ro_to_rw_and_rw_to_ro_satisfy_strict_non_overlapping_hysteresis() {
         "grow_immutable must refuse RwToRo inside the non-overlapping hysteresis deadband"
     );
 }
+
+/// Regression for `#1412` (`S6` coalesced `RoToRw` sizing without hysteresis violation):
+/// with 8 active writing hybrid decode requests (8 upcoming `64.39 MiB` checkpoints = 2 segments)
+/// and `kv_rw` full (0 free state cells):
+/// - with zero unplaced demand, proactive `refill()` still emits ZERO `RoToRw` (deadband intact),
+/// - once a concrete 1-page shortage fires (`expand_dual_mutable_for_shortage`), `RoToRw` coalesces
+///   the triggered flight to the full retained working-set deficit (`2` segments instead of serial
+///   `1`-segment trickles), and
+/// - after `kv_rw` grows `6 -> 8` segments, `grow_immutable` still refuses `RwToRo` (strictly
+///   below `rw_keep < rw_high`, zero oscillation).
+#[test]
+fn hybrid_triggered_ro_to_rw_coalesces_retained_working_set_without_crossing_rw_to_ro() {
+    let HybridDualFixture {
+        mut sched,
+        mut pool,
+        out_rx,
+        stamped,
+        seg,
+        small_page,
+        kv_page,
+        state_page,
+    } = make_hybrid_dual_scheduler(6, 244);
+    sched.policy.budget.prefix_caching = true;
+
+    let mut next_slot = 0u32;
+    for i in 0..8u64 {
+        let mut req = gen_req(500 + i, 16, false);
+        if let proto::request::Request::Generation(ref mut body) = req {
+            body.cache.write = true;
+        }
+        sched.apply(Message::AddRequest(
+            req,
+            std::num::NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+    }
+    let count_live_writers = |sched: &Scheduler| {
+        (0..8u64)
+            .filter(|&i| {
+                sched
+                    .requests
+                    .get(&proto::request::RequestId(500 + i))
+                    .is_some_and(|e| e.binding.writes && e.binding.strays.contains(&(1, 0)))
+            })
+            .count()
+    };
+    for _ in 0..100 {
+        sched.step();
+        flush_stamped(&mut sched, &stamped);
+        let reqs = drain_requests(&mut pool);
+        let empty = reqs.is_empty();
+        for (id, req) in reqs {
+            match req {
+                Request::Attach { .. } => {
+                    let slot = next_slot;
+                    next_slot += 1;
+                    push_completion(&mut pool, id, Completion::Attached { slot });
+                }
+                Request::Grow { items, .. } => {
+                    for (owner, reaches) in items {
+                        let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                        let mut blocks = Vec::new();
+                        for &(class, reach) in &reaches {
+                            if class == 1 {
+                                for pos in 0..=reach {
+                                    blocks.push((
+                                        1,
+                                        pos,
+                                        vec![Page {
+                                            arena: 0,
+                                            offset: 0,
+                                            bytes: state_page,
+                                        }],
+                                    ));
+                                }
+                            } else {
+                                for pos in 0..reach {
+                                    blocks.push((
+                                        0,
+                                        pos,
+                                        vec![
+                                            Page {
+                                                arena: 0,
+                                                offset: 0,
+                                                bytes: small_page,
+                                            },
+                                            Page {
+                                                arena: 0,
+                                                offset: state_page,
+                                                bytes: kv_page,
+                                            },
+                                        ],
+                                    ));
+                                }
+                            }
+                        }
+                        push_completion(
+                            &mut pool,
+                            id,
+                            Completion::Place {
+                                owner,
+                                through,
+                                blocks,
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        if count_live_writers(&sched) == 8 && sched.control.growing_is_empty() {
+            break;
+        }
+        if empty {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert_eq!(count_live_writers(&sched), 8);
+
+    // Fill all 24 cells of `kv_rw` (6 segments = 1 small + 1 KV + 22 state cells -> 0 free state
+    // slots).
+    populate_hybrid_rw_cells(
+        &mut sched, &mut pool, 1, small_page, kv_page, state_page, 22,
+    );
+    let _ = out_rx.try_iter().count();
+
+    // 1. With zero unplaced demand, proactive `refill()` still emits ZERO `RoToRw`.
+    assert!(sched.dual_rw_active_demand(0).is_empty());
+    sched.refill();
+    assert!(
+        out_rx.try_iter().all(|out| !matches!(
+            out,
+            Output::ExpandArena {
+                target: 0,
+                donor: 1,
+                ..
+            }
+        )),
+        "proactive refill must remain silent when dual_rw_active_demand is empty"
+    );
+
+    // 2. Once a concrete 1-page shortage fires on `kv_rw`, `expand_dual_mutable_for_shortage` must
+    //    coalesce the flight to the full retained working-set deficit (`2` segments for all 8
+    //    upcoming checkpoints, rather than a `1`-segment trickle).
+    let mut one_state_page = super::serving::Places::default();
+    one_state_page.add((0, state_page, 64), 1);
+    sched
+        .expand_dual_mutable_for_shortage(0, &one_state_page)
+        .unwrap();
+    let expand_units = out_rx
+        .try_iter()
+        .find_map(|out| match out {
+            Output::ExpandArena {
+                target: 0,
+                donor: 1,
+                units,
+                ..
+            } => Some(units),
+            _ => None,
+        })
+        .expect("concrete 1-page shortage on full kv_rw must emit RoToRw ExpandArena");
+    assert_eq!(
+        expand_units, 2,
+        "triggered RoToRw must coalesce the full 8-checkpoint working-set deficit (2 segments)"
+    );
+
+    // 3. Apply the 2-segment shift (`ro: 244 -> 242`, `rw: 6 -> 8`) and verify `RwToRo` still
+    //    refuses to reclaim `kv_rw` (strictly below `rw_keep < rw_high`).
+    let (tx_ro, rx_ro) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Resize(1, 242, tx_ro));
+    let (tx_rw, rx_rw) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Resize(0, 8, tx_rw));
+    sched.step();
+    for (id, req) in drain_requests(&mut pool) {
+        match req {
+            Request::SetTarget { arena, bytes } => {
+                push_completion(&mut pool, id, Completion::Resized { bytes });
+                let _ = arena;
+            }
+            Request::Lease { .. } => push_completion(&mut pool, id, Completion::Done),
+            _ => {}
+        }
+    }
+    sched.step();
+    assert_eq!(rx_ro.try_recv().ok(), Some(242));
+    assert_eq!(rx_rw.try_recv().ok(), Some(8));
+    assert_eq!(
+        sched.grow_immutable(1, seg, sched.dual_rw_reserve_bytes(0)),
+        super::arenas::ImmutableGrowth::Evict,
+        "coalesced RoToRw must stay strictly below RwToRo threshold with zero bounce"
+    );
+}

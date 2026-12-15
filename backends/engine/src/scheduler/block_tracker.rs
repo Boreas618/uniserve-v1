@@ -150,6 +150,18 @@ impl PublishTable {
         self.by_owner.is_empty()
     }
 
+    /// Next monotonic publish id to be assigned; every unanswered entry currently registered in
+    /// this table has `pub_id < next_id()`.
+    pub(super) fn next_id(&self) -> u64 {
+        self.next_id
+    }
+
+    /// Whether any unanswered `Publish` registered strictly before `watermark` (`pub_id <
+    /// watermark`) is still in flight.
+    pub(super) fn has_pending_before(&self, watermark: u64) -> bool {
+        watermark > 0 && self.entries.keys().any(|&id| id < watermark)
+    }
+
     /// Resolves the oldest unanswered commit for `(owner, class, at)` with `identity`, updating
     /// all secondary indices atomically.
     pub(super) fn complete_commit(

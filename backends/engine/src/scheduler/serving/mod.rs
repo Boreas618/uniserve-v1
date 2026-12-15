@@ -2667,7 +2667,12 @@ impl Scheduler {
                                     }
                                 };
                                 if can_grow {
-                                    self.expand_arena(rw, missing_bytes);
+                                    let target_bytes =
+                                        self.places_deficit_bytes(rw, &unplaced).max(missing_bytes);
+                                    let returning_rw = self.dual_rw_returning(rw);
+                                    let lack_bytes =
+                                        self.dual_rw_expand_bytes(rw, target_bytes, &returning_rw);
+                                    self.expand_arena(rw, lack_bytes);
                                 }
                             }
                         }
