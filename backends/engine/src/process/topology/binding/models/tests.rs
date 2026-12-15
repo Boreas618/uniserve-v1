@@ -282,6 +282,25 @@ impl Bench {
     fn mapped(&self) -> u64 {
         service::lock(&self.graphs).mapped()
     }
+
+    /// Drops every GPU resource and flushes deferred `cuda-reclaim` budget releases while the
+    /// in-process Storage Server and head claim are still alive, so no deferred `reserve(0)`
+    /// races server shutdown and leaks into process-wide `platform::reclaim` failures.
+    fn close(self, background: &platform::Background) {
+        let Self {
+            binding,
+            graphs,
+            client,
+            dropped,
+            region,
+            _head,
+            _server,
+            _directory,
+        } = self;
+        drop((region, dropped, binding, graphs, client));
+        platform::reclaim::flush(background).unwrap();
+        drop((_head, _server, _directory));
+    }
 }
 
 /// The commit of a generation that changed the rank's model gives back the weights only the
@@ -309,19 +328,30 @@ fn a_commit_keeps_what_a_kept_graph_holds_until_it_lets_go() {
         assert_eq!(bench.mapped(), mapped);
         assert_eq!(service::lock(&bench.graphs).retiring(), 1);
 
-        // The graph lets go: the region goes back at the pool's next operation.
+        // The graph lets go: the region goes back at the pool's next operation. Keep `_head` and
+        // `_server` alive until `graphs` drops and `VirtualPool::drop`'s deferred `reserve(0)` is
+        // flushed.
         let Bench {
+            binding,
             graphs,
+            client,
             region,
             dropped,
-            ..
+            _head,
+            _server,
+            _directory,
         } = bench;
         let kept = region.bytes();
         drop((region, dropped));
-        let mut pool = service::lock(&graphs);
-        pool.reap(background).unwrap();
-        assert_eq!(pool.retiring(), 0);
-        assert_eq!(pool.mapped(), mapped - kept);
+        {
+            let mut pool = service::lock(&graphs);
+            pool.reap(background).unwrap();
+            assert_eq!(pool.retiring(), 0);
+            assert_eq!(pool.mapped(), mapped - kept);
+        }
+        drop((binding, graphs, client));
+        platform::reclaim::flush(background).unwrap();
+        drop((_head, _server, _directory));
     });
 }
 
@@ -354,5 +384,6 @@ fn a_failed_discard_keeps_the_generation_s_region_and_models() {
         platform::reclaim::flush(background).unwrap();
         assert!(bench.mapped() < mapped);
         assert!(retained(&bench.client, device) < retained_before);
+        bench.close(background);
     });
 }
