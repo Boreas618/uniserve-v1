@@ -2463,18 +2463,21 @@ impl Graphs {
             self.want(key);
             replay_key = None;
         }
-        // Complete all fallible preparation for BOTH graph replay and eager fallback BEFORE
-        // entering `enter_consensus`, because consensus can downgrade `GraphLaunch -> Eager` and
-        // any post-rendezvous error would strand peer ranks inside NCCL.
-        let (backend_dev, mut graph_copies) = if let Some(key) = &replay_key {
+        // Complete all fallible preparation for the voted path BEFORE entering `enter_consensus`
+        // so any validation/lease error surfaces before peer ranks rendezvous. Hot `GraphLaunch`
+        // steps skip building `prepare_eager_copies` and `lend_values` on the fast path; if a
+        // peer rank downgrades consensus to `Eager` during a cold capture, `prepare_graph_copies`
+        // already validated `(slot, inputs_at, copy_bytes)` and the rare eager branch prepares
+        // its copies and host values lazily right before launching.
+        let (backend_dev, mut graph_copies, mut eager_copies) = if let Some(key) = &replay_key {
             let dev = backend(&cuda.stream)?;
             let copies = self.prepare_graph_copies(slot, key, copy_bytes)?;
-            (Some(dev), Some(copies))
+            (Some(dev), Some(copies), None)
         } else {
-            (None, None)
+            let copies = self.prepare_eager_copies(slot, copy_bytes)?;
+            self.lend_values(&cuda.launching, slot)?;
+            (None, None, Some(copies))
         };
-        let eager_copies = self.prepare_eager_copies(slot, copy_bytes)?;
-        self.lend_values(&cuda.launching, slot)?;
         let held = self.launch_leases(cuda)?;
 
         let (step, align) = self.take_launch_meta();
@@ -2498,7 +2501,6 @@ impl Graphs {
 
         match resolved {
             StepExecution::GraphLaunch => {
-                drop(eager_copies);
                 let key = replay_key.take().ok_or_else(|| {
                     Error::Invariant(format!(
                         "collective launch barrier resolved GraphLaunch for uncaptured bucket \
@@ -2522,6 +2524,14 @@ impl Graphs {
             }
             StepExecution::Eager => {
                 drop(graph_copies);
+                let eager_copies = match eager_copies.take() {
+                    Some(copies) => copies,
+                    None => {
+                        let copies = self.prepare_eager_copies(slot, copy_bytes)?;
+                        self.lend_values(&cuda.launching, slot)?;
+                        copies
+                    }
+                };
                 self.launch_eager_prepared(
                     cuda,
                     runner,

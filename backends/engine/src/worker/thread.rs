@@ -1723,9 +1723,17 @@ impl Thread {
             }
         }
         let writing = service::span::now();
-        // The table writes and resets every runner issued on its stream end with the batch,
-        // whichever runner serves it.
-        let written = match self.write_tables() {
+        // When a single runner executes a non-empty token forward on its serving stream, that
+        // stream's D2H output observation strictly follows the table writes enqueued ahead of it,
+        // so we skip recording and synchronously waiting on a redundant same-stream CUDA event.
+        // Multi-runner, empty, media, and join batches still record an explicit event behind every
+        // runner's table writes.
+        let same_stream_tables = self.runners.len() == 1
+            && forwards(&batch)
+            && !empty(&batch)
+            && batch.media.is_empty()
+            && !batch.shape.is_expert_join();
+        let written = match self.write_tables_for(!same_stream_tables) {
             Ok(written) => written,
             Err(error) => {
                 if let Some(ticket) = prepare.take() {
@@ -1837,7 +1845,19 @@ impl Thread {
             }
         }
 
+        let launching = Instant::now();
+        let sync_step = (forwards(&batch) && !empty(&batch)).then(|| {
+            let end = self
+                .step_times
+                .get(&step_shape(index, &batch))
+                .map(|&launch_to_landing| launching + launch_to_landing);
+            self.launcher.issue(end)
+        });
         let output = self.runners[index].execute(&batch, &self.tables);
+        let step_issued = sync_step
+            .as_ref()
+            .map(platform::step_slack::Step::issued_at);
+        drop(sync_step);
         let result = self.ended(
             index,
             &batch,
@@ -1846,6 +1866,21 @@ impl Thread {
             copies,
             queued,
         )?;
+        if let Some(step_issued) = step_issued {
+            let launch_to_landing = Duration::from_micros(result.value.0.timing.device_us);
+            if !launch_to_landing.is_zero() {
+                self.step_times
+                    .insert(step_shape(index, &batch), launch_to_landing);
+            }
+            let serving_gpu_exec = result.value.0.timing.serving_gpu_exec();
+            if !serving_gpu_exec.is_zero()
+                && let Some(device) = self.device
+                && let Some(slots) = crate::process::control::host::current_sanitizer_slots()
+            {
+                let completed_at = (step_issued + launch_to_landing).min(Instant::now());
+                slots.record_serving_step_at(device, serving_gpu_exec, completed_at);
+            }
+        }
         drop(guard);
         Ok(ControlFlow::Break(result))
     }
@@ -2094,13 +2129,21 @@ impl Thread {
     /// What a runner's table write fails with; the failed job observes the device before it
     /// gives anything up.
     fn write_tables(&mut self) -> Result<Event<Pending>> {
+        self.write_tables_for(true)
+    }
+
+    fn write_tables_for(&mut self, record_event: bool) -> Result<Event<Pending>> {
         let mut written = Event::empty();
         if !self.tables.has_pending() {
             return Ok(written);
         }
 
         for runner in &mut self.runners {
-            written.join(runner.write_tables(&self.tables)?);
+            if record_event {
+                written.join(runner.write_tables(&self.tables)?);
+            } else {
+                runner.write_tables_unrecorded(&self.tables)?;
+            }
         }
         self.tables.mark_written();
         Ok(written)

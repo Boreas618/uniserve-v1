@@ -25,6 +25,10 @@ pub struct RunnerOptions {
     pub expert_capacity: u32,
     /// Intermediate step token capacity (`moe_config.beside_rows`) for an expert-parallel union.
     pub expert_beside: u32,
+    /// Explicit deployment `max_num_batched_tokens` budget when configured, allowing the default
+    /// eager prefill ladder (when `prefill_token_sizes` is `None`) to extend up to that budget
+    /// without ever stretching to an unbounded `max_model_len`.
+    pub prefill_budget: Option<u32>,
 }
 
 /// Reads the deployment's [`RunnerOptions`] from the runner host.
@@ -175,17 +179,24 @@ fn function_flags(function: &str) -> u8 {
 // The bucket ladder
 // ---------------------------------------------------------------------------
 
+/// Largest default prefill token tier captured as a CUDA graph when
+/// `cuda_graph_config.prefill_token_sizes` is omitted. Larger prepared prefill tiers execute
+/// eagerly without multiplying graph pool memory while keeping scheduler token ceilings full.
+pub const DEFAULT_PREFILL_GRAPH_MAX_TOKENS: u32 = 512;
+
 /// Default decode/verification row sizes when `cuda_graph_config.decode_batch_sizes` is omitted:
-/// a compact power-of-two ladder `[1, 2, 4, 8, 16, 32, 64, 128]` avoiding dense graph explosion.
+/// exact powers of two for small batches plus intermediate steps above 16 (`<= 1.25x` worst-case
+/// padding waste) without dense graph explosion.
 pub fn default_decode_rows() -> Vec<u32> {
-    (0..=7).map(|exp| 1u32 << exp).collect()
+    vec![1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 80, 96, 112, 128]
 }
 
-/// Default prefill token sizes when `cuda_graph_config.prefill_token_sizes` is omitted: compact
-/// power-of-two hot ladder `[16, 32, 64, 128, 256, 512]`. Larger compute-bound prefills execute
-/// eagerly rather than multiplying graph memory.
+/// Default prefill token sizes prepared when `cuda_graph_config.prefill_token_sizes` is omitted:
+/// power-of-two ladder `[16..=8192]` matching the default batched-token budget. Hot tiers up to
+/// [`DEFAULT_PREFILL_GRAPH_MAX_TOKENS`] are captured as CUDA graphs by [`GraphRunner::warm_up`];
+/// larger compute-bound prefills execute eagerly rather than clamping the scheduler to 512 tokens.
 pub fn default_prefill_tokens() -> Vec<u32> {
-    (4..=9).map(|exp| 1u32 << exp).collect()
+    (4..=13).map(|exp| 1u32 << exp).collect()
 }
 
 /// The microbatches of each shape of an expert union: two for a shape whose rows continue from
@@ -228,14 +239,38 @@ pub fn plan_buckets(
         functions
     };
 
-    let mut decode_rows = opts
-        .decode_batch_sizes
-        .clone()
-        .unwrap_or_else(default_decode_rows);
-    let mut prefill_tokens = opts
-        .prefill_token_sizes
-        .clone()
-        .unwrap_or_else(default_prefill_tokens);
+    let mut decode_rows = match &opts.decode_batch_sizes {
+        Some(explicit) => explicit.clone(),
+        None => {
+            let mut rows = default_decode_rows();
+            let mut next = rows.last().copied().unwrap_or(128).saturating_mul(2);
+            while next > 0 && next < limits.requests {
+                rows.push(next);
+                next = next.saturating_mul(2);
+            }
+            if limits.requests > rows.last().copied().unwrap_or(0) {
+                rows.push(limits.requests);
+            }
+            rows
+        }
+    };
+    let mut prefill_tokens = match &opts.prefill_token_sizes {
+        Some(explicit) => explicit.clone(),
+        None => {
+            let mut tokens = default_prefill_tokens();
+            if let Some(budget) = opts.prefill_budget.map(|b| b.min(limits.tokens)) {
+                let mut next = tokens.last().copied().unwrap_or(8192).saturating_mul(2);
+                while next > 0 && next < budget {
+                    tokens.push(next);
+                    next = next.saturating_mul(2);
+                }
+                if budget > tokens.last().copied().unwrap_or(0) {
+                    tokens.push(budget);
+                }
+            }
+            tokens
+        }
+    };
     decode_rows.retain(|&size| size > 0 && size <= limits.requests);
     prefill_tokens.retain(|&size| size > 0 && size <= limits.tokens);
 
@@ -411,11 +446,34 @@ impl Runner for GraphRunner {
     }
 
     fn warm_up(&mut self, prepared: &[Bucket]) -> Result<Vec<Bucket>> {
+        // When the host explicitly passes `RunnerOptions` with `prefill_token_sizes: None` (and no
+        // explicit `only` filter is set), capture only compact prefill buckets up to
+        // `DEFAULT_PREFILL_GRAPH_MAX_TOKENS` while leaving larger prepared prefill tiers eager so
+        // compute-bound prefills run unchunked without inflating CUDA graph memory. When
+        // `runner_options()` is empty or `prefill_token_sizes` is `Some(...)`, capture every
+        // prepared tier.
+        let default_prefill_cap = if self.only.is_none() {
+            let raw = base::runner_options();
+            (!raw.is_empty())
+                .then(|| abi::decode::<RunnerOptions>(&raw).ok())
+                .flatten()
+                .filter(|opts| opts.prefill_token_sizes.is_none())
+                .map(|_| DEFAULT_PREFILL_GRAPH_MAX_TOKENS)
+        } else {
+            None
+        };
         let mut chosen: Vec<Bucket> = prepared
             .iter()
             .filter(|bucket| match &self.only {
                 Some(only) => only.iter().any(|wanted| same_shape(wanted, bucket)),
-                None => true,
+                None => match default_prefill_cap {
+                    Some(cap)
+                        if bucket.flags & (Bucket::PROGRESS | Bucket::JOIN | Bucket::HOST) == 0 =>
+                    {
+                        bucket.tokens <= cap
+                    }
+                    _ => true,
+                },
             })
             .cloned()
             .collect();
@@ -557,6 +615,7 @@ mod tests {
             drafts: 3,
             expert_capacity: 1024,
             expert_beside: 128,
+            ..RunnerOptions::default()
         };
         let planned = plan_buckets(&["verify", "prefill"], &limits(16, 1024), &opts, SPLIT_ROWS);
         // Max verify bucket has 8 rows * stride 4 = 32 tokens, so both `verify` and `expert_join`
@@ -641,5 +700,66 @@ mod tests {
         let planned = plan_buckets(&["decode", "prefill"], &limits(64, 1024), &opts, 2);
 
         assert!(planned.iter().all(|b| b.microbatches == 1));
+    }
+
+    #[test]
+    fn default_ladder_prepares_intermediate_decode_tiers_and_full_prefill_ceiling() {
+        let planned = plan_buckets(
+            &["decode", "prefill"],
+            &limits(256, 8192),
+            &RunnerOptions::default(),
+            SPLIT_ROWS,
+        );
+        let decode_rows: Vec<u32> = planned
+            .iter()
+            .filter(|b| b.function.as_ref() == "decode")
+            .map(|b| b.requests)
+            .collect();
+        assert_eq!(
+            decode_rows,
+            vec![1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 80, 96, 112, 128, 256]
+        );
+
+        let prefill_tokens: Vec<u32> = planned
+            .iter()
+            .filter(|b| b.function.as_ref() == "prefill")
+            .map(|b| b.tokens)
+            .collect();
+        assert_eq!(
+            prefill_tokens,
+            vec![16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192]
+        );
+
+        // An explicit `prefill_budget` (e.g. `max_num_batched_tokens = 16384`) extends the default
+        // prefill ladder up to it, while an unbounded `limits.tokens` (e.g. `max_model_len = 1M`)
+        // with `prefill_budget: None` stays bounded at `default_prefill_tokens()` max (8192).
+        let unbounded_len = plan_buckets(
+            &["decode", "prefill"],
+            &limits(64, 1_000_000),
+            &RunnerOptions::default(),
+            SPLIT_ROWS,
+        );
+        let unbounded_prefill_max = unbounded_len
+            .iter()
+            .filter(|b| b.function.as_ref() == "prefill")
+            .map(|b| b.tokens)
+            .max();
+        assert_eq!(unbounded_prefill_max, Some(8192));
+
+        let wide = plan_buckets(
+            &["decode", "prefill"],
+            &limits(64, 131_072),
+            &RunnerOptions {
+                prefill_budget: Some(16_384),
+                ..RunnerOptions::default()
+            },
+            SPLIT_ROWS,
+        );
+        let wide_prefill_max = wide
+            .iter()
+            .filter(|b| b.function.as_ref() == "prefill")
+            .map(|b| b.tokens)
+            .max();
+        assert_eq!(wide_prefill_max, Some(16_384));
     }
 }

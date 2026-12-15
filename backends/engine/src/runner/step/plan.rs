@@ -80,13 +80,14 @@ pub(crate) mod experts {
     /// Cluster-wide GPU collective lease shared by all in-process members of one expert union.
     ///
     /// Union rank 0 acquires the step lease (`Exclusive` fast path with zero extra RTT, or
-    /// `Contended` `AcquireStep` RPC) and publishes one `Arc<StepLeaseGuard>` per step so every
-    /// member retains a reference across its own GPU execution (`land` / `observe`). The final
-    /// member to finish GPU execution drops the `StepLeaseGuard` automatically.
+    /// `Contended` `AcquireStep` RPC) and publishes one `Arc<StepLeaseGuard>` per round keyed by
+    /// `round` so overlapping pipelined rounds never overwrite an unconsumed peer lease. Every
+    /// member retains a reference across its own GPU execution (`Flight` -> `land` / `observe`),
+    /// and the final member to finish drops the `StepLeaseGuard` automatically.
     pub(crate) struct UnionLease {
         holder: Arc<CollectiveLeaseHolder>,
         cancel: Option<Arc<CancelSignal>>,
-        current: std::sync::Mutex<Option<(u64, Arc<StepLeaseGuard>, usize)>>,
+        rounds: std::sync::Mutex<std::collections::BTreeMap<u64, (Arc<StepLeaseGuard>, usize)>>,
     }
 
     impl UnionLease {
@@ -97,7 +98,7 @@ pub(crate) mod experts {
             Arc::new(Self {
                 holder,
                 cancel,
-                current: std::sync::Mutex::new(None),
+                rounds: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             })
         }
 
@@ -105,27 +106,100 @@ pub(crate) mod experts {
             if peer_count == 0 {
                 return;
             }
-            let mut slot = service::lock(&self.current);
-            *slot = Some((round, Arc::clone(guard), peer_count));
+            let mut rounds = service::lock(&self.rounds);
+            rounds.insert(round, (Arc::clone(guard), peer_count));
         }
 
-        fn clear(&self) {
-            let mut slot = service::lock(&self.current);
-            *slot = None;
+        fn clear_round(&self, round: u64) {
+            let mut rounds = service::lock(&self.rounds);
+            rounds.remove(&round);
         }
 
         fn take_peer(&self, round: u64) -> Option<Arc<StepLeaseGuard>> {
-            let mut slot = service::lock(&self.current);
-            let (slot_round, guard, remaining) = slot.as_mut()?;
-            if *slot_round != round {
-                return None;
-            }
+            let mut rounds = service::lock(&self.rounds);
+            let (guard, remaining) = rounds.get_mut(&round)?;
             let cloned = Arc::clone(guard);
             *remaining = remaining.saturating_sub(1);
             if *remaining == 0 {
-                *slot = None;
+                rounds.remove(&round);
             }
             Some(cloned)
+        }
+    }
+
+    #[cfg(test)]
+    mod union_lease_tests {
+        use std::sync::{Arc, OnceLock};
+
+        use proto::process::{
+            CollectiveLeaseEvent, CollectiveLeaseRegistered, CollectiveLeaseRequest,
+            collective_lease_event, collective_lease_request,
+        };
+
+        use super::UnionLease;
+        use crate::process::control::collective_lease::{CollectiveLeaseClient, LeaseTransport};
+
+        struct InstantExclusiveTransport(OnceLock<Arc<CollectiveLeaseClient>>);
+
+        impl LeaseTransport for InstantExclusiveTransport {
+            fn send(&self, request: CollectiveLeaseRequest) -> std::result::Result<(), String> {
+                if let Some(collective_lease_request::Kind::Register(reg)) = request.kind
+                    && let Some(client) = self.0.get()
+                {
+                    let client = Arc::clone(client);
+                    std::thread::spawn(move || {
+                        client.handle_event(CollectiveLeaseEvent {
+                            kind: Some(collective_lease_event::Kind::Registered(
+                                CollectiveLeaseRegistered {
+                                    holder: reg.holder,
+                                    exclusive: true,
+                                },
+                            )),
+                        });
+                    });
+                }
+                Ok(())
+            }
+        }
+
+        /// Overlapping pipelined rounds on an expert union publish distinct per-round collective
+        /// leases so rank 0 entering round `N + 1` never overwrites an unconsumed peer lease for
+        /// round `N`, and clearing a failed round never disturbs a sibling round.
+        #[test]
+        fn union_lease_tracks_overlapping_pipelined_rounds_independently() {
+            let transport = Arc::new(InstantExclusiveTransport(OnceLock::new()));
+            let client =
+                CollectiveLeaseClient::new(Arc::clone(&transport) as Arc<dyn LeaseTransport>);
+            let _ = transport.0.set(Arc::clone(&client));
+            let holder = client.holder(vec![("h0".to_owned(), 0), ("h0".to_owned(), 1)]);
+            holder.activate(None).expect("holder activates exclusive");
+            let lease = UnionLease::new(Arc::clone(&holder), None);
+
+            let g0 = Arc::new(holder.try_acquire_fast().expect("fast lease for round 0"));
+            let g1 = Arc::new(holder.try_acquire_fast().expect("fast lease for round 1"));
+            lease.publish(0, &g0, 2);
+            lease.publish(1, &g1, 1);
+
+            let p0_a = lease.take_peer(0).expect("peer A takes round 0");
+            assert!(Arc::ptr_eq(&p0_a, &g0));
+            let p1 = lease.take_peer(1).expect("peer takes round 1");
+            assert!(Arc::ptr_eq(&p1, &g1));
+            assert!(lease.take_peer(1).is_none());
+
+            let p0_b = lease.take_peer(0).expect("peer B takes round 0");
+            assert!(Arc::ptr_eq(&p0_b, &g0));
+            assert!(lease.take_peer(0).is_none());
+
+            let g2 = Arc::new(holder.try_acquire_fast().expect("fast lease for round 2"));
+            let g3 = Arc::new(holder.try_acquire_fast().expect("fast lease for round 3"));
+            lease.publish(2, &g2, 1);
+            lease.publish(3, &g3, 1);
+            lease.clear_round(2);
+            assert!(lease.take_peer(2).is_none());
+            assert!(Arc::ptr_eq(
+                &lease.take_peer(3).expect("round 3 survives"),
+                &g3
+            ));
         }
     }
 
@@ -275,6 +349,13 @@ pub(crate) mod experts {
         /// execution on this rank has completed (or failed).
         pub(crate) fn release_step_lease(&mut self) {
             self.active_lease = None;
+        }
+
+        /// Transfers ownership of the active union step's collective lease into an asynchronous
+        /// `Flight` so the lease stays alive until GPU execution and readback land on the lander
+        /// thread while subsequent pipelined rounds agree and launch on the worker thread.
+        pub(crate) fn take_step_lease(&mut self) -> Option<Arc<StepLeaseGuard>> {
+            self.active_lease.take()
         }
 
         /// Creates the transport with the transport module `kernels` loaded, collectively: every member
@@ -574,7 +655,7 @@ pub(crate) mod experts {
                 if self.shape.rank == 0
                     && let Some(lease) = self.collective_lease.as_ref()
                 {
-                    lease.clear();
+                    lease.clear_round(round);
                 }
                 drop(fast_guard);
                 return Err(error);
@@ -604,7 +685,7 @@ pub(crate) mod experts {
                 if self.shape.rank == 0
                     && let Some(lease) = self.collective_lease.as_ref()
                 {
-                    lease.clear();
+                    lease.clear_round(round);
                 }
                 drop(fast_guard);
                 return Err(Error::Invariant(format!(
@@ -619,7 +700,7 @@ pub(crate) mod experts {
                 if self.shape.rank == 0
                     && let Some(lease) = self.collective_lease.as_ref()
                 {
-                    lease.clear();
+                    lease.clear_round(round);
                 }
                 drop(fast_guard);
                 return Ok(None);
@@ -651,14 +732,14 @@ pub(crate) mod experts {
                     let mut statuses = vec![0u8; self.group.size()];
                     if let Err(error) = self.group.all_gather_fixed(&[status], &mut statuses) {
                         if self.shape.rank == 0 {
-                            lease.clear();
+                            lease.clear_round(round);
                         }
                         drop(fast_guard);
                         return Err(error);
                     }
                     if statuses.first().copied().unwrap_or(0) == 0 {
                         if self.shape.rank == 0 {
-                            lease.clear();
+                            lease.clear_round(round);
                         }
                         drop(fast_guard);
                         let reason = rank0_err.unwrap_or_else(|| {

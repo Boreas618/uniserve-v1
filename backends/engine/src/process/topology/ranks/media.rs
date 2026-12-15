@@ -172,6 +172,7 @@ impl ModelRunner {
             page_size: 1,
             max_kv_len: self.engine_config().model.max_model_len,
             candidates: 0,
+            eager_large_prefill: false,
         })
     }
 

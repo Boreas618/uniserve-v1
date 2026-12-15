@@ -397,6 +397,7 @@ impl WasmRunner {
             drafts: proposed,
             expert_capacity: capacity,
             expert_beside: beside,
+            prefill_budget: None,
         };
         Self::plan_buckets(
             (builtins, module),
@@ -418,9 +419,24 @@ impl WasmRunner {
     ///
     /// What instantiating the modules fails with, and a `warm_up` that fails or captures a shape
     /// the base did not prepare.
+    #[cfg(test)]
     pub(crate) fn new<'a>(
         (builtins, module): (&Module, Option<&Module>),
         buckets: impl IntoIterator<Item = &'a Bucket>,
+        store: &Arc<crate::stats::Store>,
+        egress: Arc<dyn registry::Egress>,
+    ) -> Result<Self> {
+        Self::new_with_options((builtins, module), buckets, None, store, egress)
+    }
+
+    /// Like [`WasmRunner::new`], exposing encoded `options` through `RunnerHost::options` during
+    /// `warm_up` so built-in `GraphRunner` distinguishes omitted `prefill_token_sizes` (cap CUDA
+    /// graph capture at `DEFAULT_PREFILL_GRAPH_MAX_TOKENS` and execute larger prepared prefills
+    /// eagerly) from explicit prefill capture tiers.
+    pub(crate) fn new_with_options<'a>(
+        (builtins, module): (&Module, Option<&Module>),
+        buckets: impl IntoIterator<Item = &'a Bucket>,
+        options: Option<&RunnerOptions>,
         store: &Arc<crate::stats::Store>,
         egress: Arc<dyn registry::Egress>,
     ) -> Result<Self> {
@@ -431,7 +447,12 @@ impl WasmRunner {
             }
         }
 
+        let encoded_options = match options {
+            Some(opts) => hlse::abi::encode(opts).map_err(refused)?,
+            None => Vec::new(),
+        };
         let state = Arc::new(Mutex::new(State {
+            options: encoded_options,
             prepared: prepared.clone(),
             ..State::default()
         }));
@@ -714,5 +735,54 @@ mod tests {
             d1024.of("prefill", 11).unwrap(),
             Decision::Replay(shape(&prefill_1024).unwrap())
         );
+    }
+
+    #[test]
+    fn omitted_prefill_token_sizes_captures_compact_graphs_and_runs_large_prefill_eagerly() {
+        let decode_1 = Bucket::decode(1, true);
+        let prefill_512 = Bucket::step("prefill", crate::batch::StepMode::PREFILL_GREEDY, 8, 512);
+        let prefill_2048 = Bucket::step("prefill", crate::batch::StepMode::PREFILL_GREEDY, 8, 2048);
+        let prefill_8192 = Bucket::step("prefill", crate::batch::StepMode::PREFILL_GREEDY, 8, 8192);
+        let buckets = [
+            decode_1.clone(),
+            prefill_512.clone(),
+            prefill_2048.clone(),
+            prefill_8192.clone(),
+        ];
+
+        let store = Arc::new(crate::stats::Store::new());
+        let opts = RunnerOptions::default();
+        let mut policy = WasmRunner::new_with_options(
+            (builtins(), None),
+            buckets.iter(),
+            Some(&opts),
+            &store,
+            Arc::new(registry::Unreachable),
+        )
+        .unwrap();
+
+        assert!(policy.captures(&decode_1));
+        assert!(policy.captures(&prefill_512));
+        assert!(
+            !policy.captures(&prefill_2048),
+            "default omitted prefill tiers above 512 must stay eager"
+        );
+        assert!(
+            !policy.captures(&prefill_8192),
+            "default omitted prefill tiers above 512 must stay eager"
+        );
+        assert!(
+            policy.serves(&prefill_8192.shape()),
+            "large eager prefill tier must remain served so scheduler ceilings are not clamped"
+        );
+
+        let requests = [proto::request::RequestId(1)];
+        let d256 = policy.run("prefill", 256, &requests, 20).unwrap();
+        assert_eq!(
+            d256.of("prefill", 20).unwrap(),
+            Decision::Replay(shape(&prefill_512).unwrap())
+        );
+        let d4096 = policy.run("prefill", 4096, &requests, 21).unwrap();
+        assert_eq!(d4096.of("prefill", 21).unwrap(), Decision::Execute);
     }
 }

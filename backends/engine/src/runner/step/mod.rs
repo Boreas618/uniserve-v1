@@ -223,6 +223,10 @@ pub struct StepConfig {
     /// The most likely tokens a scored row reports beside its own: the deployment's
     /// `max_logprobs`, and zero to report none.
     pub candidates: u32,
+    /// When `true`, `cuda_graph_config.prefill_token_sizes` was omitted, so `GraphRunner::warm_up`
+    /// captures compact prefill tiers up to `DEFAULT_PREFILL_GRAPH_MAX_TOKENS` and runs larger
+    /// prepared prefill tiers eagerly instead of multiplying CUDA graph pool memory.
+    pub eager_large_prefill: bool,
 }
 
 /// Which part of a batch's page work the rank's cache issues, with what that part reads.
@@ -546,6 +550,9 @@ struct Flight {
     /// Recycled GPU timing events recorded around the step's forward launch (`start`, `end`,
     /// host `launch_done`) for per-batch 3-stage GPU timing on landing.
     timing: Option<(platform::CudaEvent, platform::CudaEvent, Instant)>,
+    /// Expert-union collective step lease retained until GPU execution and D2H readback land,
+    /// allowing overlapped pipelined rounds on expert unions without premature lease release.
+    step_lease: Option<Arc<crate::process::control::collective_lease::StepLeaseGuard>>,
 }
 
 /// The outputs of a step the runner's lander thread landed, which the batch's settling turn
@@ -596,6 +603,7 @@ fn land(
         started,
         launched,
         timing,
+        step_lease,
     } = flight;
 
     let observed = pending.read_with(readback, |read| {
@@ -603,6 +611,9 @@ fn land(
         let calls = commit::calls_output(&batch.columns, &bucket, vocabulary, candidates, &read)?;
         Ok((calls, read.refused.to_vec()))
     })?;
+    // Release any expert-union collective step lease strictly after the GPU forward and D2H
+    // readback have completed on this rank.
+    drop(step_lease);
     let (end, (mut calls, denied)) = observed.split();
     let landed = *end.value();
     let gpu_timing = timing.and_then(|(start_ev, end_ev, launch_done)| {
@@ -862,9 +873,13 @@ impl ModelRunner {
             .as_ref()
             .map(|stream| Arc::new(Mutex::new(Readback::new(stream.device()))));
         let store = Arc::new(crate::stats::Store::new());
-        let policy = WasmRunner::new(
+        let runner_options = config
+            .eager_large_prefill
+            .then(hlse::runner::RunnerOptions::default);
+        let policy = WasmRunner::new_with_options(
             (model.builtins(), model.module().as_ref()),
             buckets.iter(),
+            runner_options.as_ref(),
             &store,
             Arc::new(registry::Unreachable),
         )?;
@@ -1001,12 +1016,18 @@ impl ModelRunner {
             &member,
             &self.store,
         )?;
-        self.active.policy = Arc::new(Mutex::new(WasmRunner::new(
+        let runner_options = self
+            .active
+            .config
+            .eager_large_prefill
+            .then(hlse::runner::RunnerOptions::default);
+        self.active.policy = Arc::new(Mutex::new(WasmRunner::new_with_options(
             (
                 self.active.model.builtins(),
                 self.active.model.module().as_ref(),
             ),
             self.active.buckets.iter(),
+            runner_options.as_ref(),
             &self.store,
             Arc::new(registry::Unreachable),
         )?));
@@ -1183,9 +1204,13 @@ impl ModelRunner {
             None => self.shape_state(background, &config, device, pages)?,
         };
 
-        let policy = WasmRunner::new(
+        let runner_options = config
+            .eager_large_prefill
+            .then(hlse::runner::RunnerOptions::default);
+        let policy = WasmRunner::new_with_options(
             (model.builtins(), model.module().as_ref()),
             buckets.iter(),
+            runner_options.as_ref(),
             &self.store,
             Arc::new(registry::Unreachable),
         )?;
@@ -1655,9 +1680,15 @@ impl ModelRunner {
         model: &Arc<crate::package::PackageModel>,
         graphs: Graphs,
     ) -> Result<Box<ModelRunner>> {
-        let policy = WasmRunner::new(
+        let runner_options = self
+            .active
+            .config
+            .eager_large_prefill
+            .then(hlse::runner::RunnerOptions::default);
+        let policy = WasmRunner::new_with_options(
             (model.builtins(), model.module().as_ref()),
             self.active.buckets.iter(),
+            runner_options.as_ref(),
             &self.store,
             Arc::new(registry::Unreachable),
         )?;

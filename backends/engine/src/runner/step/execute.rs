@@ -48,15 +48,15 @@ impl ModelRunner {
     }
 
     /// Whether the step of `batch` may land after the runner launched the next one
-    /// ([`Runner::start`]): a batch with rows, on a runner whose graphs hold a device, that is
-    /// no member of an expert union (whose members agree one step at a time) and carries no
-    /// staged vision content rows. A progress step overlaps whatever its stride, including on
-    /// multimodal models whose content buffer is unused by progress steps. Every other batch is
-    /// served by [`Runner::execute`] alone.
+    /// ([`Runner::start`]): a batch with rows, on a runner whose graphs hold a device, carrying no
+    /// staged vision content rows. Both standard TP/DP runners and expert-parallel union runners
+    /// overlap host preparation with in-flight GPU steps: `Transport::step` writes the step
+    /// capacity stream-ordered (`cuMemsetD32Async`), `UnionLease` tracks leases per round, and
+    /// `Flight` retains each step's collective lease until the lander observes completion. Every
+    /// other batch is served by [`Runner::execute`] alone.
     fn overlaps(&self, batch: &ScheduleOutput) -> bool {
         batch.media.is_empty()
             && self.flight.has_device()
-            && self.union.is_none()
             && (self.active.content.is_none() || batch.columns.vision.is_empty())
             && !batch.shape.is_expert_join()
             && !(batch.requests.is_empty() && batch.columns.calls() == 0)
@@ -89,22 +89,95 @@ impl ModelRunner {
 
         let id = batch.id.0;
         span::begin(Stage::CopyIn, id);
-        let (base, refused, direct) = match self.staged.take() {
+        let (bucket, refused, union_agreed) = match self.staged.take() {
             Some(staged) if staged.batch_id == batch.id => {
-                (staged.base, staged.refused, staged.direct)
+                let (bucket, union_agreed) = self.align_union_bucket(batch, staged.base)?;
+                if !staged.direct
+                    && let Err(error) = self.write_inputs(&bucket)
+                {
+                    if union_agreed {
+                        self.active.graphs.abort_pending_launch(None);
+                    }
+                    if let Some(member) = self.union.as_mut() {
+                        member.release_step_lease();
+                    }
+                    return Err(error);
+                }
+                (bucket, staged.refused, union_agreed)
             }
-            _ => self.stage_batch_inputs(batch, tables)?,
+            _ => self.stage_and_align_direct(batch, tables)?,
         };
+        span::end(Stage::CopyIn, id);
+
+        let step_lease = self.union.as_mut().and_then(Member::take_step_lease);
+        self.issue_step_flight(id, bucket, refused, started, union_agreed, step_lease)
+    }
+
+    /// Chooses a bucket, filters refused calls, agrees expert-union capacity (when in a union),
+    /// and writes inputs directly into the pinned `InputBuffer` slot (eliminating the intermediate
+    /// `self.inputs` host memcpy on single-host EP/DP/TP steps), then stages slots and pre-replay
+    /// page work.
+    fn stage_and_align_direct(
+        &mut self,
+        batch: &ScheduleOutput,
+        tables: &PageTable,
+    ) -> Result<(Bucket, Vec<Refusal>, bool)> {
+        let base = self.choose(batch)?;
+        let refused = self.refusals(batch, tables)?;
+        let inert;
+        let laid = match refused.is_empty() {
+            true => batch,
+            false => {
+                let columns = stage::without_writes(&batch.columns, &refused)
+                    .map_err(|error| Error::Invalid(format!("batch {}: {error}", batch.id.0)))?;
+                inert = ScheduleOutput {
+                    columns,
+                    ..batch.clone()
+                };
+                &inert
+            }
+        };
+        if !batch.shape.mode.is_progress() {
+            self.place_content(laid)?;
+        }
+
         let (bucket, union_agreed) = self.align_union_bucket(batch, base)?;
-        if !direct && let Err(error) = self.write_inputs(&bucket) {
+        let staged = (|| -> Result<()> {
+            let masks = self.prepare_direct_inputs(laid, &bucket)?;
+
+            self.active.slots.begin()?;
+            let slots_staged = (|| -> Result<()> {
+                self.active
+                    .slots
+                    .start(&batch.columns, &batch.new_slots, bucket.is_decode())?;
+                self.update_slot_rotations(
+                    &batch.new_slots,
+                    &batch.columns.rows.calls,
+                    bucket.stride(),
+                );
+                if !masks.is_empty() {
+                    self.active.slots.ban(&masks)?;
+                }
+                Ok(())
+            })();
+            let finished = self.active.slots.finish();
+            slots_staged?;
+            finished?;
+            if let Some(hook) = self.page_work.as_mut() {
+                hook(PageWork::BeforeReplay(laid, tables))?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = staged {
             if union_agreed {
                 self.active.graphs.abort_pending_launch(None);
             }
+            if let Some(member) = self.union.as_mut() {
+                member.release_step_lease();
+            }
             return Err(error);
         }
-        span::end(Stage::CopyIn, id);
-
-        self.issue_step_flight(id, bucket, refused, started, union_agreed)
+        Ok((bucket, refused, union_agreed))
     }
 
     /// Chooses a bucket, filters refused calls, stages vision content, input columns, slot state,
@@ -191,6 +264,7 @@ impl ModelRunner {
             Ok(bucket) => Ok((bucket, true)),
             Err(error) => {
                 self.active.graphs.abort_pending_launch(None);
+                member.release_step_lease();
                 Err(error)
             }
         }
@@ -204,6 +278,7 @@ impl ModelRunner {
         refused: Vec<Refusal>,
         started: Instant,
         union_agreed: bool,
+        step_lease: Option<Arc<crate::process::control::collective_lease::StepLeaseGuard>>,
     ) -> Result<Flight> {
         let (Ok(readback), Some(stream)) = (self.flight.readback(), self.stream.as_ref()) else {
             if union_agreed {
@@ -258,6 +333,7 @@ impl ModelRunner {
             started,
             launched,
             timing,
+            step_lease,
         })
     }
 
@@ -1395,6 +1471,18 @@ impl Runner for ModelRunner {
                 self.active.graphs.behind()
             }
             None if !tables.has_pending() => Ok(Event::empty()),
+            None => Err(Error::Invalid(format!(
+                "{} pending entries of the device block table reach a runner that was given \
+                 nothing that writes its page tables",
+                tables.pending_len()
+            ))),
+        }
+    }
+
+    fn write_tables_unrecorded(&mut self, tables: &PageTable) -> Result<()> {
+        match self.page_work.as_mut() {
+            Some(hook) => hook(PageWork::Tables(tables)),
+            None if !tables.has_pending() => Ok(()),
             None => Err(Error::Invalid(format!(
                 "{} pending entries of the device block table reach a runner that was given \
                  nothing that writes its page tables",

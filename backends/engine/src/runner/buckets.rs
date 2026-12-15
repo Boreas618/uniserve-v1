@@ -1250,7 +1250,10 @@ mod tests {
         )
         .expect("the built-in runner plans default sizes");
         let (rows, tokens) = buckets.bounds();
-        assert_eq!((rows, tokens), (128, 512));
+        // Default decode rows extend to `limits.requests` (256) without silent truncation at 128,
+        // while default prefill tokens stay bounded at the default batched-token ceiling (8192)
+        // and never stretch to the 1M-token `max_model_len` build config.
+        assert_eq!((rows, tokens), (256, 8192));
 
         for (function, mode) in [
             ("decode", StepMode::DECODE_GREEDY),

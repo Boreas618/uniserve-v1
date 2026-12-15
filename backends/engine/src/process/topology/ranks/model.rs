@@ -144,12 +144,21 @@ pub(crate) fn graph_buckets_with_modules(
         bail!("{refusal}");
     }
     // No step admits more tokens than the deployment's budget, so no prefill tier above it is
-    // ever filled: the planner drops those tiers (stated or default), and the graphs the ranks
-    // capture are the shapes the scheduler can reach. A wider budget is a new epoch
+    // ever filled: the planner drops those tiers (stated or default), and the shapes the ranks
+    // prepare match what the scheduler can reach. When both `max_num_batched_tokens` and
+    // `prefill_token_sizes` are omitted, cap the default prepared prefill ladder at
+    // `DEFAULT_MAX_NUM_BATCHED_TOKENS` (8192) rather than `max_model_len` so eager prefill
+    // scratch stays bounded without clamping chunks to 512 tokens. A wider budget is a new epoch
     // (`proto::config::budget_effect`), whose ranks plan for it.
-    let tokens_bound = config.max_num_batched_tokens.map_or(longest, |budget| {
-        u32::try_from(budget.get()).unwrap_or(u32::MAX).min(longest)
-    });
+    let tokens_bound = match config.max_num_batched_tokens {
+        Some(budget) => u32::try_from(budget.get()).unwrap_or(u32::MAX).min(longest),
+        None if tokens.is_none() => {
+            let default_budget =
+                u32::try_from(proto::config::DEFAULT_MAX_NUM_BATCHED_TOKENS).unwrap_or(u32::MAX);
+            longest.min(default_budget)
+        }
+        None => longest,
+    };
 
     let owned;
     let (builtins_mod, package_mod) = match loaded {
@@ -159,12 +168,16 @@ pub(crate) fn graph_buckets_with_modules(
             (&owned.0, owned.1.as_ref())
         }
     };
+    let prefill_budget = config
+        .max_num_batched_tokens
+        .map(|budget| u32::try_from(budget.get()).unwrap_or(u32::MAX).min(longest));
     let options = hlse::runner::RunnerOptions {
         decode_batch_sizes: rows,
         prefill_token_sizes: tokens,
         drafts,
         expert_capacity: 0,
         expert_beside: 0,
+        prefill_budget,
     };
     let store = Arc::new(crate::stats::Store::new());
     let buckets = crate::runner::policy::WasmRunner::plan_buckets(

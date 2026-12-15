@@ -860,6 +860,11 @@ impl ModelRunner {
             page_size: self.page_tokens(),
             max_kv_len: self.engine_config().model.max_model_len,
             candidates: self.engine_config().max_logprobs,
+            eager_large_prefill: self
+                .engine_config()
+                .cuda_graph
+                .prefill_token_sizes
+                .is_none(),
         }
     }
 }

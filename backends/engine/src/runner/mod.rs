@@ -875,6 +875,18 @@ pub trait Runner: Forward {
         Ok(Event::empty())
     }
 
+    /// Synchronizes `tables`'s pending entries onto the runner's serving stream without recording
+    /// a separate completion event. Callers use this only when a subsequent forward on the exact
+    /// same stream observes completion strictly behind the table writes.
+    ///
+    /// # Errors
+    ///
+    /// As [`Runner::write_tables`].
+    fn write_tables_unrecorded(&mut self, tables: &PageTable) -> Result<()> {
+        let _ = self.write_tables(tables)?;
+        Ok(())
+    }
+
     /// Copies each page of `moves` to its new place, `(from, to)`, both in memory the runner holds
     /// ([`Runner::maps`]), on the runner's stream: behind every batch launched before and ahead of
     /// the batch the worker runs next, which reads the tables repointed to the new places.
