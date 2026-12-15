@@ -1155,26 +1155,48 @@ impl Scheduler {
         }
     }
 
-    /// Reserve bytes required in mutable arena `rw` across all groups that map it: the maximum of
-    /// currently scheduled batch demand and running requests' next-block working set (including
-    /// upcoming overwritten checkpoints), so neither proactive [`Self::refill_immutable`] nor
-    /// reactive `relieve_immutable_publish` strips `rw` below its next checkpoint wave between
-    /// `Grow` steps.
+    /// Reserve bytes required in mutable arena `rw` across all groups that map it, rounded up per
+    /// distinct writable page size class to whole `part(rw)` slab cells.
+    ///
+    /// Because the built-in slab allocator dedicates each `part(rw)` cell to a single page size
+    /// class, `K` distinct writable page sizes (e.g. hybrid attention KV + small metadata + large
+    /// recurrent-state checkpoints) physically occupy at least `K` whole cells even when their raw
+    /// byte sum is below one cell. Rounding each size class's peak of scheduled batch demand,
+    /// running next-block/checkpoint demand, and its 1-page class floor to whole slab cells
+    /// prevents `RwToRo` from stripping `rw` below its active multi-size-class working set and
+    /// eliminates `RoToRw <-> RwToRo` ping-pong on hybrid models.
     pub(in crate::scheduler) fn dual_rw_reserve_bytes(&self, rw: u32) -> u64 {
-        let mut need = Places::default();
+        let part = self.part(rw).max(1);
+        let mut scheduled = Places::default();
+        let mut sizes: Vec<(u32, u64, u64)> = Vec::new();
         for index in 0..self.groups.len() {
             for class in self.class_rooms(index) {
-                need.add_all(&class.places, class.demand);
+                for &(arena, page_bytes, align) in class.places.iter().map(|(k, _)| k) {
+                    if arena == rw && page_bytes > 0 && !sizes.contains(&(arena, page_bytes, align))
+                    {
+                        sizes.push((arena, page_bytes, align));
+                    }
+                }
+                scheduled.add_all(&class.places, class.demand);
             }
         }
-        let scheduled = need.bytes().get(&rw).copied().unwrap_or(0);
-        let next_block = self
-            .writable_next_block_places(rw)
-            .bytes()
-            .get(&rw)
-            .copied()
-            .unwrap_or(0);
-        scheduled.max(next_block)
+        let next_block = self.writable_next_block_places(rw);
+        for &(arena, page_bytes, align) in next_block.iter().map(|(k, _)| k) {
+            if arena == rw && page_bytes > 0 && !sizes.contains(&(arena, page_bytes, align)) {
+                sizes.push((arena, page_bytes, align));
+            }
+        }
+        let mut total_cells: u64 = 0;
+        for size @ (_, page_bytes, _) in sizes {
+            let pages = scheduled.get(&size).max(next_block.get(&size)).max(1);
+            let cells = if page_bytes <= part {
+                pages.div_ceil((part / page_bytes).max(1))
+            } else {
+                pages.saturating_mul(page_bytes.div_ceil(part))
+            };
+            total_cells = total_cells.saturating_add(cells);
+        }
+        total_cells.saturating_mul(part)
     }
 
     /// Dual-arena context classes on group `index` targeting their immutable partner (`ro`), each

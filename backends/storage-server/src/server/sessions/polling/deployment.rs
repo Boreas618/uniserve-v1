@@ -925,11 +925,12 @@ impl Deployment {
                     } else {
                         next_maintenance_quantum(quantum, step_elapsed, maintenance_slice, false)
                     };
+                    let urgent = self.pool.has_urgent_maintenance();
                     if !more
-                        || turn.any_hot_signal()
+                        || (!urgent && turn.any_hot_signal())
                         || turn.any_ready_deferred()
                         || now >= deadline
-                        || (!turn.started.is_empty() && !self.pool.has_urgent_maintenance())
+                        || (!turn.started.is_empty() && !urgent)
                     {
                         break;
                     }
@@ -1438,11 +1439,19 @@ impl Turn<'_> {
         })
     }
 
-    /// Whether any live queue pair received a new `Lane::Hot` request or register publication
-    /// since its last empty `Lane::Hot` probe in this turn, signalling maintenance to yield
-    /// immediately so online traffic never waits behind background sweeps.
+    /// Whether any live, unblocked queue pair received a new `Lane::Hot` request or register
+    /// publication since its last empty `Lane::Hot` probe in this turn, signalling non-urgent
+    /// maintenance to yield immediately so online traffic never waits behind background sweeps.
+    ///
+    /// Queues currently blocked on an in-flight `Request::SetTarget` (`has_pending_set_target`)
+    /// are excluded because their incoming hot records can only be buffered into `deferred_hot`
+    /// until `ConvergeTarget` settles and must not preempt the very maintenance work unblocking
+    /// them.
     fn any_hot_signal(&self) -> bool {
         self.order.iter().enumerate().any(|(idx, id)| {
+            if self.to.gate.has_pending_set_target(*id) {
+                return false;
+            }
             let Some(served) = self.to.queues.get(id) else {
                 return false;
             };
