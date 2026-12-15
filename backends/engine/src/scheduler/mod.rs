@@ -717,7 +717,7 @@ impl Scheduler {
             .map(|worker| worker.capacity.seeds.as_slice())
             .unwrap_or(&[]);
         let computation = hlse_core::key::Key(serving::computation_root(seeds, numerics));
-        let serving = Serving::try_new(ServingConfig {
+        let mut serving = Serving::try_new(ServingConfig {
             groups: groups_count,
             budget: core_budget,
             stall,
@@ -736,6 +736,9 @@ impl Scheduler {
                 "the serving machine cannot run the model's contexts at these sizes".into(),
             )
         })?;
+        serving.take(Input::SetCheckpointInterval {
+            interval: tuning.load().checkpoint_interval.get() as usize,
+        });
 
         let records = schedule.records();
         let region_numbers: Vec<u8> = opened.regions.iter().map(|&(number, _)| number).collect();
@@ -1886,6 +1889,7 @@ impl Scheduler {
             | Input::Stored(_)
             | Input::Prefetch { .. }
             | Input::SetPublishing { .. }
+            | Input::SetCheckpointInterval { .. }
             | Input::SetFenced { .. }
             | Input::Rejoin
             | Input::StepPending { .. }
@@ -1939,9 +1943,10 @@ impl Scheduler {
             | Input::Invalidate => cost::Operation::Drain,
             Input::MoveGroup { .. } => cost::Operation::Move,
             Input::Migrated(_) => cost::Operation::Migrated,
-            Input::Replace { .. } | Input::SetPublishing { .. } | Input::SetFenced { .. } => {
-                cost::Operation::Replace
-            }
+            Input::Replace { .. }
+            | Input::SetPublishing { .. }
+            | Input::SetCheckpointInterval { .. }
+            | Input::SetFenced { .. } => cost::Operation::Replace,
             Input::Lost(_) => cost::Operation::Lost,
             Input::Store { .. } | Input::Demote { .. } | Input::Stored(_) => cost::Operation::Store,
             Input::Prefetch { .. } | Input::Loaded(_) => cost::Operation::Load,

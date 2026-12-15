@@ -324,7 +324,7 @@ impl Serving {
         // `Contexts` admits it, mapping the deepest cached prefix every context reaches.
         self.contexts.take(CtxInput::Admit { request: slot });
         let ghost admitted = self.contexts;
-        let _ = self.drain_contexts(request, slot, home, 0, &mut none);
+        let drained = self.drain_contexts(request, slot, home, 0, &mut none);
         proof {
             if !spec_stutter(waiting, admitted) {
                 lemma_admitted(waiting, admitted, slot);
@@ -362,7 +362,7 @@ impl Serving {
             assert(!spec_stutter(waiting, admitted));
             lemma_admitted(waiting, admitted, slot);
         }
-        self.arrive_running((request, slot, home), prompt, (seed, stop), import, Ghost(pre));
+        self.arrive_running((request, slot, home), prompt, (seed, stop), import, drained.reach, Ghost(pre));
     }
 
     /// The arrival of `request`, registered in `Contexts` slot `slot` (free before the arrival
@@ -380,6 +380,7 @@ impl Serving {
         prompt: Vec<Token>,
         sampling: (u64, Stop),
         import: Option<usize>,
+        reach: usize,
         Ghost(pre): Ghost<Serving>,
     )
         requires
@@ -426,10 +427,13 @@ impl Serving {
             Some(through) => through,
             None => 0,
         };
+        let checkpoint_interval = self.checkpoint_interval;
         self.put_entry(slot, Some(Entry {
             id: request,
             group: home,
             prompt: prompt_len,
+            reach,
+            checkpoint_interval,
             ended: None,
             reserved: false,
             rows: 0,
@@ -590,10 +594,13 @@ impl Serving {
 
         // The slot's entry, and the request's number.
         self.extend_entries(slot);
+        let checkpoint_interval = self.checkpoint_interval;
         self.put_entry(slot, Some(Entry {
             id: request,
             group: home,
             prompt: prompt_len,
+            reach: 0,
+            checkpoint_interval,
             ended: None,
             reserved: false,
             rows: 0,

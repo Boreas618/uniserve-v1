@@ -719,6 +719,14 @@ impl Serving {
                     failed = Some(Fault::BeyondPending { request, tokens, pending: 0 });
                     break;
                 }
+                if self.contexts.reqs[slot].steps.len() == 0 {
+                    let ghost pre_refresh = *self;
+                    self.refresh_checkpoint_interval(slot);
+                    proof {
+                        lemma_same_marks(pre_refresh, *self, Set::empty());
+                        lemma_same_answers(pre_refresh, *self, planned@);
+                    }
+                }
                 let ghost before = *self;
                 let ghost old_planned = planned@;
                 proof {

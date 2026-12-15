@@ -2878,21 +2878,20 @@ impl Scheduler {
 
     /// The table position of the checkpoint a step of request `id` over the positions
     /// `[base, top)` writes, which its commit snapshots: the state after the last whole block the
-    /// step crosses (the machine's cell `k - 1`, the overwritten table's position `k`). `0`, the
-    /// live page's position, when the step crosses no block's end or the request writes nothing
-    /// to the cache.
+    /// step crosses (the machine's cell `k - 1`, the overwritten table's position `k`) when
+    /// [`Serving::checkpoint_position`] decides the step takes a snapshot under the active
+    /// `checkpoint_interval` (interval multiples, prompt end / deepest reusable boundary, shared
+    /// branch reach, or decode). Returns `0` otherwise so neither `Grow` nor `Commit` creates
+    /// intermediate overwritten checkpoints.
     pub(super) fn checkpoint(&self, id: RequestId, base: usize, top: usize) -> u32 {
-        let block = self.arenas.block_size.max(1);
-        let crossed = top / block;
         let writes = self
             .requests
             .get(&id)
             .is_some_and(|entry| entry.binding.writes);
-        if writes && crossed * block > base {
-            u32::try_from(crossed).unwrap_or(u32::MAX)
-        } else {
-            0
+        if !writes {
+            return 0;
         }
+        self.serving.checkpoint_position(id, base, top)
     }
 
     /// `Migrate`: request `id` moved to another group of this scheduler with every position it

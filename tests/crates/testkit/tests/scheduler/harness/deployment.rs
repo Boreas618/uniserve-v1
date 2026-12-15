@@ -113,6 +113,9 @@ pub(crate) struct Deployment {
     devices: Option<&'static str>,
     /// The class encoding digest (`storage::runtime::Class::encoding`) stated for each cache class.
     encoding: [u8; 32],
+    /// Periodic overwritten-context checkpoint interval (`None` defaults to `BLOCK`, matching
+    /// `docs/configuration.md`'s default of matching `block_size`).
+    checkpoint_interval: Option<u32>,
 }
 
 impl Deployment {
@@ -159,6 +162,7 @@ impl Deployment {
             replica: None,
             devices: None,
             encoding: [0; 32],
+            checkpoint_interval: None,
         }
     }
 
@@ -362,6 +366,12 @@ impl Deployment {
     /// States `encoding` as each cache class's representation digest (`Class::encoding`).
     pub(crate) fn encoding(mut self, encoding: [u8; 32]) -> Self {
         self.encoding = encoding;
+        self
+    }
+
+    /// Periodic overwritten-context checkpoint interval in token positions.
+    pub(crate) fn checkpoint_interval(mut self, interval: u32) -> Self {
+        self.checkpoint_interval = Some(interval.max(1));
         self
     }
 
@@ -1034,7 +1044,10 @@ impl Deployment {
             prefetch_timeout_per_ki_token: Some(Duration::from_millis(50)),
             lease: self.lease,
             boundary_interval: proto::config::DEFAULT_BOUNDARY_INTERVAL,
-            checkpoint_interval: proto::config::DEFAULT_CHECKPOINT_INTERVAL,
+            checkpoint_interval: std::num::NonZeroU32::new(
+                self.checkpoint_interval.unwrap_or(BLOCK),
+            )
+            .unwrap_or(proto::config::DEFAULT_CHECKPOINT_INTERVAL),
         }
     }
 }

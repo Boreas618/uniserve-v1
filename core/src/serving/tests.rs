@@ -2691,6 +2691,148 @@ fn committed_preserves_context_position_past_stop_truncation() {
     assert_eq!(s.committed(id), None);
 }
 
+/// Regression for 247x GDN checkpoint bloat under long chunked prefill (`checkpoint_interval`
+/// ignored by `Serving` and `Scheduler::checkpoint`):
+/// 1. `should_snapshot` across a 128K schedule (`block_size = 64`, `chunk = 512`,
+///    `checkpoint_interval = 131_072`) skips every intermediate chunk and keeps only `131_072`
+///    (1 checkpoint for `131_073`, or `last = 131_008` + `131_072` for exact multiple `131_072`).
+/// 2. Live `Serving` with `Input::SetCheckpointInterval` skips intermediate overwritten snapshots
+///    in both `checkpoint_position` (for `Grow`) and `Output::Publish` (for `Commit`), while
+///    keeping `Grow`/`Commit` synchronized across an in-flight `SetCheckpointInterval` retune.
+#[test]
+fn checkpoint_interval_skips_intermediate_prefill_snapshots_and_keeps_128k_boundaries_and_retune() {
+    // 1. Exact 128K Qwen3.6 schedule math (`block_size = 64`, `chunk = 512`, `interval = 131_072`):
+    //    - `prompt = 131_073` (non-multiple of 64): across all 257 chunks, ONLY the final chunk
+    //      ending at 131_073 snapshots boundary 131_072 -> exactly 1 GDN checkpoint.
+    let block = 64usize;
+    let chunk = 512usize;
+    let interval = 131_072usize;
+    let mut kept_non_mult = Vec::new();
+    let mut pos = 0usize;
+    let prompt_non_mult = 131_073usize;
+    while pos < prompt_non_mult {
+        let next = (pos + chunk).min(prompt_non_mult);
+        if should_snapshot(pos, next, prompt_non_mult, 0, block, interval) {
+            kept_non_mult.push((next / block) * block);
+        }
+        pos = next;
+    }
+    assert_eq!(
+        kept_non_mult,
+        vec![131_072],
+        "128K+1 prompt with checkpoint_interval=128K must keep exactly 1 GDN checkpoint"
+    );
+
+    //    - `prompt = 131_072` (exact multiple of 64, split at `last = 131_008` by `end_at_reach`):
+    //      zero intermediate checkpoints across `[0..130_560)`, keeping only `131_008` (for
+    //      identical prompt reissue) and `131_072` (for continuations).
+    let mut kept_exact = Vec::new();
+    let prompt_exact = 131_072usize;
+    let mut base = 0usize;
+    while base < 130_560 {
+        let next = base + chunk;
+        if should_snapshot(base, next, prompt_exact, 0, block, interval) {
+            kept_exact.push((next / block) * block);
+        }
+        base = next;
+    }
+    if should_snapshot(130_560, 131_008, prompt_exact, 0, block, interval) {
+        kept_exact.push(131_008);
+    }
+    if should_snapshot(131_008, 131_072, prompt_exact, 0, block, interval) {
+        kept_exact.push(131_072);
+    }
+    assert_eq!(
+        kept_exact,
+        vec![131_008, 131_072],
+        "exact 128K prompt must skip all 255 intermediate chunks and keep only last + prompt end"
+    );
+
+    // 2. End-to-end `Serving` state machine check with `[Append, Overwrite]`, `block_size = 4`,
+    //    `checkpoint_interval = 32`, prompt length 33 in 8-token chunks:
+    //    - Chunks `[0,8)`, `[8,16)`, `[16,24)` must emit ZERO overwritten snapshots (`ctx == 1`)
+    //      and report `checkpoint_position == 0`.
+    //    - Chunk `[24,32)` (multiple of 32) must report `checkpoint_position == 8` and publish
+    //      overwritten snapshot `(1, 7)`.
+    //    - Mid-flight `SetCheckpointInterval { interval: 4 }` during chunk `[8,16)` must NOT
+    //      cause `[8,16)` to commit a snapshot that `Grow` did not place, and takes effect only
+    //      at the next idle step boundary (`[16,24)`).
+    let mut s = Serving::try_new(ServingConfig {
+        groups: 1,
+        budget: Budget {
+            tokens: 32,
+            requests: 4,
+            queue_depth: 2,
+            call_window: 2,
+        },
+        stall: 100,
+        block_size: 4,
+        max_len: 64,
+        max_bound: 16,
+        decls: vec![ContextDecl::append(), ContextDecl::overwrite()],
+        snapshots: vec![1],
+        computation: Key([0; 32]),
+    })
+    .unwrap();
+    s.take(Input::SetCheckpointInterval { interval: 32 });
+    assert_eq!(s.checkpoint_interval(), 32);
+
+    let id = RequestId(901);
+    let prompt_tokens: Vec<Token> = (1..=33).collect();
+    let outs = arrive(&mut s, id, &prompt_tokens, 6);
+    let _ = answer_next(&mut s, outs, 8);
+
+    // Chunk 1: `[0, 8)` — `checkpoint_position` is 0, Publish has NO overwritten snapshot (`ctx == 1`).
+    let outs = decide(&mut s, &[(id, 8)]);
+    assert_eq!(s.checkpoint_position(id, 0, 8), 0);
+    let mut outs = place(&mut s, outs);
+    let step1 = launches(&mut outs).pop_front().unwrap();
+    let _ = answer_next(&mut s, outs, 8);
+    let out1 = finish(&mut s, step1, &[&[0; 0]]);
+    assert!(
+        !out1.iter().any(|o| matches!(
+            o,
+            Output::Publish(p) if p.blocks().iter().any(|&(c, _, _)| c == 1)
+        )),
+        "chunk [0,8) under interval=32 must not publish overwritten snapshot: {out1:?}"
+    );
+    let _ = answer_next(&mut s, out1, 8);
+
+    // Chunk 2: `[8, 16)` — retune `SetCheckpointInterval(4)` WHILE `[8,16)` is already in flight.
+    // `Grow` saw `interval = 32` (`checkpoint_position == 0`), so `Commit` must also skip snapshot.
+    let outs = decide(&mut s, &[(id, 8)]);
+    assert_eq!(s.checkpoint_position(id, 8, 16), 0);
+    let mut outs = place(&mut s, outs);
+    let step2 = launches(&mut outs).pop_front().unwrap();
+    let _ = answer_next(&mut s, outs, 8);
+    s.take(Input::SetCheckpointInterval { interval: 4 });
+    assert_eq!(s.checkpoint_interval(), 4);
+    let out2 = finish(&mut s, step2, &[&[0; 0]]);
+    assert!(
+        !out2.iter().any(|o| matches!(
+            o,
+            Output::Publish(p) if p.blocks().iter().any(|&(c, _, _)| c == 1)
+        )),
+        "in-flight chunk [8,16) must retain pre-retune interval=32 so Grow and Commit agree: {out2:?}"
+    );
+    let _ = answer_next(&mut s, out2, 8);
+
+    // Chunk 3: `[16, 24)` — picked from idle after retune, so `interval = 4` now takes effect!
+    let outs = decide(&mut s, &[(id, 8)]);
+    assert_eq!(s.checkpoint_position(id, 16, 24), 6);
+    let mut outs = place(&mut s, outs);
+    let step3 = launches(&mut outs).pop_front().unwrap();
+    let _ = answer_next(&mut s, outs, 8);
+    let out3 = finish(&mut s, step3, &[&[0; 0]]);
+    assert!(
+        out3.iter().any(|o| matches!(
+            o,
+            Output::Publish(p) if p.blocks().iter().any(|&(c, k, _)| c == 1 && k == 5)
+        )),
+        "idle chunk [16,24) after retune(4) must publish overwritten snapshot at boundary 24 (cell 5): {out3:?}"
+    );
+}
+
 // The tests of drains, of requests with inputs, of the host tier and of imports.
 mod drains;
 mod imports;
