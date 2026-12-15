@@ -12938,3 +12938,508 @@ fn in_flight_submitted_handoff_import_does_not_preempt_local_decode_while_dual_e
         "local decode req1 must defer for the in-flight dual-arena expansion"
     );
 }
+
+/// Builds a hybrid Qwen3.6-like dual-arena scheduler (`kv_rw` arena 0, `kv_ro` arena 1) with three
+/// distinct writable page sizes (`128 KiB`, `1.25 MiB`, and `64.39 MiB` overwritten state) in
+/// `256 MiB` segments (`4` `64.39 MiB` slab cells per segment).
+fn make_hybrid_dual_scheduler(
+    rw_segs: u32,
+    ro_segs: u32,
+) -> (
+    Scheduler,
+    QueuePair,
+    crossbeam_channel::Receiver<Output>,
+    u64,
+    u64,
+    u64,
+    u64,
+) {
+    const SEG: u64 = 256 * 1024 * 1024;
+    const SMALL_PAGE: u64 = 128 * 1024;
+    const KV_PAGE: u64 = 1_310_720;
+    const STATE_PAGE: u64 = 64_389_120;
+
+    let total_segs = rw_segs + ro_segs;
+    let mut pool = QueuePair::create(1 << 20, 1).unwrap();
+    let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
+    let mut scratch = Vec::new();
+    while pool.next_request(&mut scratch).unwrap() {}
+    let group_id = GroupId(0);
+    let layout = Open {
+        oldest: runtime::VERSIONS.oldest(),
+        newest: Some(runtime::VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: vec![
+            Region {
+                name: "kv-rw".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: SEG,
+                part_bytes: SEG,
+                reserved: 0,
+                units: rw_segs,
+                limit: total_segs,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "kv-ro".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: SEG,
+                part_bytes: SEG,
+                reserved: 0,
+                units: ro_segs,
+                limit: total_segs,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "slots 1".to_owned(),
+                tier: Medium::Device,
+                space: "slots 1".to_owned(),
+                unit_bytes: 256,
+                part_bytes: 256,
+                reserved: 0,
+                units: 32,
+                limit: 32,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![
+            Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: Some(Context::Appended { positions: 64 }),
+                pages: vec![(SMALL_PAGE, 64), (KV_PAGE, 64)],
+            },
+            Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: Some(Context::Overwritten),
+                pages: vec![(STATE_PAGE, 64)],
+            },
+            Class {
+                units: 0,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: None,
+                pages: Vec::new(),
+            },
+        ],
+        trajectory: 1,
+        groups: vec![Group {
+            id: group_id,
+            memory: "memory".to_owned(),
+            slots: 32,
+            regions: vec![vec![0, 1], vec![0, 1], Vec::new()],
+            receives: Vec::new(),
+            parts: Vec::new(),
+        }],
+        schedulers: vec![vec![group_id]],
+    };
+    let opened = Opened {
+        regions: vec![(0, rw_segs), (1, ro_segs), (2, 32)],
+        segments: vec![
+            Segments::default(),
+            Segments::default(),
+            Segments::default(),
+        ],
+        limits: vec![total_segs, total_segs, 32],
+        registers: vec![Registers { completed: vec![0] }],
+        session: 1,
+        version: Some(runtime::VERSIONS.newest()),
+        transports: vec![storage::runtime::TransportCode(1)],
+    };
+    let mut cap = capacity();
+    cap.call_window = 1;
+    cap.kv_cache = Some(proto::config::KvCacheConfig {
+        block_size: std::num::NonZeroU32::new(64),
+        host_tier: false,
+        ..proto::config::KvCacheConfig::default()
+    });
+    cap.functions.insert("prefill".to_owned(), 32);
+    cap.functions.insert("decode".to_owned(), 32);
+    cap.buckets = CapturedShapes::from(vec![
+        Shape::prefill(32, 256, StepMode::PREFILL_GREEDY),
+        Shape::prefill(32, 256, StepMode::PREFILL_WRITE),
+        Shape::prefill(32, 256, StepMode::PREFILL_OUTPUT),
+        Shape::decode(32, true),
+        Shape::decode(32, false),
+    ]);
+    let group_cfg = WorkerGroupConfig::data_parallel(
+        &["localhost".to_owned()],
+        DeviceKind::Cpu,
+        1,
+        1,
+        2,
+        BTreeMap::new(),
+    )
+    .remove(0);
+    let (out_tx, out_rx) = crossbeam_channel::unbounded();
+    let mut sched = Scheduler::new(
+        SchedulerConfig::default(),
+        GenerationLimits {
+            features: proto::request::GenerationFeatures::UNDERSTANDING,
+            ..GenerationLimits::default()
+        },
+        &layout,
+        &opened,
+        0,
+        engine,
+        vec![(group_cfg, cap)],
+        built_in(),
+        Box::new(RecordingExecutor::default()),
+        out_tx,
+        Arc::new(Generations::new(1, 1)),
+        tuned(),
+    )
+    .expect("hybrid dual-arena scheduler builds on CPU");
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    (sched, pool, out_rx, SEG, SMALL_PAGE, KV_PAGE, STATE_PAGE)
+}
+
+/// Helper: populates hybrid `kv_rw` (`arena 0`, `rw_segs` segments of `256 MiB`, `4 * rw_segs`
+/// `64.39 MiB` slab cells) with 1 carved `SMALL_PAGE` cell (1 page held), 1 carved `KV_PAGE` cell
+/// (1 page held), and `state_cells` carved `STATE_PAGE` cells (each 100% full).
+fn populate_hybrid_rw_cells(
+    sched: &mut Scheduler,
+    pool: &mut QueuePair,
+    question: u64,
+    small_page: u64,
+    kv_page: u64,
+    state_page: u64,
+    state_cells: u64,
+) {
+    let mut held = Vec::with_capacity(state_cells as usize + 2);
+    // Cell 0: 1 small page held -> ~64 MiB vacant inside the 128 KiB run.
+    held.push(Page {
+        arena: 0,
+        offset: 0,
+        bytes: small_page,
+    });
+    // Cell 1: 1 KV page held -> ~63 MiB vacant inside the 1.25 MiB run.
+    held.push(Page {
+        arena: 0,
+        offset: state_page,
+        bytes: kv_page,
+    });
+    // Cells 2..2+state_cells: each holds 1 full 64.39 MiB recurrent-state page (0 vacant slots).
+    for i in 0..state_cells {
+        held.push(Page {
+            arena: 0,
+            offset: (2 + i) * state_page,
+            bytes: state_page,
+        });
+    }
+    push_completion(
+        pool,
+        RequestId(0),
+        Completion::Upcall {
+            question,
+            migrate: false,
+            arena: Some(0),
+            demands: Vec::new(),
+            held: Some(held),
+        },
+    );
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
+    sched.step();
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
+    let _ = drain_requests(pool);
+}
+
+/// Helper: builds a P/D handoff continuation request (`lend: Some(...)`) carrying `lent_tokens`
+/// lent prompt positions on a prompt of `lent_tokens + 64` tokens.
+fn handoff_continuation_req(
+    id: u64,
+    lent_tokens: usize,
+    lender_owner: u64,
+) -> proto::request::Request {
+    proto::request::Request::Generation(Box::new(proto::request::GenerationRequest {
+        request_id: proto::request::RequestId(id),
+        trace: 0,
+        prompt_token_ids: vec![(id as u32) + 1; lent_tokens + 64],
+        multimodal_inputs: proto::request::MultimodalInputs::default(),
+        sampling: proto::request::SamplingParams::default(),
+        max_und_tokens: 16,
+        priority: 0,
+        cache: proto::request::CachePolicy::default(),
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: Some(proto::request::Lend {
+            endpoint: Some("tcp://remote-prefill:9000".to_owned()),
+            session: 9,
+            owner: lender_owner,
+            tokens: lent_tokens as u32,
+            root: None,
+        }),
+        extras: Default::default(),
+    }))
+}
+
+/// Fix 3A regression (`#1349` Spike #2A #3 / `#1357` `S6` hybrid slab-class blindspot):
+/// when `kv_rw` has `0` free `64.39 MiB` recurrent-state slab slots/cells while carved `128 KiB`
+/// and `1.25 MiB` slab runs still hold `> 128 MiB` of logical free bytes, `submit_roomed_imports`
+/// must NOT submit a doomed `Request::Import` (no `Shortage` round-trip) and must immediately
+/// emit `Output::ExpandArena(kv_rw <- kv_ro)` based on per-size-class slab capacity.
+#[test]
+fn hybrid_import_detects_zero_large_class_slots_despite_small_class_free_bytes() {
+    let (mut sched, mut pool, out_rx, _seg, small_page, kv_page, state_page) =
+        make_hybrid_dual_scheduler(4, 246);
+
+    // Fill all 16 `64.39 MiB` slab cells of the 4-segment `kv_rw` (1 small + 1 KV + 14 state):
+    // 0 free state slots and 0 uncarved cells, yet > 128 MiB of logical free bytes inside the two
+    // small-class runs.
+    populate_hybrid_rw_cells(
+        &mut sched, &mut pool, 1, small_page, kv_page, state_page, 14,
+    );
+    let (held_bytes, cap_bytes) = sched.allocator.usage(0);
+    assert!(
+        cap_bytes.saturating_sub(held_bytes) > 2 * state_page,
+        "precondition: logical free bytes ({}) must exceed single import bytes",
+        cap_bytes.saturating_sub(held_bytes)
+    );
+    let _ = out_rx.try_iter().count();
+
+    // Arrive one P/D handoff continuation needing 1 state page + 1 appended block (~65.8 MiB).
+    sched.apply(Message::AddRequest(
+        handoff_continuation_req(101, 64, 501),
+        std::num::NonZeroU32::new(64).unwrap(),
+        Vec::new(),
+    ));
+    let mut saw_import_rpc = false;
+    for _ in 0..4 {
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                Request::Attach { .. } => {
+                    push_completion(&mut pool, id, Completion::Attached { slot: 0 });
+                }
+                Request::Take { .. } => {
+                    push_completion(&mut pool, id, Completion::Taken { blocks: Vec::new() });
+                }
+                Request::Import { follow: false, .. } => {
+                    saw_import_rpc = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    assert!(
+        !saw_import_rpc,
+        "import requiring 64.39 MiB state page must NOT be submitted when state class has 0 free slots"
+    );
+    assert!(
+        sched
+            .handoff
+            .imports
+            .values()
+            .any(|p| p.transfer().is_some_and(|t| t.submitted_at.is_none())),
+        "import must remain cleanly queued until RoToRw expands kv_rw"
+    );
+    assert!(
+        out_rx.try_iter().any(|out| matches!(
+            out,
+            Output::ExpandArena {
+                target: 0,
+                donor: 1,
+                units: 1,
+                ..
+            }
+        )),
+        "expected proactive RoToRw ExpandArena(0 <- 1) despite >128 MiB logical free bytes in small runs"
+    );
+}
+
+/// Fix 3B-1 regression (`#1357` `S6` 14x sequential 1-segment `RoToRw` drips):
+/// when 9 concurrent P/D handoff continuations are queued on a hybrid `kv_rw` with 0 free
+/// `64.39 MiB` state slots, expansion deficit sizing must coalesce all 9 per-size-class state
+/// cells (`9 * 64.39 MiB = 579.5 MiB -> 3 segments`) into ONE multi-segment `Output::ExpandArena`
+/// flight rather than dripping 1 segment at a time.
+#[test]
+fn hybrid_coalesced_ro_to_rw_expands_full_multi_segment_working_set_in_one_flight() {
+    let (mut sched, mut pool, out_rx, _seg, small_page, kv_page, state_page) =
+        make_hybrid_dual_scheduler(4, 246);
+
+    // Fill all 16 slab cells of the 4-segment `kv_rw` (0 free state slots, 0 free cells).
+    populate_hybrid_rw_cells(
+        &mut sched, &mut pool, 1, small_page, kv_page, state_page, 14,
+    );
+    let _ = out_rx.try_iter().count();
+
+    // Pause scheduling while arriving 9 continuations and settling their `Attach` + `Take` so all
+    // 9 enter `ImportPhase::Handoff` (unsubmitted) together before expansion is requested,
+    // mimicking a post-promote / P/D arrival wave.
+    sched.apply(Message::RegionSessions(1, 2, 1));
+    for i in 0..9u64 {
+        sched.apply(Message::AddRequest(
+            handoff_continuation_req(200 + i, 64, 600 + i),
+            std::num::NonZeroU32::new(64).unwrap(),
+            Vec::new(),
+        ));
+    }
+    let mut next_slot = 0u32;
+    for _ in 0..8 {
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                Request::Attach { .. } => {
+                    let slot = next_slot;
+                    next_slot += 1;
+                    push_completion(&mut pool, id, Completion::Attached { slot });
+                }
+                Request::Take { .. } => {
+                    push_completion(&mut pool, id, Completion::Taken { blocks: Vec::new() });
+                }
+                Request::Import { follow: false, .. } => {
+                    panic!("no import should be submitted while state class has 0 free slots");
+                }
+                _ => {}
+            }
+        }
+    }
+    // Confirm all 9 handoffs are parked in `ImportPhase::Handoff` (unsubmitted). Lift
+    // `SharedSession` (`ro_sessions: 2 -> 1`) first so settling the in-flight private-quota
+    // expansion immediately coalesces all 9 queued handoffs into ONE single-session `RoToRw`
+    // flight for 3 segments (`ceil(9 * 64.39 MiB / 256 MiB) == 3`), NOT 1-segment drips.
+    let queued_handoffs = sched
+        .handoff
+        .imports
+        .values()
+        .filter(|p| {
+            matches!(
+                p.phase,
+                crate::scheduler::handoff::ImportPhase::Handoff { .. }
+            ) && p.transfer().is_some_and(|t| t.submitted_at.is_none())
+        })
+        .count();
+    assert_eq!(queued_handoffs, 9, "all 9 handoffs must be queued on kv_rw");
+    let inflight_flights: Vec<(u8, crate::scheduler::ExpandFlightId)> = out_rx
+        .try_iter()
+        .filter_map(|out| match out {
+            Output::ExpandArena {
+                target, flight_id, ..
+            } => Some((target, flight_id)),
+            _ => None,
+        })
+        .collect();
+    sched.apply(Message::RegionSessions(1, 1, 2));
+    for (target, flight_id) in inflight_flights {
+        sched.apply(Message::CancelExpand {
+            target,
+            flight_id,
+            free_units: None,
+            donor_pinned: false,
+        });
+    }
+    sched.refill();
+    let expands: Vec<u32> = out_rx
+        .try_iter()
+        .filter_map(|out| match out {
+            Output::ExpandArena {
+                target: 0,
+                donor: 1,
+                units,
+                ..
+            } => Some(units),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        expands,
+        vec![3],
+        "9 queued hybrid 64.39 MiB state handoffs must coalesce into ONE 3-segment RoToRw flight"
+    );
+}
+
+/// Fix 3B-2 regression (`#1357` `W2_3p1d` `RwToRo` churn & immediate `RwToRo <-> RoToRw` bounce):
+/// `dual_rw_reserve_bytes` and `writable_unmet` must retain per-size-class slab cells for active
+/// pending handoff imports and waiting continuations on `kv_rw`, preventing `grow_immutable` from
+/// stripping `kv_rw` below its live import working set.
+#[test]
+fn dual_rw_reserve_and_writable_unmet_retain_pending_imports_and_waiting_continuations() {
+    let (mut sched, mut pool, _out_rx, seg, small_page, kv_page, state_page) =
+        make_hybrid_dual_scheduler(6, 244);
+
+    // Idle baseline: 3 distinct writable classes -> 3 whole 256 MiB segments, `writable_unmet`
+    // false so idle surplus yields freely to `kv_ro`.
+    assert_eq!(sched.dual_rw_reserve_bytes(0), 3 * seg);
+    assert!(!sched.writable_unmet(0, seg, 1));
+
+    // Occupy 1 small cell + 1 KV cell + 14 state cells in the 6-segment `kv_rw` (`24` total
+    // cells -> `8` free state cells remain, enough for 8 imports before shrinking).
+    populate_hybrid_rw_cells(
+        &mut sched, &mut pool, 1, small_page, kv_page, state_page, 14,
+    );
+
+    // Queue 8 unsubmitted handoff imports (`8 * 64.39 MiB` state pages) and 2 waiting
+    // continuations in `requests.waiting` (`2 * 64.39 MiB` state pages) -> 10 state pages total:
+    // `ceil(10 / 4) = 3` state segments + 1 small segment + 1 KV segment = `5 * seg`.
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
+    for i in 0..8u64 {
+        sched.apply(Message::AddRequest(
+            handoff_continuation_req(300 + i, 64, 700 + i),
+            std::num::NonZeroU32::new(64).unwrap(),
+            Vec::new(),
+        ));
+    }
+    // Admit the first 8 into `ImportPhase::Handoff` (unsubmitted while paused after `Take`).
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
+    // Use `RegionSessions(1, 2)` briefly so `submit_roomed_imports` doesn't race with mock pool.
+    let mut next_slot = 0u32;
+    for _ in 0..6 {
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                Request::Attach { .. } => {
+                    let slot = next_slot;
+                    next_slot += 1;
+                    push_completion(&mut pool, id, Completion::Attached { slot });
+                }
+                Request::Take { .. } => {
+                    push_completion(&mut pool, id, Completion::Taken { blocks: Vec::new() });
+                }
+                _ => {}
+            }
+        }
+    }
+    // Park 2 additional waiting continuations in `requests.waiting` by pausing before arrival.
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
+    for i in 0..2u64 {
+        sched.apply(Message::AddRequest(
+            handoff_continuation_req(320 + i, 64, 720 + i),
+            std::num::NonZeroU32::new(64).unwrap(),
+            Vec::new(),
+        ));
+    }
+    assert_eq!(sched.requests.waiting.len(), 2);
+
+    // Per-size-class reserve must cover all 10 state pages (`3` segments) + `1` small + `1` KV =
+    // `5 * seg` (vs `3 * seg` idle), and `writable_unmet(0, seg, 1)` must refuse shrinking `kv_rw`
+    // because 10 state pages exceed the 8 remaining state cells (`grow_immutable` -> `Evict`, no
+    // premature `RwToRo`).
+    assert_eq!(
+        sched.dual_rw_reserve_bytes(0),
+        5 * seg,
+        "dual_rw_reserve_bytes must retain whole cells for pending imports + waiting continuations"
+    );
+    assert!(
+        sched.writable_unmet(0, seg, 1),
+        "writable_unmet must refuse RwToRo when giving 1 segment leaves pending imports short of state slots"
+    );
+    assert_eq!(
+        sched.grow_immutable(1, seg, sched.dual_rw_reserve_bytes(0)),
+        super::arenas::ImmutableGrowth::Evict,
+        "grow_immutable must not strip kv_rw via RwToRo while pending imports need those state cells"
+    );
+}

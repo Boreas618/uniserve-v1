@@ -1541,11 +1541,10 @@ impl Scheduler {
             .collect()
     }
 
-    /// Next-step byte deficit on `arena` from requests currently parked in shortage wait
-    /// (`Serving::is_shortage_waiting`). Returns zero when no request is deferred on a shortage,
-    /// avoiding spurious reverse expansions triggered by normal in-flight grows that already fit.
-    pub(in crate::scheduler) fn deferred_shortage_bytes(&self, arena: u32) -> u64 {
-        let mut total: u64 = 0;
+    /// Per-size-class next-step page deficit on `arena` from requests currently parked in
+    /// shortage wait (`Serving::is_shortage_waiting`).
+    pub(in crate::scheduler) fn deferred_shortage_places(&self, arena: u32) -> Places {
+        let mut total = Places::default();
         for (&id, &home) in &self.requests.homes {
             if !self.serving.is_shortage_waiting(id) {
                 continue;
@@ -1568,11 +1567,19 @@ impl Scheduler {
             let need_held = self
                 .needs_places(home, held_pos, writes)
                 .unwrap_or_default();
-            let delta = need_target.beyond(&need_held);
-            let delta_bytes = delta.bytes().get(&arena).copied().unwrap_or(0);
-            total = total.saturating_add(delta_bytes);
+            let delta = need_target.beyond(&need_held).for_arena(arena);
+            total.add_all(&delta, 1);
         }
         total
+    }
+
+    /// Next-step byte deficit on `arena` from requests currently parked in shortage wait
+    /// (`Serving::is_shortage_waiting`), rounded up per size class under the allocator's exact
+    /// slab/cell geometry. Returns zero when no request is deferred on a shortage, avoiding
+    /// spurious reverse expansions triggered by normal in-flight grows that already fit.
+    pub(in crate::scheduler) fn deferred_shortage_bytes(&self, arena: u32) -> u64 {
+        let places = self.deferred_shortage_places(arena);
+        self.places_deficit_bytes(arena, &places)
     }
 
     /// Live unplaced byte demand targeting `arena` from currently waiting requests: sums
@@ -2391,7 +2398,9 @@ impl Scheduler {
             .is_none_or(|entry| entry.binding.writes);
         // Each running request owes the pages of its record and its next position.
         let (mut wanted, running) =
-            self.running_owed(index, Some(id), |record, reserved| record.max(reserved) + 1);
+            self.running_owed(index, Some(id), false, |record, reserved| {
+                record.max(reserved) + 1
+            });
         if !running && wanted.is_empty() {
             return Ok(Some(true));
         }
@@ -2415,6 +2424,7 @@ impl Scheduler {
         &self,
         index: usize,
         exclude: Option<RequestId>,
+        imports_accounted_separately: bool,
         through: impl Fn(usize, usize) -> usize,
     ) -> (Places, bool) {
         let preempted = self.serving.preempted();
@@ -2453,22 +2463,41 @@ impl Scheduler {
                 continue;
             };
             // The overwritten contexts' pages count as held once a placement gave the request
-            // its live pages (its strays name each at position 0) or while its `Grow` that
-            // places them waits for the pool, whose unplaced pages the group already owes
-            // ([`Scheduler::scheduled_grow_places`]). A request admitted or resumed earlier in
-            // this decision or a previous one, whose first step is still to be reserved, holds
-            // none of them: a preemption gives back every live page and checkpoint, and its
-            // first `Grow` places them anew. Counting them held would leave the room they take
-            // to the next request resumed beside it, and both would fall short at their first
-            // steps.
+            // its live pages (its strays name each at position 0), while its `Grow` that
+            // places them waits for the pool, or while an active `ImportTransfer` whose tables
+            // cover every overwritten class is already counted (`scheduled_grow_places` for
+            // submitted transfers, and `unsubmitted_import_places_in` when the caller adds
+            // unsubmitted transfers separately). A request admitted or resumed earlier in this
+            // decision or a previous one, whose first step is still to be reserved, holds none
+            // of them: a preemption gives back every live page and checkpoint, and its first
+            // `Grow` places them anew. Counting them held would leave the room they take to the
+            // next request resumed beside it, and both would fall short at their first steps.
             let places_overwritten = self.requests.get(&request).is_some_and(|entry| {
                 self.arenas
                     .overwritten
                     .iter()
                     .all(|&class| entry.binding.strays.contains(&(class, 0)))
-                    || entry
-                        .owner
-                        .is_some_and(|(owner, _)| self.control.growing_contains(owner.0))
+                    || entry.owner.is_some_and(|(owner, _)| {
+                        self.control.growing_contains(owner.0)
+                            || self
+                                .handoff
+                                .imports
+                                .get(&owner)
+                                .and_then(super::super::PendingImport::transfer)
+                                .is_some_and(|transfer| {
+                                    (imports_accounted_separately
+                                        || transfer.submitted_at.is_some())
+                                        && matches!(
+                                            &transfer.request,
+                                            runtime::Request::Import { tables, .. }
+                                                if self.arenas.overwritten.iter().all(|&class| {
+                                                    tables.iter().any(|&(c, _, count)| {
+                                                        c == class && count > 0
+                                                    })
+                                                })
+                                        )
+                                })
+                    })
             });
             // `needs_places` at no position counts only the overwritten contexts' pages, so
             // what lies beyond them is the appended contexts' blocks through `reserved`.
@@ -2482,43 +2511,90 @@ impl Scheduler {
         (wanted, running)
     }
 
-    /// Pages every running request on groups placing in `rw` owes in `rw` through its next block
-    /// boundary, including one upcoming checkpoint per active writing request for each
-    /// overwritten context in `rw`.
+    /// Guaranteed minimum writable placement on `rw` for waiting continuations queued in
+    /// `self.requests.waiting` (`lend.is_some()`): each continuation that will land on a group
+    /// placing in `rw` requires at least its live overwritten state page(s) plus one writable
+    /// appended tail block regardless of prefix-cache adoption.
     ///
-    /// For overwritten recurrent-state contexts whose fixed live slot is already held,
-    /// `whole.beyond(&held)` in [`Self::running_owed`] yields zero until a checkpoint `Grow` is in
-    /// flight. Including one upcoming checkpoint per active writing request (when no checkpoint
-    /// `Grow` is already in flight for that request) accounts for the next boundary's checkpoint
-    /// working set across both [`Self::writable_unmet`] and [`Scheduler::dual_rw_reserve_bytes`],
-    /// while returning zero when idle so unused `rw` segments still yield to `ro`.
-    pub(in crate::scheduler) fn writable_next_block_places(&self, rw: u32) -> Places {
-        let block = self.arenas.block_size.max(1);
+    /// When multiple DP groups in this scheduler use distinct `rw` arenas, attributes a waiting
+    /// continuation to `rw` only when it already owns an adoptable follower holder on a group
+    /// placing in `rw`, preventing one queued continuation from being double-counted across
+    /// unrelated DP groups.
+    pub(in crate::scheduler) fn waiting_continuation_places_in(&self, rw: u32) -> Places {
+        let mut rw_groups = Vec::new();
+        for index in 0..self.groups.len() {
+            if self.group_places_in(index, rw) {
+                rw_groups.push(index);
+            }
+        }
+        let Some(&default_group) = rw_groups.first() else {
+            return Places::default();
+        };
+        let covers_all_groups = rw_groups.len() == self.groups.len();
+        let mut wanted = Places::default();
+        for &id in &self.requests.waiting {
+            let Some(entry) = self.requests.get(&id) else {
+                continue;
+            };
+            if entry.input.lend.is_none() {
+                continue;
+            }
+            let target_group = if covers_all_groups {
+                Some(default_group)
+            } else {
+                entry.input.lend.as_ref().and_then(|lend| {
+                    let endpoint = lend
+                        .endpoint
+                        .as_ref()
+                        .filter(|at| Some(*at) != self.policy.config.storage.as_ref())
+                        .cloned();
+                    let key = (endpoint, lend.session, lend.owner);
+                    self.handoff
+                        .imports
+                        .values()
+                        .find(|pending| pending.follow_key().as_ref() == Some(&key))
+                        .map(|pending| pending.home)
+                        .filter(|home| rw_groups.contains(home))
+                })
+            };
+            let Some(group_idx) = target_group else {
+                continue;
+            };
+            let block = self.arenas.block_size.max(1);
+            let lent_tokens = entry
+                .input
+                .lend
+                .as_ref()
+                .map_or(0, |lend| lend.tokens as usize);
+            let overwritten_pages = 1u64 + u64::from(entry.binding.writes && lent_tokens >= block);
+            for &class in &self.arenas.overwritten {
+                if let Some(each) = self.class_places(group_idx, class) {
+                    wanted.add_all(&each.for_arena(rw), overwritten_pages);
+                }
+            }
+            let tail = self.block_places(group_idx).for_arena(rw);
+            wanted.add_all(&tail, 1);
+        }
+        wanted
+    }
+
+    /// Upcoming overwritten-context checkpoint pages in `rw`: one checkpoint per active writing
+    /// running request on groups placing in `rw` that already holds its live overwritten page(s)
+    /// and does not already have a checkpoint `Grow` in flight.
+    pub(in crate::scheduler) fn upcoming_overwritten_checkpoint_places(&self, rw: u32) -> Places {
+        if self.arenas.overwritten.is_empty() {
+            return Places::default();
+        }
         let preempted = self.serving.preempted();
         let mut wanted = Places::default();
         for index in 0..self.groups.len() {
             if !self.group_places_in(index, rw) {
                 continue;
             }
-            let (owed, _) = self.running_owed(index, None, |record, reserved| {
-                record.max(reserved).next_multiple_of(block) + 1
-            });
-            for (&size, &pages) in owed.iter() {
-                if size.0 == rw && pages > 0 {
-                    wanted.add(size, pages);
-                }
-            }
-            if self.arenas.overwritten.is_empty() {
-                continue;
-            }
             let mut overwritten_rw = Places::default();
             for &class in &self.arenas.overwritten {
                 if let Some(each) = self.class_places(index, class) {
-                    for (&size, &pages) in each.iter() {
-                        if size.0 == rw && pages > 0 {
-                            overwritten_rw.add(size, pages);
-                        }
-                    }
+                    overwritten_rw.add_all(&each.for_arena(rw), 1);
                 }
             }
             if overwritten_rw.is_empty() {
@@ -2560,6 +2636,69 @@ impl Scheduler {
                 wanted.add_all(&overwritten_rw, upcoming_checkpoints);
             }
         }
+        wanted
+    }
+
+    /// Live unplaced per-size-class demand targeting writable dual-arena `rw` across all groups
+    /// placing in `rw`:
+    /// - currently scheduled unplaced batches (`exec.growing`, `tier.loading`, submitted
+    ///   `handoff.imports`),
+    /// - active unsubmitted / shortage-waiting `handoff.imports` (`Handoff` and `Moving`
+    ///   transfers),
+    /// - requests parked in shortage wait (`Serving::is_shortage_waiting`),
+    /// - waiting continuations queued in `self.requests.waiting` (`lend.is_some()`), and
+    /// - upcoming overwritten-context checkpoints for active writing requests.
+    ///
+    /// Unlike [`Self::writable_next_block_places`], excludes post-commit future appended blocks on
+    /// top of in-flight prefill `Grow`s whose full blocks publish into `kv_ro` upon commit, so
+    /// proactive `RoToRw` expansion fires only for real slab-class pressure rather than evicting
+    /// `kv_ro` ahead of a prefill that fits cleanly in `rw`.
+    pub(in crate::scheduler) fn dual_rw_active_demand(&self, rw: u32) -> Places {
+        let mut demand = Places::default();
+        for index in 0..self.groups.len() {
+            if !self.group_places_in(index, rw) {
+                continue;
+            }
+            demand.add_all(&self.scheduled_grow_places(index).for_arena(rw), 1);
+        }
+        demand.add_all(&self.unsubmitted_import_places_in(rw), 1);
+        demand.add_all(&self.deferred_shortage_places(rw), 1);
+        demand.add_all(&self.waiting_continuation_places_in(rw), 1);
+        demand.add_all(&self.upcoming_overwritten_checkpoint_places(rw), 1);
+        demand
+    }
+
+    /// Pages every active workload on groups placing in `rw` owes in `rw` through its next block
+    /// boundary:
+    /// - scheduled unplaced batches (`exec.growing`, `tier.loading`, submitted `handoff.imports`),
+    /// - running requests' next appended block and upcoming overwritten checkpoint (one per
+    ///   active writing request without an in-flight checkpoint `Grow`),
+    /// - unsubmitted / shortage-waiting `handoff.imports` (`Handoff` and `Moving` transfers)
+    ///   using their exact post-adoption per-size-class `transfer.places`, and
+    /// - waiting continuations queued in `self.requests.waiting` (`lend.is_some()`).
+    ///
+    /// Shared across [`Self::writable_unmet`] and [`Scheduler::dual_rw_reserve_bytes`] so `RwToRo`
+    /// retains the true per-size-class working set + import headroom, while returning empty when
+    /// idle so unused `rw` segments yield freely to `ro`.
+    pub(in crate::scheduler) fn writable_next_block_places(&self, rw: u32) -> Places {
+        let block = self.arenas.block_size.max(1);
+        let mut wanted = Places::default();
+        for index in 0..self.groups.len() {
+            if !self.group_places_in(index, rw) {
+                continue;
+            }
+            let (owed, _) = self.running_owed(index, None, true, |record, reserved| {
+                record.max(reserved).next_multiple_of(block) + 1
+            });
+            for (&size, &pages) in owed.iter() {
+                if size.0 == rw && pages > 0 {
+                    wanted.add(size, pages);
+                }
+            }
+        }
+        wanted.add_all(&self.upcoming_overwritten_checkpoint_places(rw), 1);
+        wanted.add_all(&self.unsubmitted_import_places_in(rw), 1);
+        wanted.add_all(&self.waiting_continuation_places_in(rw), 1);
         wanted
     }
 

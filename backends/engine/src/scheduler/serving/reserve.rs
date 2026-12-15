@@ -143,6 +143,17 @@ impl Places {
         short
     }
 
+    /// Filters these places down to entries targeting `arena`.
+    pub(in crate::scheduler) fn for_arena(&self, arena: u32) -> Places {
+        let mut filtered = Places::default();
+        for (&size, &pages) in &self.0 {
+            if size.0 == arena {
+                filtered.add(size, pages);
+            }
+        }
+        filtered
+    }
+
     /// The bytes these places take per arena: each size's pages times its page's bytes.
     pub(in crate::scheduler) fn bytes(&self) -> HashMap<u32, u64> {
         let mut bytes: HashMap<u32, u64> = HashMap::new();
@@ -678,10 +689,15 @@ impl Scheduler {
                         evict_wanted.add(size, pages);
                     }
                 }
-                for (arena, lack_bytes) in wanted.bytes() {
+                let mut expanded_rw = Vec::new();
+                for (arena, _) in wanted.bytes() {
                     if let Some((rw, ro)) = self.dual_pair(arena)
                         && arena == rw
                     {
+                        if expanded_rw.contains(&rw) {
+                            continue;
+                        }
+                        expanded_rw.push(rw);
                         let ro_shiftable = self.allocator.bytes(ro) > 0
                             && self.immutable_has_shiftable_room(index, ro);
                         let can_grow = match self.can_grow_dual_mutable(rw, ro, ro_shiftable) {
@@ -697,7 +713,21 @@ impl Scheduler {
                             // `ro`'s cache without freeing `rw`. Expand `rw` from the shared free pool,
                             // epoch-private quota under shared `ro`, or by shifting the frontier
                             // `ro -> rw` when unshared `ro` has room to give up.
-                            self.expand_arena(rw, lack_bytes);
+                            //
+                            // Size the expansion to the exact whole-cell slab requirement of both
+                            // `wanted` and the live multi-size-class working set on `rw` (running
+                            // next-blocks/checkpoints, pending imports, and waiting continuations),
+                            // coalescing concurrent deficits into one multi-segment flight.
+                            let wanted_bytes = self.places_deficit_bytes(rw, &wanted);
+                            let returning_rw = self.dual_rw_returning(rw);
+                            let active_rw = self.dual_rw_active_demand(rw);
+                            let working_deficit = self
+                                .dual_rw_slot_deficit_bytes(rw, &active_rw, &returning_rw)
+                                .unwrap_or(0);
+                            let lack_bytes = wanted_bytes.max(working_deficit);
+                            if lack_bytes > 0 {
+                                self.expand_arena(rw, lack_bytes);
+                            }
                         }
                     }
                 }
@@ -705,12 +735,17 @@ impl Scheduler {
                     let _ = self.evict_in(index, &evict_wanted, &classes);
                 }
             }
+        }
 
-            // Proactive lookahead for dual-arena `rw`: fire a coarse batch `ExpandArena` when
-            // scheduled batches demand `rw` bytes and `rw` free bytes fall below the lookahead
-            // low-watermark so background VMM mapping overlaps GPU compute well before `free == 0`.
+        // Proactive lookahead for dual-arena `rw`: inspect per-size-class slab capacity against
+        // the live writable working set (scheduled batches, running next-block/checkpoint demand,
+        // pending/in-flight handoff imports, and waiting continuations) as well as physical
+        // uncarved-cell headroom, so hybrid models expand `rw` before a large page class (e.g.
+        // recurrent-state checkpoints) hits 0 slots while smaller classes still hold free bytes.
+        // Suppressed while `Pause` holds the scheduler at a quiescent boundary so speculative
+        // lookahead does not race with pause-gated switch/drain boundaries.
+        if !self.control.is_paused() {
             let rw_demand_bytes = need.bytes();
-            let rw_returning_bytes = returning.bytes();
             let mut seen_rw = Vec::new();
             for class in &classes {
                 let Some(rw_reg) = self
@@ -732,9 +767,14 @@ impl Scheduler {
                 }
                 seen_rw.push(rw);
                 let step_demand = rw_demand_bytes.get(&rw).copied().unwrap_or(0);
-                if step_demand == 0 {
+                let active_rw = self.dual_rw_active_demand(rw);
+                if step_demand == 0 && active_rw.is_empty() {
                     continue;
                 }
+                let returning_rw = self.dual_rw_returning(rw);
+                let slot_deficit = self
+                    .dual_rw_slot_deficit_bytes(rw, &active_rw, &returning_rw)
+                    .unwrap_or(0);
                 let (rw_held, rw_size) = self.allocator.occupied_usage(rw);
                 let rw_free = rw_size.saturating_sub(rw_held);
                 let free_pool = match self.free_pool_bytes(rw, ro) {
@@ -745,23 +785,28 @@ impl Scheduler {
                     }
                 };
                 if free_pool > 0 {
-                    let low = match self.dual_low_watermark_bytes(rw, step_demand) {
+                    if step_demand == 0 && slot_deficit == 0 {
+                        continue;
+                    }
+                    let demand_bytes = step_demand.max(self.places_deficit_bytes(rw, &active_rw));
+                    let low = match self.dual_low_watermark_bytes(rw, demand_bytes) {
                         Ok(bytes) => bytes,
                         Err(error) => {
                             self.fail(error);
                             return;
                         }
                     };
-                    if rw_free < low {
-                        let lack = low.saturating_sub(rw_free);
+                    let lack = slot_deficit.max(low.saturating_sub(rw_free));
+                    if lack > 0 {
                         self.expand_arena(rw, lack);
                     }
                 } else {
                     // Once `free_pool == 0`, trigger proactive growth (either epoch-private quota
                     // expansion under shared `kv_ro` or single-session `RoToRw` when `ro` holds at
-                    // least one whole free segment or unheld cached block) only below the compact
-                    // steady-state headroom band (`rw_headroom_units`) and when returning `rw`
-                    // frees do not already cover it.
+                    // least one whole free segment or unheld cached block) whenever any writable size
+                    // class lacks slab slots for the live working set (`slot_deficit > 0`) or,
+                    // during active scheduled `Grow` batches, when effective uncarved free bytes
+                    // fall below the compact steady-state headroom band (`rw_headroom_units`).
                     let ro_shiftable = self.allocator.bytes(ro) > 0
                         && self.immutable_has_shiftable_room(index, ro);
                     let can_grow = match self.can_grow_dual_mutable(rw, ro, ro_shiftable) {
@@ -772,17 +817,21 @@ impl Scheduler {
                         }
                     };
                     if can_grow {
-                        let steady = match self.dual_steady_rw_headroom_bytes(rw, step_demand) {
-                            Ok(bytes) => bytes,
-                            Err(error) => {
-                                self.fail(error);
-                                return;
-                            }
-                        };
-                        let rw_effective_free = rw_free
-                            .saturating_add(rw_returning_bytes.get(&rw).copied().unwrap_or(0));
-                        if rw_effective_free < steady {
-                            let lack = steady.saturating_sub(rw_effective_free);
+                        let mut lack = slot_deficit;
+                        if step_demand > 0 {
+                            let steady = match self.dual_steady_rw_headroom_bytes(rw, step_demand) {
+                                Ok(bytes) => bytes,
+                                Err(error) => {
+                                    self.fail(error);
+                                    return;
+                                }
+                            };
+                            let rw_returning_bytes =
+                                returning_rw.bytes().get(&rw).copied().unwrap_or(0);
+                            let rw_effective_free = rw_free.saturating_add(rw_returning_bytes);
+                            lack = lack.max(steady.saturating_sub(rw_effective_free));
+                        }
+                        if lack > 0 {
                             self.expand_arena(rw, lack);
                         }
                     }
@@ -1187,8 +1236,10 @@ impl Scheduler {
             }
         }
         let mut total_cells: u64 = 0;
-        for size @ (_, page_bytes, _) in sizes {
+        let mut reserve_pages: Vec<(u64, u64, u64)> = Vec::with_capacity(sizes.len());
+        for size @ (_, page_bytes, align) in sizes {
             let pages = scheduled.get(&size).max(next_block.get(&size)).max(1);
+            reserve_pages.push((page_bytes, align, pages));
             let cells = if page_bytes <= part {
                 pages.div_ceil((part / page_bytes).max(1))
             } else {
@@ -1196,7 +1247,90 @@ impl Scheduler {
             };
             total_cells = total_cells.saturating_add(cells);
         }
-        total_cells.saturating_mul(part)
+        let part_bytes = total_cells.saturating_mul(part);
+        let min_bytes = self.allocator.minimum_bytes(rw, &reserve_pages);
+        part_bytes.max(min_bytes)
+    }
+
+    /// Pure read-only slot-level room query (`Fit::now`) for `sizes`, asking larger page sizes
+    /// first so contiguous free runs are reserved in placement priority order without mutating
+    /// compaction state. Returns `None` when any queried arena uses a custom WebAssembly
+    /// allocator.
+    pub(in crate::scheduler) fn room_readonly_places(&self, sizes: &Places) -> Option<Places> {
+        if sizes.is_empty() {
+            return Some(Places::default());
+        }
+        let mut asked: Vec<Room> = sizes
+            .iter()
+            .filter(|(_, pages)| **pages > 0)
+            .map(|(&(arena, bytes, align), &pages)| Room {
+                arena,
+                bytes,
+                align: align.max(1),
+                enough: pages,
+            })
+            .collect();
+        if asked.is_empty() {
+            return Some(Places::default());
+        }
+        asked.sort_unstable_by(|a, b| {
+            b.bytes
+                .cmp(&a.bytes)
+                .then_with(|| a.arena.cmp(&b.arena))
+                .then_with(|| b.align.cmp(&a.align))
+        });
+        let fits = self.allocator.room_readonly(&asked)?;
+        let mut now = Places::default();
+        for (room, fit) in asked.iter().zip(&fits) {
+            now.add((room.arena, room.bytes, room.align), fit.now);
+        }
+        Some(now)
+    }
+
+    /// Exact whole-cell byte capacity required by `arena` to place every page count in `deficit`
+    /// targeting `arena` simultaneously under the native slab allocator's exact `cell_of`/`span_of`
+    /// geometry (falling back to the raw byte sum for custom allocators).
+    pub(in crate::scheduler) fn places_deficit_bytes(&self, arena: u32, deficit: &Places) -> u64 {
+        let pages: Vec<(u64, u64, u64)> = deficit
+            .iter()
+            .filter_map(|(&(page_arena, bytes, align), &count)| {
+                (page_arena == arena && count > 0).then_some((bytes, align.max(1), count))
+            })
+            .collect();
+        if pages.is_empty() {
+            return 0;
+        }
+        self.allocator.minimum_bytes(arena, &pages)
+    }
+
+    /// Returning freed pages targeting `rw` summed across every worker group placing in `rw`.
+    pub(in crate::scheduler) fn dual_rw_returning(&self, rw: u32) -> Places {
+        let mut returning = Places::default();
+        for group_idx in 0..self.groups.len() {
+            let group_ret = self.blocks.reserve.returning(group_idx).for_arena(rw);
+            if !group_ret.is_empty() {
+                returning.add_all(&group_ret, 1);
+            }
+        }
+        returning
+    }
+
+    /// Per-size-class slab slot deficit (in exact whole-cell bytes) of `demand` targeting `rw`
+    /// beyond `rw`'s current `Fit::now` room and `returning` frees; returns `None` when `rw` uses
+    /// a custom WebAssembly allocator.
+    pub(in crate::scheduler) fn dual_rw_slot_deficit_bytes(
+        &self,
+        rw: u32,
+        demand: &Places,
+        returning: &Places,
+    ) -> Option<u64> {
+        let rw_demand = demand.for_arena(rw);
+        if rw_demand.is_empty() {
+            return Some(0);
+        }
+        let room_now = self.room_readonly_places(&rw_demand)?;
+        let deficit = rw_demand.beyond(&room_now).beyond(returning);
+        Some(self.places_deficit_bytes(rw, &deficit))
     }
 
     /// Dual-arena context classes on group `index` targeting their immutable partner (`ro`), each

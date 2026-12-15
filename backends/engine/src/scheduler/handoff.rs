@@ -232,6 +232,8 @@ pub(in crate::scheduler) struct ImportTransfer {
     pub(super) began: Instant,
     pub(super) submitted_at: Option<Instant>,
     pub(super) shortage_wait: bool,
+    /// Exact per-size-class page demand across target arenas (`group.regions(class)[0]`).
+    pub(super) places: serving::Places,
     /// Exact byte needs per target arena (`group.regions(class)[0]`, never `joint_usage`).
     pub(super) needs: HashMap<u32, u64>,
     /// Available bytes (`capacity - held`) per target arena captured at `Request::Import`
@@ -254,7 +256,7 @@ pub(in crate::scheduler) enum MoveStage {
     /// The old owner is lent and held in `exec.detaching` until the import reaches a final
     /// outcome; the new owner is attached on the target group and its `Request::Import` runs
     /// through the shared [`ImportTransfer`] room/shortage/retry machine.
-    Importing(ImportTransfer),
+    Importing(Box<ImportTransfer>),
     /// The import landed and the old owner's source-group slot has been released; copied shared
     /// blocks are committing on the target group (`blocks.publishes` tracks their keys only here).
     Committing,
@@ -465,8 +467,8 @@ impl PendingImport {
 
     pub(super) fn transfer(&self) -> Option<&ImportTransfer> {
         match &self.phase {
-            ImportPhase::Handoff { transfer, .. }
-            | ImportPhase::Moving {
+            ImportPhase::Handoff { transfer, .. } => Some(transfer),
+            ImportPhase::Moving {
                 stage: MoveStage::Importing(transfer),
                 ..
             } => Some(transfer),
@@ -476,8 +478,8 @@ impl PendingImport {
 
     pub(super) fn transfer_mut(&mut self) -> Option<&mut ImportTransfer> {
         match &mut self.phase {
-            ImportPhase::Handoff { transfer, .. }
-            | ImportPhase::Moving {
+            ImportPhase::Handoff { transfer, .. } => Some(transfer),
+            ImportPhase::Moving {
                 stage: MoveStage::Importing(transfer),
                 ..
             } => Some(transfer),
