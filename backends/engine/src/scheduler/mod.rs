@@ -1514,6 +1514,12 @@ impl Scheduler {
                 self.detached(owner, &after);
                 coalesced.released_owners.push(owner);
             }
+            (Some(runtime::Request::Lend { owner, .. }), runtime::Completion::Done)
+                if self.handoff.lending.contains_key(&owner) =>
+            {
+                self.complete_lent_handoff(owner, Some(&mut coalesced.deferred_forgets));
+                coalesced.check_give_back = true;
+            }
             (request, completion) => {
                 coalesced.flush(self);
                 if self.control.is_stopped() {
@@ -2166,6 +2172,8 @@ struct CoalescedCompletions {
     freed: Vec<runtime::Page>,
     empty_freed: bool,
     released_owners: Vec<storage::runtime::OwnerId>,
+    deferred_forgets: Vec<hlse_core::serving::Forget>,
+    check_give_back: bool,
 }
 
 impl CoalescedCompletions {
@@ -2185,6 +2193,13 @@ impl CoalescedCompletions {
             sched.handle_release_done(&owners);
         } else {
             self.released_owners.clear();
+        }
+        let check_give_back = std::mem::take(&mut self.check_give_back);
+        if (!self.deferred_forgets.is_empty() || check_give_back) && !sched.control.is_stopped() {
+            let forgets = std::mem::take(&mut self.deferred_forgets);
+            sched.finish_deferred_forgets(forgets, check_give_back);
+        } else {
+            self.deferred_forgets.clear();
         }
     }
 }

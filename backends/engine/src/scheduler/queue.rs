@@ -1548,7 +1548,14 @@ impl Pair {
                 },
                 Completion::Pinned { blocks, host },
             ) => {
+                if blocks.is_empty() {
+                    return;
+                }
                 let gone = self.order.superseded_take_aways(owner.0, id.0);
+                if gone.is_empty() {
+                    self.give(executor, *owner, id, request, completion);
+                    return;
+                }
                 let mut run: Option<usize> = None;
                 for index in 0..=blocks.len() {
                     let position = at.saturating_add(u32::try_from(index).unwrap_or(u32::MAX));
@@ -1586,7 +1593,14 @@ impl Pair {
                 },
                 Completion::Taken { blocks },
             ) => {
+                if blocks.is_empty() {
+                    return;
+                }
                 let gone = self.order.superseded_take_aways(owner.0, id.0);
+                if gone.is_empty() {
+                    self.give(executor, *owner, id, request, completion);
+                    return;
+                }
                 let mut run: Option<usize> = None;
                 for index in 0..=blocks.len() {
                     let position = at.saturating_add(u32::try_from(index).unwrap_or(u32::MAX));

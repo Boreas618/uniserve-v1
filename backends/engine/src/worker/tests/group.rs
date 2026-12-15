@@ -1378,12 +1378,12 @@ fn carry_a_held_move(
         &worker
             .map(
                 1,
-                vec![crate::scheduler::Mapping {
+                Arc::from([crate::scheduler::Mapping {
                     slot: u32::MAX,
                     id: runtime::RequestId(0),
                     request: None,
                     completion: moved,
-                }],
+                }]),
             )
             .unwrap(),
     );

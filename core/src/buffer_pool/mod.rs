@@ -89,7 +89,7 @@ pub(crate) use proofs::*;
 pub(crate) use types::{
     Block, BlockId, Copy, Deadline, Deferred, Encoding, Entry, Group, Held, ImportSourceKey,
     LEDGER_MUTABLE, LEDGER_SHARED, LedgerId, MUTABLE_LEDGER_FIRST_ID, Owner, Taken, Target,
-    table_get, table_insert, table_remove,
+    table_get, table_remove,
 };
 #[cfg(verus_keep_ghost)]
 pub(crate) use types::{table_has_pos, table_lookup_spec, table_sorted};

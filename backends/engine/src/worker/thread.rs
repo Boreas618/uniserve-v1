@@ -1293,7 +1293,7 @@ impl Thread {
             Job::Map { first, mappings } => {
                 // Each mapping is the group's next table job: its position marks the copies and
                 // moves it queues, which a batch carries only up to the position it reads behind.
-                for (position, mapping) in (first..).zip(mappings) {
+                for (position, mapping) in (first..).zip(mappings.iter()) {
                     self.tables.advance(position);
                     self.tables.map(
                         mapping.slot,
