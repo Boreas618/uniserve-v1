@@ -1688,3 +1688,59 @@ async fn an_engine_is_handed_back_once_its_migrated_requests_land() {
         .await
         .expect("a request that left without a lend needs nothing more of its engine");
 }
+
+/// Regression for `#1663`: dropping an `EventStream` after observing `Event::Migratable { lend:
+/// Some(_) }` WITHOUT handing it off via `landing()` (or detaching for daemon takeover) MUST send
+/// `wire::Cancel` so the lender engine detaches the orphaned standing lend; whereas handing off via
+/// `landing()` or `detach()` MUST NOT send a spurious `Cancel`.
+#[tokio::test]
+async fn abandoned_lent_stream_cancels_on_drop_while_handed_and_detached_streams_do_not() {
+    // 1. Abandoned after observing `Event::Migratable { lend: Some(_) }`: dropping the stream
+    //    must send `Cancel` after `Consumed(1)`.
+    let (client, engine) = draining(1);
+    let (mut stream, _) = client.submit(request(4), None).await.unwrap();
+    let events = until_end(&mut stream).await;
+    assert!(matches!(
+        events.last(),
+        Some(Event::Migratable { lend: Some(_), .. })
+    ));
+    drop(stream);
+    let commands = commands_until(&engine, |kind| {
+        matches!(kind, wire::command::Kind::Cancel(_))
+    });
+    assert!(
+        commands
+            .iter()
+            .any(|kind| matches!(kind, wire::command::Kind::Cancel(_))),
+        "abandoned lent stream must send Cancel on drop: {commands:?}"
+    );
+    drop(client);
+
+    // 2. Handed off via `landing()` (normal migration) and detached via `detach()` (daemon
+    //    takeover): dropping neither stream may send `Cancel`.
+    let (client, engine) = draining(2);
+    let (mut handed, _) = client.submit(request(4), None).await.unwrap();
+    let _ = until_end(&mut handed).await;
+    let landing = handed.landing();
+    drop(handed);
+
+    let (mut detached, _) = client.submit(request(4), None).await.unwrap();
+    let _ = until_end(&mut detached).await;
+    detached.detach();
+    drop(detached);
+
+    drop(landing);
+    // Drop the client so the scripted engine reads every queued command before closing.
+    drop(client);
+    let commands: Vec<_> = engine
+        .commands
+        .iter()
+        .filter_map(|command| command.kind)
+        .collect();
+    assert!(
+        !commands
+            .iter()
+            .any(|kind| matches!(kind, wire::command::Kind::Cancel(_))),
+        "handed or detached lent streams must never send spurious Cancel: {commands:?}"
+    );
+}

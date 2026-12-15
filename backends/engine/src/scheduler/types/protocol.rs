@@ -435,6 +435,9 @@ pub enum Output {
         session: u32,
         owner: storage::runtime::OwnerId,
     },
+    /// The standing lend of `request` ended (its importer returned it, or this scheduler detached
+    /// the lent owner), so ingress no longer needs to route late cancellations for `request`.
+    LendEnded(RequestId),
     /// The statistics of the last second.
     Stats(SchedulerStats),
     /// The serving schedule faulted, with this fault, and the schedule it replaced serves again, or

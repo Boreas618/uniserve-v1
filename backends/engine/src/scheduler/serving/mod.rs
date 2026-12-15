@@ -1663,8 +1663,10 @@ impl Scheduler {
                 self.handoff.standing.insert(
                     owner,
                     super::handoff::StandingLend {
+                        request: id,
                         home,
                         drain: lend.drains(),
+                        detaching: false,
                     },
                 );
                 entered_standing = true;
@@ -1700,6 +1702,9 @@ impl Scheduler {
         }
         self.pair.lent(owner);
         if cancelled_drain_lend {
+            if let Some(standing) = self.handoff.standing.get_mut(&owner) {
+                standing.detaching = true;
+            }
             self.end_own_lend(owner);
         }
         self.hand_lent(id, Some(owner));
@@ -1920,14 +1925,21 @@ impl Scheduler {
         // ([`Scheduler::end_own_lend`]): the pool freed the row it kept for the lend, and the
         // drain and any `Message::EndLends` stop waiting for it. A `Detach` the pool refused
         // named an owner whose lend its importer had returned already, which `Returned` told.
-        if self.handoff.standing.remove(&owner).is_some() {
+        let ended_standing = self.handoff.standing.remove(&owner);
+        if let Some(standing) = &ended_standing {
             self.slot_row_freed();
             self.note_standing_lend_ended(owner);
+            self.obs.emit(super::Output::LendEnded(standing.request));
         }
         self.lend_ended(owner);
         // The pool freed the owner's pages or published them as cached blocks: none is the
         // owner's any more.
         self.allocator.forget_owner(owner);
+        if ended_standing.is_some() {
+            self.notify_all_ro_donor_freed();
+            self.retry_drain_shrink();
+            self.respond_to_drain();
+        }
         self.handoff.in_place.remove(&owner);
         self.handoff.already_sealed.remove(&owner);
         self.handoff.adoptions_done.remove(&owner);
@@ -2716,7 +2728,9 @@ impl Scheduler {
             // the owner's any more.
             Completion::Returned { owner } => {
                 // The lent owner's slot row is free at the pool.
-                self.handoff.standing.remove(&owner);
+                if let Some(standing) = self.handoff.standing.remove(&owner) {
+                    self.obs.emit(super::Output::LendEnded(standing.request));
+                }
                 self.slot_row_freed();
                 self.note_standing_lend_ended(owner);
                 self.lend_ended(owner);

@@ -617,8 +617,10 @@ fn failed_return_attach_with_multiple_lends_does_not_spin() {
     sched.handoff.standing.insert(
         OwnerId(999),
         super::handoff::StandingLend {
+            request: proto::request::RequestId(999),
             home: 0,
             drain: false,
+            detaching: false,
         },
     );
     sched.detached(OwnerId(999), &[]);

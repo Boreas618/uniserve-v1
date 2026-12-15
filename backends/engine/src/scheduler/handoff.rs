@@ -503,6 +503,8 @@ impl PendingImport {
 /// Active lend metadata stored in [`HandoffState::standing`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct StandingLend {
+    /// Request whose committed positions this standing lend carries.
+    pub(super) request: RequestId,
     /// Index of the worker group whose slot row the pool keeps until the lend ends.
     pub(super) home: usize,
     /// Whether this lend was issued for a cross-epoch drain (`true`) rather than a same-epoch
@@ -510,6 +512,10 @@ pub(super) struct StandingLend {
     /// cross-epoch drain lends borrowed by a successor waiting on this GPU can never AB-BA
     /// deadlock reclaim.
     pub(super) drain: bool,
+    /// Whether this scheduler already submitted `Request::Detach` to end this standing lend
+    /// (preventing duplicate `Detach` submissions if multiple cancellations arrive before
+    /// `Completion::Done`).
+    pub(super) detaching: bool,
 }
 
 /// Cross-epoch handoff, pre-copy, in-place adoption, prefix seeding, and cross-group move state.

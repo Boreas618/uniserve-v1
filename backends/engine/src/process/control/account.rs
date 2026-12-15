@@ -108,6 +108,7 @@ impl Work {
         let kind = match output {
             Output::Events(_) => "events",
             Output::FollowReady { .. } => "follow_ready",
+            Output::LendEnded(_) => "lend_ended",
             Output::Stats(_) => "stats",
             Output::ScheduleRolledBack(_) => "schedule_rolled_back",
             Output::NumericalFault(..) => "numerical_fault",

@@ -576,14 +576,43 @@ impl Scheduler {
             return;
         }
         let Some(entry) = self.requests.get_mut(&id) else {
+            self.cancel_standing_lend(id);
             return;
         };
         if entry.delivery.ended {
+            self.cancel_standing_lend(id);
             return;
         }
         entry.delivery.cancelled = Some(reason);
         self.take(Input::Cancelled { request: id });
         self.perform();
+    }
+
+    /// Ends a standing lend belonging to `id` when a client cancellation or abandoned migration
+    /// arrives after `complete_lent_handoff` already emitted `Event::Migratable { lend: Some(_) }`
+    /// and forgot `id` from `self.requests`.
+    ///
+    /// Detaching the lent owner frees its KV pages and slot row even under
+    /// `kv_cache_config.lease == None`, preventing orphaned P/D lends from leaking GPU capacity
+    /// or blocking subsequent shrinking drains indefinitely.
+    fn cancel_standing_lend(&mut self, id: RequestId) {
+        let standing_owner = self
+            .handoff
+            .standing
+            .iter_mut()
+            .find(|(_, lend)| lend.request == id && !lend.detaching)
+            .map(|(&owner, lend)| {
+                lend.detaching = true;
+                owner
+            });
+        if let Some(owner) = standing_owner {
+            tracing::info!(
+                request = id.0,
+                owner = owner.0,
+                "ending standing lend of a request cancelled after Migratable"
+            );
+            self.end_own_lend(owner);
+        }
     }
 
     /// Events of a request its consumer took: their credit returns, up to the consumer's window,

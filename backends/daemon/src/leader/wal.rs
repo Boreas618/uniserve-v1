@@ -2143,10 +2143,14 @@ impl RequestEvents {
         Ok(())
     }
 
-    /// Ends the stream on its side.
+    /// Ends the stream on its side, abandoning any unhanded standing lend on the lender engine
+    /// (e.g., when a migration fails before submitting a continuation).
     fn finish(&mut self) {
         self.open = false;
         self.landing = None;
+        if let Some(stream) = &mut self.stream {
+            stream.cancel_at_consumed_prefix(StreamCancelCause::DroppedStream);
+        }
         self.detach_replay_log_and_clear_entry();
         if let Some(wal) = &self.wal {
             wal.unregister_entry(self.wal_id, &self.entry);

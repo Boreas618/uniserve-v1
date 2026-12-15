@@ -3518,3 +3518,197 @@ fn partial_prefix_continuation_on_speculating_group_still_uses_ingest() {
     assert_eq!(batch.shape.mode, StepMode::PREFILL_GREEDY);
     assert_eq!(batch.columns.tokens(), 17);
 }
+
+/// Regression for `#1663`: when a P/D handoff's `Request::Lend` completes (`complete_lent_handoff`
+/// emits `Event::Migratable { lend: Some(owner) }`, forgets the request from `self.requests`, and
+/// leaves `owner` in `handoff.standing` under `lease == None`), a late `Message::Cancel(id)` MUST
+/// detach `owner` via `Request::Detach` (deduplicated against repeat cancels), emit
+/// `Output::LendEnded(id)` once detached, and unblock a subsequent shrinking drain (`shrink = true`)
+/// so the idle epoch never hangs in `Draining` waiting on an orphaned lend.
+#[test]
+fn cancel_after_migratable_detaches_standing_lend_and_unblocks_shrinking_drain() {
+    let mut fix = TwoGroupFixture::new(None);
+    fix.sched.apply(Message::AddRequest(
+        Request::Generation(Box::new(GenerationRequest {
+            request_id: RequestId(1),
+            prompt_token_ids: (10..26).collect(),
+            multimodal_inputs: Default::default(),
+            sampling: SamplingParams::default(),
+            max_und_tokens: 16,
+            priority: 0,
+            cache: CachePolicy::default(),
+            generated_token_ids: Vec::new(),
+            adapter: 0,
+            transfer: true,
+            lend: None,
+            extras: Default::default(),
+            trace: 0,
+        })),
+        std::num::NonZeroU32::new(64).expect("nonzero window"),
+        Vec::new(),
+    ));
+    fix.sched.step();
+
+    let mut lent_owner = None;
+    let mut lend_pid = None;
+    for _ in 0..16 {
+        fix.sched.step();
+        let reqs = fix.drain_pool_requests();
+        for (pid, preq) in reqs {
+            match preq {
+                PoolRequest::Attach { group, .. } => {
+                    let g = group.0 as usize;
+                    let slot = fix.next_slot[g];
+                    fix.next_slot[g] += 1;
+                    fix.push_completion(pid, Completion::Attached { slot });
+                }
+                PoolRequest::Grow { items, .. } => {
+                    for (owner, reaches) in items {
+                        let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                        fix.push_completion(
+                            pid,
+                            Completion::Place {
+                                owner,
+                                blocks: Vec::new(),
+                                through,
+                            },
+                        );
+                    }
+                }
+                PoolRequest::Commit { .. } => {
+                    fix.push_completion(pid, Completion::Committed);
+                }
+                PoolRequest::Lend { owner, .. } => {
+                    lent_owner = Some(owner);
+                    lend_pid = Some(pid);
+                }
+                _ => {}
+            }
+        }
+        for batch in fix.take_batches() {
+            let calls = batch
+                .requests
+                .iter()
+                .enumerate()
+                .map(|(i, _)| {
+                    let span = batch
+                        .columns
+                        .rows
+                        .query_offsets
+                        .get(i + 1)
+                        .zip(batch.columns.rows.query_offsets.get(i))
+                        .map_or(1, |(&end, &start)| (end - start).max(1) as u32);
+                    CallOutput {
+                        status: CallStatus::Ok,
+                        error_code: None,
+                        error_message: None,
+                        tokens: vec![99],
+                        committed: span,
+                        token_logprobs: Vec::new(),
+                        prompt_logprobs: Vec::new(),
+                        media_output: None,
+                    }
+                })
+                .collect();
+            fix.sched.apply(Message::Output(
+                batch,
+                Ok(BatchOutput {
+                    calls,
+                    timing: TimingCounters::default(),
+                    forward_stats: None,
+                }),
+            ));
+        }
+        if lend_pid.is_some() {
+            break;
+        }
+    }
+    let owner = lent_owner.expect("handoff request must submit Request::Lend");
+    let pid = lend_pid.unwrap();
+
+    // Complete `Request::Lend`: request 1 emits `Event::Migratable`, leaves `self.requests`, and
+    // enters `handoff.standing` with `drain = false`.
+    fix.push_completion(pid, Completion::Done);
+    fix.sched.step();
+    assert!(
+        fix.sched.requests.is_empty(),
+        "request 1 must be forgotten once Event::Migratable is emitted"
+    );
+    assert!(
+        fix.sched.handoff.standing.contains_key(&owner),
+        "lent owner must stand in handoff.standing"
+    );
+    while fix.out_rx.try_recv().is_ok() {}
+    let _ = fix.drain_pool_requests();
+
+    // Late `Message::Cancel(1)` arrives after `Event::Migratable` (and a second duplicate cancel
+    // must not emit a duplicate `Request::Detach`).
+    fix.sched
+        .apply(Message::Cancel(RequestId(1), FinishReason::Cancelled));
+    fix.sched
+        .apply(Message::Cancel(RequestId(1), FinishReason::Cancelled));
+    fix.sched.step();
+
+    let detaches: Vec<_> = fix
+        .drain_pool_requests()
+        .into_iter()
+        .filter(|(_, preq)| matches!(preq, PoolRequest::Detach { owner: o, .. } if *o == owner))
+        .collect();
+    assert_eq!(
+        detaches.len(),
+        1,
+        "late Cancel after Migratable must submit exactly one Request::Detach for the standing lend"
+    );
+    let detach_pid = detaches[0].0;
+
+    // Start a shrinking drain while `Detach` is still in flight; once `Detach` completes and the
+    // pool shrinks to 0, `Output::LendEnded(1)` is emitted and the drain completes cleanly.
+    let (drain_tx, drain_rx) = crossbeam_channel::bounded(1);
+    fix.sched.apply(Message::Drain(
+        proto::request::MigrationCause::Drain,
+        None,
+        true,
+        true,
+        drain_tx,
+    ));
+    fix.sched.step();
+
+    fix.push_completion(detach_pid, Completion::Done);
+    fix.sched.step();
+
+    let mut saw_lend_ended = false;
+    while let Ok(out) = fix.out_rx.try_recv() {
+        if matches!(out, Output::LendEnded(RequestId(1))) {
+            saw_lend_ended = true;
+        }
+    }
+    assert!(
+        saw_lend_ended,
+        "detaching the cancelled standing lend must emit Output::LendEnded(1)"
+    );
+    assert!(
+        fix.sched.handoff.standing.is_empty(),
+        "handoff.standing must be empty after Detach completes"
+    );
+
+    // Answer the shrinking drain's `SetTarget(_, 0)` with `Resized { bytes: 0 }` and verify drain
+    // completes.
+    for _ in 0..8 {
+        for (pid, preq) in fix.drain_pool_requests() {
+            match preq {
+                PoolRequest::SetTarget { .. } => {
+                    fix.push_completion(pid, Completion::Resized { bytes: 0 });
+                }
+                PoolRequest::Evict { .. } => {
+                    fix.push_completion(pid, Completion::Done);
+                }
+                _ => {}
+            }
+        }
+        fix.sched.step();
+        if drain_rx.try_recv().is_ok() {
+            return;
+        }
+    }
+    panic!("shrinking drain must complete once the orphaned standing lend is detached");
+}

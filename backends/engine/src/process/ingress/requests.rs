@@ -71,6 +71,13 @@ pub(in crate::process) struct ServingStreams {
     /// The engine's identity of each admitted or unconsumed-finished request, by
     /// `(front, front_local_id)`.
     pub(in crate::process) named: HashMap<(usize, RequestId), RequestId>,
+    /// Requests whose terminal event carried a standing lend (`Event::Migratable { lend: Some(_) }`),
+    /// retained by `(front, front_local_id)` until the scheduler emits [`Output::LendEnded`] so a
+    /// late `Cancel`/`Stop`/`Abort` (after `finish_stream` or `consume_finished`) or an abandoned
+    /// front can still instruct the scheduler to detach the orphaned lend.
+    pub(in crate::process) lent: HashMap<(usize, RequestId), (RequestId, usize)>,
+    /// Reverse index of [`Self::lent`] by engine request id for O(1) cleanup on `Output::LendEnded`.
+    pub(in crate::process) lent_by_id: HashMap<RequestId, (usize, RequestId)>,
     /// Daemon fronts whose connection closed while a successor may still take their streams
     /// over ([`Self::awaits_takeover`]).
     pub(in crate::process) closed_fronts: HashSet<usize>,
@@ -96,6 +103,8 @@ impl ServingStreams {
             streams: HashMap::new(),
             finished: HashMap::new(),
             named: HashMap::new(),
+            lent: HashMap::new(),
+            lent_by_id: HashMap::new(),
             closed_fronts: HashSet::new(),
             successors: HashMap::new(),
             attaching: HashMap::new(),
@@ -139,6 +148,9 @@ impl ServingStreams {
         {
             self.finished.remove(&previous);
         }
+        if let Some((previous, _)) = self.lent.remove(&(front, local)) {
+            self.lent_by_id.remove(&previous);
+        }
     }
 
     /// Whether a hot restart's successor may still take `front`'s streams over: one `front`
@@ -169,21 +181,46 @@ impl ServingStreams {
         }
         self.named
             .retain(|(named_front, _), _| *named_front != front);
+        let abandoned_lent: Vec<((usize, RequestId), (RequestId, usize))> = self
+            .lent
+            .iter()
+            .filter(|&(&(lent_front, _), _)| lent_front == front)
+            .map(|(&key, &val)| (key, val))
+            .collect();
+        for (key, (id, _)) in &abandoned_lent {
+            self.lent.remove(key);
+            self.lent_by_id.remove(id);
+        }
         abandoned
             .into_iter()
             .map(|(id, _, scheduler)| (id, scheduler))
+            .chain(abandoned_lent.into_iter().map(|(_, entry)| entry))
             .collect()
     }
 
     /// Moves a completed stream out of `streams` into `finished` until the consumer acknowledges
     /// all sent events via `Consumed`, or reclaims it immediately if already fully consumed.
+    ///
+    /// When `lent` is `true` (the terminal was `Event::Migratable { lend: Some(_) }`), also records
+    /// `(front, local) -> (id, scheduler)` in [`Self::lent`] so a cancellation arriving after
+    /// consumption can still end the standing lend on the scheduler.
     pub(in crate::process) fn finish_stream(
         &mut self,
         id: RequestId,
         front: usize,
         local: RequestId,
+        lent: bool,
     ) {
         if let Some(done) = self.streams.remove(&id) {
+            if lent {
+                if let Some((previous, _)) =
+                    self.lent.insert((front, local), (id, done.scheduler()))
+                    && previous != id
+                {
+                    self.lent_by_id.remove(&previous);
+                }
+                self.lent_by_id.insert(id, (front, local));
+            }
             if done.is_fully_consumed() {
                 if self.named.get(&(front, local)) == Some(&id) {
                     self.named.remove(&(front, local));
@@ -191,6 +228,48 @@ impl ServingStreams {
             } else {
                 self.finished.insert(id, done);
             }
+        }
+    }
+
+    /// Removes and returns the `(engine_id, scheduler)` of a completed lent request bound to
+    /// `(front, local)`, if its standing lend has not yet ended.
+    pub(in crate::process) fn take_lent(
+        &mut self,
+        front: usize,
+        local: RequestId,
+    ) -> Option<(RequestId, usize)> {
+        let entry = self.lent.remove(&(front, local))?;
+        self.lent_by_id.remove(&entry.0);
+        Some(entry)
+    }
+
+    /// Clears the standing-lend routing entry for `id` once the scheduler reports that the lend
+    /// ended (`Output::LendEnded`).
+    pub(in crate::process) fn end_lent(&mut self, id: RequestId) {
+        if let Some(key) = self.lent_by_id.remove(&id)
+            && self.lent.get(&key).is_some_and(|&(stored, _)| stored == id)
+        {
+            self.lent.remove(&key);
+        }
+    }
+
+    /// Rebinds a completed lent request's `(front, local)` key when a hot-restart successor daemon
+    /// takes over its stream.
+    pub(in crate::process) fn rebind_lent(
+        &mut self,
+        id: RequestId,
+        front: usize,
+        local: RequestId,
+    ) {
+        if let Some(old_key) = self.lent_by_id.get(&id).copied()
+            && let Some(entry) = self.lent.remove(&old_key)
+        {
+            if let Some((displaced, _)) = self.lent.insert((front, local), entry)
+                && displaced != id
+            {
+                self.lent_by_id.remove(&displaced);
+            }
+            self.lent_by_id.insert(id, (front, local));
         }
     }
 
@@ -223,6 +302,8 @@ impl ServingStreams {
             .map(|(front, request, _)| (RequestId(request.id), front));
         self.named.clear();
         self.finished.clear();
+        self.lent.clear();
+        self.lent_by_id.clear();
         self.closed_fronts.clear();
         self.successors.clear();
         self.attaching.clear();
@@ -670,13 +751,20 @@ impl EpochLoop {
             return self.take_over(front, local, engine, takeover.events);
         }
         let Some(&id) = self.requests.named.get(&(front, local)) else {
-            // A request of this front with no stream waits at the gate, or ended.
+            // A request of this front with no stream waits at the gate, already ended with a
+            // standing lend whose continuation was abandoned, or already finished completely.
             let reason = match kind {
                 Kind::Cancel(_) => FinishReason::Cancelled,
                 Kind::Stop(_) => FinishReason::Stop,
                 Kind::Abort(_) => FinishReason::Aborted,
                 Kind::Consumed(_) | Kind::Takeover(_) => return,
             };
+            if let Some((id, scheduler)) = self.requests.take_lent(front, local) {
+                if let Some(inbox) = self.inbox_of(scheduler) {
+                    let _ = inbox.send(Message::Cancel(id, reason));
+                }
+                return;
+            }
             return self.finish_held(front, local, reason);
         };
         match kind {
@@ -708,11 +796,20 @@ impl EpochLoop {
         }
     }
 
-    /// Ends the admitted request `id` for `reason`: its scheduler ends it.
+    /// Ends the admitted request `id` for `reason`: its scheduler ends it, including when the
+    /// request already emitted `Event::Migratable { lend: Some(_) }` and moved to `finished`
+    /// while its cancellation was in flight.
     fn finish(&mut self, id: RequestId, reason: FinishReason) {
-        if let Some(stream) = self.requests.streams.get(&id)
-            && let Some(inbox) = self.inbox_of(stream.scheduler())
+        let scheduler = self
+            .requests
+            .streams
+            .get(&id)
+            .or_else(|| self.requests.finished.get(&id))
+            .map(RequestStream::scheduler);
+        if let Some(scheduler) = scheduler
+            && let Some(inbox) = self.inbox_of(scheduler)
         {
+            self.requests.end_lent(id);
             let _ = inbox.send(Message::Cancel(id, reason));
         }
     }
@@ -855,16 +952,18 @@ impl EpochLoop {
             match stream.replay(from) {
                 Ok(replay) => {
                     let (previous, _, _) = stream.rebind(front, local, from);
+                    let fully_consumed = stream.is_fully_consumed();
                     if self.requests.named.get(&previous) == Some(&id) {
                         self.requests.named.remove(&previous);
                     }
-                    if stream.is_fully_consumed() {
+                    if fully_consumed {
                         self.requests.finished.remove(&id);
                     } else if let Some(displaced) = self.requests.named.insert((front, local), id)
                         && displaced != id
                     {
                         self.requests.finished.remove(&displaced);
                     }
+                    self.requests.rebind_lent(id, front, local);
                     let replayed: usize = replay.iter().map(Vec::len).sum();
                     for unit in replay {
                         self.write_unit(front, local, unit);
@@ -937,6 +1036,7 @@ impl EpochLoop {
             let (front, local) = (stream.front(), stream.local());
             let mut unit = Vec::with_capacity(events.len());
             let mut ended = false;
+            let mut lent_terminal = false;
             for event in events {
                 if ended {
                     // A request's stream ends with its terminal event: nothing follows it.
@@ -944,6 +1044,9 @@ impl EpochLoop {
                     continue;
                 }
                 ended = event.is_terminal();
+                if ended {
+                    lent_terminal = matches!(event, Event::Migratable { lend: Some(_), .. });
+                }
                 // A timeline shows when each event leaves for its daemon, with its request as the
                 // payload.
                 let name = if ended {
@@ -962,7 +1065,7 @@ impl EpochLoop {
             }
             stream.seal();
             if ended {
-                self.requests.finish_stream(id, front, local);
+                self.requests.finish_stream(id, front, local, lent_terminal);
             }
             self.write_unit(front, local, unit);
             if !written.contains(&front) {
@@ -1809,6 +1912,79 @@ mod tests {
                     assert!(main.requests.streams.contains_key(&ENGINE));
                 }
             }
+        })
+    }
+
+    /// Regression for `#1663`: after a request terminates with `Event::Migratable { lend: Some(_) }`
+    /// (moving out of `streams` into `finished`, and even after `Consumed` reclaims `finished` and
+    /// `named`), a late `Cancel` from the daemon (abandoned handoff before continuation submission)
+    /// MUST still reach the scheduler as `Message::Cancel(engine_id, Cancelled)` so the scheduler
+    /// detaches the standing lend; and `Output::LendEnded(engine_id)` reclaims the routing entry.
+    #[test]
+    fn cancel_after_lent_migratable_reaches_scheduler_even_after_consumed() {
+        platform::background::run(platform::Admission::Immediate, |_| {
+            let (engine_front, _daemon_front) = UnixStream::pair().unwrap();
+            let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
+            let (mut main, mailbox, _outputs) = serving(engine_front, engine_process);
+
+            let lend = || proto::request::Lend {
+                endpoint: None,
+                session: 2,
+                owner: 330,
+                tokens: 2048,
+                root: None,
+            };
+            let migratable = || Event::Migratable {
+                cause: proto::request::MigrationCause::Handoff,
+                denoised_steps: 0,
+                stored_layout: Vec::new(),
+                lend: Some(lend()),
+            };
+
+            // Case 1: Cancel arrives while the lent stream is in `finished` (before `Consumed`).
+            let req1 = RequestId(660);
+            let local1 = RequestId(1001);
+            main.requests.insert_admitted(req1, 0, local1, 0);
+            main.events(vec![(req1, migratable())]);
+            assert!(!main.requests.streams.contains_key(&req1));
+            assert!(main.requests.finished.contains_key(&req1));
+            assert!(main.requests.lent.contains_key(&(0, local1)));
+
+            main.input(frame(0, local1, command::Kind::Cancel(wire::Cancel {})));
+            assert!(matches!(
+                mailbox.try_recv(),
+                Ok(Message::Cancel(id, FinishReason::Cancelled)) if id == req1
+            ));
+            assert!(!main.requests.lent.contains_key(&(0, local1)));
+
+            // Case 2: Daemon sends `Consumed(1)` FIRST (reclaiming `finished` and `named`), then
+            // sends `Cancel` after abandoning the migration before submitting a continuation.
+            let req2 = RequestId(661);
+            let local2 = RequestId(1002);
+            main.requests.insert_admitted(req2, 0, local2, 0);
+            main.events(vec![(req2, migratable())]);
+            main.input(consumed(0, local2, 1));
+            assert!(!main.requests.finished.contains_key(&req2));
+            assert!(!main.requests.named.contains_key(&(0, local2)));
+            assert!(main.requests.lent.contains_key(&(0, local2)));
+
+            main.input(frame(0, local2, command::Kind::Cancel(wire::Cancel {})));
+            assert!(matches!(
+                mailbox.try_recv(),
+                Ok(Message::Cancel(id, FinishReason::Cancelled)) if id == req2
+            ));
+            assert!(!main.requests.lent.contains_key(&(0, local2)));
+            assert!(!main.requests.lent_by_id.contains_key(&req2));
+
+            // Case 3: Normal lend completion (`Output::LendEnded`) reclaims `lent` with zero leak.
+            let req3 = RequestId(662);
+            let local3 = RequestId(1003);
+            main.requests.insert_admitted(req3, 0, local3, 0);
+            main.events(vec![(req3, migratable())]);
+            assert!(main.requests.lent.contains_key(&(0, local3)));
+            main.output(0, crate::scheduler::Output::LendEnded(req3));
+            assert!(!main.requests.lent.contains_key(&(0, local3)));
+            assert!(!main.requests.lent_by_id.contains_key(&req3));
         })
     }
 }

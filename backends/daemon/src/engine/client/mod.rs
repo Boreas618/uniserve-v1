@@ -1016,6 +1016,7 @@ impl EngineClient {
             consumed: 0,
             reported: 0,
             open: true,
+            lent: false,
             handed: false,
         };
         match self.shared.submit(&request, scheduler).await {
@@ -1153,6 +1154,7 @@ impl EngineClient {
             consumed,
             reported: consumed,
             open: true,
+            lent: false,
             handed: false,
         };
         self.shared.command(
@@ -2412,6 +2414,12 @@ pub struct EventStream {
     /// Whether the request may still be cancelled: neither ended nor
     /// cancelled.
     open: bool,
+    /// Whether this stream observed `Event::Migratable { lend: Some(_), .. }` whose standing lend
+    /// has not yet been handed off via [`Self::landing`] or detached for daemon takeover.
+    /// Dropping or cancelling the stream while `lent && !handed` sends `Cancel` so the lender
+    /// engine detaches the orphaned lend instead of pinning GPU KV pages forever under
+    /// `lease == None`.
+    lent: bool,
     /// Whether the stream handed the release of its request, should it have left with a lend, to
     /// a [`Landing`]; a stream that did not releases it as it drops.
     handed: bool,
@@ -2437,6 +2445,7 @@ impl EventStream {
     /// to the returned [`Landing`], which its continuation holds until it lands.
     pub fn landing(&mut self) -> Landing {
         self.handed = true;
+        self.lent = false;
         Landing {
             shared: Arc::clone(&self.shared),
             id: self.id,
@@ -2506,6 +2515,7 @@ impl EventStream {
     /// reached.
     pub fn detach(&mut self) {
         self.open = false;
+        self.lent = false;
     }
 
     /// Receives the next event: the next of the unit the last one came with, else the first of
@@ -2552,6 +2562,9 @@ impl EventStream {
     /// command it ignores.
     fn observe(&mut self, event: &Event) {
         self.consumed += 1;
+        if matches!(event, Event::Migratable { lend: Some(_), .. }) {
+            self.lent = true;
+        }
         if event.is_terminal() {
             self.finish();
             return;
@@ -2590,7 +2603,9 @@ impl EventStream {
     /// the request, `StopStringMatched` finishes it with `Stop`. Only the
     /// first cancellation of an open request sends a command.
     pub fn cancel_at_consumed_prefix(&mut self, cause: StreamCancelCause) {
-        if !std::mem::replace(&mut self.open, false) {
+        let was_open = std::mem::replace(&mut self.open, false);
+        let abandon_lend = std::mem::replace(&mut self.lent, false) && !self.handed;
+        if !was_open && !abandon_lend {
             return;
         }
         let command = match cause {

@@ -1130,6 +1130,7 @@ impl EpochLoop {
                 session,
                 owner,
             } => self.follow_ready(request, session, owner),
+            Output::LendEnded(request) => self.requests.end_lent(request),
             Output::Stats(stats) => self.stats(scheduler, stats),
             Output::ScheduleRolledBack(reason) => {
                 self.schedule_rolled_back(scheduler, reason);

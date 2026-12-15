@@ -5252,8 +5252,10 @@ mod tests {
         sched.handoff.standing.insert(
             pd_owner,
             crate::scheduler::handoff::StandingLend {
+                request: proto::request::RequestId(77),
                 home: 0,
                 drain: false,
+                detaching: false,
             },
         );
 
@@ -5370,8 +5372,10 @@ mod tests {
         sched.handoff.standing.insert(
             pd_owner2,
             crate::scheduler::handoff::StandingLend {
+                request: proto::request::RequestId(78),
                 home: 0,
                 drain: false,
+                detaching: false,
             },
         );
         let (os_tx, os_rx) = crossbeam_channel::bounded(1);
@@ -5405,8 +5409,10 @@ mod tests {
         sched.handoff.standing.insert(
             pd_owner3,
             crate::scheduler::handoff::StandingLend {
+                request: proto::request::RequestId(79),
                 home: 0,
                 drain: false,
+                detaching: false,
             },
         );
         push_completion(
@@ -5446,8 +5452,10 @@ mod tests {
         sched.handoff.standing.insert(
             drain_owner,
             crate::scheduler::handoff::StandingLend {
+                request: proto::request::RequestId(80),
                 home: 0,
                 drain: true,
+                detaching: false,
             },
         );
         for (yields, await_lends) in [(false, false), (true, true)] {
@@ -5660,8 +5668,10 @@ mod tests {
             sched.handoff.standing.insert(
                 owner,
                 crate::scheduler::handoff::StandingLend {
+                    request: proto::request::RequestId(owner.0),
                     home: 0,
                     drain: false,
+                    detaching: false,
                 },
             );
         }
@@ -5833,8 +5843,10 @@ mod tests {
             sched2.handoff.standing.insert(
                 owner,
                 crate::scheduler::handoff::StandingLend {
+                    request: proto::request::RequestId(owner.0),
                     home: 0,
                     drain: false,
+                    detaching: false,
                 },
             );
         }
