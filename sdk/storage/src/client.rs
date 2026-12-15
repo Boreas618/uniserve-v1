@@ -987,6 +987,32 @@ impl Client {
         }
     }
 
+    /// See [`Request::WatchFabric`]: subscribe this peer connection to lender fabric-handle
+    /// invalidation events for `(deployment, reader)`. Returns `Ok(false)` without sending a
+    /// request when the peer agreed on a protocol version older than
+    /// [`protocol::FABRIC_IMPORT_CACHE`].
+    pub fn watch_fabric(&mut self, deployment: String, reader: PeerReader) -> Result<bool> {
+        if self.version < crate::protocol::FABRIC_IMPORT_CACHE {
+            return Ok(false);
+        }
+        match self
+            .request(&Request::WatchFabric { deployment, reader }, &[])?
+            .0
+        {
+            Response::WatchingFabric => Ok(true),
+            other => Err(unexpected("watch_fabric", &other)),
+        }
+    }
+
+    /// See [`Request::FabricEvicted`]: acknowledge completion of [`Event::EvictFabric`] `seq`
+    /// after all matching cached imports have been unmapped, released, and flushed.
+    pub fn fabric_evicted(&mut self, seq: u64) -> Result<()> {
+        match self.request(&Request::FabricEvicted { seq }, &[])?.0 {
+            Response::Noted => Ok(()),
+            other => Err(unexpected("fabric_evicted", &other)),
+        }
+    }
+
     /// See [`Request::ConfirmStopped`]: query whether a remote copy has provably stopped on this
     /// peer, returning `Ok(Wait::Done(stopped))`, `Ok(Wait::Interrupted)`, or `Ok(Wait::TimedOut)`.
     pub fn confirm_stopped(

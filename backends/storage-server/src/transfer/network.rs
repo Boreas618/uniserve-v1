@@ -79,19 +79,21 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::{Deref, DerefMut};
+use std::os::fd::{AsFd as _, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use ::storage::Client;
 use ::storage::protocol::{
-    Extent, FabricExport, LinkEnd, PeerReader, PeerSecret, Region, Registration, Span, TaskFailure,
-    TaskStatus,
+    Event, Extent, FabricExport, LinkEnd, PeerReader, PeerSecret, Region, Registration, Span,
+    TaskFailure, TaskStatus,
 };
 use ::storage::settings::Transports;
 use hlse::kv::Transport;
 
 use super::TryOnce;
 use super::contexts::Hold;
+use super::fabric_cache::{CacheToken, FabricCache, WatcherScope};
 use super::mooncake;
 use super::nixl;
 use super::staging::{self, Place, Staging};
@@ -100,7 +102,7 @@ use super::transport::{
     ActiveTransfer, MemoryKind, MooncakeEndpoint, NixlEndpoint, RegionHandle, RegisteredRange,
     RemoteTarget, Transport as RdmaTransport,
 };
-use platform::Background;
+use platform::{Admission, Background};
 
 /// An exposure lease paired with each remote registration and its resolved transport target.
 type ExposedRanges = (Lease, Vec<(Registration, RemoteTarget)>);
@@ -140,6 +142,58 @@ pub(super) struct Network {
     /// The peer secret of each deployment, as the server stated it ([`Network::admit`]): what
     /// this process's connections to other hosts' servers for the deployment's tasks prove.
     secrets: Mutex<HashMap<String, PeerSecret>>,
+    /// Process-wide lifecycle-bound NVLink fabric import cache shared with copy threads and GPU
+    /// context reclaim hooks.
+    fabric_cache: Arc<FabricCache>,
+    /// Per-`(endpoint, deployment)` peer fabric invalidation watcher connections and background
+    /// threads.
+    watchers: Arc<Watchers>,
+}
+
+/// Lifecycle state of one remote `(endpoint, deployment)` fabric invalidation watcher.
+enum WatcherSlotState {
+    Connecting,
+    Active {
+        epoch: u64,
+        shutdown: Arc<OwnedFd>,
+    },
+    /// Peer negotiated protocol version `< FABRIC_IMPORT_CACHE`; skip redialing until pruned.
+    Unsupported,
+}
+
+#[derive(Default)]
+struct WatchersState {
+    shutting_down: bool,
+    slots: HashMap<WatcherScope, WatcherSlotState>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct Watchers {
+    state: Mutex<WatchersState>,
+    changed: Condvar,
+}
+
+impl Drop for Network {
+    fn drop(&mut self) {
+        let handles = {
+            let mut state = ::service::lock(&self.watchers.state);
+            state.shutting_down = true;
+            for slot in state.slots.values() {
+                if let WatcherSlotState::Active { shutdown, .. } = slot {
+                    let _ = rustix::io::write(&**shutdown, b"x");
+                }
+            }
+            self.watchers.changed.notify_all();
+            std::mem::take(&mut state.handles)
+        };
+        for handle in handles {
+            if handle.thread().id() != std::thread::current().id() {
+                let _ = handle.join();
+            }
+        }
+        self.fabric_cache.clear_all();
+    }
 }
 
 /// Bounded LRU map of peer Storage Server slots.
@@ -488,6 +542,9 @@ pub(super) struct Source {
     /// The device allocation's fabric handle, when its creator recorded
     /// one, with the offset of the range's first byte in the allocation.
     pub(super) fabric: Option<FabricExport>,
+    /// Watcher snapshot captured *before* `Request::Expose` when this peer has an active
+    /// `WatchFabric` invalidation stream, authorizing strong caching of imported fabric handles.
+    pub(super) cache_token: Option<CacheToken>,
 }
 
 impl Source {
@@ -668,13 +725,37 @@ fn copy(message: String) -> (TaskFailure, String) {
 impl Network {
     /// No agent yet; the agent takes `transports` once it starts, and the Transfer Engine is
     /// reached at `node`, the node's name in its deployment.
+    #[cfg(test)]
     pub(super) fn new(
         transports: Transports,
         node: String,
         peer_staging_bytes: Option<u64>,
         reader: Option<PeerReader>,
     ) -> Self {
-        Self::with_max_hosts(transports, node, peer_staging_bytes, reader, MAX_HOSTS)
+        Self::with_fabric_cache(
+            transports,
+            node,
+            peer_staging_bytes,
+            reader,
+            Arc::new(FabricCache::new()),
+        )
+    }
+
+    pub(super) fn with_fabric_cache(
+        transports: Transports,
+        node: String,
+        peer_staging_bytes: Option<u64>,
+        reader: Option<PeerReader>,
+        fabric_cache: Arc<FabricCache>,
+    ) -> Self {
+        Self::with_max_hosts(
+            transports,
+            node,
+            peer_staging_bytes,
+            reader,
+            MAX_HOSTS,
+            fabric_cache,
+        )
     }
 
     fn with_max_hosts(
@@ -683,6 +764,7 @@ impl Network {
         peer_staging_bytes: Option<u64>,
         reader: Option<PeerReader>,
         max_hosts: usize,
+        fabric_cache: Arc<FabricCache>,
     ) -> Self {
         Self {
             transports,
@@ -694,7 +776,147 @@ impl Network {
             hosts: Mutex::new(HostsTable::new(max_hosts)),
             fabric_unreachable: Mutex::new(HashSet::new()),
             secrets: Mutex::new(HashMap::new()),
+            fabric_cache,
+            watchers: Arc::new(Watchers::default()),
         }
+    }
+
+    /// Process-wide lifecycle-bound NVLink fabric import cache.
+    pub(super) fn fabric_cache(&self) -> &Arc<FabricCache> {
+        &self.fabric_cache
+    }
+
+    /// Ensures a live `Request::WatchFabric` invalidation watcher is connected to
+    /// `(endpoint, deployment)` and returns the [`CacheToken`] captured *before* `Request::Expose`.
+    /// Returns `None` when no `PeerReader` is configured, the peer is fabric-unreachable, the peer
+    /// speaks an older protocol (`< FABRIC_IMPORT_CACHE`), or connecting fails.
+    fn ensure_fabric_watcher(
+        &self,
+        endpoint: &str,
+        deployment: &str,
+        cancelled: &AtomicBool,
+    ) -> Option<CacheToken> {
+        let reader = self.reader?;
+        if !self.fabric_reachable(endpoint) {
+            return None;
+        }
+        let scope: WatcherScope = (endpoint.to_owned(), deployment.to_owned());
+
+        {
+            let mut state = ::service::lock(&self.watchers.state);
+            loop {
+                if state.shutting_down || cancelled.load(Ordering::Acquire) {
+                    return None;
+                }
+                match state.slots.get(&scope) {
+                    Some(WatcherSlotState::Active { epoch, .. }) => {
+                        let epoch = *epoch;
+                        drop(state);
+                        return self.fabric_cache.capture_token(&scope, epoch);
+                    }
+                    Some(WatcherSlotState::Unsupported) => return None,
+                    Some(WatcherSlotState::Connecting) => {
+                        state = ::service::wait(&self.watchers.changed, state);
+                    }
+                    None => {
+                        state
+                            .slots
+                            .insert(scope.clone(), WatcherSlotState::Connecting);
+                        break;
+                    }
+                }
+            }
+        }
+
+        let clear_connecting = || {
+            let mut state = ::service::lock(&self.watchers.state);
+            if matches!(state.slots.get(&scope), Some(WatcherSlotState::Connecting)) {
+                state.slots.remove(&scope);
+            }
+            self.watchers.changed.notify_all();
+        };
+
+        let Ok(secret) = self.secret(deployment) else {
+            clear_connecting();
+            return None;
+        };
+        let mut client = match Client::connect_peer(endpoint, deployment, &secret) {
+            Ok(client) => client,
+            Err(error) => {
+                tracing::debug!(%error, endpoint, deployment, "connecting fabric watcher failed");
+                clear_connecting();
+                return None;
+            }
+        };
+        match client.watch_fabric(deployment.to_owned(), reader) {
+            Ok(false) => {
+                let mut state = ::service::lock(&self.watchers.state);
+                if matches!(state.slots.get(&scope), Some(WatcherSlotState::Connecting)) {
+                    state
+                        .slots
+                        .insert(scope.clone(), WatcherSlotState::Unsupported);
+                }
+                self.watchers.changed.notify_all();
+                return None;
+            }
+            Err(error) => {
+                tracing::debug!(%error, endpoint, deployment, "subscribing fabric watcher failed");
+                clear_connecting();
+                return None;
+            }
+            Ok(true) => {}
+        }
+
+        let Ok((shutdown_read, shutdown_write)) = rustix::pipe::pipe() else {
+            clear_connecting();
+            return None;
+        };
+        let shutdown_write = Arc::new(shutdown_write);
+        let (epoch, token) = self.fabric_cache.activate_scope(&scope);
+        let cache = Arc::clone(&self.fabric_cache);
+        let watchers = Arc::clone(&self.watchers);
+        let thread_scope = scope.clone();
+        let spawned = platform::background::spawn(
+            std::thread::Builder::new().name("hlse-fabric-watch".into()),
+            Admission::Immediate,
+            move |background| {
+                run_fabric_watcher(
+                    background,
+                    client,
+                    shutdown_read,
+                    cache,
+                    watchers,
+                    thread_scope,
+                    epoch,
+                );
+            },
+        );
+        let Ok(handle) = spawned else {
+            self.fabric_cache.deactivate_scope(&scope, epoch);
+            clear_connecting();
+            return None;
+        };
+
+        let mut state = ::service::lock(&self.watchers.state);
+        if state.shutting_down {
+            let _ = rustix::io::write(&*shutdown_write, b"x");
+            if matches!(state.slots.get(&scope), Some(WatcherSlotState::Connecting)) {
+                state.slots.remove(&scope);
+            }
+            state.handles.push(handle);
+            self.watchers.changed.notify_all();
+            return None;
+        }
+        state.slots.insert(
+            scope,
+            WatcherSlotState::Active {
+                epoch,
+                shutdown: shutdown_write,
+            },
+        );
+        state.handles.push(handle);
+        self.watchers.changed.notify_all();
+        Some(token)
     }
 
     /// The transport policy configured for this process's NIXL agent (`Transports::Selected` vs
@@ -947,6 +1169,9 @@ impl Network {
                 })
                 .collect();
             let bytes = extents.iter().map(|extent| extent.bytes).sum();
+            // Capture the watcher token strictly *before* issuing `Request::Expose` so any
+            // interleaving `Event::EvictFabric` or watcher disconnect invalidates promotion.
+            let cache_token = self.ensure_fabric_watcher(&endpoint, &deployment, cancelled);
             let (lease, ranges) = self.expose(
                 &endpoint,
                 &deployment,
@@ -983,6 +1208,7 @@ impl Network {
                     len: range.bytes,
                     endpoint: endpoint.clone(),
                     fabric: range.fabric,
+                    cache_token: cache_token.clone(),
                 };
                 sources
                     .entry((
@@ -1099,6 +1325,10 @@ impl Network {
             let _guard = ::service::lock(&slot.state);
             slot.available.notify_all();
         }
+        {
+            let _guard = ::service::lock(&self.watchers.state);
+            self.watchers.changed.notify_all();
+        }
     }
 
     /// Whether importing an NVLink fabric handle from `endpoint` has not previously failed.
@@ -1110,6 +1340,7 @@ impl Network {
     /// transfers skip fabric import and use NIXL READ directly until the peer is pruned.
     pub(super) fn mark_fabric_unreachable(&self, endpoint: &str) {
         ::service::lock(&self.fabric_unreachable).insert(endpoint.to_owned());
+        self.fabric_cache.evict_endpoint(endpoint);
     }
 
     /// The host whose Storage Server listens at `endpoint`, evicting idle LRU entries when the
@@ -1129,6 +1360,12 @@ impl Network {
     /// entry for that peer, and forgets any NIXL peer it cached.
     fn prune_disconnected(&self, endpoint: &str) {
         ::service::lock(&self.fabric_unreachable).remove(endpoint);
+        {
+            let mut state = ::service::lock(&self.watchers.state);
+            state.slots.retain(|(ep, _), slot| {
+                !(ep == endpoint && matches!(slot, WatcherSlotState::Unsupported))
+            });
+        }
         let peer = ::service::lock(&self.hosts).prune_if_disconnected(endpoint);
         if let Some(peer) = peer {
             self.forget_peers(vec![peer]);
@@ -1602,6 +1839,82 @@ fn source_region(range: &Registration) -> Result<nixl::Region, String> {
     })
 }
 
+/// Background event loop for one remote `(endpoint, deployment)` fabric invalidation watcher.
+///
+/// Receives lender-pushed [`Event::EvictFabric`] frames, drops matching cached imports, waits for
+/// any in-flight references to finish dropping, flushes deferred CUDA unmap/release operations,
+/// and acknowledges with [`Request::FabricEvicted`]. On disconnect or shutdown, immediately
+/// deactivates the scope and drops every strong-cached import for that lender so no remote GPU
+/// allocation is ever pinned past its lifecycle.
+fn run_fabric_watcher(
+    background: &Background,
+    mut client: Client,
+    shutdown_read: OwnedFd,
+    cache: Arc<FabricCache>,
+    watchers: Arc<Watchers>,
+    scope: WatcherScope,
+    epoch: u64,
+) {
+    'watch: loop {
+        // Drain any events already buffered (for example, frames received while awaiting
+        // `Response::Noted` on a prior `fabric_evicted` acknowledgement).
+        while let Some((event, _)) = client.next_event() {
+            if let Event::EvictFabric { seq, handles } = event {
+                cache.evict_handles_and_wait(&scope, epoch, &handles);
+                if let Err(error) = platform::reclaim::flush(background) {
+                    tracing::warn!(
+                        %error,
+                        endpoint = %scope.0,
+                        deployment = %scope.1,
+                        "flushing evicted fabric mappings failed"
+                    );
+                }
+                if let Err(error) = client.fabric_evicted(seq) {
+                    tracing::debug!(
+                        %error,
+                        endpoint = %scope.0,
+                        deployment = %scope.1,
+                        seq,
+                        "acknowledging fabric eviction failed; closing watcher"
+                    );
+                    break 'watch;
+                }
+            }
+        }
+
+        let client_fd = client.as_fd();
+        let shutdown_fd = shutdown_read.as_fd();
+        let mut fds = [
+            rustix::event::PollFd::new(&client_fd, rustix::event::PollFlags::IN),
+            rustix::event::PollFd::new(&shutdown_fd, rustix::event::PollFlags::IN),
+        ];
+        match rustix::event::poll(&mut fds, None) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => break,
+        }
+        let shutdown_ready = !fds[1].revents().is_empty();
+        let client_ready = !fds[0].revents().is_empty();
+        if shutdown_ready {
+            break;
+        }
+        if client_ready && client.pump().is_err() {
+            break;
+        }
+    }
+
+    cache.deactivate_scope(&scope, epoch);
+    let _ = platform::reclaim::flush(background);
+    let mut state = ::service::lock(&watchers.state);
+    if matches!(
+        state.slots.get(&scope),
+        Some(WatcherSlotState::Active { epoch: active, .. }) if *active == epoch
+    ) {
+        state.slots.remove(&scope);
+        watchers.changed.notify_all();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1625,6 +1938,7 @@ mod tests {
             offset: 64,
             len: 136,
             fabric: None,
+            cache_token: None,
         };
         assert!(source.holds(64, 136));
         assert!(source.holds(100, 50));
@@ -1810,7 +2124,14 @@ mod tests {
     /// Inserting beyond `max_hosts` evicts idle LRU entries while preserving active busy slots.
     #[test]
     fn hosts_table_evicts_lru_idle_entries_beyond_capacity_while_keeping_busy_slots() {
-        let network = Network::with_max_hosts(Transports::Rdma, "node".to_owned(), None, None, 2);
+        let network = Network::with_max_hosts(
+            Transports::Rdma,
+            "node".to_owned(),
+            None,
+            None,
+            2,
+            Arc::new(FabricCache::new()),
+        );
 
         let slot_a = network.host("host-a:1");
         drop(slot_a);
@@ -2018,6 +2339,7 @@ mod tests {
                     offset: 1000 + i * 16_384,
                     len: 8192,
                     fabric: None,
+                    cache_token: None,
                 })
             })
             .collect();
@@ -2285,5 +2607,379 @@ mod tests {
 
         network.unexpose(vec![lease]);
         assert_eq!(peer.join().unwrap(), vec![EXPOSURE]);
+    }
+
+    /// End-to-end TCP test of `Network`'s fabric invalidation watcher:
+    /// 1. `expose_sources` opens a `WatchFabric` connection *before* `Request::Expose` and stamps
+    ///    `Some(cache_token)` on the returned `Source`.
+    /// 2. Promoting a fabric entry under that token pins it in `FabricCache::strong`.
+    /// 3. When the lender pushes `Event::EvictFabric { seq, handles }`, the watcher evicts the
+    ///    entry before sending `Request::FabricEvicted { seq }`.
+    /// 4. When the watcher TCP connection later closes, any remaining strong entries for that
+    ///    lender are immediately evicted.
+    #[test]
+    fn fabric_watcher_evicts_on_lender_event_and_on_disconnect() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        use ::storage::protocol::{
+            ClientMessage, Event, FABRIC_IMPORT_CACHE, FabricHandle, Request, Response,
+            ServerMessage, Welcome,
+        };
+        use platform::DeviceId;
+
+        const BYTES: u64 = 4096;
+        let gpu = [0x61; 16];
+        let handle_a = FabricHandle([0xA1; 64]);
+        let handle_b = FabricHandle([0xB2; 64]);
+        let export_a = FabricExport {
+            handle: handle_a,
+            bytes: BYTES,
+            offset: 0,
+        };
+        let reader = PeerReader {
+            server: [0x12; 16],
+            generation: 7,
+        };
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let (evict_tx, evict_rx) = mpsc::channel::<()>();
+        let (acked_tx, acked_rx) = mpsc::channel::<u64>();
+        let (close_tx, close_rx) = mpsc::channel::<()>();
+
+        let peer = std::thread::spawn(move || {
+            // Connection 1: fabric watcher (`WatchFabric` -> `WatchingFabric`).
+            let (watch_stream, _) = listener.accept().unwrap();
+            let mut watch_conn = ::service::Connection::new(watch_stream).unwrap();
+            let Some(ClientMessage::Hello(hello)) = watch_conn
+                .recv::<ClientMessage>(Duration::from_secs(5))
+                .unwrap()
+            else {
+                panic!("expected watcher Hello");
+            };
+            watch_conn
+                .send(&ServerMessage::Welcome(Welcome::of_version(
+                    &hello,
+                    FABRIC_IMPORT_CACHE,
+                )))
+                .unwrap();
+            let Some(ClientMessage::Request {
+                id,
+                request:
+                    Request::WatchFabric {
+                        deployment,
+                        reader: got_reader,
+                    },
+            }) = watch_conn
+                .recv::<ClientMessage>(Duration::from_secs(5))
+                .unwrap()
+            else {
+                panic!("expected WatchFabric");
+            };
+            assert_eq!(deployment, "dep");
+            assert_eq!(got_reader, reader);
+            watch_conn
+                .send(&ServerMessage::Response {
+                    id,
+                    response: Response::WatchingFabric,
+                })
+                .unwrap();
+
+            // Connection 2: expose (`Expose` -> `Exposed`).
+            let (expose_stream, _) = listener.accept().unwrap();
+            let mut expose_conn = ::service::Connection::new(expose_stream).unwrap();
+            let Some(ClientMessage::Hello(hello)) = expose_conn
+                .recv::<ClientMessage>(Duration::from_secs(5))
+                .unwrap()
+            else {
+                panic!("expected expose Hello");
+            };
+            expose_conn
+                .send(&ServerMessage::Welcome(Welcome::of_version(
+                    &hello,
+                    FABRIC_IMPORT_CACHE,
+                )))
+                .unwrap();
+            let Some(ClientMessage::Request {
+                id,
+                request: Request::Expose { .. },
+            }) = expose_conn
+                .recv::<ClientMessage>(Duration::from_secs(5))
+                .unwrap()
+            else {
+                panic!("expected Expose");
+            };
+            expose_conn
+                .send(&ServerMessage::Response {
+                    id,
+                    response: Response::Exposed {
+                        exposure: 42,
+                        metadata: Vec::new(),
+                        regions: vec![Registration {
+                            end: LinkEnd::Device { gpu },
+                            address: 0,
+                            bytes: BYTES,
+                            key: 0,
+                            fabric: Some(export_a),
+                        }],
+                    },
+                })
+                .unwrap();
+
+            // Wait until the test has populated the strong cache, then push `Event::EvictFabric`.
+            evict_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            watch_conn
+                .send(&ServerMessage::Event(Event::EvictFabric {
+                    seq: 11,
+                    handles: vec![handle_a],
+                }))
+                .unwrap();
+            let Some(ClientMessage::Request {
+                id,
+                request: Request::FabricEvicted { seq },
+            }) = watch_conn
+                .recv::<ClientMessage>(Duration::from_secs(5))
+                .unwrap()
+            else {
+                panic!("expected FabricEvicted");
+            };
+            watch_conn
+                .send(&ServerMessage::Response {
+                    id,
+                    response: Response::Noted,
+                })
+                .unwrap();
+            acked_tx.send(seq).unwrap();
+
+            // Hold watcher open until test signals disconnect, then drop `watch_conn`.
+            close_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            drop(watch_conn);
+            drop(expose_conn);
+        });
+
+        let network = Network::new(Transports::Selected, "node".to_owned(), None, Some(reader));
+        network.admit("dep".into(), PeerSecret([7; 32]));
+        let (fd, _) = crate::memory::shared_memory("test-watch-fabric", 4096, None, false).unwrap();
+        let gpus = super::super::devices::Gpus::of(&[]).unwrap();
+        let local = Arc::new(Mapping::new(
+            LinkEnd::Host,
+            BYTES,
+            true,
+            fd,
+            &gpus,
+            Arc::new(|_| {}),
+            None,
+        ));
+        let region = Region::Tensor {
+            key: ::storage::Key([0x77; 32]),
+            at: Some(::storage::protocol::Location::Device { gpu }),
+        };
+        let moves = vec![Inbound {
+            endpoint: endpoint.clone(),
+            deployment: "dep".to_owned(),
+            transport: Transport::Nixl,
+            region: region.clone(),
+            remote_offset: 0,
+            local,
+            hold: None,
+            local_offset: 0,
+            bytes: BYTES,
+            rows: 1,
+            remote_pitch: 0,
+            local_pitch: 0,
+            round: 0,
+        }];
+        let mut fabric_only = HashSet::new();
+        fabric_only.insert((endpoint.clone(), "dep".to_owned(), Transport::Nixl));
+        let cancelled = AtomicBool::new(false);
+        let (sources, _leases) = network
+            .expose_sources(&moves, &fabric_only, &cancelled)
+            .unwrap();
+        let source = &sources[&(endpoint.clone(), "dep".to_owned(), Transport::Nixl, region)][0];
+        let token = source
+            .cache_token
+            .clone()
+            .expect("v68 peer must attach a CacheToken before Expose");
+
+        // Promote both handle_a and handle_b into the strong cache.
+        let entry_a = network
+            .fabric_cache()
+            .fabric(handle_a.0, BYTES, DeviceId(0));
+        let entry_b = network
+            .fabric_cache()
+            .fabric(handle_b.0, BYTES, DeviceId(0));
+        assert!(
+            network
+                .fabric_cache()
+                .promote_strong(&token, (handle_a.0, DeviceId(0)), &entry_a)
+        );
+        assert!(
+            network
+                .fabric_cache()
+                .promote_strong(&token, (handle_b.0, DeviceId(0)), &entry_b)
+        );
+        drop(entry_a);
+        drop(entry_b);
+        assert_eq!(network.fabric_cache().strong_len(), 2);
+
+        // Lender evicts `handle_a`: watcher must drop `handle_a` before acknowledging seq 11,
+        // leaving `handle_b` intact.
+        evict_tx.send(()).unwrap();
+        assert_eq!(acked_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 11);
+        assert_eq!(network.fabric_cache().strong_len(), 1);
+
+        // Closing the watcher socket must immediately evict remaining `handle_b`.
+        close_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while network.fabric_cache().strong_len() > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(network.fabric_cache().strong_len(), 0);
+        peer.join().unwrap();
+    }
+
+    /// A peer negotiating protocol version `< FABRIC_IMPORT_CACHE` receives no `WatchFabric`
+    /// request and yields `cache_token == None`, keeping legacy peers 100% wire-compatible.
+    #[test]
+    fn legacy_peer_before_v68_skips_fabric_watcher_cleanly() {
+        use std::time::Duration;
+
+        use ::storage::protocol::{
+            ClientMessage, FABRIC_IMPORT_CACHE, FabricHandle, Request, Response, ServerMessage,
+            Welcome,
+        };
+
+        const BYTES: u64 = 4096;
+        let gpu = [0x62; 16];
+        let export = FabricExport {
+            handle: FabricHandle([0xC3; 64]),
+            bytes: BYTES,
+            offset: 0,
+        };
+        let legacy_version = FABRIC_IMPORT_CACHE - 1;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+
+        let peer = std::thread::spawn(move || {
+            // Connection 1: watcher probe sees `legacy_version` and disconnects without sending
+            // `Request::WatchFabric`.
+            let (probe_stream, _) = listener.accept().unwrap();
+            let mut probe_conn = ::service::Connection::new(probe_stream).unwrap();
+            let Some(ClientMessage::Hello(hello)) = probe_conn
+                .recv::<ClientMessage>(Duration::from_secs(5))
+                .unwrap()
+            else {
+                panic!("expected probe Hello");
+            };
+            probe_conn
+                .send(&ServerMessage::Welcome(Welcome::of_version(
+                    &hello,
+                    legacy_version,
+                )))
+                .unwrap();
+            assert!(
+                matches!(
+                    probe_conn.recv::<ClientMessage>(Duration::from_secs(5)),
+                    Ok(None) | Err(_)
+                ),
+                "legacy peer must not receive WatchFabric"
+            );
+
+            // Connection 2: normal `Expose`.
+            let (expose_stream, _) = listener.accept().unwrap();
+            let mut expose_conn = ::service::Connection::new(expose_stream).unwrap();
+            let Some(ClientMessage::Hello(hello)) = expose_conn
+                .recv::<ClientMessage>(Duration::from_secs(5))
+                .unwrap()
+            else {
+                panic!("expected expose Hello");
+            };
+            expose_conn
+                .send(&ServerMessage::Welcome(Welcome::of_version(
+                    &hello,
+                    legacy_version,
+                )))
+                .unwrap();
+            let Some(ClientMessage::Request {
+                id,
+                request: Request::Expose { .. },
+            }) = expose_conn
+                .recv::<ClientMessage>(Duration::from_secs(5))
+                .unwrap()
+            else {
+                panic!("expected Expose");
+            };
+            expose_conn
+                .send(&ServerMessage::Response {
+                    id,
+                    response: Response::Exposed {
+                        exposure: 43,
+                        metadata: Vec::new(),
+                        regions: vec![Registration {
+                            end: LinkEnd::Device { gpu },
+                            address: 0,
+                            bytes: BYTES,
+                            key: 0,
+                            fabric: Some(export),
+                        }],
+                    },
+                })
+                .unwrap();
+        });
+
+        let network = Network::new(
+            Transports::Selected,
+            "node".to_owned(),
+            None,
+            Some(PeerReader {
+                server: [0x13; 16],
+                generation: 1,
+            }),
+        );
+        network.admit("dep".into(), PeerSecret([8; 32]));
+        let (fd, _) =
+            crate::memory::shared_memory("test-legacy-fabric", 4096, None, false).unwrap();
+        let gpus = super::super::devices::Gpus::of(&[]).unwrap();
+        let local = Arc::new(Mapping::new(
+            LinkEnd::Host,
+            BYTES,
+            true,
+            fd,
+            &gpus,
+            Arc::new(|_| {}),
+            None,
+        ));
+        let region = Region::Tensor {
+            key: ::storage::Key([0x78; 32]),
+            at: Some(::storage::protocol::Location::Device { gpu }),
+        };
+        let moves = vec![Inbound {
+            endpoint: endpoint.clone(),
+            deployment: "dep".to_owned(),
+            transport: Transport::Nixl,
+            region: region.clone(),
+            remote_offset: 0,
+            local,
+            hold: None,
+            local_offset: 0,
+            bytes: BYTES,
+            rows: 1,
+            remote_pitch: 0,
+            local_pitch: 0,
+            round: 0,
+        }];
+        let mut fabric_only = HashSet::new();
+        fabric_only.insert((endpoint.clone(), "dep".to_owned(), Transport::Nixl));
+        let cancelled = AtomicBool::new(false);
+        let (sources, _leases) = network
+            .expose_sources(&moves, &fabric_only, &cancelled)
+            .unwrap();
+        let source = &sources[&(endpoint, "dep".to_owned(), Transport::Nixl, region)][0];
+        assert!(
+            source.cache_token.is_none(),
+            "legacy peer must not produce a strong-cache token"
+        );
+        peer.join().unwrap();
     }
 }

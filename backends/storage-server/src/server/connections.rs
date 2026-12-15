@@ -164,6 +164,8 @@ pub(super) fn is_high_priority(request: &Request) -> bool {
         | Request::Return { .. }
         | Request::Expose { .. }
         | Request::Unexpose { .. }
+        | Request::WatchFabric { .. }
+        | Request::FabricEvicted { .. }
         | Request::ConfirmStopped { .. }
         | Request::Pages { .. }
         | Request::Submit { .. }

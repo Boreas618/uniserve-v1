@@ -237,7 +237,15 @@ use crate::runtime::{Open, Opened};
 /// directly to the engine's in-process background `CopyEngine` lane (`CopyPriority::Background`,
 /// yielding beneath active decode steps) without forcing out-of-process Transfer Server VMM
 /// imports; connections before version 67 keep warming follow batches on the Transfer Server.
-pub const VERSIONS: service::Versions = service::Versions::new(59, LOCAL_COPY_BACKGROUND);
+///
+/// In version 68 ([`FABRIC_IMPORT_CACHE`]) a peer Transfer Server may subscribe to lifecycle-bound
+/// NVLink fabric handle invalidations ([`Request::WatchFabric`], [`Response::WatchingFabric`])
+/// and cache imported `PeerMapping`s across tasks for that lender until the lender frees the
+/// backing device storage and pushes [`Event::EvictFabric`] (acknowledged with
+/// [`Request::FabricEvicted`] once the importer has unmapped, released, and flushed its CUDA
+/// driver references, gating the lender's storage-release response). Peers before version 68 never
+/// subscribe and keep task-scoped imports.
+pub const VERSIONS: service::Versions = service::Versions::new(59, FABRIC_IMPORT_CACHE);
 
 /// The protocol version from which a head's segment query resolves the cached blocks in the pages
 /// of a device arena's tail ([`TailPages`], [`Response::Cached`]).
@@ -265,6 +273,11 @@ pub const RELEASE_PLANS: u32 = 66;
 /// batches (`background: true`) from latency-critical handoff copies so same-PID streaming follow
 /// batches execute in-process on the engine's background `CopyEngine` lane.
 pub const LOCAL_COPY_BACKGROUND: u32 = 67;
+
+/// The first version supporting lifecycle-bound cross-host NVLink fabric import caching
+/// ([`Request::WatchFabric`], [`Response::WatchingFabric`], [`Event::EvictFabric`],
+/// [`Request::FabricEvicted`]).
+pub const FABRIC_IMPORT_CACHE: u32 = 68;
 
 /// How long a server of another host may take to respond to a request it responds from what it holds
 /// (a hello, a borrow or return of a lend, a task's submission, a connector's
@@ -771,6 +784,22 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reader: Option<PeerReader>,
     },
+    /// From another host's Transfer Server ([`Role::Peer`] of `deployment`, version
+    /// [`FABRIC_IMPORT_CACHE`]): subscribe this connection as the fabric-handle invalidation
+    /// watcher for `(deployment, reader)`. While this connection stays open, the server tracks
+    /// every fabric-exported storage handed out by [`Request::Expose`] for `(deployment, reader)`
+    /// and pushes [`Event::EvictFabric`] on this connection whenever any such storage is freed,
+    /// waiting for [`Request::FabricEvicted`] (or connection close) before settling that storage's
+    /// release. Responded with [`Response::WatchingFabric`].
+    WatchFabric {
+        deployment: String,
+        reader: PeerReader,
+    },
+    /// From a peer Transfer Server's fabric watcher connection ([`FABRIC_IMPORT_CACHE`]): confirms
+    /// that every fabric handle named in [`Event::EvictFabric`] `seq` has been evicted from the
+    /// peer's cache, dropped by all in-flight tasks, and flushed through CUDA unmap/release.
+    /// Responded with [`Response::Noted`].
+    FabricEvicted { seq: u64 },
     /// From the Transfer Server: the ranges of the server's [`Event::Register`] `request` are
     /// placed in the peer's staging, registered with its agent of the event's transport (its
     /// NIXL agent, or its Transfer Engine, whose `metadata` is its segment name): each range's
@@ -1341,6 +1370,8 @@ pub enum Response {
     },
     /// A [`Request::Unexpose`] was taken.
     Unexposed,
+    /// A [`Request::WatchFabric`] subscription is active on this peer connection.
+    WatchingFabric,
     /// The session a [`Request::Open`] opened. The descriptors of each
     /// scheduler's queue pair (`crate::QueueDescriptors`) travel with it, in
     /// the order of [`Open::schedulers`].
@@ -1694,6 +1725,14 @@ pub enum Event {
         deployment: String,
         session: u32,
         owner: u64,
+    },
+    /// To a peer Transfer Server's fabric watcher ([`FABRIC_IMPORT_CACHE`]): the lender freed the
+    /// backing device storages for `handles`. The peer must drop every cached import for these
+    /// handles, wait for any in-flight references to drop, flush deferred CUDA releases, and reply
+    /// with [`Request::FabricEvicted`] carrying `seq`.
+    EvictFabric {
+        seq: u64,
+        handles: Vec<FabricHandle>,
     },
 }
 

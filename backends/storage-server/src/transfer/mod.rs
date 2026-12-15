@@ -95,6 +95,7 @@
 pub mod calibration;
 mod contexts;
 mod devices;
+mod fabric_cache;
 pub(crate) mod mooncake;
 mod network;
 pub(crate) mod nixl;
@@ -123,6 +124,7 @@ use rustix::event::{PollFd, PollFlags, poll};
 pub use calibration::Calibration;
 use contexts::{Contexts, GpuContext, Hold, Reservation, Reservations};
 use devices::Gpus;
+use fabric_cache::{FabricCache, Tracked};
 use network::{Exposure, Inbound, Leases, Network};
 use staging::Staging;
 use storage::{Fabric, Held, Mapping};
@@ -282,18 +284,24 @@ pub fn run(
     .map_err(io::Error::from)?;
     let wake = Arc::new(wake_writer.try_clone()?);
     let (reservation_sender, reservations) = mpsc::channel();
-    let contexts = Arc::new(Contexts::new(
+    let fabric_cache = Arc::new(FabricCache::new());
+    let release_fabric_cache = Arc::clone(&fabric_cache);
+    let contexts = Arc::new(Contexts::with_release_hook(
         reserved,
         Reservations {
             sender: reservation_sender,
             wake: Arc::clone(&wake),
         },
+        Some(Arc::new(move |device| {
+            release_fabric_cache.evict_device(device);
+        })),
     )?);
-    let network = Arc::new(Network::new(
+    let network = Arc::new(Network::with_fabric_cache(
         options.transports,
         options.node.clone(),
         options.peer_staging_bytes,
         options.reader,
+        Arc::clone(&fabric_cache),
     ));
     let mut warmup_handles = Vec::new();
     // A server that serves other hosts starts its agent now, beside the first tasks, so the first
@@ -336,6 +344,7 @@ pub fn run(
     let mut server = TransferServer {
         gpus,
         calibration: Arc::clone(&calibration),
+        fabric_cache,
         contexts: Arc::clone(&contexts),
         allocations: HashMap::new(),
         created: HashMap::new(),
@@ -1225,6 +1234,8 @@ struct TransferServer {
     /// The NIXL agent of the path between hosts, which the copy threads and the
     /// helpers share.
     network: Arc<Network>,
+    /// Lifecycle-bound NVLink fabric import cache shared with `network` and GPU context release.
+    fabric_cache: Arc<FabricCache>,
     helpers: Helpers,
     allocators: Allocators,
     /// What the helpers finished.
@@ -1270,7 +1281,8 @@ impl Drop for TransferServer {
         self.threads.shutdown();
         self.allocators.shutdown();
         self.helpers.join_all();
-        // Release GPU holds and resource pins before `self.contexts` drops.
+        // Drop cached fabric imports and release GPU holds before `self.contexts` drops.
+        self.fabric_cache.clear_all();
         self.exposures.clear();
         self.stagings.clear();
         self.sessions.clear();
@@ -1589,6 +1601,7 @@ impl TransferServer {
                         bytes,
                         "received explicit memory-pressure reclaim; releasing GPU context when idle"
                     );
+                    self.fabric_cache.evict_device(found.device);
                     self.contexts.request_release(found.device);
                 }
             }
@@ -1605,7 +1618,8 @@ impl TransferServer {
             | Event::Hand { .. }
             | Event::LocalCopy { .. }
             | Event::FollowBatch { .. }
-            | Event::FollowEnded { .. } => {}
+            | Event::FollowEnded { .. }
+            | Event::EvictFabric { .. } => {}
         }
     }
 
@@ -2244,7 +2258,7 @@ impl TransferServer {
             (Side::Fabric { handle, bytes, .. }, Runner::Device(device)) => {
                 let import = imports
                     .entry((*handle, device))
-                    .or_insert_with(|| Arc::new(Fabric::new(*handle, *bytes, device)));
+                    .or_insert_with(|| self.fabric_cache.fabric(*handle, *bytes, device));
                 Ok(End::Fabric {
                     import: Arc::clone(import),
                     _hold: self.hold(holds, device)?,
@@ -2375,7 +2389,7 @@ impl TransferServer {
 
 /// One task's imports of other hosts' allocations, by fabric handle and
 /// importing GPU.
-type Imports = HashMap<([u8; 64], DeviceId), Arc<Fabric>>;
+type Imports = HashMap<([u8; 64], DeviceId), Arc<Tracked<Fabric>>>;
 
 /// One side of a move, before the copy thread that copies it is known.
 enum Side {

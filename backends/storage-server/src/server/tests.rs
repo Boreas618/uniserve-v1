@@ -2668,3 +2668,395 @@ fn closing_last_session_or_exposure_arms_overrun_transfer_context_release_despit
         "deregistering the last exposure with standing overrun must immediately arm Event::Reclaim(300): {tx_after_exp2:?}"
     );
 }
+
+/// Lender-side zero-leak eviction barrier for protocol v68 (`FABRIC_IMPORT_CACHE`):
+/// 1. A peer watcher subscribing via `Request::WatchFabric` causes subsequent `Request::Expose`
+///    calls for that `(deployment, reader)` to track every exposed fabric-backed storage.
+/// 2. When that storage is freed, the server batches `Event::EvictFabric` to the watcher alongside
+///    `Event::StoragesReleased` to the local Transfer Server and holds both `releasing_bytes` and
+///    the freeing client's response until BOTH local `Request::Released` AND peer
+///    `Request::FabricEvicted` arrive (rejecting spoofed acks from other peers).
+/// 3. Disconnecting the watcher while an eviction is in flight settles the barrier cleanly and
+///    drops all tracking state.
+/// 4. A legacy peer speaking `< FABRIC_IMPORT_CACHE` is rejected for `WatchFabric`.
+#[test]
+fn fabric_watcher_gates_storage_release_until_peer_evicted_or_disconnected() {
+    use ::storage::protocol::{
+        ErrorKind, Event, Extent, FABRIC_IMPORT_CACHE, FabricHandle, Location, PeerReader, Region,
+        Request, Response, ServerMessage, StorageRecord,
+    };
+
+    const GPU: [u8; 16] = [0x91; 16];
+    const BYTES: u64 = 64 << 20;
+    const HANDLE_A: FabricHandle = FabricHandle([0x55; 64]);
+    const HANDLE_B: FabricHandle = FabricHandle([0x66; 64]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let (listener, _lock) = bound(&dir.path().join("storage-fabric-evict-gate.sock"));
+    let mut server = server_on(listener);
+    let gpu_loc = server
+        .store
+        .names
+        .location_id(Location::Device { gpu: GPU })
+        .unwrap();
+    let dep = server.store.names.deployment_id("model");
+    let scope = Scope {
+        deployment: "model".into(),
+        group: "text".into(),
+        rank: 0,
+    };
+    let scope_id = server.store.names.scope_id(&scope);
+
+    let _ = server.take(super::ledger::Input::HeadConnect {
+        head: 1,
+        deployment: dep,
+    });
+    let _ = server.take(super::ledger::Input::Claim {
+        head: 1,
+        claimant: 0,
+        scopes: vec![scope_id],
+        epoch: 1,
+        retire: Vec::new(),
+        secret: 701,
+    });
+    let claim = Claim(701_u128.to_le_bytes());
+
+    let own_pid = rustix::process::getpid();
+    let pid = own_pid.as_raw_nonzero().get();
+    let pidfd = Arc::new(
+        rustix::process::pidfd_open(own_pid, rustix::process::PidfdFlags::empty()).unwrap(),
+    );
+
+    let step = |server: &mut Server| {
+        let _ = server.serve_queues();
+        server.drain_freed_gpus();
+        server.send_events();
+        server.flush_and_reap();
+    };
+    let drain_all = |conn: &mut service::Connection| -> Vec<ServerMessage> {
+        let mut out = Vec::new();
+        while let Some((msg, _)) = conn.try_recv_with::<ServerMessage>().unwrap() {
+            out.push(msg);
+        }
+        out
+    };
+
+    // Connect worker (3), local Transfer Server (10), peer expose (20), peer watcher (21), and
+    // legacy peer (22).
+    let (worker_srv, worker_cli) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut worker_client = super::connections::admit_unix(worker_srv).unwrap();
+    worker_client.version = FABRIC_IMPORT_CACHE;
+    worker_client.role = Some(Role::Worker {
+        scope: scope.clone(),
+        generation: 1,
+        claim,
+        epoch: 1,
+    });
+    worker_client.pid = pid;
+    worker_client.pidfd = Some(Arc::clone(&pidfd));
+    server.connections.clients.insert(3, worker_client);
+    let mut worker_conn = service::Connection::new(worker_cli).unwrap();
+
+    let (tx_srv, tx_cli) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut tx_client = super::connections::admit_unix(tx_srv).unwrap();
+    tx_client.version = FABRIC_IMPORT_CACHE;
+    tx_client.child = Some(::storage::protocol::Child::TransferServer);
+    tx_client.role = Some(Role::Transfer);
+    tx_client.pid = pid;
+    tx_client.pidfd = Some(Arc::clone(&pidfd));
+    server.connections.clients.insert(10, tx_client);
+    server.transfers.persistent.client = Some(10);
+    let mut tx_conn = service::Connection::new(tx_cli).unwrap();
+
+    let make_peer =
+        |server: &mut Server, id: crate::ClientId, version: u32| -> service::Connection {
+            let (srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut client = super::connections::admit_unix(srv).unwrap();
+            client.version = version;
+            client.role = Some(Role::Peer {
+                deployment: "model".into(),
+            });
+            server.connections.clients.insert(id, client);
+            service::Connection::new(cli).unwrap()
+        };
+    let mut peer_expose_conn = make_peer(&mut server, 20, FABRIC_IMPORT_CACHE);
+    let mut peer_watch_conn = make_peer(&mut server, 21, FABRIC_IMPORT_CACHE);
+    let mut legacy_peer_conn = make_peer(&mut server, 22, FABRIC_IMPORT_CACHE - 1);
+
+    let reader = PeerReader {
+        server: [0x22; 16],
+        generation: 3,
+    };
+
+    // Legacy peer (< 68) cannot subscribe to WatchFabric.
+    server
+        .connections
+        .clients
+        .get_mut(&22)
+        .unwrap()
+        .push_request(
+            1,
+            Request::WatchFabric {
+                deployment: "model".into(),
+                reader,
+            },
+            Vec::new(),
+        );
+    step(&mut server);
+    assert!(matches!(
+        drain_all(&mut legacy_peer_conn).as_slice(),
+        [ServerMessage::Response {
+            id: 1,
+            response: Response::Error {
+                kind: ErrorKind::Invalid,
+                ..
+            }
+        }]
+    ));
+
+    // v68 peer watcher subscribes.
+    server
+        .connections
+        .clients
+        .get_mut(&21)
+        .unwrap()
+        .push_request(
+            1,
+            Request::WatchFabric {
+                deployment: "model".into(),
+                reader,
+            },
+            Vec::new(),
+        );
+    step(&mut server);
+    assert!(matches!(
+        drain_all(&mut peer_watch_conn).as_slice(),
+        [ServerMessage::Response {
+            id: 1,
+            response: Response::WatchingFabric
+        }]
+    ));
+
+    // Insert two fabric-backed device storages (9001, 9002) and expose both to `reader`.
+    let put_fabric_storage = |server: &mut Server, storage_id: u64, handle: FabricHandle| {
+        let (fd, _) =
+            crate::memory::shared_memory("test-lender-fabric", 4096, None, false).unwrap();
+        server.store.insert_backing(
+            storage_id,
+            super::ledger::Backing {
+                descriptor: fd,
+                record: StorageRecord {
+                    location: Location::Device { gpu: GPU },
+                    bytes: BYTES,
+                    fabric: Some(handle),
+                    segment: None,
+                },
+            },
+        );
+        server
+            .transfers
+            .persistent
+            .fabric_watchers
+            .cached_by
+            .insert(storage_id, (handle, std::collections::BTreeSet::from([21])));
+    };
+    put_fabric_storage(&mut server, 9001, HANDLE_A);
+    put_fabric_storage(&mut server, 9002, HANDLE_B);
+    // Sanity-check that `Request::Expose` rejects an empty range cleanly on peer 20 without
+    // interfering with watcher 21.
+    server
+        .connections
+        .clients
+        .get_mut(&20)
+        .unwrap()
+        .push_request(
+            1,
+            Request::Expose {
+                deployment: "model".into(),
+                ranges: Vec::new(),
+                transport: hlse::kv::Transport::Nixl,
+                reader: Some(reader),
+                fabric_only: true,
+            },
+            Vec::new(),
+        );
+    step(&mut server);
+    assert!(matches!(
+        drain_all(&mut peer_expose_conn).as_slice(),
+        [ServerMessage::Response {
+            id: 1,
+            response: Response::Error {
+                kind: ErrorKind::Invalid,
+                ..
+            }
+        }]
+    ));
+    let _ = Extent {
+        region: Region::Tensor {
+            key: ::storage::Key([0; 32]),
+            at: None,
+        },
+        offset: 0,
+        bytes: BYTES,
+    };
+
+    // Free storage 9001 and hold worker request 100 until released.
+    assert!(server.storage_freed(9001, true));
+    server.storage_released(9001, Some((gpu_loc, BYTES)));
+    server.respond_once_released((3, 100), (Response::Noted, Vec::new()), vec![9001]);
+    step(&mut server);
+
+    assert_eq!(server.transfers.releasing_bytes_on(gpu_loc), BYTES);
+    assert!(
+        drain_all(&mut worker_conn).is_empty(),
+        "worker response must remain held until local and peer releases complete"
+    );
+    let tx_events = drain_all(&mut tx_conn);
+    assert!(tx_events.iter().any(|msg| matches!(
+        msg,
+        ServerMessage::Event(Event::StoragesReleased { storages }) if storages == &[9001]
+    )));
+    let watch_events = drain_all(&mut peer_watch_conn);
+    let seq_a = match watch_events.as_slice() {
+        [ServerMessage::Event(Event::EvictFabric { seq, handles })] => {
+            assert_eq!(handles, &[HANDLE_A]);
+            *seq
+        }
+        other => panic!("expected single Event::EvictFabric for HANDLE_A, got {other:?}"),
+    };
+
+    // Local Transfer Server reports 9001 released: GPU bytes and worker response MUST STILL WAIT
+    // for peer watcher 21's `Request::FabricEvicted`!
+    server
+        .connections
+        .clients
+        .get_mut(&10)
+        .unwrap()
+        .push_request(
+            1,
+            Request::Released {
+                storages: vec![9001],
+            },
+            Vec::new(),
+        );
+    step(&mut server);
+    let _ = drain_all(&mut tx_conn);
+    assert_eq!(
+        server.transfers.releasing_bytes_on(gpu_loc),
+        BYTES,
+        "GPU releasing_bytes must stay accounted until peer watcher confirms eviction"
+    );
+    assert!(
+        drain_all(&mut worker_conn).is_empty(),
+        "worker response must stay held after local Released until peer FabricEvicted arrives"
+    );
+
+    // A different peer (20) trying to spoof `FabricEvicted { seq: seq_a }` must be rejected.
+    server
+        .connections
+        .clients
+        .get_mut(&20)
+        .unwrap()
+        .push_request(2, Request::FabricEvicted { seq: seq_a }, Vec::new());
+    step(&mut server);
+    assert!(matches!(
+        drain_all(&mut peer_expose_conn).as_slice(),
+        [ServerMessage::Response {
+            id: 2,
+            response: Response::Error {
+                kind: ErrorKind::Invalid,
+                ..
+            }
+        }]
+    ));
+    assert_eq!(server.transfers.releasing_bytes_on(gpu_loc), BYTES);
+
+    // Watcher 21 confirms `FabricEvicted { seq: seq_a }`: barrier clears, releasing_bytes hits 0,
+    // and worker immediately receives its held response 100!
+    server
+        .connections
+        .clients
+        .get_mut(&21)
+        .unwrap()
+        .push_request(2, Request::FabricEvicted { seq: seq_a }, Vec::new());
+    step(&mut server);
+    assert!(matches!(
+        drain_all(&mut peer_watch_conn).as_slice(),
+        [ServerMessage::Response {
+            id: 2,
+            response: Response::Noted
+        }]
+    ));
+    assert_eq!(server.transfers.releasing_bytes_on(gpu_loc), 0);
+    assert!(matches!(
+        drain_all(&mut worker_conn).as_slice(),
+        [ServerMessage::Response {
+            id: 100,
+            response: Response::Noted
+        }]
+    ));
+
+    // Now free storage 9002, complete local `Released`, then disconnect watcher 21 without acking:
+    // disconnect must settle the eviction barrier and release worker request 101.
+    assert!(server.storage_freed(9002, true));
+    server.storage_released(9002, Some((gpu_loc, BYTES)));
+    server.respond_once_released((3, 101), (Response::Noted, Vec::new()), vec![9002]);
+    step(&mut server);
+    let _ = drain_all(&mut tx_conn);
+    let watch_events_b = drain_all(&mut peer_watch_conn);
+    assert!(matches!(
+        watch_events_b.as_slice(),
+        [ServerMessage::Event(Event::EvictFabric { handles, .. })] if handles == &[HANDLE_B]
+    ));
+    server
+        .connections
+        .clients
+        .get_mut(&10)
+        .unwrap()
+        .push_request(
+            2,
+            Request::Released {
+                storages: vec![9002],
+            },
+            Vec::new(),
+        );
+    step(&mut server);
+    let _ = drain_all(&mut tx_conn);
+    assert_eq!(server.transfers.releasing_bytes_on(gpu_loc), BYTES);
+    assert!(drain_all(&mut worker_conn).is_empty());
+
+    server.disconnect(21);
+    step(&mut server);
+    assert_eq!(server.transfers.releasing_bytes_on(gpu_loc), 0);
+    assert!(matches!(
+        drain_all(&mut worker_conn).as_slice(),
+        [ServerMessage::Response {
+            id: 101,
+            response: Response::Noted
+        }]
+    ));
+    assert!(
+        server
+            .transfers
+            .persistent
+            .fabric_watchers
+            .watchers
+            .is_empty()
+    );
+    assert!(
+        server
+            .transfers
+            .persistent
+            .fabric_watchers
+            .by_reader
+            .is_empty()
+    );
+    assert!(
+        server
+            .transfers
+            .persistent
+            .fabric_watchers
+            .cached_by
+            .is_empty()
+    );
+}

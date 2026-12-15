@@ -87,9 +87,10 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use ::storage::protocol::{
-    Allocation, Bandwidths, ContextBytes, ErrorKind, Event, Exposed, Extent, FabricExport, Link,
-    LinkDemand, LinkEnd, LinkShare, PeerReader, Priority, Region, Registration, Response, Role,
-    Rounds, Sharing, Span, TaskListing, TaskStatus, TaskTotal, Throttle, TransferListing,
+    Allocation, Bandwidths, ContextBytes, ErrorKind, Event, Exposed, Extent, FabricExport,
+    FabricHandle, Link, LinkDemand, LinkEnd, LinkShare, PeerReader, Priority, Region, Registration,
+    Response, Role, Rounds, Sharing, Span, TaskListing, TaskStatus, TaskTotal, Throttle,
+    TransferListing,
 };
 
 use super::exposures::{
@@ -382,6 +383,30 @@ pub(in crate::server) struct TransferSession {
     pub(super) gpus: Vec<[u8; 16]>,
 }
 
+/// Registered peer fabric-import cache watchers and the storages whose fabric handles were
+/// handed out to each watcher via [`Request::Expose`], carried whole-struct across live server
+/// switchover so remote peers never retain orphaned CUDA fabric imports past storage release.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct FabricWatchersState {
+    /// Active watcher connections: `watcher_client -> (deployment, reader)`.
+    pub(super) watchers: BTreeMap<ClientId, (String, PeerReader)>,
+    /// Index from `(deployment, reader)` to its active watcher connection.
+    pub(super) by_reader: BTreeMap<(String, PeerReader), ClientId>,
+    /// Storages whose fabric handle was exposed to at least one active watcher:
+    /// `storage -> (handle, set of watcher connections)`.
+    pub(super) cached_by: BTreeMap<StorageId, (FabricHandle, BTreeSet<ClientId>)>,
+    /// Next eviction sequence number (`>= 1`) assigned to [`Event::EvictFabric`].
+    pub(super) next_seq: u64,
+}
+
+impl FabricWatchersState {
+    fn next_eviction_seq(&mut self) -> u64 {
+        let seq = self.next_seq.max(1);
+        self.next_seq = seq.wrapping_add(1).max(1);
+        seq
+    }
+}
+
 /// Complete persistent state of [`Transfers`] serialized whole-struct across live switchover.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(in crate::server) struct TransfersState {
@@ -398,6 +423,9 @@ pub(in crate::server) struct TransfersState {
     /// Strictly monotonic launch generation of this host's Transfer Server process (incremented
     /// only after the prior Transfer Server has been reaped via kernel `pidfd`).
     generation: u64,
+    /// Active peer fabric-cache watchers and the exposed storages each watcher may hold imported.
+    #[serde(default)]
+    pub(super) fabric_watchers: FabricWatchersState,
 }
 
 impl TransfersState {
@@ -411,6 +439,7 @@ impl TransfersState {
             calibration: HostCalibration::with_contexts(contexts),
             totals: BTreeMap::new(),
             generation: 0,
+            fabric_watchers: FabricWatchersState::default(),
         }
     }
 
@@ -428,6 +457,36 @@ pub(in crate::server) struct TransfersBoundary {
     pub(in crate::server) process: ProcessSnapshot,
     pub(in crate::server) state: TransfersState,
     pub(in crate::server) exposures: ExposuresState,
+}
+
+/// Tracking state for one freed storage awaiting physical release by the local Transfer Server
+/// and/or remote peer fabric watchers before its GPU bytes are reclaimed or worker RPCs settle.
+pub(super) struct ReleasingStorage {
+    device_release: Option<(hlse_core::device_storage::LocationId, u64)>,
+    /// Awaiting `Request::Released` from this host's Transfer Server.
+    local: bool,
+    /// Peer watchers queued in `unsent_fabric_evictions` not yet flushed into an
+    /// `Event::EvictFabric` sequence number.
+    pending_peer_watchers: BTreeSet<ClientId>,
+    /// Sent `Event::EvictFabric` sequence numbers still awaiting `Request::FabricEvicted` (or
+    /// watcher disconnect).
+    pending_peer_seqs: BTreeSet<u64>,
+}
+
+impl ReleasingStorage {
+    fn has_pending_peers(&self) -> bool {
+        !self.pending_peer_watchers.is_empty() || !self.pending_peer_seqs.is_empty()
+    }
+
+    fn is_done(&self) -> bool {
+        !self.local && !self.has_pending_peers()
+    }
+}
+
+/// One sent [`Event::EvictFabric`] awaiting [`Request::FabricEvicted`] (or watcher disconnect).
+pub(super) struct PendingFabricEviction {
+    watcher: ClientId,
+    storages: Vec<StorageId>,
 }
 
 /// Transient in-flight work of [`Transfers`] that must be completely empty at a switchover
@@ -449,11 +508,16 @@ pub(in crate::server) struct TransfersInFlight {
     pub(super) freeing: Option<Vec<StorageId>>,
     /// Freed storages queued to be sent to the Transfer Server in `Event::StoragesReleased`.
     unsent: Vec<StorageId>,
-    /// Freed storages awaiting `Request::Released` from the connected Transfer Server.
-    releasing: BTreeMap<StorageId, Option<(hlse_core::device_storage::LocationId, u64)>>,
+    /// Freed fabric-exported storages queued to be batched into `Event::EvictFabric` per watcher.
+    unsent_fabric_evictions: BTreeMap<ClientId, Vec<(StorageId, FabricHandle)>>,
+    /// Sent `Event::EvictFabric` batches awaiting `Request::FabricEvicted` or watcher disconnect.
+    pending_fabric_evictions: BTreeMap<u64, PendingFabricEviction>,
+    /// Freed storages awaiting `Request::Released` from the local Transfer Server and/or
+    /// `Request::FabricEvicted` from remote peer watchers.
+    releasing: BTreeMap<StorageId, ReleasingStorage>,
     /// Aggregate bytes per GPU still physically held across `releasing`.
     releasing_bytes: BTreeMap<hlse_core::device_storage::LocationId, u64>,
-    /// Client responses waiting for `Request::Released` on their freed storages.
+    /// Client responses waiting for release completion on their freed storages.
     unreleased: Vec<Unreleased>,
 }
 
@@ -468,6 +532,8 @@ impl MustBeEmpty for TransfersInFlight {
             lingering,
             freeing,
             unsent,
+            unsent_fabric_evictions,
+            pending_fabric_evictions,
             releasing,
             releasing_bytes,
             unreleased,
@@ -480,6 +546,8 @@ impl MustBeEmpty for TransfersInFlight {
             && lingering.is_empty()
             && freeing.is_none()
             && unsent.is_empty()
+            && unsent_fabric_evictions.is_empty()
+            && pending_fabric_evictions.is_empty()
             && releasing.is_empty()
             && releasing_bytes.is_empty()
             && unreleased.is_empty()
@@ -514,9 +582,11 @@ struct Unreleased {
     request: u64,
     reply: Response,
     attachments: Vec<Attachment>,
-    /// The storages whose creating handles are not released yet.
+    /// The storages whose local Transfer Server creating handles/mappings are not released yet.
     storages: BTreeSet<StorageId>,
-    /// The Transfer Server process that holds them.
+    /// The storages whose remote peer fabric caches have not acknowledged eviction yet.
+    peer_storages: BTreeSet<StorageId>,
+    /// The Transfer Server process that holds `storages`.
     pid: Option<u32>,
 }
 
@@ -546,9 +616,9 @@ impl Transfers {
         self.exposure_gpus.values().any(|gpus| gpus.contains(&gpu))
     }
 
-    /// Whether any freed device storage releases are queued to be pushed to the Transfer Server.
+    /// Whether any freed device storage releases or peer fabric evictions are queued to be pushed.
     pub(super) fn has_unsent_releases(&self) -> bool {
-        !self.in_flight.unsent.is_empty()
+        !self.in_flight.unsent.is_empty() || !self.in_flight.unsent_fabric_evictions.is_empty()
     }
 
     /// Exact physical bytes on `location` that have been removed from the ledger but are still
@@ -1033,6 +1103,7 @@ impl Server {
         let mut exposed = Vec::with_capacity(ranges.len());
         let mut bytes = Vec::with_capacity(ranges.len());
         let mut fabric = Vec::with_capacity(ranges.len());
+        let mut fabric_storages: Vec<(StorageId, FabricHandle)> = Vec::new();
         let mut ends = Vec::with_capacity(ranges.len());
         let mut needed = BTreeMap::new();
         let mut cache = ResolveCache::new(self, deployment);
@@ -1063,19 +1134,24 @@ impl Server {
             // same fabric prefers to a READ.
             let (export, link_end) = match &mapping.allocation {
                 Allocation::Storage { storage } => match self.store.storage(storage) {
-                    Some(entry) => (
-                        entry.record.fabric.map(|handle| FabricExport {
-                            handle,
-                            bytes: entry.record.bytes,
-                            offset: first,
-                        }),
-                        match entry.record.location {
-                            ::storage::protocol::Location::Device { gpu } => {
-                                LinkEnd::Device { gpu }
-                            }
-                            ::storage::protocol::Location::Host { .. } => LinkEnd::Host,
-                        },
-                    ),
+                    Some(entry) => {
+                        if let Some(handle) = entry.record.fabric {
+                            fabric_storages.push((*storage, handle));
+                        }
+                        (
+                            entry.record.fabric.map(|handle| FabricExport {
+                                handle,
+                                bytes: entry.record.bytes,
+                                offset: first,
+                            }),
+                            match entry.record.location {
+                                ::storage::protocol::Location::Device { gpu } => {
+                                    LinkEnd::Device { gpu }
+                                }
+                                ::storage::protocol::Location::Host { .. } => LinkEnd::Host,
+                            },
+                        )
+                    }
                     None => (None, LinkEnd::Host),
                 },
                 _ => (None, LinkEnd::Host),
@@ -1101,6 +1177,7 @@ impl Server {
         // range exports a fabric handle, answer immediately without allocating any RDMA bounce
         // buffer, pinning TransferContext, or sending `Event::Register` to the Transfer Server.
         if fabric_only && fabric.iter().all(Option::is_some) {
+            self.record_fabric_cache_exposure(deployment, reader, &fabric_storages);
             let regions: Vec<Registration> = exposed
                 .iter()
                 .zip(ends)
@@ -1136,6 +1213,7 @@ impl Server {
                 )));
             }
         }
+        self.record_fabric_cache_exposure(deployment, reader, &fabric_storages);
         for (allocation, mapping) in needed {
             self.give(transfer_server, allocation, &mapping);
         }
@@ -2369,6 +2447,7 @@ impl Server {
         for number in ended {
             self.deregister(number);
         }
+        self.fabric_watcher_gone(id);
         // Its staging goes once no exposure holds it.
         if had_staging && let Some(transfer_server) = self.transfers.client() {
             self.connections
@@ -2399,13 +2478,25 @@ impl Server {
             self.transfers.given_version += 1;
         }
         self.transfers.persistent.mapped.clear();
-        // No report of a release comes any more: the creating handles it held go with its
-        // process, which the held responses wait for ([`Self::settle_lost_tasks`]). Wake any
-        // GPU whose admissions were waiting behind physically unreleased storages.
+        // No report of a release comes any more from this Transfer Server: the creating handles it
+        // held go with its process, which the held responses wait for ([`Self::settle_lost_tasks`]).
+        // Keep any storage that still awaits a remote peer's `Request::FabricEvicted` accounted in
+        // `releasing` / `releasing_bytes` until that peer confirms eviction or disconnects.
         self.transfers.in_flight.unsent.clear();
-        self.transfers.in_flight.releasing.clear();
-        for loc in std::mem::take(&mut self.transfers.in_flight.releasing_bytes).into_keys() {
-            self.reclaim.note_freed_gpu(loc);
+        let mut completed_local = Vec::new();
+        for (&storage, entry) in &mut self.transfers.in_flight.releasing {
+            entry.local = false;
+            if entry.is_done() {
+                completed_local.push(storage);
+            }
+        }
+        for storage in completed_local {
+            if let Some(entry) = self.transfers.in_flight.releasing.remove(&storage)
+                && let Some((loc, bytes)) = entry.device_release
+            {
+                self.transfers.dec_releasing_bytes(loc, bytes);
+                self.reclaim.note_freed_gpu(loc);
+            }
         }
         self.transfers.persistent.calibration.clear_on_disconnect();
         self.transfers.persistent.sessions.clear();
@@ -2493,8 +2584,12 @@ impl Server {
         for task in &lingering {
             self.transfers.in_flight.lingering.remove(task);
         }
-        // The creating handles an exited Transfer Server held went with its process.
-        self.respond_released(|held| held.pid.is_none_or(exited));
+        // The creating handles an exited Transfer Server held went with its process; held
+        // responses also wait until any remote peer fabric evictions on those storages settle.
+        self.respond_released(|held| {
+            (held.storages.is_empty() || held.pid.is_some_and(exited))
+                && held.peer_storages.is_empty()
+        });
         if self
             .transfers
             .exposures
@@ -2546,7 +2641,209 @@ impl Server {
         let allocation = Allocation::Storage { storage };
         let given = self.allocation_taken_back(&allocation);
         let mapped = self.mapped_freed(storage);
-        self.transfers.client().is_some() && (mapped || given || fabric)
+        let local = self.transfers.client().is_some() && (mapped || given || fabric);
+        let has_peer_watchers = self
+            .transfers
+            .persistent
+            .fabric_watchers
+            .cached_by
+            .contains_key(&storage);
+        local || has_peer_watchers
+    }
+
+    /// Registers `id` as the active peer fabric-cache invalidation watcher for
+    /// `(deployment, reader)`.
+    pub(super) fn watch_fabric(&mut self, id: ClientId, deployment: &str, reader: PeerReader) {
+        let key = (deployment.to_owned(), reader);
+        self.transfers
+            .persistent
+            .fabric_watchers
+            .watchers
+            .insert(id, key.clone());
+        self.transfers
+            .persistent
+            .fabric_watchers
+            .by_reader
+            .insert(key, id);
+    }
+
+    /// Records every fabric-exported storage handed out by `Expose` to `(deployment, reader)`
+    /// against that reader's active fabric watcher connection (if any).
+    fn record_fabric_cache_exposure(
+        &mut self,
+        deployment: &str,
+        reader: Option<PeerReader>,
+        fabric_storages: &[(StorageId, FabricHandle)],
+    ) {
+        if fabric_storages.is_empty() {
+            return;
+        }
+        let Some(reader) = reader else {
+            return;
+        };
+        let key = (deployment.to_owned(), reader);
+        let Some(&watcher) = self
+            .transfers
+            .persistent
+            .fabric_watchers
+            .by_reader
+            .get(&key)
+        else {
+            return;
+        };
+        if !self.connections.clients.contains_key(&watcher) {
+            return;
+        }
+        for &(storage, handle) in fabric_storages {
+            self.transfers
+                .persistent
+                .fabric_watchers
+                .cached_by
+                .entry(storage)
+                .or_insert_with(|| (handle, BTreeSet::new()))
+                .1
+                .insert(watcher);
+        }
+    }
+
+    /// Handles a peer watcher's [`Request::FabricEvicted`], clearing its eviction gate on every
+    /// freed storage in batch `seq` and releasing any GPU headroom or held worker responses once
+    /// both local and peer releases have completed.
+    pub(super) fn fabric_evicted(
+        &mut self,
+        watcher: ClientId,
+        seq: u64,
+    ) -> Result<(), (ErrorKind, String)> {
+        let Some(pending) = self.transfers.in_flight.pending_fabric_evictions.get(&seq) else {
+            return Ok(());
+        };
+        if pending.watcher != watcher {
+            return Err(invalid(&format!(
+                "fabric eviction {seq} belongs to another peer watcher"
+            )));
+        }
+        let Some(pending) = self
+            .transfers
+            .in_flight
+            .pending_fabric_evictions
+            .remove(&seq)
+        else {
+            return Ok(());
+        };
+        self.settle_peer_evicted(&pending.storages, None, Some(seq));
+        Ok(())
+    }
+
+    /// Cleans up a disconnected peer fabric watcher `watcher`: drops it from future exposure
+    /// tracking and settles any unsent or in-flight fabric evictions waiting on it (a peer whose
+    /// watcher socket closes immediately evicts its strong cache for this lender).
+    fn fabric_watcher_gone(&mut self, watcher: ClientId) {
+        if let Some(key) = self
+            .transfers
+            .persistent
+            .fabric_watchers
+            .watchers
+            .remove(&watcher)
+            && self
+                .transfers
+                .persistent
+                .fabric_watchers
+                .by_reader
+                .get(&key)
+                == Some(&watcher)
+        {
+            self.transfers
+                .persistent
+                .fabric_watchers
+                .by_reader
+                .remove(&key);
+        }
+        self.transfers
+            .persistent
+            .fabric_watchers
+            .cached_by
+            .retain(|_, (_, watchers)| {
+                watchers.remove(&watcher);
+                !watchers.is_empty()
+            });
+
+        let mut affected = Vec::new();
+        if let Some(unsent) = self
+            .transfers
+            .in_flight
+            .unsent_fabric_evictions
+            .remove(&watcher)
+        {
+            affected.extend(unsent.into_iter().map(|(storage, _)| storage));
+        }
+        let pending_seqs: Vec<u64> = self
+            .transfers
+            .in_flight
+            .pending_fabric_evictions
+            .iter()
+            .filter(|(_, eviction)| eviction.watcher == watcher)
+            .map(|(&seq, _)| seq)
+            .collect();
+        for seq in pending_seqs {
+            if let Some(eviction) = self
+                .transfers
+                .in_flight
+                .pending_fabric_evictions
+                .remove(&seq)
+            {
+                self.settle_peer_evicted(&eviction.storages, None, Some(seq));
+            }
+        }
+        if !affected.is_empty() {
+            self.settle_peer_evicted(&affected, Some(watcher), None);
+        }
+    }
+
+    /// Clears `watcher` (unsent) and/or `seq` (sent) from the peer eviction barriers of
+    /// `storages`, completing any storage whose local and peer releases have both finished.
+    fn settle_peer_evicted(
+        &mut self,
+        storages: &[StorageId],
+        watcher: Option<ClientId>,
+        seq: Option<u64>,
+    ) {
+        let mut peer_done = Vec::new();
+        for &storage in storages {
+            let Some(entry) = self.transfers.in_flight.releasing.get_mut(&storage) else {
+                continue;
+            };
+            if let Some(w) = watcher {
+                entry.pending_peer_watchers.remove(&w);
+            }
+            if let Some(s) = seq {
+                entry.pending_peer_seqs.remove(&s);
+            }
+            if !entry.has_pending_peers() {
+                peer_done.push(storage);
+            }
+        }
+        if peer_done.is_empty() {
+            return;
+        }
+        for &storage in &peer_done {
+            for held in &mut self.transfers.in_flight.unreleased {
+                held.peer_storages.remove(&storage);
+            }
+            let done = self
+                .transfers
+                .in_flight
+                .releasing
+                .get(&storage)
+                .is_some_and(ReleasingStorage::is_done);
+            if done
+                && let Some(entry) = self.transfers.in_flight.releasing.remove(&storage)
+                && let Some((loc, bytes)) = entry.device_release
+            {
+                self.transfers.dec_releasing_bytes(loc, bytes);
+                self.reclaim.note_freed_gpu(loc);
+            }
+        }
+        self.respond_released(|held| held.storages.is_empty() && held.peer_storages.is_empty());
     }
 
     /// The server freed the ledger's storage `storage`: returns whether the connected Transfer
@@ -2577,16 +2874,47 @@ impl Server {
         storage: u64,
         device_release: Option<(hlse_core::device_storage::LocationId, u64)>,
     ) {
-        if self.transfers.client().is_none() {
+        let local = self.transfers.client().is_some();
+        let peer_watchers: BTreeSet<ClientId> = match self
+            .transfers
+            .persistent
+            .fabric_watchers
+            .cached_by
+            .remove(&storage)
+        {
+            Some((handle, watchers)) => {
+                let live: BTreeSet<ClientId> = watchers
+                    .into_iter()
+                    .filter(|w| self.connections.clients.contains_key(w))
+                    .collect();
+                for &watcher in &live {
+                    self.transfers
+                        .in_flight
+                        .unsent_fabric_evictions
+                        .entry(watcher)
+                        .or_default()
+                        .push((storage, handle));
+                }
+                live
+            }
+            None => BTreeSet::new(),
+        };
+        if !local && peer_watchers.is_empty() {
             return;
         }
 
-        self.transfers.in_flight.unsent.push(storage);
-        if let Some(Some((prev_loc, prev_bytes))) = self
-            .transfers
-            .in_flight
-            .releasing
-            .insert(storage, device_release)
+        if local {
+            self.transfers.in_flight.unsent.push(storage);
+        }
+        if let Some(prev) = self.transfers.in_flight.releasing.insert(
+            storage,
+            ReleasingStorage {
+                device_release,
+                local,
+                pending_peer_watchers: peer_watchers,
+                pending_peer_seqs: BTreeSet::new(),
+            },
+        ) && let Some((prev_loc, prev_bytes)) = prev.device_release
         {
             self.transfers.dec_releasing_bytes(prev_loc, prev_bytes);
         }
@@ -2606,37 +2934,78 @@ impl Server {
     }
 
     /// Queues the storages freed since the last events were sent to the connected Transfer
-    /// Server as one [`Event::StoragesReleased`], after the events queued before it, so a task
-    /// already sent that copies one of them still finds its allocation.
+    /// Server as one [`Event::StoragesReleased`] and to each affected peer fabric watcher as one
+    /// [`Event::EvictFabric`], after the events queued before them, so a task already sent that
+    /// copies one of them still finds its allocation.
     pub(super) fn send_releases(&mut self) {
         let storages = std::mem::take(&mut self.transfers.in_flight.unsent);
-        if storages.is_empty() {
-            return;
-        }
-        if let Some(transfer_server) = self.transfers.client() {
+        if !storages.is_empty()
+            && let Some(transfer_server) = self.transfers.client()
+        {
             self.connections.push_event(
                 transfer_server,
                 Event::StoragesReleased { storages },
                 Vec::new(),
             );
         }
+
+        let peer_evictions = std::mem::take(&mut self.transfers.in_flight.unsent_fabric_evictions);
+        for (watcher, items) in peer_evictions {
+            if items.is_empty() {
+                continue;
+            }
+            let seq = self
+                .transfers
+                .persistent
+                .fabric_watchers
+                .next_eviction_seq();
+            let mut evicted_storages = Vec::with_capacity(items.len());
+            let mut handles = Vec::with_capacity(items.len());
+            for (storage, handle) in items {
+                evicted_storages.push(storage);
+                if !handles.contains(&handle) {
+                    handles.push(handle);
+                }
+                if let Some(entry) = self.transfers.in_flight.releasing.get_mut(&storage) {
+                    entry.pending_peer_watchers.remove(&watcher);
+                    entry.pending_peer_seqs.insert(seq);
+                }
+            }
+            self.transfers.in_flight.pending_fabric_evictions.insert(
+                seq,
+                PendingFabricEviction {
+                    watcher,
+                    storages: evicted_storages,
+                },
+            );
+            self.connections
+                .push_event(watcher, Event::EvictFabric { seq, handles }, Vec::new());
+        }
     }
 
-    /// Responds to `client`'s request `request` with `reply` once the Transfer Server has
-    /// let go of `freeing`, the storages the request freed: until then their memory is still on
-    /// their GPU, which the client would read as taken. The client's
-    /// queue is held meanwhile, as for a device allocation; a request whose storages are all
-    /// released already is responded at once.
+    /// Responds to `client`'s request `request` with `reply` once the local Transfer Server and
+    /// every remote peer fabric watcher have let go of `freeing`, the storages the request freed:
+    /// until then their memory is still on their GPU, which the client would read as taken. The
+    /// client's queue is held meanwhile, as for a device allocation; a request whose storages are
+    /// all released already is responded at once.
     pub(super) fn respond_once_released(
         &mut self,
         (client, request): (ClientId, u64),
         (reply, attachments): (Response, Vec<Attachment>),
         freeing: Vec<StorageId>,
     ) {
-        let storages: BTreeSet<StorageId> = freeing
-            .into_iter()
-            .filter(|storage| self.transfers.in_flight.releasing.contains_key(storage))
-            .collect();
+        let mut storages = BTreeSet::new();
+        let mut peer_storages = BTreeSet::new();
+        for storage in freeing {
+            if let Some(entry) = self.transfers.in_flight.releasing.get(&storage) {
+                if entry.local {
+                    storages.insert(storage);
+                }
+                if entry.has_pending_peers() {
+                    peer_storages.insert(storage);
+                }
+            }
+        }
         if let Some(entry) = self.connections.clients.get_mut(&client)
             && !entry.is_multiplexed()
         {
@@ -2648,19 +3017,29 @@ impl Server {
             reply,
             attachments,
             storages,
+            peer_storages,
             pid: self.transfers.process.pid(),
         });
-        self.respond_released(|held| held.storages.is_empty());
+        self.respond_released(|held| held.storages.is_empty() && held.peer_storages.is_empty());
     }
 
     /// The Transfer Server holds nothing of `storages` any more ([`Request::Released`]): every
-    /// held response none of whose storages it still holds is sent, and its client's queue
-    /// served again.
+    /// held response none of whose storages are still held locally or by remote peer fabric caches
+    /// is sent, and its client's queue served again.
     ///
     /// [`Request::Released`]: ::storage::protocol::Request::Released
     pub(super) fn released(&mut self, storages: &[StorageId]) {
         for storage in storages {
-            if let Some(Some((loc, bytes))) = self.transfers.in_flight.releasing.remove(storage) {
+            let done = if let Some(entry) = self.transfers.in_flight.releasing.get_mut(storage) {
+                entry.local = false;
+                entry.is_done()
+            } else {
+                false
+            };
+            if done
+                && let Some(entry) = self.transfers.in_flight.releasing.remove(storage)
+                && let Some((loc, bytes)) = entry.device_release
+            {
                 self.transfers.dec_releasing_bytes(loc, bytes);
                 self.reclaim.note_freed_gpu(loc);
             }
@@ -2670,7 +3049,7 @@ impl Server {
                 held.storages.remove(storage);
             }
         }
-        self.respond_released(|held| held.storages.is_empty());
+        self.respond_released(|held| held.storages.is_empty() && held.peer_storages.is_empty());
     }
 
     /// Sends every held response `done` says may go, in the order they were held, and serves
@@ -2691,10 +3070,41 @@ impl Server {
 
     /// The Transfer Server's process ended, or ends: the fabric handles it exported import only
     /// while it holds their creating handles, so no exposure names one of them from now on and
-    /// a reader READs the storage instead. Its successor creates the storage of later
-    /// allocations, and exports their handles, afresh.
+    /// a reader READs the storage instead. Evict any remote peer fabric caches that held handles
+    /// from the departed Transfer Server so their driver references drop promptly too.
     pub(super) fn fabric_handles_ended(&mut self) {
         self.store.clear_fabric_handles();
+        let cached_by = std::mem::take(&mut self.transfers.persistent.fabric_watchers.cached_by);
+        let mut by_watcher: BTreeMap<ClientId, Vec<FabricHandle>> = BTreeMap::new();
+        for (_, (handle, watchers)) in cached_by {
+            for watcher in watchers {
+                if self.connections.clients.contains_key(&watcher) {
+                    let list = by_watcher.entry(watcher).or_default();
+                    if !list.contains(&handle) {
+                        list.push(handle);
+                    }
+                }
+            }
+        }
+        for (watcher, handles) in by_watcher {
+            if handles.is_empty() {
+                continue;
+            }
+            let seq = self
+                .transfers
+                .persistent
+                .fabric_watchers
+                .next_eviction_seq();
+            self.transfers.in_flight.pending_fabric_evictions.insert(
+                seq,
+                PendingFabricEviction {
+                    watcher,
+                    storages: Vec::new(),
+                },
+            );
+            self.connections
+                .push_event(watcher, Event::EvictFabric { seq, handles }, Vec::new());
+        }
     }
 
     /// The bandwidth of copies from host storage to `gpu` the connected

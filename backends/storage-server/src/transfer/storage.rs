@@ -641,6 +641,11 @@ impl Fabric {
         }
     }
 
+    /// Whether this handle has already been imported into `self.device` (lock-free fast path).
+    pub(super) fn is_imported(&self) -> bool {
+        self.mapping.get().is_some()
+    }
+
     /// The allocation's range on the importing GPU, as its import states it.
     pub(super) fn range(&self, background: &Background) -> Result<platform::DeviceRange, String> {
         let mapping = self.mapping.get_or_try_init(|| {

@@ -256,7 +256,8 @@ pub fn run(channel: service::Connection, node: &str, settings: &Settings) -> Res
                 | Event::Hand { .. }
                 | Event::LocalCopy { .. }
                 | Event::FollowBatch { .. }
-                | Event::FollowEnded { .. } => {}
+                | Event::FollowEnded { .. }
+                | Event::EvictFabric { .. } => {}
             }
         }
         let finished = std::mem::take(&mut *lock(&shared.finished));

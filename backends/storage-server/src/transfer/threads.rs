@@ -82,6 +82,7 @@ use platform::{
 
 use super::calibration::{Calibration, Cost, RemotePath, Sizing};
 use super::contexts::{Contexts, Hold};
+use super::fabric_cache::{CacheToken, FabricCache, FabricKey, Tracked};
 use super::network::{Inbound, Lease, Network, Source};
 use super::storage::{Fabric, Mapping};
 use super::storage_name;
@@ -129,7 +130,7 @@ pub(super) enum End {
     /// Another host's allocation of the fabric, imported on the GPU that
     /// runs the copy, which `_hold` holds.
     Fabric {
-        import: Arc<Fabric>,
+        import: Arc<Tracked<Fabric>>,
         _hold: Hold,
     },
     Remote(Arc<Source>),
@@ -3266,9 +3267,172 @@ fn build_pieces(
     cancelled: &AtomicBool,
 ) -> Result<Vec<ScheduledSpan>, BuildError> {
     let copy_err = |message: String| BuildError::Fatal((TaskFailure::Copy, message));
+    let fabric_cache = network.fabric_cache();
+
+    struct ColdFabric {
+        key: FabricKey,
+        endpoint: String,
+        import: Arc<Tracked<Fabric>>,
+        cache_token: Option<CacheToken>,
+        is_fabric_only: bool,
+        hold: Hold,
+    }
+
+    // Cache `hold.session(background)` once per local GPU per task instead of locking `Slot` on
+    // every span, and collect every cold unique `(fabric_handle, device)` entry for parallel
+    // 2-pass non-blocking work-stealing before assembling pieces.
+    let mut sessions_ready: HashSet<DeviceId> = HashSet::new();
+    let mut sessions_failed: HashMap<DeviceId, String> = HashMap::new();
+    let mut cold_seen: HashSet<FabricKey> = HashSet::new();
+    let mut cold_imports: Vec<ColdFabric> = Vec::new();
+    for copy in moves {
+        let Some(source) = super::network::exposed_source(sources, copy) else {
+            continue;
+        };
+        let selected = select_remote_path(
+            copy.transport,
+            network.transports(),
+            hardware,
+            source.fabric.is_some(),
+            copy.hold.is_some(),
+            network.fabric_reachable(&source.endpoint),
+        );
+        if selected != RemotePath::Fabric {
+            continue;
+        }
+        if calibration
+            .remote(RemotePath::Fabric, &copy.local.link_end())
+            .is_none()
+        {
+            return Err(copy_err(format!(
+                "the host's calibration states no rate of copies from another host \
+                 ({selected:?}) into {}",
+                storage_name(&copy.local.link_end())
+            )));
+        }
+        let (Some(fabric), Some(hold)) = (source.fabric, &copy.hold) else {
+            continue;
+        };
+        if !matches!(source.end, LinkEnd::Remote { gpu: Some(_), .. }) {
+            continue;
+        }
+        let Ok(device) = copy.local.device() else {
+            continue;
+        };
+        let key: FabricKey = (fabric.handle.0, device);
+        if !cold_seen.insert(key) {
+            continue;
+        }
+        let import = fabric_cache.fabric(fabric.handle.0, fabric.bytes, device);
+        if import.is_imported() {
+            if let Some(token) = &source.cache_token {
+                fabric_cache.promote_strong(token, key, &import);
+            }
+            continue;
+        }
+        let is_fabric_only = matches!(source.reach, super::transport::RemoteTarget::FabricOnly);
+        cold_imports.push(ColdFabric {
+            key,
+            endpoint: source.endpoint.clone(),
+            import,
+            cache_token: source.cache_token.clone(),
+            is_fabric_only,
+            hold: hold.clone(),
+        });
+    }
+
+    // 2-pass non-blocking work-stealing over cold fabric imports so concurrent helper threads
+    // import distinct handles in parallel instead of colliding in lockstep on `TryOnce::init`.
+    if !cold_imports.is_empty() {
+        let mut skipped = Vec::new();
+        for item in cold_imports {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(copy_err(
+                    "the task was cancelled while registering local regions".into(),
+                ));
+            }
+            let device = item.key.1;
+            if sessions_failed.contains_key(&device) {
+                continue;
+            }
+            if !sessions_ready.contains(&device) {
+                match item.hold.session(background) {
+                    Ok(_) => {
+                        sessions_ready.insert(device);
+                    }
+                    Err(message) => {
+                        sessions_failed.insert(device, message);
+                        continue;
+                    }
+                }
+            }
+            if !network.fabric_reachable(&item.endpoint) {
+                if item.is_fabric_only {
+                    return Err(BuildError::NeedsRdmaFallback);
+                }
+                continue;
+            }
+            match item.import.try_range(background) {
+                Ok(Some(_)) => {
+                    if let Some(token) = &item.cache_token {
+                        fabric_cache.promote_strong(token, item.key, &item.import);
+                    }
+                }
+                Ok(None) => {
+                    skipped.push(item);
+                }
+                Err(message) => {
+                    network.mark_fabric_unreachable(&item.endpoint);
+                    tracing::warn!(
+                        message,
+                        endpoint = item.endpoint,
+                        "a source's fabric handle did not import; using READ for subsequent \
+                         transfers from this peer"
+                    );
+                    if item.is_fabric_only {
+                        return Err(BuildError::NeedsRdmaFallback);
+                    }
+                }
+            }
+        }
+        for item in skipped {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(copy_err(
+                    "the task was cancelled while registering local regions".into(),
+                ));
+            }
+            if !network.fabric_reachable(&item.endpoint) {
+                if item.is_fabric_only {
+                    return Err(BuildError::NeedsRdmaFallback);
+                }
+                continue;
+            }
+            match item.import.range(background) {
+                Ok(_) => {
+                    if let Some(token) = &item.cache_token {
+                        fabric_cache.promote_strong(token, item.key, &item.import);
+                    }
+                }
+                Err(message) => {
+                    network.mark_fabric_unreachable(&item.endpoint);
+                    tracing::warn!(
+                        message,
+                        endpoint = item.endpoint,
+                        "a source's fabric handle did not import; using READ for subsequent \
+                         transfers from this peer"
+                    );
+                    if item.is_fabric_only {
+                        return Err(BuildError::NeedsRdmaFallback);
+                    }
+                }
+            }
+        }
+    }
+
     let mut pieces = Vec::with_capacity(moves.len());
-    // Each fabric handle is imported once per task and GPU.
-    let mut imports: HashMap<([u8; 64], DeviceId), Arc<Fabric>> = HashMap::new();
+    // Reuse already-looked-up shared `Arc<Tracked<Fabric>>` within this task to avoid repeated
+    // cache table locks across hundreds of spans referencing the same segment.
+    let mut task_imports: HashMap<FabricKey, Arc<Tracked<Fabric>>> = HashMap::new();
     // Each local allocation (or host segment) is checked/registered with a transport once per task
     // instead of once per span, avoiding thousands of redundant `Session::live` mutex locks.
     let mut registered_local: HashSet<(Transport, u64, u64)> = HashSet::new();
@@ -3334,7 +3498,17 @@ fn build_pieces(
             let (Some(fabric), Some(hold)) = (source.fabric, hold) else {
                 unreachable!("select_remote_path chose Fabric only for a fabric source into a GPU");
             };
-            match over_fabric(background, source, fabric, mapped, hold, &mut imports) {
+            match over_fabric(
+                background,
+                source,
+                fabric,
+                mapped,
+                hold,
+                fabric_cache,
+                &mut task_imports,
+                &mut sessions_ready,
+                &mut sessions_failed,
+            ) {
                 Ok((thread, import)) => {
                     let source_offset = fabric
                         .offset
@@ -3459,13 +3633,20 @@ enum FabricError {
 /// the NVLink fabric by the copy engines of the destination's GPU, which
 /// `hold` holds. Caller must confirm the host's calibration states a rate of
 /// copies over the fabric into `destination`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shares per-task session and fabric lookup caches across spans without extra allocation"
+)]
 fn over_fabric(
     background: &Background,
     source: &Source,
     fabric: FabricExport,
     destination: &Mapping,
     hold: &Hold,
-    imports: &mut HashMap<([u8; 64], DeviceId), Arc<Fabric>>,
+    fabric_cache: &FabricCache,
+    task_imports: &mut HashMap<FabricKey, Arc<Tracked<Fabric>>>,
+    sessions_ready: &mut HashSet<DeviceId>,
+    sessions_failed: &mut HashMap<DeviceId, String>,
 ) -> Result<(ThreadKey, End), FabricError> {
     let LinkEnd::Remote { gpu: Some(gpu), .. } = &source.end else {
         return Err(FabricError::Local(
@@ -3473,16 +3654,33 @@ fn over_fabric(
         ));
     };
     let device = destination.device().map_err(FabricError::Local)?;
-    // The destination's GPU context, which the import lives in.
-    hold.session(background).map_err(FabricError::Local)?;
+    if let Some(message) = sessions_failed.get(&device) {
+        return Err(FabricError::Local(message.clone()));
+    }
+    if !sessions_ready.contains(&device) {
+        // The destination's GPU context, which the import lives in.
+        match hold.session(background) {
+            Ok(_) => {
+                sessions_ready.insert(device);
+            }
+            Err(message) => {
+                sessions_failed.insert(device, message.clone());
+                return Err(FabricError::Local(message));
+            }
+        }
+    }
+    let key: FabricKey = (fabric.handle.0, device);
     let import = Arc::clone(
-        imports
-            .entry((fabric.handle.0, device))
-            .or_insert_with(|| Arc::new(Fabric::new(fabric.handle.0, fabric.bytes, device))),
+        task_imports
+            .entry(key)
+            .or_insert_with(|| fabric_cache.fabric(fabric.handle.0, fabric.bytes, device)),
     );
     import
         .range(background)
         .map_err(FabricError::ImportUnreachable)?;
+    if let Some(token) = &source.cache_token {
+        fabric_cache.promote_strong(token, key, &import);
+    }
     Ok((
         ThreadKey {
             link: Link {
@@ -4055,6 +4253,7 @@ mod tests {
             offset: 0,
             len: 64 << 20,
             fabric: None,
+            cache_token: None,
         });
 
         let mut items: Vec<ResolvedNetworkItem> = (0..200u64)
@@ -4267,6 +4466,7 @@ mod tests {
                     bytes: 4096,
                     offset: 0,
                 }),
+                cache_token: None,
             });
             let mut sources = super::super::network::ExposedSources::new();
             sources.insert(
@@ -4445,6 +4645,7 @@ mod tests {
             offset: 0,
             len,
             fabric: None,
+            cache_token: None,
         })
     }
 
@@ -4592,6 +4793,7 @@ mod tests {
             offset: 0,
             len: 65_536,
             fabric: None,
+            cache_token: None,
         });
         let fabric_piece = vec![Span {
             source: End::Remote(fabric_src),

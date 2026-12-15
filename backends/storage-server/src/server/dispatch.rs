@@ -1181,6 +1181,23 @@ impl Server {
                 };
                 Ok(self.unexpose(id, deployment, *exposure, *reader))
             }
+            Request::WatchFabric { deployment, reader } => {
+                Self::peer_of(role, deployment)?;
+                if self.connections.version(id) < ::storage::protocol::FABRIC_IMPORT_CACHE {
+                    return Err(invalid(
+                        "fabric import cache watching requires protocol version 68 or later",
+                    ));
+                }
+                self.watch_fabric(id, deployment, *reader);
+                Ok(Handling::Response(Response::WatchingFabric, Vec::new()))
+            }
+            Request::FabricEvicted { seq } => {
+                let Role::Peer { .. } = role else {
+                    return Err(invalid("not a peer"));
+                };
+                self.fabric_evicted(id, *seq)?;
+                Ok(Handling::Response(Response::Noted, Vec::new()))
+            }
             Request::Borrow {
                 deployment,
                 session,

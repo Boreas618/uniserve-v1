@@ -224,7 +224,24 @@ impl Contexts {
     /// # Errors
     ///
     /// Fails when the background release thread cannot start.
+    #[cfg(test)]
     pub(super) fn new(gpus: Vec<GpuContext>, reservations: Reservations) -> std::io::Result<Self> {
+        Self::with_release_hook(gpus, reservations, None)
+    }
+
+    /// Like [`Self::new`], additionally invoking `on_release_device` on `hlse-transfer-release`
+    /// right before closing a GPU's session and flushing deferred CUDA releases (used to evict
+    /// persistent fabric imports on that GPU so cached `PeerMapping`s never keep `PrimaryContext`
+    /// alive across `Event::Reclaim` or shutdown).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the background release thread cannot start.
+    pub(super) fn with_release_hook(
+        gpus: Vec<GpuContext>,
+        reservations: Reservations,
+        on_release_device: Option<Arc<dyn Fn(DeviceId) + Send + Sync>>,
+    ) -> std::io::Result<Self> {
         let reservations = Arc::new(reservations);
         let release_queue: ReleaseQueue = Arc::new((
             Mutex::new(ReleaseQueueState {
@@ -240,6 +257,7 @@ impl Contexts {
                     gpu,
                     reservations: Arc::clone(&reservations),
                     release_queue: Arc::clone(&release_queue),
+                    on_release_device: on_release_device.clone(),
                     state: Mutex::new(State {
                         core: TransferContext::new(),
                         session: None,
@@ -405,6 +423,7 @@ pub(super) struct Slot {
     gpu: GpuContext,
     reservations: Arc<Reservations>,
     release_queue: ReleaseQueue,
+    on_release_device: Option<Arc<dyn Fn(DeviceId) + Send + Sync>>,
     state: Mutex<State>,
     /// Signalled when a session started or closed.
     changed: Condvar,
@@ -813,6 +832,9 @@ impl Slot {
                 && win_rx.recv().is_ok_and(|res| res.is_ok())
         };
 
+        if let Some(on_release) = &self.on_release_device {
+            on_release(self.gpu.device);
+        }
         session.close();
         if let Err(error) = platform::reclaim::flush(background) {
             tracing::warn!(%error, gpu = %self.name(), "releasing a GPU's mappings failed");
