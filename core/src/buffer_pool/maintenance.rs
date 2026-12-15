@@ -1053,6 +1053,67 @@ impl BufferPool {
         }
     }
 
+    /// Round-robins an unfinished urgent maintenance item (`still`) behind any peer urgent items
+    /// already queued in `pending`, while preserving all urgent items strictly ahead of non-urgent
+    /// items.
+    ///
+    /// Prevents a large multi-segment urgent shrink (such as a handover `SetTarget` on a sibling
+    /// GPU) from monopolizing `active_maintenance` until 100% completion while a small urgent
+    /// `RoToRw` `SetTarget` on another GPU waits behind it.
+    fn rotate_urgent_after_slice(
+        active: &mut Option<Maintenance>,
+        pending: &mut FifoQueue<Maintenance>,
+        still: Maintenance,
+    )
+        requires
+            old(pending).wf(),
+        ensures
+            final(pending).wf(),
+    {
+        if !still.is_urgent() {
+            *active = Some(still);
+            return;
+        }
+        let has_peer_urgent = match pending.peek_front() {
+            Some(front) => front.is_urgent(),
+            None => false,
+        };
+        if !has_peer_urgent {
+            *active = Some(still);
+            return;
+        }
+        let mut urgent: FifoQueue<Maintenance> = FifoQueue::new();
+        let mut deferred: FifoQueue<Maintenance> = FifoQueue::new();
+        while !pending.is_empty()
+            invariant
+                pending.wf(),
+                urgent.wf(),
+                deferred.wf(),
+            decreases pending.view().len(),
+        {
+            if let Some(existing) = pending.pop_front() {
+                if existing.is_urgent() {
+                    urgent.push_back(existing);
+                } else {
+                    deferred.push_back(existing);
+                }
+            }
+        }
+        urgent.push_back(still);
+        *active = urgent.pop_front();
+        while !deferred.is_empty()
+            invariant
+                urgent.wf(),
+                deferred.wf(),
+            decreases deferred.view().len(),
+        {
+            if let Some(other) = deferred.pop_front() {
+                urgent.push_back(other);
+            }
+        }
+        *pending = urgent;
+    }
+
     /// Runs up to `budget` reverse tail-leaf convergence entries for `region` toward
     /// `(target_bytes, target_units)` inline and coalesces any remainder into active/pending
     /// [`Maintenance::ConvergeTarget`] state without blocking on unbounded scans. Passing
@@ -2168,7 +2229,7 @@ impl BufferPool {
             }
             match rem {
                 Some(still) => {
-                    active = Some(still);
+                    Self::rotate_urgent_after_slice(&mut active, &mut pending, still);
                     break;
                 }
                 None => {

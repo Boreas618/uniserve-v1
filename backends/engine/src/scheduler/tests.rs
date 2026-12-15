@@ -12527,6 +12527,99 @@ fn fenced_kv_ro_allows_kv_rw_free_pool_expansion_and_provision_dual_writable_siz
     );
 }
 
+/// Regression for S7 transient surge preemption during `handover::describe_release`'s multi-second
+/// `demote_unheld` fence (`request=644` when `running 30 -> 35`):
+/// 1. When `kv_rw` is completely idle (`rw_held == 0`, no active requests), `ProvisionDualWritable`
+///    returns `None` so cold switches do not borrow from `kv_ro`.
+/// 2. When `kv_rw` has active held pages (`rw_held > 0`) but zero free headroom (even with no
+///    per-request next-block deficit yet), `ProvisionDualWritable` returns a `DualExpandPolicy`
+///    flight covering the verified `dual_steady_rw_headroom_bytes` cushion before `kv_ro` is
+///    fenced.
+/// 3. Once that headroom is mapped into `kv_rw`, `ProvisionDualWritable` returns `None` (no
+///    redundant expansion) and `RwToRo` (`grow_immutable`) does not immediately take it back.
+#[test]
+fn provision_dual_writable_covers_steady_headroom_when_active_and_skips_when_idle_or_satisfied() {
+    let (mut sched, mut pool, _out_rx) = make_dual_scheduler(2, 10);
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    // 1. Completely idle `kv_rw` (`rw_held == 0`, no running/waiting requests): must return None.
+    let (idle_tx, idle_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::ProvisionDualWritable(1, idle_tx));
+    assert_eq!(
+        idle_rx.try_recv(),
+        Ok(None),
+        "idle kv_rw must not trigger pre-fence provisioning"
+    );
+
+    // 2. Occupy both `PAGE` slots of `kv_rw` (`rw_held == 2 * PAGE == rw_cap`, `rw_effective_free == 0`)
+    //    without any waiting requests or `writable_next_block_places` deficit (simulating steady
+    //    running requests that already hold their recurrent-state pages right before handover).
+    let held_pages = vec![
+        storage::runtime::Page {
+            arena: 0,
+            offset: 0,
+            bytes: PAGE,
+        },
+        storage::runtime::Page {
+            arena: 0,
+            offset: PAGE,
+            bytes: PAGE,
+        },
+    ];
+    push_completion(
+        &mut pool,
+        storage::runtime::RequestId(0),
+        Completion::Upcall {
+            question: 1,
+            migrate: false,
+            arena: Some(0),
+            demands: Vec::new(),
+            held: Some(held_pages),
+        },
+    );
+    sched.step();
+    let _ = drain_requests(&mut pool);
+
+    let (prov_tx, prov_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::ProvisionDualWritable(1, prov_tx));
+    let (target, donor, units, _flight_id) = match prov_rx.try_recv() {
+        Ok(Some(flight)) => flight,
+        other => panic!(
+            "active kv_rw with zero free headroom must provision before fence, got {other:?}"
+        ),
+    };
+    assert_eq!((target, donor), (0, 1));
+    assert!(
+        units >= 1,
+        "headroom provision must request at least 1 unit"
+    );
+
+    // 3. Complete the expansion (`kv_rw` grows from 2 -> 2 + units, `kv_ro` shrinks symmetrically):
+    //    now `kv_rw` holds its verified steady headroom, so a second `ProvisionDualWritable(1)`
+    //    must return `None`, and `grow_immutable` must not bounce those segments back (`RwToRo`
+    //    hysteresis floor sits strictly above `rw_held + steady_headroom`).
+    let new_rw_units = 2 + units;
+    let new_ro_units = 10 - units;
+    let (ro_tx, _ro_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Resize(1, new_ro_units, ro_tx));
+    let (rw_tx, _rw_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Resize(0, new_rw_units, rw_tx));
+    sched.apply(Message::PoolFree(0, 0, 1));
+
+    let (again_tx, again_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::ProvisionDualWritable(1, again_tx));
+    assert_eq!(
+        again_rx.try_recv(),
+        Ok(None),
+        "satisfied kv_rw headroom must not trigger redundant pre-fence provisioning"
+    );
+    assert_eq!(
+        sched.grow_immutable(1, PAGE, sched.dual_rw_reserve_bytes(0)),
+        arenas::ImmutableGrowth::Evict,
+        "provisioned steady headroom must remain strictly below RwToRo rw_high"
+    );
+}
+
 /// Regression for P0 #2 (`handover::describe_release` Tier 1 tail compaction): while a release
 /// plan's `Message::Fence` stands on `kv_ro` at `[floor_bytes, u64::MAX)`, issuing
 /// `Message::Bound(1, kept, None, BoundMode::Compact)` must evacuate held pages past `floor_bytes`

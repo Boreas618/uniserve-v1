@@ -1218,18 +1218,10 @@ impl Scheduler {
         }
     }
 
-    /// Reserve bytes required in mutable arena `rw` across all groups that map it, rounded up per
-    /// distinct writable page size class to whole `part(rw)` slab cells.
-    ///
-    /// Because the built-in slab allocator dedicates each `part(rw)` cell to a single page size
-    /// class, `K` distinct writable page sizes (e.g. hybrid attention KV + small metadata + large
-    /// recurrent-state checkpoints) physically occupy at least `K` whole cells even when their raw
-    /// byte sum is below one cell. Rounding each size class's peak of scheduled batch demand,
-    /// running next-block/checkpoint demand, and its 1-page class floor to whole slab cells
-    /// prevents `RwToRo` from stripping `rw` below its active multi-size-class working set and
-    /// eliminates `RoToRw <-> RwToRo` ping-pong on hybrid models.
-    pub(in crate::scheduler) fn dual_rw_reserve_bytes(&self, rw: u32) -> u64 {
-        let part = self.part(rw).max(1);
+    /// Per-size-class retained writable places for `rw` (`scheduled.max(next_block).max(1)` across
+    /// every writable size class), shared by [`Self::dual_rw_reserve_bytes`] and
+    /// [`Self::provision_dual_writable`].
+    pub(in crate::scheduler) fn dual_rw_reserve_places(&self, rw: u32) -> Places {
         let mut scheduled = Places::default();
         let mut sizes: Vec<(u32, u64, u64)> = Vec::new();
         for index in 0..self.groups.len() {
@@ -1249,10 +1241,30 @@ impl Scheduler {
                 sizes.push((arena, page_bytes, align));
             }
         }
-        let mut total_cells: u64 = 0;
-        let mut reserve_pages: Vec<(u64, u64, u64)> = Vec::with_capacity(sizes.len());
-        for size @ (_, page_bytes, align) in sizes {
+        let mut reserve = Places::default();
+        for size in sizes {
             let pages = scheduled.get(&size).max(next_block.get(&size)).max(1);
+            reserve.add(size, pages);
+        }
+        reserve
+    }
+
+    /// Reserve bytes required in mutable arena `rw` across all groups that map it, rounded up per
+    /// distinct writable page size class to whole `part(rw)` slab cells.
+    ///
+    /// Because the built-in slab allocator dedicates each `part(rw)` cell to a single page size
+    /// class, `K` distinct writable page sizes (e.g. hybrid attention KV + small metadata + large
+    /// recurrent-state checkpoints) physically occupy at least `K` whole cells even when their raw
+    /// byte sum is below one cell. Rounding each size class's peak of scheduled batch demand,
+    /// running next-block/checkpoint demand, and its 1-page class floor to whole slab cells
+    /// prevents `RwToRo` from stripping `rw` below its active multi-size-class working set and
+    /// eliminates `RoToRw <-> RwToRo` ping-pong on hybrid models.
+    pub(in crate::scheduler) fn dual_rw_reserve_bytes(&self, rw: u32) -> u64 {
+        let part = self.part(rw).max(1);
+        let reserve = self.dual_rw_reserve_places(rw);
+        let mut total_cells: u64 = 0;
+        let mut reserve_pages: Vec<(u64, u64, u64)> = Vec::new();
+        for (&(_, page_bytes, align), &pages) in reserve.iter() {
             reserve_pages.push((page_bytes, align, pages));
             let cells = if page_bytes <= part {
                 pages.div_ceil((part / page_bytes).max(1))

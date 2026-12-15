@@ -1574,10 +1574,14 @@ pub(crate) fn describe_release(
             }
             continue;
         }
+        // Return any stale unheld peer-borrowed handles first, then ensure `kv_rw` holds its
+        // verified headroom before `describe_release` fences `kv_ro` for multi-second demotion and
+        // tail compaction (reversing this order would immediately give back freshly-provisioned
+        // unheld headroom segments).
         let mut returned = false;
         for region in &regions {
-            returned |= provision_dual_writable(parts, region)?;
             returned |= return_unheld(parts, region)?;
+            returned |= provision_dual_writable(parts, region)?;
         }
         let regions = if returned {
             regions_on(parts, gpu)?
