@@ -377,6 +377,17 @@ pub fn loads_modules() -> Result<bool> {
     base::loads_modules()
 }
 
+/// Rank-uniform step token capacity class of the active expert-parallel union
+/// (`bucket.capacity`, identical across every co-executing rank including `expert_join`), or
+/// `None` outside an expert-union forward.
+///
+/// # Errors
+///
+/// The base's refusal.
+pub fn expert_capacity() -> Result<Option<usize>> {
+    Ok(base::expert_capacity()?.map(|rows| rows as usize))
+}
+
 /// What a native module's plan entry states of one call before its launch ([`plan`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LaunchPlan {

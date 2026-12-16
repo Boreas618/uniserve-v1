@@ -555,6 +555,13 @@ impl Runtime {
         }
     }
 
+    pub(super) fn device_expert_capacity(&self) -> Option<u64> {
+        self.step
+            .as_ref()
+            .and_then(|step| step.exchange().ok())
+            .map(|exchange| u64::from(exchange.step_rows))
+    }
+
     pub(super) fn device_sampling(
         &mut self,
         handles: &mut Handles<ObjectEntry>,

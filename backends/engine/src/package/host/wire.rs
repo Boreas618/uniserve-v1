@@ -799,6 +799,10 @@ impl ObjectWire {
                 }
                 Target::Meta(_) => Ok(false),
             }),
+            <dyn Device>::EXPERT_CAPACITY => reply(match &self.target {
+                Target::Runtime(r) => Ok(lock(r).device_expert_capacity()),
+                Target::Meta(_) => Ok(None),
+            }),
             other => Err(hlse::interface::unknown(self.interface, other)),
         }
     }

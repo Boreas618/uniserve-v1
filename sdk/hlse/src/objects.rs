@@ -209,6 +209,9 @@ pub trait Device: Send {
     /// forward's and a planning walk's, whose module calls reach the device's modules; not a
     /// forward over extents alone (a profile's, a meta model's), which loads none.
     fn loads_modules(&self) -> Result<bool>;
+    /// Rank-uniform step token capacity class of the active expert-parallel union
+    /// (`compute::expert_capacity`), or `None` outside an expert-union forward.
+    fn expert_capacity(&self) -> Result<Option<u64>>;
 }
 
 /// A tensor handle in the instance's handle table (`Tensor` host API).

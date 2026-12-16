@@ -9,7 +9,7 @@ use hlse::{Error, Result, register};
 
 use super::{
     ENGRAM_CONTROL_STRIDE_BYTES, ENGRAM_MAX_LAYERS, ENGRAM_SHARDED_MAX_ROWS, HC_ROPE_QUANT_SM100,
-    Param, capability_at_least, launch, request_lanes, supports_tcgen05_sm10x, warps,
+    Param, capability_at_least, device_sms, launch, request_lanes, supports_tcgen05_sm10x, warps,
 };
 
 /// Blackwell `sm_100a` native CUDA side-stream Engram lookup, zero-TMEM TP-sharded WKV quarter
@@ -34,9 +34,95 @@ const ENGRAM_EXCHANGE_SM100: Source = Source::Cuda {
     module: "engram_exchange_build",
 };
 
+/// Blackwell `sm_100a` single-kernel NVSwitch symmetric Engram lookup exchange over
+/// `Axis::Experts` (`DEP`): exchanges compact `i32` hashes directly over symmetric peer memory
+/// and pushes dequantized BF16 rows from each rank's disjoint table shard straight into the
+/// requesting peer's output slot.
+const ENGRAM_SYM_EXCHANGE_SM100: Source = Source::Cuda {
+    files: &[
+        hlse::kernel_file!(
+            "engram_sym_exchange_build.py",
+            "engram_sym_exchange_build.py"
+        ),
+        hlse::kernel_file!(
+            "engram_sym_exchange_sm100.cu",
+            "engram_sym_exchange_sm100.cu"
+        ),
+    ],
+    module: "engram_sym_exchange_build",
+};
+
 /// Dedicated zero-filled symmetric buffer holding the 2-stage tagged Engram WKV mailbox and
 /// per-layer device epoch counters.
 const ENGRAM_MAILBOX: &str = "deepseek-v41/engram_buffer";
+
+/// Dedicated zero-filled symmetric buffer on `Axis::Experts` holding the double-buffered
+/// single-kernel DEP Engram hash/output exchange slots and local epoch/barrier state.
+const ENGRAM_SYM_EXCHANGE_BUFFER: &str = "deepseek-v41/engram_exchange";
+
+/// Per-chunk token tile size of the double-buffered symmetric DEP Engram exchange (~24.2 MiB for
+/// DeepSeek-V4.1's 2×24×256 layout; covers decode/verify in 1 chunk and loops over longer prefills).
+pub(crate) const ENGRAM_SYM_TILE_TOKENS: usize = 512;
+
+/// 64-byte slot header size (`SlotHeader` in `engram_sym_exchange_sm100.cu`).
+const ENGRAM_SYM_HEADER_BYTES: usize = 64;
+
+/// 256-byte local epoch and intra-GPU CTA barrier state (`LocalState`).
+const ENGRAM_SYM_LOCAL_BYTES: usize = 256;
+
+/// Maximum `Axis::Experts` ranks supported in shared-memory peer tables (`kMaxRanks`).
+const ENGRAM_SYM_MAX_RANKS: usize = 16;
+
+/// Maximum resident CTAs for the lock-free intra-GPU barrier (`kMaxGridCtas`).
+const ENGRAM_SYM_MAX_GRID_CTAS: usize = 64;
+
+const fn align_up_64(n: usize) -> usize {
+    n.div_ceil(64) * 64
+}
+
+/// Exact per-rank byte size of the double-buffered symmetric DEP Engram exchange region.
+pub(crate) const fn engram_sym_exchange_region_bytes(
+    tile_tokens: usize,
+    num_layers: usize,
+    cols: usize,
+    dim: usize,
+) -> usize {
+    let hash_bytes = align_up_64(tile_tokens * num_layers * cols * 4);
+    let out_bytes = align_up_64(num_layers * tile_tokens * cols * dim * 2);
+    2 * (ENGRAM_SYM_HEADER_BYTES + hash_bytes + out_bytes)
+}
+
+/// Reserves the symmetric DEP Engram exchange buffer on `Axis::Experts` when Blackwell `sm_100+`
+/// symmetric memory is available across `2..=16` expert ranks.
+///
+/// Selection depends strictly on rank-uniform architecture constants (never per-rank `tokens`),
+/// ensuring every rank in an `Axis::Experts` union (including `expert_join`) enters the exact
+/// same collective path.
+pub(crate) fn engram_sym_exchange_buffer(
+    num_layers: usize,
+    cols: usize,
+    dim: usize,
+) -> Result<Option<collective::Symmetric>> {
+    if !supports_tcgen05_sm10x()?
+        || num_layers == 0
+        || num_layers > ENGRAM_MAX_LAYERS
+        || cols == 0
+        || dim == 0
+        || !dim.is_multiple_of(32)
+    {
+        return Ok(None);
+    }
+    let region_bytes =
+        engram_sym_exchange_region_bytes(ENGRAM_SYM_TILE_TOKENS, num_layers, cols, dim);
+    let sym = collective::symmetric(
+        Axis::Experts,
+        ENGRAM_SYM_EXCHANGE_BUFFER,
+        region_bytes,
+        ENGRAM_SYM_LOCAL_BYTES,
+        collective::Fill::Zero,
+    )?;
+    Ok(sym.filter(|m| m.ranks >= 2 && (m.ranks as usize) <= ENGRAM_SYM_MAX_RANKS))
+}
 
 /// Packs `hashes [tokens, num_layers, cols]` for one Engram layer's column strip
 /// `col_start .. col_start + col_count` into the leading bytes of `send_buf [tokens, hidden]`
@@ -787,15 +873,180 @@ impl Kernel<EngramGate> for EngramGateKernel {
     }
 }
 
+operator! {
+    /// Single-kernel SM100 NVSwitch symmetric DEP Engram lookup exchange (`Axis::Experts`).
+    EngramExchange, EngramExchangeArgs = "engram_exchange" {
+        hashes: read,
+        live: bound,
+        table0: read,
+        scale0: read,
+        table1: bound,
+        scale1: bound,
+        table2: bound,
+        scale2: bound,
+        table3: bound,
+        scale3: bound,
+        sym_unicast: write,
+        sym_peers: write,
+        sym_local: write,
+        out: write,
+        first0: integer,
+        first1: integer,
+        first2: integer,
+        first3: integer,
+        num_layers: integer,
+        rank: integer,
+        ranks: integer,
+        tile_tokens: integer,
+    }
+}
+
+struct EngramExchangeKernel;
+
+impl Kernel<EngramExchange> for EngramExchangeKernel {
+    fn launch(&self, a: EngramExchangeArgs<'_>) -> Result<()> {
+        let shape = a.hashes.shape();
+        let (tokens, hash_layers, cols) = (shape[0], shape[1], shape[2]);
+        if tokens == 0 {
+            return Ok(());
+        }
+        if a.num_layers == 0 || a.num_layers > ENGRAM_MAX_LAYERS || a.num_layers != hash_layers {
+            return Err(Error::new(format!(
+                "engram_exchange: num_layers ({}) does not match hashes ({hash_layers})",
+                a.num_layers
+            )));
+        }
+        let dim = a.table0.width();
+        let grid_ctas = device_sms()?.clamp(1, ENGRAM_SYM_MAX_GRID_CTAS);
+        let region_bytes = a.sym_unicast.len();
+        let local_bytes = a.sym_local.len();
+        let module = compute::module(ENGRAM_SYM_EXCHANGE_SM100, &[])?;
+
+        fn opt_read(tensor: &Tensor) -> Arg<'_> {
+            match tensor.is_bound() {
+                true => Arg::Read(tensor),
+                false => Arg::from(0usize),
+            }
+        }
+        fn opt_rows(tensor: &Tensor) -> usize {
+            match tensor.is_bound() {
+                true => tensor.len(),
+                false => 0,
+            }
+        }
+
+        let mut args = [
+            Arg::Read(a.hashes),
+            opt_read(a.live),
+            opt_read(a.table0),
+            opt_read(a.scale0),
+            opt_read(a.table1),
+            opt_read(a.scale1),
+            opt_read(a.table2),
+            opt_read(a.scale2),
+            opt_read(a.table3),
+            opt_read(a.scale3),
+            Arg::Write(a.out),
+            Arg::Write(a.sym_unicast),
+            Arg::Write(a.sym_peers),
+            Arg::Write(a.sym_local),
+            Arg::from(region_bytes),
+            Arg::from(local_bytes),
+            Arg::from(a.first0),
+            Arg::from(opt_rows(a.table0)),
+            Arg::from(a.first1),
+            Arg::from(opt_rows(a.table1)),
+            Arg::from(a.first2),
+            Arg::from(opt_rows(a.table2)),
+            Arg::from(a.first3),
+            Arg::from(opt_rows(a.table3)),
+            Arg::from(tokens),
+            Arg::from(a.num_layers),
+            Arg::from(cols),
+            Arg::from(dim),
+            Arg::from(a.rank),
+            Arg::from(a.ranks),
+            Arg::from(a.tile_tokens),
+            Arg::from(grid_ctas),
+        ];
+        collective::launch(Axis::Experts, &module, Grid::linear(1), &mut args)
+    }
+}
+
+/// Executes the single-kernel SM100 NVSwitch symmetric DEP Engram exchange through the
+/// `EngramExchange` operator (instrumented by `%globaltimer` `kernel_seconds`).
+pub(crate) fn launch_engram_sym_exchange(
+    hashes: &Tensor,
+    live: Option<&Tensor>,
+    layers: &[EngramLookupSource<'_>],
+    sym: &mut collective::Symmetric,
+    out: &mut Tensor,
+) -> Result<()> {
+    let unbound = Tensor::unbound();
+    let get = |idx: usize| -> (&Tensor, &Tensor, usize) {
+        match layers.get(idx) {
+            Some(src) => (src.table, src.scale, src.first),
+            None => (&unbound, &unbound, 0),
+        }
+    };
+    let (table0, scale0, first0) = get(0);
+    let (table1, scale1, first1) = get(1);
+    let (table2, scale2, first2) = get(2);
+    let (table3, scale3, first3) = get(3);
+    hlse::kernel::call::<EngramExchange>(EngramExchangeArgs {
+        hashes,
+        live: live.unwrap_or(&unbound),
+        table0,
+        scale0,
+        table1,
+        scale1,
+        table2,
+        scale2,
+        table3,
+        scale3,
+        sym_unicast: &mut sym.unicast,
+        sym_peers: &mut sym.peers,
+        sym_local: &mut sym.local,
+        out,
+        first0,
+        first1,
+        first2,
+        first3,
+        num_layers: layers.len(),
+        rank: sym.rank as usize,
+        ranks: sym.ranks as usize,
+        tile_tokens: ENGRAM_SYM_TILE_TOKENS,
+    })
+}
+
 pub(super) fn register() {
     register::kernel::<EngramHash>("", EngramHashKernel);
     register::kernel::<EngramLookup>("", EngramLookupKernel);
     register::kernel::<EngramGate>("", EngramGateKernel);
+    register::kernel::<EngramExchange>("", EngramExchangeKernel);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::uses_per_token_history;
+    use super::{ENGRAM_SYM_TILE_TOKENS, engram_sym_exchange_region_bytes, uses_per_token_history};
+
+    #[test]
+    fn engram_sym_exchange_region_bytes_matches_cuda_layout() {
+        // DeepSeek-V4.1: tile=512, 2 Engram layers, 24 cols, head_dim=256.
+        // hash_bytes = 512 * 2 * 24 * 4 = 98,304 (64B aligned)
+        // out_bytes  = 2 * 512 * 24 * 256 * 2 = 12,582,912 (64B aligned)
+        // slot_bytes = 64 + 98,304 + 12,582,912 = 12,681,280
+        // region_bytes = 2 * 12,681,280 = 25,362,560 (~24.19 MiB)
+        assert_eq!(
+            engram_sym_exchange_region_bytes(ENGRAM_SYM_TILE_TOKENS, 2, 24, 256),
+            25_362_560
+        );
+        // Non-64B-aligned hash payload rounds up to 64B boundary.
+        assert_eq!(
+            engram_sym_exchange_region_bytes(3, 1, 1, 32),
+            2 * (64 + 64 + 192)
+        );
+    }
 
     #[test]
     fn per_token_history_rejects_prefill_buckets_where_requests_eq_tokens() {

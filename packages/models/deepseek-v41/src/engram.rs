@@ -26,9 +26,10 @@ use crate::kernels::{
     ENGRAM_FUSED_WKV_MAX_ROWS, ENGRAM_MAX_LAYERS, ENGRAM_PREFETCH_MAX_ROWS,
     ENGRAM_SHARDED_MAX_ROWS, EngramGate, EngramGateArgs, EngramHash, EngramHashArgs, EngramLookup,
     EngramLookupArgs, EngramLookupSource, EngramStoreArgs, engram_buffer,
-    launch_engram_collect_gate, launch_engram_publish_bf16, launch_engram_wkv_publish,
-    launch_extract_engram_rows, launch_lookup_dispatched_engram, launch_pack_engram_hashes,
-    start_engram_hash_lookup, start_engram_wkv_publish,
+    engram_sym_exchange_buffer, launch_engram_collect_gate, launch_engram_publish_bf16,
+    launch_engram_sym_exchange, launch_engram_wkv_publish, launch_extract_engram_rows,
+    launch_lookup_dispatched_engram, launch_pack_engram_hashes, start_engram_hash_lookup,
+    start_engram_wkv_publish,
 };
 use crate::linear::BlockScaled;
 use tables::Tables;
@@ -387,9 +388,35 @@ pub fn exchange_engram_lookups(
         )));
     }
 
-    let lookup_all = Tensor::temporary(&[layers.len() * tokens, cols * dim], DType::Bf16);
+    let mut lookup_all = Tensor::temporary(&[layers.len() * tokens, cols * dim], DType::Bf16);
     if tokens == 0 {
         return Ok((lookup_all, 0));
+    }
+
+    // Fast path on Blackwell SM100 with `Axis::Experts` NVSwitch symmetric memory: execute all
+    // Engram layers' cross-rank lookups in one probed symmetric kernel without `ExpertExchange`
+    // dispatch/combine rounds, while preserving the exact rank-uniform `step_capacity` from
+    // `compute::expert_capacity()` for downstream compact MegaMoE ring sizing.
+    let all_fp8_uniform = layers.iter().all(|&(_, e)| {
+        e.table.dtype() == DType::Fp8 && e.scale.dtype() == DType::E8m0 && e.table.width() == dim
+    });
+    if all_fp8_uniform
+        && hashes.dtype() == DType::I32
+        && let Some(step_capacity) = hlse::compute::expert_capacity()?
+        && let Some(mut sym) = engram_sym_exchange_buffer(layers.len(), cols, dim)?
+    {
+        let sources: Vec<EngramLookupSource<'_>> =
+            layers.iter().map(|&(_, e)| e.lookup_source()).collect();
+        let live = hlse::compute::live_rows()?;
+        launch_engram_sym_exchange(
+            hashes,
+            live.is_bound().then_some(&live),
+            &sources,
+            &mut sym,
+            &mut lookup_all,
+        )?;
+        drop(live);
+        return Ok((lookup_all, step_capacity));
     }
 
     let mut send_buf = Tensor::temporary(&[tokens, hidden], DType::Bf16);

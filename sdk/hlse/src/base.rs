@@ -563,6 +563,12 @@ pub fn loads_modules() -> Result<bool> {
     Proxy::<dyn Device>::startup()?.loads_modules()
 }
 
+/// Rank-uniform step token capacity class of the active expert-parallel union
+/// (`compute::expert_capacity`), or `None` outside an expert-union forward.
+pub fn expert_capacity() -> Result<Option<u64>> {
+    Proxy::<dyn Device>::startup()?.expert_capacity()
+}
+
 /// The handles of field `name` of layer `layer` of the overwritten context whose present half
 /// is `present` (`context::Field`), and its page and span.
 pub fn context_field(present: u32, layer: usize, name: &str) -> Result<(Vec<u32>, Vec<u64>)> {
@@ -1403,6 +1409,7 @@ mod tests {
         assert_eq!(<dyn Checkpoint>::GENERATION_CONFIG, 13);
         assert_eq!(<dyn Device>::TENSOR_TEMPORARY, 0);
         assert_eq!(<dyn Device>::LOADS_MODULES, 15);
+        assert_eq!(<dyn Device>::EXPERT_CAPACITY, 16);
         assert_eq!(<dyn Tensor>::SHAPE, 0);
         assert_eq!(<dyn Tensor>::COPY_FROM, 5);
         assert_eq!(<dyn Tensor>::CONTEXT_CONTENT, 23);
