@@ -1186,7 +1186,7 @@ __device__ __forceinline__ uint32_t load_vec_row_512(
       const int32_t base = vi << 2;
       const uint32_t b = static_cast<uint32_t>(j << 2);
       if (vi < vec_n) {
-        uint4 v = ovl_ld_cs_u4(row4 + vi);
+        uint4 v = (n <= 16384) ? ovl_ld_u4(row4 + vi) : ovl_ld_cs_u4(row4 + vi);
         if (force_max_idx >= base && force_max_idx < base + 4) {
           const int lane4 = force_max_idx - base;
           if (lane4 == 0) v.x = 0xFFFFFFFFu;
@@ -1245,7 +1245,6 @@ __global__ void __launch_bounds__(512, 2) select_topk_full_blkmax_aux_sm100(
   __shared__ uint32_t s_out_cnt;
 
   for (int i = tid; i < kBins11; i += kThr512) s_hist[i] = 0u;
-  for (int i = tid; i < 4096; i += kThr512) s_bitmap[i] = 0u;
   if (tid == 0) s_out_cnt = 0u;
   __syncthreads();
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
@@ -1260,6 +1259,13 @@ __global__ void __launch_bounds__(512, 2) select_topk_full_blkmax_aux_sm100(
     for (int i = tid; i < kTopK; i += kThr512) out_row[i] = (i < visible) ? i : -1;
     ATTN_OVL_PDL_RELEASE();
     return;
+  }
+
+  // Zero only `[0, ceil(visible / 32))` bitmap words instead of all 16 KB (`s_bitmap[4096]`):
+  // at 4K context this is a single predicated store (`128 < 512`).
+  if (visible <= 131072) {
+    const int n_bm_words = (visible + 31) >> 5;
+    for (int i = tid; i < n_bm_words; i += kThr512) s_bitmap[i] = 0u;
   }
 
   const uint32_t* __restrict__ row = scores + local_q * capacity;
@@ -1576,7 +1582,11 @@ __global__ void __launch_bounds__(512, 2) select_topk_full_blkmax_aux_sm100(
       atomicOr(&s_bitmap[ti >> 5], 1u << (ti & 31));
     }
     __syncthreads();
-    bitmap_scan_emit_512<kTopK, 8>(s_bitmap, s_sorted, s_warp_tot, out_row, visible);
+    if (visible <= 16384) {
+      bitmap_scan_emit_512<kTopK, 1>(s_bitmap, s_sorted, s_warp_tot, out_row, visible);
+    } else {
+      bitmap_scan_emit_512<kTopK, 8>(s_bitmap, s_sorted, s_warp_tot, out_row, visible);
+    }
   } else {
     if (tid == 0) s_out_cnt = 0u;
     __syncthreads();
@@ -1629,7 +1639,6 @@ __global__ void __launch_bounds__(512, 2) select_topk_candidates_reg512_aux_sm10
   __shared__ uint32_t s_out_cnt;
 
   for (int i = tid; i < kBins11; i += kThr512) s_hist[i] = 0u;
-  for (int i = tid; i < 4096; i += kThr512) s_bitmap[i] = 0u;
   if (tid == 0) s_out_cnt = 0u;
   __syncthreads();
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
@@ -1646,75 +1655,124 @@ __global__ void __launch_bounds__(512, 2) select_topk_candidates_reg512_aux_sm10
     return;
   }
 
+  // Zero only `[0, ceil(visible / 32))` bitmap words (at 4K context: 128 words = 1 store/thread
+  // instead of 8 iterations over 16 KB).
+  if (visible <= 131072) {
+    const int n_bm_words = (visible + 31) >> 5;
+    for (int i = tid; i < n_bm_words; i += kThr512) s_bitmap[i] = 0u;
+  }
+
   constexpr int32_t kCandCap = kTopkBlocks * kCblock;
   const int32_t num_blks = (visible + kCblock - 1) / kCblock;
-  const int32_t eff_cap = (num_blks < kTopkBlocks) ? (num_blks * kCblock) : kCandCap;
-  const int active_vecs = ((eff_cap >> 2) + kThr512 - 1) >> 9;
+  const bool identity_cand = (num_blks <= kTopkBlocks);
+  const int32_t eff_cap = identity_cand ? (num_blks * kCblock) : kCandCap;
+  const uint32_t* __restrict__ score_row = scores + local_q * kCandCap;
 
-  uint4 rv[8];
-  const uint32_t vmask =
-      load_vec_row_512<8, true>(scores + local_q * kCandCap, eff_cap, -1, active_vecs, rv);
-  const ThrCut tc =
-      reg_radix_select_512<8, kTopK>(rv, vmask, active_vecs, s_hist, s_warp_tot, s_res);
-
-  const int32_t* __restrict__ cand_row = candidates + local_q * kTopkBlocks;
-  if (visible <= 131072) {
+  // Register-lean 2-vec fast path (`eff_cap <= 4096`, `identity_cand == true`, 8 live score
+  // registers instead of 32 and zero `candidates` HBM gathers).
+  if (eff_cap <= 4096) {
+    const int active_vecs = ((eff_cap >> 2) + kThr512 - 1) >> 9;
+    uint4 rv2[2];
+    const uint32_t vmask = load_vec_row_512<2, true>(score_row, eff_cap, -1, active_vecs, rv2);
+    const ThrCut tc =
+        reg_radix_select_512<2, kTopK>(rv2, vmask, active_vecs, s_hist, s_warp_tot, s_res);
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
+    for (int j = 0; j < 2; ++j) {
       if (j < active_vecs) {
         const uint32_t b = static_cast<uint32_t>(j << 2);
         const int32_t base = (j * kThr512 + tid) << 2;
         uint32_t take = 0u;
         if ((vmask & (1u << (b + 0u))) &&
-            ((rv[j].x > tc.thr) || (rv[j].x == tc.thr && (base + 0) <= tc.cutoff)))
+            ((rv2[j].x > tc.thr) || (rv2[j].x == tc.thr && (base + 0) <= tc.cutoff)))
           take |= 1u;
         if ((vmask & (1u << (b + 1u))) &&
-            ((rv[j].y > tc.thr) || (rv[j].y == tc.thr && (base + 1) <= tc.cutoff)))
+            ((rv2[j].y > tc.thr) || (rv2[j].y == tc.thr && (base + 1) <= tc.cutoff)))
           take |= 2u;
         if ((vmask & (1u << (b + 2u))) &&
-            ((rv[j].z > tc.thr) || (rv[j].z == tc.thr && (base + 2) <= tc.cutoff)))
+            ((rv2[j].z > tc.thr) || (rv2[j].z == tc.thr && (base + 2) <= tc.cutoff)))
           take |= 4u;
         if ((vmask & (1u << (b + 3u))) &&
-            ((rv[j].w > tc.thr) || (rv[j].w == tc.thr && (base + 3) <= tc.cutoff)))
+            ((rv2[j].w > tc.thr) || (rv2[j].w == tc.thr && (base + 3) <= tc.cutoff)))
           take |= 8u;
         if (take != 0u) {
-          const int32_t blk = ovl_ld_i32(cand_row + (base >> 3));
-          const int32_t m0 = (blk << 3) | (base & 7);
-          atomicOr(&s_bitmap[m0 >> 5], take << (m0 & 31));
+          atomicOr(&s_bitmap[base >> 5], take << (base & 31));
         }
       }
     }
     __syncthreads();
-    bitmap_scan_emit_512<kTopK, 8>(s_bitmap, s_sorted, s_warp_tot, out_row, visible);
+    bitmap_scan_emit_512<kTopK, 1>(s_bitmap, s_sorted, s_warp_tot, out_row, visible);
+    ATTN_OVL_PDL_RELEASE();
+    return;
   } else {
-    auto emit_arr = [&](uint32_t v, int32_t raw_idx, bool valid) {
-      const bool tk = valid && ((v > tc.thr) || (v == tc.thr && raw_idx <= tc.cutoff));
-      if (__any_sync(0xFFFFFFFFu, tk)) {
-        const uint32_t p = warp_alloc(&s_out_cnt, tk);
-        if (tk) {
-          const int32_t blk = ovl_ld_i32(cand_row + (raw_idx >> 3));
-          s_sorted[p] = (blk << 3) | (raw_idx & 7);
+    const int active_vecs = ((eff_cap >> 2) + kThr512 - 1) >> 9;
+    uint4 rv[8];
+    const uint32_t vmask = load_vec_row_512<8, true>(score_row, eff_cap, -1, active_vecs, rv);
+    const ThrCut tc =
+        reg_radix_select_512<8, kTopK>(rv, vmask, active_vecs, s_hist, s_warp_tot, s_res);
+
+    const int32_t* __restrict__ cand_row = candidates + local_q * kTopkBlocks;
+    if (visible <= 131072) {
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        if (j < active_vecs) {
+          const uint32_t b = static_cast<uint32_t>(j << 2);
+          const int32_t base = (j * kThr512 + tid) << 2;
+          uint32_t take = 0u;
+          if ((vmask & (1u << (b + 0u))) &&
+              ((rv[j].x > tc.thr) || (rv[j].x == tc.thr && (base + 0) <= tc.cutoff)))
+            take |= 1u;
+          if ((vmask & (1u << (b + 1u))) &&
+              ((rv[j].y > tc.thr) || (rv[j].y == tc.thr && (base + 1) <= tc.cutoff)))
+            take |= 2u;
+          if ((vmask & (1u << (b + 2u))) &&
+              ((rv[j].z > tc.thr) || (rv[j].z == tc.thr && (base + 2) <= tc.cutoff)))
+            take |= 4u;
+          if ((vmask & (1u << (b + 3u))) &&
+              ((rv[j].w > tc.thr) || (rv[j].w == tc.thr && (base + 3) <= tc.cutoff)))
+            take |= 8u;
+          if (take != 0u) {
+            const int32_t m0 =
+                identity_cand ? base : ((ovl_ld_i32(cand_row + (base >> 3)) << 3) | (base & 7));
+            atomicOr(&s_bitmap[m0 >> 5], take << (m0 & 31));
+          }
         }
       }
-    };
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      if (j < active_vecs) {
-        const uint32_t b = static_cast<uint32_t>(j << 2);
-        const int32_t base = (j * kThr512 + tid) << 2;
-        emit_arr(rv[j].x, base + 0, (vmask & (1u << (b + 0u))) != 0u);
-        emit_arr(rv[j].y, base + 1, (vmask & (1u << (b + 1u))) != 0u);
-        emit_arr(rv[j].z, base + 2, (vmask & (1u << (b + 2u))) != 0u);
-        emit_arr(rv[j].w, base + 3, (vmask & (1u << (b + 3u))) != 0u);
+      __syncthreads();
+      if (visible <= 16384) {
+        bitmap_scan_emit_512<kTopK, 1>(s_bitmap, s_sorted, s_warp_tot, out_row, visible);
+      } else {
+        bitmap_scan_emit_512<kTopK, 8>(s_bitmap, s_sorted, s_warp_tot, out_row, visible);
       }
+    } else {
+      auto emit_arr = [&](uint32_t v, int32_t raw_idx, bool valid) {
+        const bool tk = valid && ((v > tc.thr) || (v == tc.thr && raw_idx <= tc.cutoff));
+        if (__any_sync(0xFFFFFFFFu, tk)) {
+          const uint32_t p = warp_alloc(&s_out_cnt, tk);
+          if (tk) {
+            const int32_t blk = ovl_ld_i32(cand_row + (raw_idx >> 3));
+            s_sorted[p] = (blk << 3) | (raw_idx & 7);
+          }
+        }
+      };
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        if (j < active_vecs) {
+          const uint32_t b = static_cast<uint32_t>(j << 2);
+          const int32_t base = (j * kThr512 + tid) << 2;
+          emit_arr(rv[j].x, base + 0, (vmask & (1u << (b + 0u))) != 0u);
+          emit_arr(rv[j].y, base + 1, (vmask & (1u << (b + 1u))) != 0u);
+          emit_arr(rv[j].z, base + 2, (vmask & (1u << (b + 2u))) != 0u);
+          emit_arr(rv[j].w, base + 3, (vmask & (1u << (b + 3u))) != 0u);
+        }
+      }
+      __syncthreads();
+      bitonic_sort_asc_512<kTopK>(s_sorted);
+      int4* __restrict__ out4 = reinterpret_cast<int4*>(out_row);
+      const int4* __restrict__ src4 = reinterpret_cast<const int4*>(s_sorted);
+      for (int i = tid; i < kTopK / 4; i += kThr512) out4[i] = src4[i];
     }
-    __syncthreads();
-    bitonic_sort_asc_512<kTopK>(s_sorted);
-    int4* __restrict__ out4 = reinterpret_cast<int4*>(out_row);
-    const int4* __restrict__ src4 = reinterpret_cast<const int4*>(s_sorted);
-    for (int i = tid; i < kTopK / 4; i += kThr512) out4[i] = src4[i];
+    ATTN_OVL_PDL_RELEASE();
   }
-  ATTN_OVL_PDL_RELEASE();
 }
 
 template <int kRatio, int kCblock, int kTopkBlocks>

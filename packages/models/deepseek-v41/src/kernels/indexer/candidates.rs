@@ -196,7 +196,9 @@ fn launch_index_score_candidates(
         };
         let grid_blocks = (work_groups * splits).clamp(1, wave);
         let total_pages = src_plane.len();
-        let mut tmap_ws = Tensor::temporary(&[(grid_blocks + 1) * 128], DType::U8);
+        // Two 128 B tensormaps per CTA: slot 0 = 8-row candidate block (`> 16K`), slot 1 =
+        // 64-row full page (`<= 16K` unfiltered contiguous fast path).
+        let mut tmap_ws = Tensor::temporary(&[(grid_blocks * 2 + 1) * 128], DType::U8);
         let module = compute::module(
             INDEX_SCORE_SM100,
             &[
