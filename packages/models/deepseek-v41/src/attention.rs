@@ -41,9 +41,9 @@ use crate::kernels::{
     SelectTopkAndBlocks, SelectTopkAndBlocksArgs, SelectTopkCandidates, SelectTopkCandidatesArgs,
     SelectTopkFull, SelectTopkFullArgs, SelectTopkFullBlockMax, SelectTopkFullBlockMaxArgs,
     SelectionUnion, SelectionUnionArgs, SourceRows, SplitQKvNormCommit, SplitQKvNormCommitArgs,
-    capability_at_least, start_compress, start_select_candidate_blocks_blkmax,
-    start_select_topk_candidates, start_select_topk_full_blkmax, start_weights_proj,
-    supports_tcgen05_sm10x,
+    capability_at_least, launch_select_topk_candidates, launch_select_topk_full_blkmax,
+    start_compress, start_select_candidate_blocks_blkmax, start_select_topk_candidates,
+    start_select_topk_full_blkmax, start_weights_proj, supports_tcgen05_sm10x,
 };
 use crate::linear::BlockScaled;
 
@@ -312,7 +312,9 @@ struct Compressor {
 }
 
 struct Indexer {
-    wq_b: BlockScaled,
+    /// Separate index query projection; `None` when merged into [`Attention::wq_b`] on unsharded
+    /// Blackwell `TP=1`/`DEP` (`[32768 + 4096, 1280]`).
+    wq_b: Option<BlockScaled>,
     weights_proj: Tensor,
     heads: usize,
     dim: usize,
@@ -417,16 +419,35 @@ impl Attention {
         };
 
         let cand_layer = idx.candidate_source_layer_id;
+        let idx_features = idx.index_n_heads * idx.index_head_dim;
+        // On unsharded Blackwell (`TP=1`/`DEP`), merge `indexer.wq_b` (`4096`) onto `wq_b`
+        // (`32768 -> 36864`, 288 2SM `N=128` blocks = still 2 waves on 148 SMs), eliminating 8
+        // `indexer.wq_b` GEMMs/step and unlocking zero-repack `mn_major_qr_scales` on all 8
+        // indexer layers while both `attend_h64_k64_cuda` and `rope_heads_index_sm100` read their
+        // slices zero-copy via stride/offset.
+        let merge_index_q = indexes
+            && parts == 1
+            && total_heads == 64
+            && dim == 512
+            && idx.index_n_heads == 32
+            && idx.index_head_dim == 128
+            && q_lora_rank.is_multiple_of(128)
+            && supports_tcgen05_sm10x().unwrap_or(false);
         let indexer = match indexes {
             true => {
                 let indexer = weights.at("indexer");
-                Some(Indexer {
-                    wq_b: BlockScaled::new(
+                let idx_wq_b = if merge_index_q {
+                    None
+                } else {
+                    Some(BlockScaled::new(
                         indexer.with_dtype(DType::Fp8).at("wq_b"),
                         q_lora_rank,
-                        idx.index_n_heads * idx.index_head_dim,
+                        idx_features,
                         Parallel::None,
-                    )?,
+                    )?)
+                };
+                Some(Indexer {
+                    wq_b: idx_wq_b,
                     weights_proj: indexer
                         .at("weights_proj")
                         .at("weight")
@@ -446,6 +467,53 @@ impl Attention {
         };
 
         let whole: AxisRuns<'_> = &[];
+        let wq_b = if merge_index_q {
+            let idx_fp8 = weights.at("indexer").with_dtype(DType::Fp8);
+            let idx_scales = weights.at("indexer").with_dtype(DType::E8m0);
+            let merged_out = total_heads * dim + idx_features;
+            let wq_b_weight = Weights::concat(
+                &[merged_out, q_lora_rank],
+                &[
+                    (fp8.at("wq_b").at("weight"), whole),
+                    (idx_fp8.at("wq_b").at("weight"), whole),
+                ],
+            )?;
+            let wq_b_scale = Weights::concat(
+                &[merged_out / 32, q_lora_rank / 32],
+                &[
+                    (scales.at("wq_b").at("scale"), whole),
+                    (idx_scales.at("wq_b").at("scale"), whole),
+                ],
+            )?;
+            let wq_b_arranged = Weights::concat(
+                &[merged_out / 32, q_lora_rank / 32],
+                &[
+                    (
+                        scales
+                            .at("wq_b")
+                            .at("scale")
+                            .layout(Mxfp8Gemm::WEIGHT_SCALES),
+                        whole,
+                    ),
+                    (
+                        idx_scales
+                            .at("wq_b")
+                            .at("scale")
+                            .layout(Mxfp8Gemm::WEIGHT_SCALES),
+                        whole,
+                    ),
+                ],
+            )?;
+            let wq_b_product_scale =
+                wq_b_arranged.reshape(&[wq_b_arranged.shape().iter().product()])?;
+            BlockScaled::from_parts_arranged(
+                wq_b_weight,
+                Some(wq_b_scale),
+                Some(wq_b_product_scale),
+            )?
+        } else {
+            BlockScaled::new(fp8.at("wq_b"), q_lora_rank, total_heads * dim, column)?
+        };
         let wq_kv_weight = Weights::concat(
             &[q_lora_rank + dim, hidden],
             &[
@@ -492,7 +560,7 @@ impl Attention {
                 .at("q_norm")
                 .at("weight")
                 .tensor(&[q_lora_rank], Parallel::None)?,
-            wq_b: BlockScaled::new(fp8.at("wq_b"), q_lora_rank, total_heads * dim, column)?,
+            wq_b,
             kv_norm: weights
                 .at("kv_norm")
                 .at("weight")
@@ -641,7 +709,13 @@ impl Attention {
             && self.wq_b.uses_deepgemm(tokens)?
             && match &self.indexer {
                 None => true,
-                Some(idx) => idx.ranks == 1 && idx.wq_b.uses_deepgemm(tokens)?,
+                Some(idx) => {
+                    idx.ranks == 1
+                        && match &idx.wq_b {
+                            Some(w) => w.uses_deepgemm(tokens)?,
+                            None => true,
+                        }
+                }
             };
         // Otherwise emit 1D 128x4 pre-swizzled `VEC32_UE8M0` scales when `tokens > 16` on `sm_100+`
         // so both `wq_b` (40 layers) and `indexer.wq_b` (8 layers) skip `swizzle_a_scale`.
@@ -652,7 +726,10 @@ impl Attention {
             && q_kv.width().saturating_sub(self.q_lora_rank) == 512
             && rotation.freq.len() == 32
             && self.wq_b.is_fp8()
-            && self.indexer.as_ref().is_none_or(|idx| idx.wq_b.is_fp8());
+            && self
+                .indexer
+                .as_ref()
+                .is_none_or(|idx| idx.wq_b.as_ref().is_none_or(BlockScaled::is_fp8));
         let mut qr_scales = if mn_major_qr_scales {
             Tensor::temporary(
                 &[self.q_lora_rank / 128, tokens.next_multiple_of(128)],
@@ -729,6 +806,7 @@ impl Attention {
                 .as_ref()
                 .zip(projections.as_ref())
                 .map(|(c, p)| (*c, p));
+            let merge_index_q = indexer.wq_b.is_none();
             let (sel, query) = indexer.select(
                 (&qr_codes, &qr_scales, x),
                 batch,
@@ -736,9 +814,14 @@ impl Attention {
                 comp_proj,
                 early_weights.take(),
                 || {
-                    self.wq_b
-                        .forward_quantized(&qr_codes, &qr_scales, 1, DType::Bf16)?
-                        .reshape(&[tokens, heads, dim])
+                    let out = self
+                        .wq_b
+                        .forward_quantized(&qr_codes, &qr_scales, 1, DType::Bf16)?;
+                    if merge_index_q {
+                        Ok(out)
+                    } else {
+                        out.reshape(&[tokens, heads, dim])
+                    }
                 },
             )?;
             drop(projections);
@@ -797,6 +880,12 @@ impl Attention {
             && query.dtype() == DType::Bf16
             && source.is_none_or(|_| list.width().is_multiple_of(64));
         if !fuse_rope_q {
+            if query.shape().len() == 2 {
+                query = query
+                    .narrow(1, 0, heads * dim)?
+                    .contiguous()?
+                    .reshape(&[tokens, heads, dim])?;
+            }
             call::<RopeHeads>(RopeHeadsArgs {
                 x: &mut query,
                 positions: batch.positions,
@@ -984,6 +1073,21 @@ struct EarlyWeights<'a> {
     started: Option<Started<'a>>,
 }
 
+/// Returns the precomputed merged `wq_b` output if already produced inside Window #1, or evaluates
+/// the deferred `Attention::wq_b` closure once.
+fn take_query<F: FnOnce() -> Result<Tensor>>(
+    precomputed: &mut Option<Tensor>,
+    make_query: &mut Option<F>,
+) -> Result<Tensor> {
+    if let Some(q) = precomputed.take() {
+        Ok(q)
+    } else if let Some(f) = make_query.take() {
+        f()
+    } else {
+        Err(Error::new("indexer: query projection already consumed"))
+    }
+}
+
 impl Indexer {
     /// Whether the head weights of `x` start before `wq_kv`: the non-TMEM warp-MMA projection
     /// (`start_weights_proj`) serves their shapes, and the batch is one [`Indexer::select`] never
@@ -1163,20 +1267,37 @@ impl Indexer {
         };
         let qr_scales_s = qr_scales_owned.as_ref().unwrap_or(qr_scales);
 
-        let idx_query = self
-            .wq_b
-            .forward_quantized(qr_codes_s, qr_scales_s, 1, DType::Bf16)?
-            .reshape(&[shard_len, self.heads, self.dim])?;
+        let mut make_query = Some(make_query);
+        let mut precomputed_query: Option<Tensor> = None;
         let mut q_codes = Tensor::temporary(&[shard_len, self.heads, self.dim], DType::Fp8);
         let mut q_scales = Tensor::temporary(&[shard_len, self.heads, self.dim / 32], DType::E8m0);
-        call::<RopeHeadsIndex>(RopeHeadsIndexArgs {
-            x: &idx_query,
-            positions: pos_s,
-            rotation,
-            q_codes: &mut q_codes,
-            q_scales: &mut q_scales,
-        })?;
-        drop(idx_query);
+        if let Some(idx_wq_b) = &self.wq_b {
+            let idx_query = idx_wq_b
+                .forward_quantized(qr_codes_s, qr_scales_s, 1, DType::Bf16)?
+                .reshape(&[shard_len, self.heads, self.dim])?;
+            call::<RopeHeadsIndex>(RopeHeadsIndexArgs {
+                x: &idx_query,
+                positions: pos_s,
+                rotation,
+                q_codes: &mut q_codes,
+                q_scales: &mut q_scales,
+            })?;
+        } else {
+            if sharded {
+                return Err(Error::new(
+                    "indexer: merged wq_b requires unsharded indexer execution",
+                ));
+            }
+            let q_merged = take_query(&mut precomputed_query, &mut make_query)?;
+            call::<RopeHeadsIndex>(RopeHeadsIndexArgs {
+                x: &q_merged,
+                positions: pos_s,
+                rotation,
+                q_codes: &mut q_codes,
+                q_scales: &mut q_scales,
+            })?;
+            precomputed_query = Some(q_merged);
+        }
 
         if window1_on_aux {
             for started in window1 {
@@ -1245,7 +1366,7 @@ impl Indexer {
                     scale,
                     out: &mut list_local,
                 })?;
-                let query = make_query()?;
+                let query = take_query(&mut precomputed_query, &mut make_query)?;
                 started.map(Started::wait).transpose()?;
                 drop((q_codes, q_scales, weights, planes));
                 if sharded {
@@ -1307,7 +1428,7 @@ impl Indexer {
                 && self.candidate_block_size == 8
                 && self.candidate_topk_blocks == 2048;
             let query = if can_aux_topk_cand {
-                let started = start_select_topk_candidates(AttnOverlapSelectTopkCandidatesArgs {
+                let topk_args = AttnOverlapSelectTopkCandidatesArgs {
                     scores: &scores,
                     candidates: cand,
                     slots: place.slots,
@@ -1320,10 +1441,16 @@ impl Indexer {
                     topk: self.topk,
                     cblock: self.candidate_block_size,
                     topk_blocks: self.candidate_topk_blocks,
-                })?;
-                let query = make_query()?;
-                started.map(Started::wait).transpose()?;
-                query
+                };
+                if let Some(query) = precomputed_query.take() {
+                    launch_select_topk_candidates(topk_args)?;
+                    query
+                } else {
+                    let started = start_select_topk_candidates(topk_args)?;
+                    let query = take_query(&mut precomputed_query, &mut make_query)?;
+                    started.map(Started::wait).transpose()?;
+                    query
+                }
             } else {
                 if sharded {
                     call::<SelectTopkCandidatesSharded>(SelectTopkCandidatesShardedArgs {
@@ -1345,7 +1472,7 @@ impl Indexer {
                         out: &mut list_local,
                     })?;
                 }
-                make_query()?
+                take_query(&mut precomputed_query, &mut make_query)?
             };
             drop(scores);
             if sharded {
@@ -1434,9 +1561,10 @@ impl Indexer {
             }
             drop((q_codes, q_scales, weights));
 
-            // Window #2 (Pair A): `SelectTopkFullBlockMax` started beside the forward's
-            // `Attention::wq_b`.
-            let started = start_select_topk_full_blkmax(AttnOverlapSelectTopkFullBlockMaxArgs {
+            // Window #2 (Pair A): `SelectTopkFullBlockMax` runs directly on the forward stream
+            // when `wq_b` was already fused with `indexer.wq_b`, or overlaps `Attention::wq_b` on
+            // the branch stream otherwise.
+            let topk_args = AttnOverlapSelectTopkFullBlockMaxArgs {
                 scores: &scores,
                 blk_max,
                 slots: place.slots,
@@ -1449,9 +1577,16 @@ impl Indexer {
                 max_blocks,
                 ratio: source.ratio,
                 topk: self.topk,
-            })?;
-            let query = make_query()?;
-            started.map(Started::wait).transpose()?;
+            };
+            let query = if let Some(query) = precomputed_query.take() {
+                launch_select_topk_full_blkmax(topk_args)?;
+                query
+            } else {
+                let started = start_select_topk_full_blkmax(topk_args)?;
+                let query = take_query(&mut precomputed_query, &mut make_query)?;
+                started.map(Started::wait).transpose()?;
+                query
+            };
             drop(scores);
 
             // Window #3 (Layer 20): when sharded, start non-TMEM `SelectCandidateBlocksBlockMax`
@@ -1665,7 +1800,7 @@ impl Indexer {
         }
 
         drop(planes);
-        let query = make_query()?;
+        let query = take_query(&mut precomputed_query, &mut make_query)?;
         if let Some(cand) = cand_out {
             batch.candidates = Some(cand);
         }

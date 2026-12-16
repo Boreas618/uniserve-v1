@@ -2314,7 +2314,15 @@ __device__ __forceinline__ float dsv41_fp4_round(float x) {
 }
 
 // Zero-SMEM vectorized `rope_heads_index` (heads=32, dim=128, rope=64 -> E2M1-in-E4M3 + UE8M0).
+// Supports reading indexer query columns in place from a merged `[tokens, HLSE_X_STRIDE]` buffer
+// at column offset `HLSE_X_OFFSET` (defaults to contiguous 4096 / 0).
 // Grid: [ceil(tokens * 512 / 256), 1, 1], Block: 256 threads.
+#ifndef HLSE_X_STRIDE
+#define HLSE_X_STRIDE 4096
+#endif
+#ifndef HLSE_X_OFFSET
+#define HLSE_X_OFFSET 0
+#endif
 extern "C" __global__ void __launch_bounds__(256) rope_heads_index_sm100(
     const __nv_bfloat16* __restrict__ x_ptr,
     const int32_t* __restrict__ positions_ptr,
@@ -2350,7 +2358,8 @@ extern "C" __global__ void __launch_bounds__(256) rope_heads_index_sm100(
     DSV41_PDL_WAIT();
 
     // Overlap 128-bit query load latency with warp-0's `positions_ptr` load + `sincosf`.
-    const uint4 raw = dsv41_ld_u4(x_ptr + idx * 8);
+    const int64_t in_tok = static_cast<int64_t>(idx & 511) * 8;
+    const uint4 raw = dsv41_ld_u4(x_ptr + tok * HLSE_X_STRIDE + HLSE_X_OFFSET + in_tok);
     if (threadIdx.x < 32) {
         const float fpos = static_cast<float>(dsv41_ld_i32(positions_ptr + tok));
         float s, c;

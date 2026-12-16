@@ -368,12 +368,18 @@ mod tests {
     #[test]
     fn eligibility_matches_gb200_wave_physics() {
         let sms = 148;
-        // wq_b (N=32768, K=1280) and engram.wkv (N=25600, K=6144) saturate SMs for all M >= 32.
+        // wq_b (N=32768, K=1280), merged wq_b+indexer.wq_b (N=36864, K=1280), and engram.wkv
+        // (N=25600, K=6144) saturate SMs for all M >= 32 (N=36864 is 288 N-blocks = 2 waves on
+        // 148 SMs, same wave count as N=32768's 256 N-blocks).
         assert!(!deepgemm_linear_eligible(16, 32768, 1280, sms));
         assert!(deepgemm_linear_eligible(32, 32768, 1280, sms));
         assert!(deepgemm_linear_eligible(96, 32768, 1280, sms));
         assert!(deepgemm_linear_eligible(192, 32768, 1280, sms));
         assert!(deepgemm_linear_eligible(384, 32768, 1280, sms));
+        assert!(!deepgemm_linear_eligible(16, 36864, 1280, sms));
+        assert!(deepgemm_linear_eligible(32, 36864, 1280, sms));
+        assert!(deepgemm_linear_eligible(192, 36864, 1280, sms));
+        assert!(deepgemm_linear_eligible(288, 36864, 1280, sms));
         assert!(deepgemm_linear_eligible(32, 25600, 6144, sms));
 
         // wo_b (N=5120, K=2048): 40 N-blocks -> needs >= 3 BM=32 M-blocks (rows >= 65) for >= 75% SMs.

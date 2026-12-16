@@ -71,6 +71,9 @@
 #ifndef DSV41_ROPE_Q
 #define DSV41_ROPE_Q 0
 #endif
+#ifndef DSV41_Q_ROW_STRIDE
+#define DSV41_Q_ROW_STRIDE (DSV41_HEADS * DSV41_DIM)
+#endif
 #ifndef DSV41_PREDEDUP
 #define DSV41_PREDEDUP 0
 #endif
@@ -5884,7 +5887,7 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
               "[%0], [%1], %2, [%3], %4;"
               :
               : "r"(smem_u32(s_k1)),
-                "l"(q_ptr + static_cast<int64_t>(tok) * 64 * 512),
+                "l"(q_ptr + static_cast<int64_t>(tok) * DSV41_Q_ROW_STRIDE),
                 "r"(65536u),
                 "r"(mb_addr(kMbQdone)),
                 "l"(q_l2_policy)

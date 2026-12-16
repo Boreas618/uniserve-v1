@@ -4,6 +4,7 @@ use hlse::compute::{self, Arg, Constant, Grid, Value};
 use hlse::kernel::{Kernel, Op, listed};
 use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, register};
+use layers::ops::TensorExt;
 
 use super::{HC_ROPE_QUANT_SM100, Param, capability_at_least, launch, warps};
 
@@ -302,26 +303,48 @@ struct RopeHeadsIndexKernel;
 impl Kernel<RopeHeadsIndex> for RopeHeadsIndexKernel {
     fn launch(&self, a: RopeHeadsIndexArgs<'_>) -> Result<()> {
         let shape = a.x.shape();
-        let (tokens, heads, dim) = (shape[0], shape[1], shape[2]);
+        let (tokens, heads, dim, x_stride, x_offset) = match shape.as_slice() {
+            [tokens, x_stride] => {
+                let q_shape = a.q_codes.shape();
+                let (heads, dim) = (q_shape[1], q_shape[2]);
+                let width = heads * dim;
+                if *x_stride < width {
+                    return Err(hlse::Error::new(format!(
+                        "rope_heads_index: 2D x stride {x_stride} < heads * dim ({width})"
+                    )));
+                }
+                (*tokens, heads, dim, *x_stride, *x_stride - width)
+            }
+            [tokens, heads, dim] => (*tokens, *heads, *dim, *heads * *dim, 0),
+            _ => {
+                return Err(hlse::Error::new(format!(
+                    "rope_heads_index: expected 2D or 3D x, got shape {shape:?}"
+                )));
+            }
+        };
         if tokens == 0 {
             return Ok(());
         }
         if capability_at_least(10, 0)?
             && heads == 32
             && dim == 128
+            && x_stride.is_multiple_of(8)
+            && x_offset.is_multiple_of(8)
             && a.rotation.freq.len() == 32
             && a.x.dtype() == DType::Bf16
             && a.q_codes.dtype() == DType::Fp8
             && a.q_scales.dtype() == DType::E8m0
         {
             let (factor, low, high) = a.rotation.yarn.unwrap_or((1.0, 0.0, 1.0));
-            let module = compute::module(
-                HC_ROPE_QUANT_SM100,
-                &[
-                    ("kernel", Value::Text("rope_heads_index_sm100")),
-                    ("yarn", Value::Bool(a.rotation.yarn.is_some())),
-                ],
-            )?;
+            let mut fields = vec![
+                ("kernel", Value::Text("rope_heads_index_sm100")),
+                ("yarn", Value::Bool(a.rotation.yarn.is_some())),
+            ];
+            if x_offset != 0 {
+                fields.push(("x_stride", Value::from(x_stride)));
+                fields.push(("x_offset", Value::from(x_offset)));
+            }
+            let module = compute::module(HC_ROPE_QUANT_SM100, &fields)?;
             let mut args = vec![
                 Arg::Read(a.x),
                 Arg::Read(a.positions),
@@ -339,8 +362,16 @@ impl Kernel<RopeHeadsIndex> for RopeHeadsIndexKernel {
                 &mut args,
             );
         }
+        let x_contig = (shape.len() == 2)
+            .then(|| {
+                a.x.narrow(1, x_offset, heads * dim)?
+                    .contiguous()?
+                    .reshape(&[tokens, heads, dim])
+            })
+            .transpose()?;
+        let x_dense = x_contig.as_ref().unwrap_or(a.x);
         let mut params = vec![
-            Param::Read("x_ptr", a.x),
+            Param::Read("x_ptr", x_dense),
             Param::Read("positions_ptr", a.positions),
             Param::Read("freq_ptr", a.rotation.freq),
             Param::Write("q_codes_ptr", a.q_codes),

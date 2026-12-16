@@ -4,6 +4,7 @@ use hlse::compute::{self, Arg, Grid, Value};
 use hlse::kernel::{Kernel, Op, listed};
 use hlse::tensor::{DType, Tensor};
 use hlse::{Result, register};
+use layers::ops::TensorExt;
 
 use super::kv::{KvPlacement, SourceRows, shared_stride};
 use super::rope::{RopeHeadsInvQuantArgs, RopeHeadsInvQuantKernel, Rotation};
@@ -709,7 +710,25 @@ fn launch_attend_inv_quant(
     dedup: Option<(&Tensor, &Tensor)>,
 ) -> Result<()> {
     let shape = a.query.shape();
-    let (tokens, heads, dim) = (shape[0], shape[1], shape[2]);
+    let (tokens, heads, dim, q_row_stride) = match shape.as_slice() {
+        [tokens, q_stride] => {
+            let heads = a.sink.len();
+            let dim = a.codes.width() / heads.max(1);
+            if *q_stride < heads * dim {
+                return Err(hlse::Error::new(format!(
+                    "attend_inv_quant: 2D query stride {q_stride} < heads * dim ({})",
+                    heads * dim
+                )));
+            }
+            (*tokens, heads, dim, *q_stride)
+        }
+        [tokens, heads, dim] => (*tokens, *heads, *dim, *heads * *dim),
+        _ => {
+            return Err(hlse::Error::new(format!(
+                "attend_inv_quant: expected 2D or 3D query, got shape {shape:?}"
+            )));
+        }
+    };
     if tokens == 0 {
         return Ok(());
     }
@@ -744,7 +763,7 @@ fn launch_attend_inv_quant(
         // Under unsharded heads (`heads == 64`, `TP=1`/`DEP`), all 64 MQA heads of a single token
         // fill Blackwell's `M=64` UMMA natively (`attend_h64_k64_cuda`), sharing one KV load and
         // dequantization across all 64 heads without 4-token union bloat or `dedup_selection_g4`.
-        let use_h64 = heads == 64 && (topk == 0 || topk == 512);
+        let use_h64 = heads == 64 && (topk == 0 || topk == 512) && q_row_stride.is_multiple_of(8);
         let use_g4 = !use_h64
             && heads >= 16
             && heads.is_multiple_of(16)
@@ -867,6 +886,9 @@ fn launch_attend_inv_quant(
                 if slice_cluster {
                     fields.push(("CLUSTER_REDUCE", Value::Bool(true)));
                 }
+                if q_row_stride != heads * dim {
+                    fields.push(("Q_ROW_STRIDE", Value::from(q_row_stride)));
+                }
                 let module = compute::module(ATTEND_SM100, &fields)?;
                 let mut args = vec![
                     Arg::Read(a.query),
@@ -923,7 +945,7 @@ fn launch_attend_inv_quant(
                     let max_parts = ((bpt - 1) * split_ctas).div_ceil(total_units) + 1;
                     let mut partial =
                         Tensor::temporary(&[tokens, max_parts, heads, dim + 4], DType::F32);
-                    let fields = vec![
+                    let mut fields = vec![
                         ("kernel", Value::Text(kernel_name)),
                         ("HEADS", Value::from(heads)),
                         ("DIM", Value::from(dim)),
@@ -937,6 +959,9 @@ fn launch_attend_inv_quant(
                         ("ROPE_Q", Value::Bool(rope_q)),
                         ("SPLITKV", Value::Bool(true)),
                     ];
+                    if q_row_stride != heads * dim {
+                        fields.push(("Q_ROW_STRIDE", Value::from(q_row_stride)));
+                    }
                     let module = compute::module(ATTEND_SM100, &fields)?;
                     let mut args = vec![
                         Arg::Read(a.query),
@@ -1008,6 +1033,16 @@ fn launch_attend_inv_quant(
             };
         }
 
+        let q_contig = (shape.len() == 2)
+            .then(|| {
+                a.query
+                    .narrow(1, 0, heads * dim)?
+                    .contiguous()?
+                    .reshape(&[tokens, heads, dim])
+            })
+            .transpose()?;
+        let q_dense = q_contig.as_ref().unwrap_or(a.query);
+
         if parts == 1 || cluster_reduce {
             let mut partial = Tensor::temporary(&[1], DType::F32);
             let mut fields = vec![
@@ -1030,7 +1065,7 @@ fn launch_attend_inv_quant(
                 fields.push(("CLUSTER_REDUCE", Value::Bool(true)));
             }
             let module = compute::module(ATTEND_SM100, &fields)?;
-            let mut args = vec![Arg::Read(a.query), Arg::Read(list_arg)];
+            let mut args = vec![Arg::Read(q_dense), Arg::Read(list_arg)];
             if let Some((dedup_meta, dedup_upack)) = prededup {
                 args.push(Arg::Read(dedup_meta));
                 args.push(Arg::Read(dedup_upack));
@@ -1088,7 +1123,7 @@ fn launch_attend_inv_quant(
             fields.push(("PREDEDUP", Value::Bool(prededup.is_some())));
         }
         let module = compute::module(ATTEND_SM100, &fields)?;
-        let mut args = vec![Arg::Read(a.query), Arg::Read(list_arg)];
+        let mut args = vec![Arg::Read(q_dense), Arg::Read(list_arg)];
         if let Some((dedup_meta, dedup_upack)) = prededup {
             args.push(Arg::Read(dedup_meta));
             args.push(Arg::Read(dedup_upack));
@@ -1172,9 +1207,18 @@ fn launch_attend_inv_quant(
         ));
     }
 
-    let mut attended = a.query.like();
+    let q_contig = (shape.len() == 2)
+        .then(|| {
+            a.query
+                .narrow(1, 0, heads * dim)?
+                .contiguous()?
+                .reshape(&[tokens, heads, dim])
+        })
+        .transpose()?;
+    let q_dense = q_contig.as_ref().unwrap_or(a.query);
+    let mut attended = q_dense.like();
     SparseAttentionKernel.launch(SparseAttentionArgs {
-        query: a.query,
+        query: q_dense,
         list: a.list,
         win_plane: a.win_plane,
         src_plane: a.src_plane,

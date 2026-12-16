@@ -443,12 +443,16 @@ def compile(request):
 
     if kernel == "rope_heads_index_sm100":
         yarn = 1 if bool(request.field("yarn")) else 0
+        x_stride = int(request.fields.get("x_stride", 4096))
+        x_offset = int(request.fields.get("x_offset", 0))
         unit = cuda.Unit(
             source=source,
             standard="c++20",
             definitions={
                 "HLSE_KERNEL_ROPE_HEADS_INDEX": 1,
                 "HLSE_YARN": yarn,
+                "HLSE_X_STRIDE": x_stride,
+                "HLSE_X_OFFSET": x_offset,
             },
         )
         signature = {

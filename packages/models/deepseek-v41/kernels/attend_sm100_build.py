@@ -58,9 +58,13 @@ def compile(request):
     yarn = 1 if bool(request.fields.get("YARN", False)) else 0
     fuse_quant = bool(request.fields.get("FUSE_QUANT", False))
     rope_q = bool(request.fields.get("ROPE_Q", False))
+    heads = int(request.fields.get("HEADS", 32))
+    dim = int(request.fields.get("DIM", 512))
+    q_row_stride = int(request.fields.get("Q_ROW_STRIDE", heads * dim))
     base_defs = {
-        "DSV41_HEADS": int(request.fields.get("HEADS", 32)),
-        "DSV41_DIM": int(request.fields.get("DIM", 512)),
+        "DSV41_HEADS": heads,
+        "DSV41_DIM": dim,
+        "DSV41_Q_ROW_STRIDE": q_row_stride,
         "DSV41_WINDOW": int(request.fields.get("WINDOW", 128)),
         "DSV41_TOPK": int(request.fields.get("TOPK", 512)),
         "DSV41_RATIO": int(request.fields.get("RATIO", 1)),

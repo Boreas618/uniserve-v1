@@ -192,14 +192,8 @@ pub struct AttnOverlapSelectTopkFullBlockMaxArgs<'a> {
     pub topk: usize,
 }
 
-/// Starts the non-TMEM block-max full top-k selector beside the forward. `None` for no queries.
-pub fn start_select_topk_full_blkmax(
-    a: AttnOverlapSelectTopkFullBlockMaxArgs<'_>,
-) -> Result<Option<Started<'_>>> {
-    if a.q_count == 0 {
-        return Ok(None);
-    }
-    let args: Call<'_> = [
+fn select_topk_full_blkmax_call(a: AttnOverlapSelectTopkFullBlockMaxArgs<'_>) -> Call<'_> {
+    [
         Arg::Read(a.scores),
         Arg::Read(a.blk_max),
         Arg::Read(a.slots),
@@ -226,8 +220,25 @@ pub fn start_select_topk_full_blkmax(
         Arg::from(0.0f32),
         Arg::from(0.0f32),
         Arg::from(2i64),
-    ];
-    start_attn_overlap(args).map(Some)
+    ]
+}
+
+/// Launches the non-TMEM block-max full top-k selector directly on the forward's stream.
+pub fn launch_select_topk_full_blkmax(a: AttnOverlapSelectTopkFullBlockMaxArgs<'_>) -> Result<()> {
+    if a.q_count == 0 {
+        return Ok(());
+    }
+    launch_attn_overlap(&mut select_topk_full_blkmax_call(a))
+}
+
+/// Starts the non-TMEM block-max full top-k selector beside the forward. `None` for no queries.
+pub fn start_select_topk_full_blkmax(
+    a: AttnOverlapSelectTopkFullBlockMaxArgs<'_>,
+) -> Result<Option<Started<'_>>> {
+    if a.q_count == 0 {
+        return Ok(None);
+    }
+    start_attn_overlap(select_topk_full_blkmax_call(a)).map(Some)
 }
 
 /// The arguments of [`start_select_topk_candidates`].
@@ -246,15 +257,8 @@ pub struct AttnOverlapSelectTopkCandidatesArgs<'a> {
     pub topk_blocks: usize,
 }
 
-/// Starts the non-TMEM candidate top-k selector (`REG512`) beside the forward. `None` for no
-/// queries.
-pub fn start_select_topk_candidates(
-    a: AttnOverlapSelectTopkCandidatesArgs<'_>,
-) -> Result<Option<Started<'_>>> {
-    if a.q_count == 0 {
-        return Ok(None);
-    }
-    let args: Call<'_> = [
+fn select_topk_candidates_call(a: AttnOverlapSelectTopkCandidatesArgs<'_>) -> Call<'_> {
+    [
         Arg::Read(a.scores),
         Arg::Read(a.candidates),
         Arg::Read(a.slots),
@@ -281,8 +285,26 @@ pub fn start_select_topk_candidates(
         Arg::from(0.0f32),
         Arg::from(0.0f32),
         Arg::from(3i64),
-    ];
-    start_attn_overlap(args).map(Some)
+    ]
+}
+
+/// Launches the non-TMEM candidate top-k selector (`REG512`) directly on the forward's stream.
+pub fn launch_select_topk_candidates(a: AttnOverlapSelectTopkCandidatesArgs<'_>) -> Result<()> {
+    if a.q_count == 0 {
+        return Ok(());
+    }
+    launch_attn_overlap(&mut select_topk_candidates_call(a))
+}
+
+/// Starts the non-TMEM candidate top-k selector (`REG512`) beside the forward. `None` for no
+/// queries.
+pub fn start_select_topk_candidates(
+    a: AttnOverlapSelectTopkCandidatesArgs<'_>,
+) -> Result<Option<Started<'_>>> {
+    if a.q_count == 0 {
+        return Ok(None);
+    }
+    start_attn_overlap(select_topk_candidates_call(a)).map(Some)
 }
 
 /// The arguments of [`start_select_candidate_blocks_blkmax`].
