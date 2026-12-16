@@ -2383,6 +2383,91 @@ fn evict_host_returns_the_unit_of_a_forgotten_copy() {
     fixture.checked();
 }
 
+/// Regression for full permanent `host_tier = true` eviction during an `epoch` hot-update:
+/// when a successor epoch's session is already open naming the same permanent host region,
+/// `Request::EvictHost` from the predecessor session MUST still evict unheld (`refs == 1`) host
+/// copies so `reserve_host` and steady-state LRU stores recover free units, while an unrelated
+/// session that does not name that host region cannot evict from it.
+#[test]
+fn evict_host_returns_unit_when_sibling_epoch_names_same_permanent_host_region() {
+    let mut layout = paged_layout(vec![stated(0, "process a", 1, vec![vec![0], vec![3]])]);
+    let host_idx = layout.regions.len() - 1;
+    layout.regions[host_idx].units = 1;
+    layout.regions[host_idx].limit = 1;
+
+    let mut sibling = layout.clone();
+    sibling.epoch = 2;
+
+    let mut unrelated = layout.clone();
+    unrelated.epoch = 3;
+    unrelated.regions.pop();
+    unrelated.classes[0].host = None;
+    unrelated.groups[0].parts.clear();
+
+    let mut pool = BufferPool::new((1_000, 1_000));
+    let opened = pool.admit(SERVING, &layout).expect("admit epoch 1");
+    let host_region = opened[host_idx].0;
+    let _ = pool.admit(2, &sibling).expect("admit sibling epoch 2");
+    let _ = pool.admit(3, &unrelated).expect("admit unrelated epoch 3");
+
+    let mut fixture = Fixture {
+        pool,
+        number: 0,
+        pending: Vec::new(),
+        free_pages: [(u32::from(UNITS), (1..=4).map(|page| page * PAGE).collect())].into(),
+        groups: BTreeMap::new(),
+        follow_outputs: Vec::new(),
+    };
+    for name in [41u8, 42u8] {
+        fixture.cached(u64::from(name), name);
+    }
+
+    // Fill the 1-unit permanent host region from epoch 1; reservation is now short.
+    assert!(matches!(
+        host_store(&mut fixture, 41, None),
+        Some(Completion::Stored { .. })
+    ));
+    assert_eq!(
+        fixture.pool.reserve_host(SERVING, host_region, 1),
+        Ok(Reserved::Short(0))
+    );
+
+    // An unrelated session that does not name `host_region` cannot evict its copies.
+    let id = fixture.submit(
+        (3, 0),
+        Request::EvictHost {
+            keys: vec![key(41)],
+        },
+    );
+    assert_eq!(
+        fixture.response(id),
+        Some(Completion::Evicted { keys: Vec::new() })
+    );
+    assert_eq!(host_keys(&fixture.pool), 1);
+
+    // Epoch 1 (which names `host_region` alongside sibling epoch 2) MUST evict unheld block 41,
+    // immediately freeing its unit for `reserve_host` and block 42's handover store.
+    assert_eq!(
+        fixture.ask(Request::EvictHost {
+            keys: vec![key(41)]
+        }),
+        Some(Completion::Evicted {
+            keys: vec![key(41)]
+        })
+    );
+    assert_eq!(host_keys(&fixture.pool), 0);
+    let reservation = match fixture.pool.reserve_host(SERVING, host_region, 1) {
+        Ok(Reserved::Granted(number)) => number,
+        other => panic!("freed permanent host unit must be reservable, got {other:?}"),
+    };
+    assert!(matches!(
+        host_store(&mut fixture, 42, Some(reservation)),
+        Some(Completion::Stored { .. })
+    ));
+    assert_eq!(fixture.pool.end_reservation(SERVING, reservation), Some(0));
+    fixture.checked();
+}
+
 /// Attaching a host region must never overwrite a steady-state host tier already bound on a class.
 #[test]
 fn attach_host_refuses_to_overwrite_existing_steady_state_host_tier() {

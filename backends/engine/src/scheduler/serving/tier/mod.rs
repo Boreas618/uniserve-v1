@@ -1039,10 +1039,9 @@ impl Scheduler {
     /// The machine forgets the host-tier blocks `digests` (`Input::ForgetTier`), and the pool is
     /// asked to drop their host copies (`runtime::Request::EvictHost`). A host copy the
     /// scheduler forgot is one no request of it loads again, yet it keeps its unit in the host
-    /// region until the region retires; dropping it returns the unit, so the free units a
-    /// reclaim reserves are those of copies the scheduler still serves from. The pool keeps a
-    /// copy that something else holds (a load reading it), and one in a region another session
-    /// names, which that session may still load.
+    /// region until evicted; dropping it returns the unit, so both steady-state LRU eviction and
+    /// reclaim reservations free units even while a successor epoch shares the permanent host
+    /// region. The pool keeps any copy pinned by an active load or copy until that hold ends.
     ///
     /// The request travels on the cold lane: no request of this scheduler waits for its answer.
     /// The engine and the Storage Server it opens its session with are one build, whose

@@ -5719,33 +5719,11 @@ impl BufferPool {
         (names, parts)
     }
 
-    /// Whether `region` is named by open session `client` and by no other open session.
-    pub(crate) fn named_only_by(&self, client: ClientId, region: u8) -> bool
-        requires
-            self.inv(),
-    {
-        if !contains_u8(self.named(client).as_slice(), region) {
-            return false;
-        }
-        let mut i: usize = 0;
-        while i < self.topology.sessions.len()
-            invariant
-                self.inv(),
-                0 <= i <= self.topology.sessions.keys_spec().len(),
-            decreases self.topology.sessions.keys_spec().len() - i,
-        {
-            let other = *self.topology.sessions.key_at(i);
-            if other != client && contains_u8(self.named(other).as_slice(), region) {
-                return false;
-            }
-            i = i + 1;
-        }
-        true
-    }
-
-    /// Evicts the host copy of `key` when nothing but the cache holds it and its host region
-    /// is named by session `client` alone ([`Request::EvictHost`]): its units return to the
-    /// region. A copy of a region another session names stays, as that session may load it.
+    /// Evicts the host copy of `key` when nothing but the cache holds it (`refs == 1`) and session
+    /// `client` names its host region ([`Request::EvictHost`]): its units return to the region.
+    /// Another open session naming the same permanent host region (such as a successor epoch
+    /// starting up during an epoch update) does not block eviction of unheld cache entries; any
+    /// active load or copy reading the host copy still pins it via [`Self::evict_in`].
     /// Returns whether the copy left.
     ///
     /// [`Request::EvictHost`]: crate::storage::Request::EvictHost
@@ -5771,7 +5749,7 @@ impl BufferPool {
             },
             None => return false,
         };
-        if !self.named_only_by(client, region) {
+        if !contains_u8(self.named(client).as_slice(), region) {
             return false;
         }
         self.evict_in(key, region)

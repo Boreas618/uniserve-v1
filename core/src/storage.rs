@@ -980,11 +980,11 @@ pub enum Request {
     Evict {
         keys: Vec<Key>,
     },
-    /// Drops the host copies of `keys` that nothing but the cache holds, in host regions no
-    /// session but the asking one names (`Completion::Evicted` with the keys whose copies left):
-    /// the scheduler forgot their blocks, so the units they take return to the region. A copy
-    /// in a region another session names stays until the region retires, as that session may
-    /// still load it.
+    /// Drops the host copies of `keys` that nothing but the cache holds, in host regions the
+    /// asking session names (`Completion::Evicted` with the keys whose copies left): the
+    /// scheduler forgot their blocks, so the units they take return to the region even while a
+    /// sibling epoch's session names the same permanent host region. Any copy pinned by an active
+    /// load or copy stays until that hold ends.
     EvictHost {
         keys: Vec<Key>,
     },
