@@ -190,10 +190,6 @@ pub(super) struct ReleaseTally {
     /// Whether a region's tail was left in place because its peer subregion maps handles of it
     /// now: such a tail is in use, so the pass does not end exhausted because of it.
     pub(super) borrowed: bool,
-    /// Whether a bound was answered held while no running request owned a page past it: the
-    /// pages there are still held by requests that map cached blocks past it, or by an import
-    /// that reads them, so the tail is in use and the pass does not end exhausted because of it.
-    pub(super) held_past: bool,
     /// Minimum additional host bytes for a single releasable segment.
     pub(super) host_shortfall: Option<u64>,
 }
@@ -1000,11 +996,6 @@ fn reclaim_claimed_regions(
     // holders (`await_lends`, which never preempt running requests) for both `own` and
     // `Event::Reclaim`.
     let mut pinned: Vec<ReclaimCandidate> = Vec::new();
-    // Whether a non-retained candidate was deferred only because a retained (`kv_ro`) region still
-    // had an unshared releasable tail. Paired with `retained_releasable > 0` at pass end so if
-    // Stage 2 later discovers every retained tail is un-waitable, the pass ends `Exhausted`.
-    let mut releasable_later = false;
-    let mut any_unshared = false;
     let has_unshared_tail = |table: &[(storage::Segment, u32, u32)], retained: bool| -> bool {
         let shared = if retained {
             &shared_segments
@@ -1058,9 +1049,7 @@ fn reclaim_claimed_regions(
             }
             continue;
         }
-        any_unshared = true;
         if !candidate.retained && retained_unpinned_remaining > 0 {
-            releasable_later = true;
             continue;
         }
         let inbox = schedulers
@@ -1407,31 +1396,29 @@ fn reclaim_claimed_regions(
             }
             if had_retained {
                 retained_unpinned_remaining = retained_unpinned_remaining.saturating_sub(1);
-                if !has_unshared_tail(&candidate.table, true) {
+                if !has_unshared_tail(&candidate.table, true) || !own {
                     retained_releasable = retained_releasable.saturating_sub(1);
                 }
             }
-            if own {
-                if let Some((_, exact_kept)) = tail_plan(
+            if own
+                && let Some((_, exact_kept)) = tail_plan(
                     &candidate.table,
                     region_shared,
                     candidate.reserved,
                     candidate.unit_bytes,
                     bytes.saturating_sub(freed_bytes),
+                )
+            {
+                let exact_kept_bytes =
+                    u64::from(exact_kept).saturating_mul(candidate.part_bytes.max(1));
+                if hlse_core::buffer_pool::allows_switch_reclaim_bound(
+                    candidate.retained,
+                    retained_releasable > 0,
+                    running_reach_bytes,
+                    exact_kept_bytes,
                 ) {
-                    let exact_kept_bytes =
-                        u64::from(exact_kept).saturating_mul(candidate.part_bytes.max(1));
-                    if hlse_core::buffer_pool::allows_switch_reclaim_bound(
-                        candidate.retained,
-                        retained_releasable > 0,
-                        running_reach_bytes,
-                        exact_kept_bytes,
-                    ) {
-                        pinned.push(candidate);
-                    }
+                    pinned.push(candidate);
                 }
-            } else if retained_releasable > 0 {
-                releasable_later = true;
             }
             continue;
         }
@@ -1442,8 +1429,11 @@ fn reclaim_claimed_regions(
             running_reach_bytes,
             kept_bytes,
         ) {
-            if retained_releasable > 0 {
-                releasable_later = true;
+            if had_retained {
+                retained_unpinned_remaining = retained_unpinned_remaining.saturating_sub(1);
+                if !own {
+                    retained_releasable = retained_releasable.saturating_sub(1);
+                }
             }
             continue;
         }
@@ -1543,21 +1533,13 @@ fn reclaim_claimed_regions(
                 if allows_wait {
                     candidate.has_standing_lends |= wait_lends;
                     pinned.push(candidate);
-                } else if !own {
-                    let held_past = reach > kept;
-                    if requests > 0 {
-                        if retained_releasable > 0 {
-                            releasable_later = true;
-                        }
-                    } else if held_past && lends == 0 {
-                        tally.held_past = true;
-                    }
                 }
                 continue;
             }
             Some(Bounded::Ended(_)) => return Ok(None),
             Some(Bounded::Unkept { .. } | Bounded::Short { .. }) => None,
         };
+        let released_none = release_plan.is_none();
         if let Some((pos, bounded)) = release_plan {
             let released = release_region_tail(
                 background,
@@ -1572,7 +1554,7 @@ fn reclaim_claimed_regions(
         }
         if had_retained {
             retained_unpinned_remaining = retained_unpinned_remaining.saturating_sub(1);
-            if !has_unshared_tail(&candidate.table, true) {
+            if !has_unshared_tail(&candidate.table, true) || (!own && released_none) {
                 retained_releasable = retained_releasable.saturating_sub(1);
             }
         }
@@ -1653,7 +1635,12 @@ fn reclaim_claimed_regions(
             let dual_info =
                 match return_peer_borrowed_segments(background, &release_ctx, &mut candidate)? {
                     PeerReturn::Ready(info) => info,
-                    PeerReturn::Held | PeerReturn::HeldWritable => continue,
+                    PeerReturn::Held | PeerReturn::HeldWritable => {
+                        if candidate.retained {
+                            retained_releasable = retained_releasable.saturating_sub(1);
+                        }
+                        continue;
+                    }
                     PeerReturn::Cancelled => return Ok(None),
                 };
             let dual_peer = dual_info.as_ref().map(|info| info.peer_region);
@@ -1680,6 +1667,9 @@ fn reclaim_claimed_regions(
                 candidate.unit_bytes,
                 remaining,
             ) else {
+                if candidate.retained {
+                    retained_releasable = retained_releasable.saturating_sub(1);
+                }
                 continue;
             };
             let tail = inspect_candidate_tail(inbox, &candidate, kept)?;
@@ -1693,8 +1683,8 @@ fn reclaim_claimed_regions(
                 running_reach_bytes,
                 kept_bytes,
             ) {
-                if !own && retained_releasable > 0 {
-                    releasable_later = true;
+                if candidate.retained {
+                    retained_releasable = retained_releasable.saturating_sub(1);
                 }
                 continue;
             }
@@ -1713,6 +1703,9 @@ fn reclaim_claimed_regions(
                 &mut tally,
             )?
             else {
+                if candidate.retained {
+                    retained_releasable = retained_releasable.saturating_sub(1);
+                }
                 continue;
             };
             // The running requests that hold the blocks past the bound give way once the host
@@ -1854,7 +1847,7 @@ fn reclaim_claimed_regions(
                         requests,
                         lends,
                     }) => {
-                        if requests == 0 && lends == 0 && candidate.retained {
+                        if (!own || requests == 0) && lends == 0 && candidate.retained {
                             retained_releasable = retained_releasable.saturating_sub(1);
                         }
                         if let Some((pos, bounded)) =
@@ -1950,19 +1943,14 @@ fn reclaim_claimed_regions(
     if is_cancelled() {
         return Ok(None);
     }
-    // A pass that freed nothing ends exhausted unless a later pass can free something without
-    // any request giving way (for `Event::Reclaim`): a retained region still kept an un-exhausted
-    // tail, a tail was left because its peer subregion maps it, or a bound was held by pages
-    // something other than a running request keeps. For the epoch's own generation (`own`),
-    // running requests already gave way in Stage 2 and no later pass is asked, so only a
-    // peer-borrowed tail keeps the pass non-exhausted.
-    let held_now = if own {
-        tally.borrowed
-    } else {
-        (releasable_later && retained_releasable > 0 && any_unshared)
-            || tally.borrowed
-            || tally.held_past
-    };
+    // A pass that freed nothing ends exhausted unless a concurrent dual-arena peer borrow raced
+    // with tail withdrawal (`tally.borrowed`), leaving handles that a retry resolves via
+    // `return_peer_borrowed_segments`. Every other zero-progress pass — including running-request
+    // pins on `Event::Reclaim` (`!own`), exhausted Stage-2 `await_lends` waits, and non-waitable
+    // external pins (`requests == 0 && lends == 0`) — MUST end `Reclaimed::Exhausted` so
+    // `StorageServer`'s `ReclaimCoordinator` does not immediately re-issue `Event::Reclaim` in a
+    // busy loop and can advance to Transfer Server context release or settle waiting allocations.
+    let held_now = tally.borrowed;
     if freed_bytes == 0
         && let Some(missing) = tally.host_shortfall
     {

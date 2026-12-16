@@ -1038,9 +1038,12 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
         );
 
         // Case 3: `kv_ro` STILL has 2 segments (`from = 2`, 1 releasable segment) pinned by running
-        // requests (`ro_running_reach = 31`). `Event::Reclaim` (`own = false`) leaves running requests
-        // untouched (never bounding `kv_rw` or preempting `kv_ro`) and reports `exhausted = false`
-        // while `kv_ro` still holds an unshared segment. Case 6 verifies `reclaim_own` Stage 2 bounds.
+        // requests (`ro_running_reach = 31`), and `kv_rw` is also pinned. `Event::Reclaim`
+        // (`own = false`) leaves running requests untouched (never bounding `kv_rw` or preempting
+        // `kv_ro`) and MUST report `exhausted = true` because zero bytes were freed and nothing in
+        // this engine can release more without yielding running requests; reporting `exhausted =
+        // false` would cause `StorageServer`'s `ReclaimCoordinator` to re-issue `Event::Reclaim`
+        // in an infinite tight spin loop. Case 6 verifies `reclaim_own` Stage 2 yielding bounds.
         let (flags3, rw_k3, ro_b3, _) = run_case(
             4,
             2,
@@ -1053,8 +1056,8 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
         );
         assert_eq!(
             flags3,
-            vec![false],
-            "pinned retained kv_ro with releasable segment must stay non-exhausted"
+            vec![true],
+            "Event::Reclaim with kv_ro pinned by running requests and zero progress must report exhausted=true"
         );
         assert!(
             rw_k3.is_empty(),
@@ -1185,15 +1188,17 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
         assert_eq!(rw_rem7a, 4);
 
         // (7b) For `Event::Reclaim` (`own = false`), retained `kv_ro` held past the bound with
-        // `requests == 0` (e.g. an in-flight handover import reading a lend) reports
-        // `exhausted = false` via `tally.held_past` so the Storage Server asks again once the
-        // non-request holder releases it.
+        // `requests == 0` and `lends == 0` (non-waitable external pin, e.g. cross-epoch drain lend
+        // or remote borrow while `running = 0, waiting = 0`) MUST report `exhausted = true` so
+        // `StorageServer` does not spin `Event::Reclaim` at 100% CPU and can advance to Transfer
+        // Server context release (`arm_transfer_context_release_if_overrun_unreclaimable`).
+        // Active same-epoch P/D standing lends (`lends > 0`) are awaited event-driven in Stage 2.
         let (flags7b, rw_k7b, ro_b7b, rw_rem7b) =
             run_case(4, 2, 4 * SEG_UNITS - 1, 4 * SEG_UNITS - 1, 0, 0, 2, false);
         assert_eq!(
             flags7b,
-            vec![false],
-            "Event::Reclaim with non-request holder (requests == 0, reach > kept) stays non-exhausted"
+            vec![true],
+            "Event::Reclaim with non-waitable external pin (requests == 0, lends == 0, reach > kept) must report exhausted=true"
         );
         assert!(rw_k7b.is_empty());
         assert_eq!(ro_b7b, 1);
@@ -3248,7 +3253,7 @@ fn stage1_standing_handoff_lends_defer_to_stage2_yielding_bound_and_reclaim_tail
         const GROUP: GroupId = GroupId(0);
         let gpu = [0xA8_u8; 16];
 
-        let run_scenario = |stage2_reaches: bool, gpu_free: u64| {
+        let run_scenario = |stage2_reaches: bool, stage2_held_requests: usize, gpu_free: u64| {
             let server = StorageServer::start();
             let head = StorageClient::connect_head(
                 &server.socket,
@@ -3495,11 +3500,12 @@ fn stage1_standing_handoff_lends_defer_to_stage2_yielding_bound_and_reclaim_tail
                                     };
                                     let _ = reply.send(Bounded::Reached(reached));
                                 } else {
-                                    // Stage 2: external pin still held after one-shot wait.
+                                    // Stage 2: external or newly-arrived running pin still held
+                                    // after one-shot wait (`lends == 0`).
                                     let _ = reply.send(Bounded::Held {
                                         units: 2 * SEG_UNITS - 1,
                                         reach: 2 * SEG_UNITS - 1,
-                                        requests: 0,
+                                        requests: stage2_held_requests,
                                         lends: 0,
                                     });
                                 }
@@ -3547,7 +3553,7 @@ fn stage1_standing_handoff_lends_defer_to_stage2_yielding_bound_and_reclaim_tail
         // `quota == 0` because a successor filled the quota): Stage 1 reports `requests: 0,
         // lends: 1`, Stage 2 passes `(yields: false, await_lends: true)` and reaches `kept`,
         // releasing 1 segment of `kv_ro` without premature exhaustion.
-        let (reports1, modes1, ro_rem1) = run_scenario(true, seg_bytes);
+        let (reports1, modes1, ro_rem1) = run_scenario(true, 0, seg_bytes);
         assert_eq!(
             modes1,
             vec![(false, false), (false, true)],
@@ -3565,7 +3571,7 @@ fn stage1_standing_handoff_lends_defer_to_stage2_yielding_bound_and_reclaim_tail
 
         // Scenario 2: Stage 2's one-shot wait still sees an external pin (`requests: 0, lends: 0`):
         // must report `exhausted = true` cleanly with zero spin.
-        let (reports2, modes2, ro_rem2) = run_scenario(false, seg_bytes);
+        let (reports2, modes2, ro_rem2) = run_scenario(false, 0, seg_bytes);
         assert_eq!(modes2, vec![(false, false), (false, true)]);
         assert_eq!(ro_rem2, 2);
         assert_eq!(
@@ -3578,7 +3584,7 @@ fn stage1_standing_handoff_lends_defer_to_stage2_yielding_bound_and_reclaim_tail
         // Stage 2 must NOT await standing lends (`await_lends == false` -> skipped with zero
         // Stage-2 bound on `kv_ro`) to prevent AB-BA deadlock with `TransferServer::Staging`
         // physical-VRAM shortfall, reporting `exhausted = true` immediately.
-        let (reports3, modes3, ro_rem3) = run_scenario(true, seg_bytes - 1);
+        let (reports3, modes3, ro_rem3) = run_scenario(true, 0, seg_bytes - 1);
         assert_eq!(
             modes3,
             vec![(false, false)],
@@ -3589,6 +3595,18 @@ fn stage1_standing_handoff_lends_defer_to_stage2_yielding_bound_and_reclaim_tail
             reports3,
             vec![true],
             "99.9%-full GPU boundary must report exhausted=true immediately without deadlock"
+        );
+
+        // Scenario 4: Stage 2's one-shot `await_lends` finishes with a running request now pinning
+        // `kv_ro` (`requests: 1, lends: 0`): `!own` does not preempt running requests, so it MUST
+        // still report `exhausted = true` cleanly with zero spin.
+        let (reports4, modes4, ro_rem4) = run_scenario(false, 1, seg_bytes);
+        assert_eq!(modes4, vec![(false, false), (false, true)]);
+        assert_eq!(ro_rem4, 2);
+        assert_eq!(
+            reports4,
+            vec![true],
+            "post-wait running pin on Event::Reclaim must report exhausted=true without spinning"
         );
     });
 }
