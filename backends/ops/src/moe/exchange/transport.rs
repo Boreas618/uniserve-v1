@@ -408,6 +408,23 @@ impl Transport {
         generation.named_key(&source, &constants)
     }
 
+    /// The exchange module `generation` loaded for `shape`, or `None` when the generation never
+    /// compiled/loaded an exchange module for `shape` (for example, a model whose expert
+    /// communication uses its own symmetric collectives instead of `collective::dispatch`/
+    /// `combine`).
+    ///
+    /// # Errors
+    ///
+    /// A generation that states no build to key the module with or holds no exchange kernel
+    /// sources.
+    pub fn loaded_module(
+        generation: &Generation,
+        shape: &TransportShape,
+    ) -> Result<Option<Arc<Image>>> {
+        let key = Self::module_key(generation, shape)?;
+        Ok(generation.module(&key))
+    }
+
     /// The module that creates, steps, describes and releases a transport of `shape`, and that
     /// its dispatches and combines launch: the one `generation` loaded for the forwards that
     /// exchange, which reached it in their profile run.

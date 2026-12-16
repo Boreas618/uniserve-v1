@@ -476,7 +476,9 @@ impl ModelRunner {
 
     /// What the expert transport of this member of an expert union takes of `device` of
     /// `multiprocessors` multiprocessors, for the division: what the exchange package of
-    /// `kernels` states for the transport's shape.
+    /// `kernels` states for the transport's shape, or `0` when the model's profile runs never
+    /// loaded an `expert_exchange` module (for example, models using their own symmetric
+    /// collectives instead of `collective::dispatch`/`combine`).
     pub(crate) fn transport_bytes(
         &self,
         (device, multiprocessors): (DeviceId, u32),
@@ -484,8 +486,11 @@ impl ModelRunner {
         kernels: &ops::Generation,
     ) -> Result<u64> {
         let shape = self.transport_shape((device, multiprocessors), model)?;
-        let module = ops::moe::exchange::Transport::module(kernels, &shape)
-            .context("the expert exchange's module")?;
+        let Some(module) = ops::moe::exchange::Transport::loaded_module(kernels, &shape)
+            .context("the expert exchange's module")?
+        else {
+            return Ok(0);
+        };
         ops::moe::exchange::Transport::footprint(&module, &shape)
             .context("the expert transport's footprint")
     }

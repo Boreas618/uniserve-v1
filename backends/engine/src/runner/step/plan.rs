@@ -279,6 +279,19 @@ pub(crate) mod experts {
         }
     }
 
+    /// Lifecycle state of an expert-union member's native `expert_exchange` transport.
+    enum MemberTransport {
+        /// `create_transport` has not yet run (profile or load-planning member).
+        Uncreated,
+        /// `create_transport` ran and `kernels` loaded no `expert_exchange` module because the
+        /// model uses its own symmetric collectives instead of `collective::dispatch`/`combine`.
+        Unused,
+        /// Live `expert_exchange` transport created for this epoch; owns its pinned C-ABI
+        /// host-group link and retains an `Arc<HostGroup>` clone for as long as the transport or
+        /// any view lease lives.
+        Live(Box<Transport>),
+    }
+
     /// One rank's member of an expert union (module documentation).
     pub(crate) struct Member {
         /// The union's host group: the agreement's gathers, and the package's own.
@@ -300,9 +313,8 @@ pub(crate) mod experts {
         /// The rows per rank of the union's middle capture class (`moe_config.beside_rows`,
         /// module documentation, capacity classes).
         beside: u32,
-        /// The transport, once the members created it; owns its pinned C-ABI host-group link and
-        /// retains an `Arc<HostGroup>` clone for as long as the transport or any view lease lives.
-        transport: Option<Transport>,
+        /// The transport lifecycle state for this member.
+        transport: MemberTransport,
         /// Optional cluster-wide collective lease covering every GPU in this expert union.
         collective_lease: Option<Arc<UnionLease>>,
         /// Active step lease held from union agreement through GPU completion (`land` / `observe`).
@@ -378,7 +390,7 @@ pub(crate) mod experts {
                 })?,
                 quantized,
                 beside,
-                transport: None,
+                transport: MemberTransport::Uncreated,
                 collective_lease: None,
                 active_lease: None,
             })
@@ -402,6 +414,25 @@ pub(crate) mod experts {
             self.active_lease.take()
         }
 
+        /// Resolves the `expert_exchange` module for [`Self::create_transport`], transitioning
+        /// `self.transport` from [`MemberTransport::Uncreated`] to [`MemberTransport::Unused`]
+        /// when `kernels` never loaded an exchange module for `self.shape`.
+        fn resolve_transport_module(
+            &mut self,
+            kernels: &Generation,
+        ) -> Result<Option<Arc<ops::Image>>> {
+            if !matches!(self.transport, MemberTransport::Uncreated) {
+                return Err(Error::State("the member holds its transport"));
+            }
+            let module = Transport::loaded_module(kernels, &self.shape).map_err(|error| {
+                Error::Invalid(format!("the expert exchange's module: {error}"))
+            })?;
+            if module.is_none() {
+                self.transport = MemberTransport::Unused;
+            }
+            Ok(module)
+        }
+
         /// Creates the transport with the transport module `kernels` loaded, collectively: every member
         /// of the union calls this at the same point of its startup, each on its worker thread
         /// with the capability its start lends it (`background`), and the call returns once the
@@ -409,23 +440,24 @@ pub(crate) mod experts {
         /// lives for the runner's epoch; a step only borrows it ([`Member::transport`]). The
         /// regions the member lends are the transport's from then on.
         ///
+        /// When `kernels` loaded no `expert_exchange` module for `self.shape` (for example, a
+        /// model whose expert communication runs exclusively through symmetric NVSHMEM/NVSwitch
+        /// kernels rather than `collective::dispatch`/`combine`), marks the member's transport as
+        /// unused and returns `Ok(())` without allocating any DeepEP workspace.
+        ///
         /// # Errors
         ///
-        /// [`Error::Invalid`] when `kernels` holds no exchange module for the member's shape or
-        /// the module refuses; [`Error::State`] for a member that holds a transport.
+        /// [`Error::Invalid`] when `kernels` cannot resolve the exchange module key or the module
+        /// refuses; [`Error::State`] for a member whose transport was already initialized.
         pub(crate) fn create_transport(
             &mut self,
             background: &platform::Background,
             kernels: &Generation,
             stream: &Stream,
         ) -> Result<()> {
-            if self.transport.is_some() {
-                return Err(Error::State("the member holds its transport"));
-            }
-
-            let module = Transport::module(kernels, &self.shape).map_err(|error| {
-                Error::Invalid(format!("the expert exchange's module: {error}"))
-            })?;
+            let Some(module) = self.resolve_transport_module(kernels)? else {
+                return Ok(());
+            };
             let abi = ops::moe::exchange::HostGroup {
                 handle: Arc::as_ptr(&self.group).cast_mut().cast(),
                 communicator: std::ptr::null_mut(),
@@ -523,7 +555,7 @@ pub(crate) mod experts {
             }
             self.quantized = quantized;
 
-            self.transport = Some(transport);
+            self.transport = MemberTransport::Live(Box::new(transport));
             Ok(())
         }
 
@@ -572,18 +604,21 @@ pub(crate) mod experts {
             } = self;
             drop(quantized);
             drop(regions);
-            let Some(transport) = transport else {
+            let MemberTransport::Live(transport) = transport else {
                 return Ok(());
             };
-            transport
+            (*transport)
                 .release(background)
                 .map_err(|error| Error::Invalid(format!("releasing the expert transport: {error}")))
         }
 
         /// The transport's handle, for the context of the member's forwards; `None` before the
-        /// transport exists.
+        /// transport exists or when the model uses no `expert_exchange` transport.
         pub(crate) fn transport(&self) -> Option<ExchangeTransport> {
-            self.transport.as_ref().map(Transport::handle)
+            match &self.transport {
+                MemberTransport::Live(transport) => Some(transport.handle()),
+                MemberTransport::Uncreated | MemberTransport::Unused => None,
+            }
         }
 
         /// Where the union's members in this process meet before each exchange launch of an
@@ -694,17 +729,24 @@ pub(crate) mod experts {
         }
 
         /// Writes `capacity`, the agreed rows a member of the step, on `stream`, ahead of the
-        /// step's first launch.
+        /// step's first launch. No-op when [`Self::create_transport`] observed that the model
+        /// uses no `expert_exchange` transport.
         ///
         /// # Errors
         ///
-        /// [`Error::State`] before the transport exists; the package's refusal.
+        /// [`Error::State`] before [`Self::create_transport`] ran; the package's refusal.
         pub(crate) fn write(&mut self, capacity: u32, stream: &Stream) -> Result<()> {
-            self.transport
-                .as_mut()
-                .ok_or(Error::State("an expert step before the transport exists"))?
-                .step(capacity, stream)
-                .map_err(|error| Error::Invalid(format!("writing the step's capacity: {error}")))
+            match &mut self.transport {
+                MemberTransport::Live(transport) => {
+                    transport.step(capacity, stream).map_err(|error| {
+                        Error::Invalid(format!("writing the step's capacity: {error}"))
+                    })
+                }
+                MemberTransport::Unused => Ok(()),
+                MemberTransport::Uncreated => {
+                    Err(Error::State("an expert step before the transport exists"))
+                }
+            }
         }
 
         /// Gathers the members' token counts, asked parts, and kernel generation for a non-empty
@@ -1780,6 +1822,62 @@ pub(crate) mod experts {
                 });
                 h0.join().unwrap();
                 h1.join().unwrap();
+            });
+        }
+
+        /// When a model's profile runs never loaded an `expert_exchange` module (e.g. symmetric
+        /// NVSHMEM/NVSwitch collectives only), `Member` marks its transport `Unused` cleanly
+        /// without failing, preserves `transport() == None` and `regions().exchange(capacity)`,
+        /// refuses a duplicate initialization, and releases cleanly.
+        #[test]
+        fn member_skips_unloaded_expert_exchange_module_cleanly() {
+            let group = Arc::new(HostGroup::local(1).unwrap().pop().unwrap());
+            let hook: JoinHook = Arc::new(|_| Ok(()));
+            let shape = TransportShape {
+                ranks: 1,
+                rank: 0,
+                attention_ranks: 0,
+                device: 0,
+                max_tokens: 64,
+                hidden: 128,
+                dtype: tensor::DType::BF16,
+                top: 2,
+                experts: 4,
+                multiprocessors: 1,
+            };
+            let sources = ops::compute::Sources::of([
+                ("custom-exchange", "exchange/alltoall/build.py", "pass"),
+                ("custom-exchange", "exchange/alltoall/exchange.cu", ""),
+            ]);
+            let kernels = Generation::new(1)
+                .with_sources(Arc::new(sources))
+                .with_build(Arc::new(builder::Build::new(
+                    "test",
+                    "sm_100a",
+                    "NVIDIA GB200",
+                )));
+
+            let mut member = Member::new(group, shape, hook, 16).unwrap();
+            assert!(member.transport().is_none());
+            assert!(
+                member
+                    .resolve_transport_module(&kernels)
+                    .expect("unloaded expert_exchange module must resolve to Ok(None)")
+                    .is_none()
+            );
+            assert!(matches!(member.transport, MemberTransport::Unused));
+            assert!(member.transport().is_none());
+            assert!(
+                matches!(
+                    member.resolve_transport_module(&kernels),
+                    Err(Error::State(_))
+                ),
+                "re-initializing an already-resolved Member must fail with Error::State"
+            );
+            let exchange = member.regions().exchange(32).unwrap();
+            assert_eq!(exchange.step_rows, 32);
+            platform::background::run(platform::Admission::Immediate, move |background| {
+                member.release(background).unwrap();
             });
         }
     }

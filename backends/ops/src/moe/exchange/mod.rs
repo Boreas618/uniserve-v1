@@ -866,4 +866,34 @@ mod tests {
         assert_eq!(exchange_multiprocessors_for_topology(1, 2), 2);
         assert_eq!(exchange_multiprocessors_for_topology(4, 1), 1);
     }
+
+    #[test]
+    fn loaded_module_returns_none_when_exchange_module_is_unloaded() {
+        let sources = compute::Sources::of([
+            ("custom-exchange", "exchange/alltoall/build.py", "pass"),
+            ("custom-exchange", "exchange/alltoall/exchange.cu", ""),
+        ]);
+        let generation = crate::Generation::new(1)
+            .with_sources(Arc::new(sources))
+            .with_build(Arc::new(builder::Build::new(
+                "test",
+                "sm_100a",
+                "NVIDIA GB200",
+            )));
+        let shape = shape(0);
+
+        assert!(
+            Transport::loaded_module(&generation, &shape)
+                .expect("loaded_module must resolve key cleanly")
+                .is_none(),
+            "loaded_module must return Ok(None) when generation never loaded expert_exchange"
+        );
+        assert!(
+            matches!(
+                Transport::module(&generation, &shape),
+                Err(crate::Error::MissingModule { .. })
+            ),
+            "Transport::module must still report MissingModule when a caller requires the module"
+        );
+    }
 }
