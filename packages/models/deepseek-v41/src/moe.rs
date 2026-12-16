@@ -32,11 +32,12 @@ use crate::kernels::{
     SHARED_OVERLAP_MAX_TOKENS, SharedDownCombine, SharedDownCombineArgs, SharedOverlapArgs,
     SharedOverlapCombine, SharedOverlapCombineArgs, SharedUpSwigluQuant, SharedUpSwigluQuantArgs,
     SwigluQuant, SwigluQuantArgs, capability_at_least, device_sms, expert_down_joins_before,
-    launch_add_bf16_f32, launch_combine_masked, launch_pack_dispatched_routes,
-    launch_pack_quantize_dispatched, launch_remap_routes, launch_unpack_routes, routed_record_len,
-    router_is_overlapped, router_records, router_route_align_is_overlapped, router_scratch,
-    shared_down_is_overlapped, shared_is_overlapped, start_router, start_shared_down,
-    start_shared_expert, supports_down_accum, supports_routed_experts, supports_sm100_moe,
+    launch_add_bf16_f32, launch_align_dispatched, launch_combine_masked,
+    launch_pack_dispatched_routes, launch_pack_quantize_dispatched, launch_remap_routes,
+    launch_unpack_routes, routed_record_len, router_is_overlapped, router_records,
+    router_route_align_is_overlapped, router_scratch, shared_down_is_overlapped,
+    shared_is_overlapped, start_router, start_shared_down, start_shared_expert,
+    supports_down_accum, supports_routed_experts, supports_sm100_moe,
 };
 use crate::linear::{BlockScaled, quantize};
 
@@ -1286,8 +1287,9 @@ impl Experts {
             })?);
         }
 
-        // 1. Local routing -> unpack to `(ids: [tokens, top] U32, weights: [tokens, top] F32)`.
-        let mut routes = Tensor::temporary(&[tokens, 2 * top], DType::I32);
+        // 1. Local routing -> `(ids: [tokens, top] U32, weights: [tokens, top] F32)`.
+        let mut ids = Tensor::temporary(&[tokens, top], DType::U32);
+        let mut weights = Tensor::temporary(&[tokens, top], DType::F32);
         let use_router_overlap = router_is_overlapped(
             tokens,
             hidden,
@@ -1307,9 +1309,11 @@ impl Experts {
                 held,
                 &self.bias,
             )?);
-        if use_router_overlap {
-            let grouping = Grouping::new(tokens * top, held);
-            let mut dummy_aligned = Tensor::temporary(&[grouping.elements()], DType::I32);
+        let direct_ids_weights = use_router_overlap
+            && self.identity_slots
+            && ((tokens <= 8 && hidden == 5120 && matches!(experts, 128 | 384))
+                || (tokens > 8 && hidden.is_multiple_of(64) && experts.is_multiple_of(8)));
+        if direct_ids_weights {
             let mut logits = Tensor::temporary(&[tokens, experts], DType::F32);
             let (mut partials, mut counters) = router_scratch();
             call::<RouterOverlap>(RouterOverlapArgs {
@@ -1317,37 +1321,57 @@ impl Experts {
                 weight: &self.gate,
                 bias: &self.bias,
                 logits: &mut logits,
-                routes: &mut routes,
-                aligned: &mut dummy_aligned,
+                routes: &mut ids,
+                aligned: &mut weights,
                 partials: &mut partials,
                 counters: &mut counters,
                 first: self.held.start,
                 held,
                 scale: self.scale,
-                phase: RouterPhase::RoutesOnly,
+                phase: RouterPhase::IdsWeights,
             })?;
-            drop((dummy_aligned, logits, partials, counters));
+            drop((logits, partials, counters));
         } else {
-            let mut logits = Tensor::temporary(&[tokens, experts], DType::F32);
-            call::<Gemm>(GemmArgs::nxk(x, &self.gate, &mut logits))?;
-            call::<Route>(RouteArgs {
-                logits: &logits,
-                bias: &self.bias,
-                scale: self.scale,
-                out: &mut routes,
-            })?;
-            drop(logits);
+            let mut routes = Tensor::temporary(&[tokens, 2 * top], DType::I32);
+            if use_router_overlap {
+                let grouping = Grouping::new(tokens * top, held);
+                let mut dummy_aligned = Tensor::temporary(&[grouping.elements()], DType::I32);
+                let mut logits = Tensor::temporary(&[tokens, experts], DType::F32);
+                let (mut partials, mut counters) = router_scratch();
+                call::<RouterOverlap>(RouterOverlapArgs {
+                    x,
+                    weight: &self.gate,
+                    bias: &self.bias,
+                    logits: &mut logits,
+                    routes: &mut routes,
+                    aligned: &mut dummy_aligned,
+                    partials: &mut partials,
+                    counters: &mut counters,
+                    first: self.held.start,
+                    held,
+                    scale: self.scale,
+                    phase: RouterPhase::RoutesOnly,
+                })?;
+                drop((dummy_aligned, logits, partials, counters));
+            } else {
+                let mut logits = Tensor::temporary(&[tokens, experts], DType::F32);
+                call::<Gemm>(GemmArgs::nxk(x, &self.gate, &mut logits))?;
+                call::<Route>(RouteArgs {
+                    logits: &logits,
+                    bias: &self.bias,
+                    scale: self.scale,
+                    out: &mut routes,
+                })?;
+                drop(logits);
+            }
+            launch_unpack_routes(
+                &routes,
+                (!self.identity_slots).then_some(&self.slots),
+                &mut ids,
+                &mut weights,
+            )?;
+            drop(routes);
         }
-
-        let mut ids = Tensor::temporary(&[tokens, top], DType::U32);
-        let mut weights = Tensor::temporary(&[tokens, top], DType::F32);
-        launch_unpack_routes(
-            &routes,
-            (!self.identity_slots).then_some(&self.slots),
-            &mut ids,
-            &mut weights,
-        )?;
-        drop(routes);
 
         // 2-4. Cross-rank token exchange + local routed experts + partial combine.
         //
@@ -1375,22 +1399,42 @@ impl Experts {
                 let live_opt = dispatched.live.is_bound().then_some(&dispatched.live);
                 let mut d_routes = Tensor::temporary(&[received, 2 * top], DType::I32);
                 let mut work_ctr = Tensor::temporary(&[64], DType::U32);
-                launch_pack_dispatched_routes(
-                    &dispatched.ids,
-                    &dispatched.weights,
-                    live_opt,
-                    &mut d_routes,
-                    Some(&mut work_ctr),
-                )?;
+                let expert_shards = (experts / held.max(1)).max(1);
+                let d_grouping = Grouping::for_sharded(received * top, held, expert_shards);
+                let pre_aligned =
+                    if matches!(top, 3 | 6) && held <= 512 && matches!(d_grouping.tile, 16 | 32) {
+                        let mut d_aligned = Tensor::temporary(&[d_grouping.elements()], DType::I32);
+                        launch_align_dispatched(
+                            &dispatched.ids,
+                            &dispatched.weights,
+                            live_opt,
+                            &mut d_routes,
+                            &mut d_aligned,
+                            Some(&mut work_ctr),
+                            self.held.start,
+                            d_grouping,
+                        )?;
+                        Some(d_aligned)
+                    } else {
+                        launch_pack_dispatched_routes(
+                            &dispatched.ids,
+                            &dispatched.weights,
+                            live_opt,
+                            &mut d_routes,
+                            Some(&mut work_ctr),
+                        )?;
+                        None
+                    };
                 self.run_exchanged_experts(
                     &dispatched.codes,
                     &dispatched.scales,
                     &d_routes,
+                    pre_aligned.as_ref(),
                     &mut work_ctr,
                     live_opt,
                     &mut dispatched.sums,
                 )?;
-                drop((d_routes, work_ctr));
+                drop((d_routes, pre_aligned, work_ctr));
             }
             collective::combine_quantized(dispatched, &mut routed_out)?;
         } else {
@@ -1435,6 +1479,7 @@ impl Experts {
                     &d_codes,
                     &d_scales,
                     &d_routes,
+                    None,
                     &mut work_ctr,
                     live_opt,
                     &mut dispatched.sums,
@@ -1484,6 +1529,7 @@ impl Experts {
         d_codes: &Tensor,
         d_scales: &Tensor,
         d_routes: &Tensor,
+        pre_aligned: Option<&Tensor>,
         work_ctr: &mut Tensor,
         live_opt: Option<&Tensor>,
         sums: &mut Tensor,
@@ -1494,20 +1540,27 @@ impl Experts {
         let intermediate = self.down.0.width() * 2;
         let expert_shards = (experts / held.max(1)).max(1);
         let d_grouping = Grouping::for_sharded(received * top, held, expert_shards);
-        let mut d_aligned = Tensor::temporary(&[d_grouping.elements()], DType::I32);
-        call::<Align>(AlignArgs {
-            routes: d_routes,
-            first: self.held.start,
-            held,
-            out: &mut d_aligned,
-        })?;
+        let owned_aligned;
+        let d_aligned = if let Some(aligned) = pre_aligned {
+            aligned
+        } else {
+            let mut a = Tensor::temporary(&[d_grouping.elements()], DType::I32);
+            call::<Align>(AlignArgs {
+                routes: d_routes,
+                first: self.held.start,
+                held,
+                out: &mut a,
+            })?;
+            owned_aligned = a;
+            &owned_aligned
+        };
         let mut h_codes = Tensor::temporary(&[d_grouping.capacity, intermediate], DType::Fp8);
         let mut h_scales =
             Tensor::temporary(&[d_grouping.capacity, intermediate / 32], DType::E8m0);
         call::<ExpertUp>(ExpertUpArgs {
             codes: d_codes,
             scales: d_scales,
-            aligned: &d_aligned,
+            aligned: d_aligned,
             routes: d_routes,
             up_gate: &self.up_gate.0,
             scale: &self.up_gate.1,
@@ -1521,12 +1574,12 @@ impl Experts {
         call::<ExpertDown>(ExpertDownArgs {
             h_codes: &h_codes,
             h_scales: &h_scales,
-            aligned: &d_aligned,
+            aligned: d_aligned,
             down: &self.down.0,
             scale: &self.down.1,
             out: &mut products,
         })?;
-        drop((h_codes, h_scales, d_aligned));
+        drop((h_codes, h_scales));
 
         launch_combine_masked(
             &products,

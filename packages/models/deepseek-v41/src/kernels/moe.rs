@@ -1360,6 +1360,63 @@ pub fn launch_pack_dispatched_routes(
     compute::launch(&module, Grid::linear(1), &mut args)
 }
 
+/// Fused Blackwell PDL post-dispatch pack + align kernel (`op = 8` for `tile == 16`, `op = 9` for
+/// `tile == 32`): zeroes `work_ctr[32]`, packs only live rows (`tok < live`) of `(ids, weights)`
+/// into `routes`, and builds `aligned` in a single global pass over live routes.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_align_dispatched(
+    ids: &Tensor,
+    weights: &Tensor,
+    live: Option<&Tensor>,
+    routes: &mut Tensor,
+    aligned: &mut Tensor,
+    work_ctr: Option<&mut Tensor>,
+    first: usize,
+    grouping: Grouping,
+) -> Result<()> {
+    let tokens = ids.len();
+    let top = ids.width();
+    if tokens == 0 {
+        return Ok(());
+    }
+    let op = match grouping.tile {
+        SMALL_TILE => 8usize,
+        LARGE_TILE => 9usize,
+        t => {
+            return Err(Error::new(format!(
+                "align_dispatched: unsupported grouping tile {t}"
+            )));
+        }
+    };
+    let module = compute::module(MOE_EXCHANGE_SM100, &[])?;
+    let mut args = [
+        Arg::Write(routes),
+        Arg::from(0usize),
+        Arg::Read(ids),
+        Arg::Read(weights),
+        match live {
+            Some(l) => Arg::Read(l),
+            None => Arg::from(0usize),
+        },
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::Write(aligned),
+        Arg::from(0usize),
+        match work_ctr {
+            Some(w) => Arg::Write(w),
+            None => Arg::from(0usize),
+        },
+        Arg::from(tokens),
+        Arg::from(grouping.capacity),
+        Arg::from(top),
+        Arg::from(first),
+        Arg::from(grouping.held),
+        Arg::from(grouping.tiles),
+        Arg::from(op),
+    ];
+    compute::launch(&module, Grid::linear(1), &mut args)
+}
+
 /// Fused Blackwell PDL post-dispatch kernel: packs `(ids, weights)` into `routes` (writing `-1`
 /// past `live`), zeroes `work_ctr[32]` for dynamic `ExpertUp`, and quantizes only live rows of
 /// `hidden` BF16 into `(codes, scales)` (bit-exact with `quantize_sm100`).

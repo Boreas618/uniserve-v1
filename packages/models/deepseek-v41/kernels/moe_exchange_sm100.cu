@@ -18,6 +18,11 @@
 // - `op = 4` (`remap_routes_sm100`): remaps `routes[:, 0..top]` in place via `slots [experts]`
 //   when `expert_order` permutes checkpoint expert ids.
 
+// - `op = 8/9` (`align_dispatched_sm100`): fused DEP post-dispatch pack + align (`block_m = 16/32`):
+//   zeroes `work_ctr[32]`, packs only live rows (`tok < live`) of `(ids, weights)` into `routes`,
+//   and computes `d_aligned` (`out_ptr`) in a single global pass via an SMEM local-expert cache,
+//   zeroing only `order_ptr[0..live_blocks*block_m)`.
+
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -367,7 +372,7 @@ __global__ void __launch_bounds__(128, 8) combine_masked_sm100(
 }
 
 template <int kTop, bool kOutF32>
-__global__ void __launch_bounds__(128, 8) combine_masked_f32_sm100(
+__global__ void __launch_bounds__(320, 2) combine_masked_f32_sm100(
     const float* __restrict__ products_ptr,
     const int32_t* __restrict__ routes_ptr,
     const float* __restrict__ shared_ptr,
@@ -387,73 +392,276 @@ __global__ void __launch_bounds__(128, 8) combine_masked_f32_sm100(
     live_ptr = launder_after_wait(live_ptr);
   }
 
-  const int64_t tok = static_cast<int64_t>(blockIdx.y);
-  const int64_t col8 = static_cast<int64_t>(blockIdx.x) * 128 + threadIdx.x;
-  const int64_t col = col8 * 8;
-  if (tok >= tokens || col >= hidden) {
-    asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
-    return;
+  int64_t effective = tokens;
+  if (live_ptr != nullptr) {
+    const int64_t live = static_cast<int64_t>(ld_global_u32(live_ptr));
+    if (live < effective) {
+      effective = live;
+    }
   }
 
-  if (live_ptr != nullptr && tok >= static_cast<int64_t>(ld_global_u32(live_ptr))) {
-    if constexpr (kOutF32) {
-      float* dst = static_cast<float*>(out_ptr) + tok * hidden + col;
-      *reinterpret_cast<float4*>(dst) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-      *reinterpret_cast<float4*>(dst + 4) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  const int64_t n_u4 = hidden >> 3;
+  const int tid = static_cast<int>(threadIdx.x);
+  // Under DEP (`shared_ptr == nullptr && live_ptr != nullptr`), `out_ptr` is `dispatched.sums`
+  // (`own->combined`), which `collective::combine` only reads at indices `< live`. Skipping
+  // trailing padding rows `[effective .. tokens)` avoids ~80% dead writes on capacity-padded steps.
+  const int64_t row_limit = (shared_ptr == nullptr && live_ptr != nullptr) ? effective : tokens;
+
+  __shared__ int32_t s_k[kTop];
+  __shared__ int32_t s_n;
+
+  for (int64_t tok = static_cast<int64_t>(blockIdx.x); tok < row_limit;
+       tok += static_cast<int64_t>(gridDim.x)) {
+    if (tok >= effective) {
+      for (int64_t col8 = tid; col8 < n_u4; col8 += 320) {
+        const int64_t col = col8 * 8;
+        if constexpr (kOutF32) {
+          float* dst = static_cast<float*>(out_ptr) + tok * hidden + col;
+          *reinterpret_cast<float4*>(dst) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+          *reinterpret_cast<float4*>(dst + 4) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        } else {
+          *reinterpret_cast<uint4*>(static_cast<__nv_bfloat16*>(out_ptr) + tok * hidden + col) =
+              make_uint4(0u, 0u, 0u, 0u);
+        }
+      }
+      continue;
+    }
+
+    if (tid < 32) {
+      bool hit = false;
+      if (tid < kTop) {
+        const int64_t local_e =
+            static_cast<int64_t>(ld_global_i32(routes_ptr + tok * (2 * kTop) + tid)) - first;
+        hit = (local_e >= 0 && local_e < held);
+      }
+      const uint32_t mask = __ballot_sync(0xFFFFFFFFu, hit);
+      if (hit) {
+        s_k[__popc(mask & ((1u << tid) - 1u))] = tid;
+      }
+      if (tid == 0) {
+        s_n = __popc(mask);
+      }
+    }
+    __syncthreads();
+
+    const int n_act = s_n;
+    if (n_act == 0 && shared_ptr == nullptr) {
+      for (int64_t col8 = tid; col8 < n_u4; col8 += 320) {
+        const int64_t col = col8 * 8;
+        if constexpr (kOutF32) {
+          float* dst = static_cast<float*>(out_ptr) + tok * hidden + col;
+          *reinterpret_cast<float4*>(dst) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+          *reinterpret_cast<float4*>(dst + 4) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        } else {
+          *reinterpret_cast<uint4*>(static_cast<__nv_bfloat16*>(out_ptr) + tok * hidden + col) =
+              make_uint4(0u, 0u, 0u, 0u);
+        }
+      }
     } else {
-      *reinterpret_cast<uint4*>(static_cast<__nv_bfloat16*>(out_ptr) + tok * hidden + col) =
-          make_uint4(0u, 0u, 0u, 0u);
+      for (int64_t col8 = tid; col8 < n_u4; col8 += 320) {
+        const int64_t col = col8 * 8;
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        if (shared_ptr != nullptr) {
+          const float4 s0 = ld_global_f4(shared_ptr + tok * hidden + col);
+          const float4 s1 = ld_global_f4(shared_ptr + tok * hidden + col + 4);
+          acc[0] = s0.x;
+          acc[1] = s0.y;
+          acc[2] = s0.z;
+          acc[3] = s0.w;
+          acc[4] = s1.x;
+          acc[5] = s1.y;
+          acc[6] = s1.z;
+          acc[7] = s1.w;
+        }
+        for (int i = 0; i < n_act; ++i) {
+          const float* row = products_ptr + (tok * kTop + s_k[i]) * hidden + col;
+          const float4 p0 = ld_global_f4(row);
+          const float4 p1 = ld_global_f4(row + 4);
+          acc[0] += p0.x;
+          acc[1] += p0.y;
+          acc[2] += p0.z;
+          acc[3] += p0.w;
+          acc[4] += p1.x;
+          acc[5] += p1.y;
+          acc[6] += p1.z;
+          acc[7] += p1.w;
+        }
+        if constexpr (kOutF32) {
+          float* dst = static_cast<float*>(out_ptr) + tok * hidden + col;
+          *reinterpret_cast<float4*>(dst) = make_float4(acc[0], acc[1], acc[2], acc[3]);
+          *reinterpret_cast<float4*>(dst + 4) = make_float4(acc[4], acc[5], acc[6], acc[7]);
+        } else {
+          __nv_bfloat162 packed[4] = {
+              __floats2bfloat162_rn(acc[0], acc[1]),
+              __floats2bfloat162_rn(acc[2], acc[3]),
+              __floats2bfloat162_rn(acc[4], acc[5]),
+              __floats2bfloat162_rn(acc[6], acc[7]),
+          };
+          *reinterpret_cast<uint4*>(static_cast<__nv_bfloat16*>(out_ptr) + tok * hidden + col) =
+              *reinterpret_cast<const uint4*>(packed);
+        }
+      }
     }
-    asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
-    return;
+    if (tok + static_cast<int64_t>(gridDim.x) < row_limit) {
+      __syncthreads();
+    }
+  }
+  asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
+}
+
+template <int kTop, int kBlockM>
+__global__ void __launch_bounds__(512, 1) align_dispatched_sm100(
+    const uint32_t* __restrict__ ids_ptr,
+    const float* __restrict__ weights_ptr,
+    const uint32_t* __restrict__ live_ptr,
+    int32_t* __restrict__ routes_ptr,
+    int32_t* __restrict__ out_ptr,
+    uint32_t* __restrict__ work_ctr_ptr,
+    int64_t tokens,
+    int64_t capacity,
+    int64_t block_count,
+    int64_t first,
+    int64_t held) {
+  static constexpr int64_t kMaxCachedRoutes = 4096;
+  __shared__ int32_t s_cnt[512];
+  __shared__ int32_t s_end[512];
+  __shared__ int32_t s_cur[512];
+  __shared__ int32_t s_wsum[16];
+  __shared__ int32_t s_total_padded;
+  __shared__ uint16_t s_local[kMaxCachedRoutes];
+
+  asm volatile("griddepcontrol.wait;" : : : "memory");
+  ids_ptr = launder_after_wait(ids_ptr);
+  weights_ptr = launder_after_wait(weights_ptr);
+  if (live_ptr != nullptr) {
+    live_ptr = launder_after_wait(live_ptr);
   }
 
-  float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-  if (shared_ptr != nullptr) {
-    const float4 s0 = ld_global_f4(shared_ptr + tok * hidden + col);
-    const float4 s1 = ld_global_f4(shared_ptr + tok * hidden + col + 4);
-    acc[0] = s0.x;
-    acc[1] = s0.y;
-    acc[2] = s0.z;
-    acc[3] = s0.w;
-    acc[4] = s1.x;
-    acc[5] = s1.y;
-    acc[6] = s1.z;
-    acc[7] = s1.w;
-  }
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
 
-  const int32_t* tok_routes = routes_ptr + tok * (2 * kTop);
+  if (tid == 0 && work_ctr_ptr != nullptr) {
+    work_ctr_ptr[32] = 0u;
+  }
+  if (tid < held) {
+    s_cnt[tid] = 0;
+  }
+  __syncthreads();
+
+  int64_t effective = tokens;
+  if (live_ptr != nullptr) {
+    const int64_t live = static_cast<int64_t>(ld_global_u32(live_ptr));
+    if (live < effective) {
+      effective = live;
+    }
+  }
+  const int64_t live_routes = effective * kTop;
+
+  for (int64_t at = tid; at < live_routes; at += 512) {
+    const int64_t tok = at / kTop;
+    const int64_t k = at - tok * kTop;
+    const int32_t id = static_cast<int32_t>(ld_global_u32(ids_ptr + at));
+    const int32_t wb = __float_as_int(ld_global_f32(weights_ptr + at));
+    const int64_t rbase = tok * (2 * kTop);
+    routes_ptr[rbase + k] = id;
+    routes_ptr[rbase + kTop + k] = wb;
+    const int32_t local = id - static_cast<int32_t>(first);
+    const bool hit = static_cast<uint32_t>(local) < static_cast<uint32_t>(held);
+    if (at < kMaxCachedRoutes) {
+      s_local[at] = hit ? static_cast<uint16_t>(local) : static_cast<uint16_t>(0xFFFFu);
+    }
+    if (hit) {
+      atomicAdd(&s_cnt[local], 1);
+    }
+  }
+  __syncthreads();
+
+  const int n_warps = static_cast<int>((held + 31) >> 5);
+  const int c = (tid < held) ? s_cnt[tid] : 0;
+  if (tid < held) {
+    out_ptr[tid] = c;
+  }
+  const int padded = ((c + kBlockM - 1) / kBlockM) * kBlockM;
+  int v = padded;
 #pragma unroll
-  for (int k = 0; k < kTop; ++k) {
-    const int64_t local_e = static_cast<int64_t>(ld_global_i32(tok_routes + k)) - first;
-    if (local_e >= 0 && local_e < held) {
-      const float* row = products_ptr + (tok * kTop + k) * hidden + col;
-      const float4 p0 = ld_global_f4(row);
-      const float4 p1 = ld_global_f4(row + 4);
-      acc[0] += p0.x;
-      acc[1] += p0.y;
-      acc[2] += p0.z;
-      acc[3] += p0.w;
-      acc[4] += p1.x;
-      acc[5] += p1.y;
-      acc[6] += p1.z;
-      acc[7] += p1.w;
+  for (int d = 1; d < 32; d <<= 1) {
+    const int u = __shfl_up_sync(0xFFFFFFFFu, v, d);
+    if (lane >= d) v += u;
+  }
+  if (tid < held) {
+    s_end[tid] = v;
+    s_cur[tid] = v - padded;
+  }
+  if (lane == 31 && warp < n_warps) {
+    s_wsum[warp] = v;
+  }
+  __syncthreads();
+
+  if (warp == 0) {
+    const int wv = (lane < n_warps) ? s_wsum[lane] : 0;
+    int inc = wv;
+#pragma unroll
+    for (int d = 1; d < 16; d <<= 1) {
+      const int u = __shfl_up_sync(0xFFFFFFFFu, inc, d);
+      if (lane >= d) inc += u;
+    }
+    if (lane < n_warps) {
+      s_wsum[lane] = inc - wv;
+    }
+    if (lane == n_warps - 1) {
+      s_total_padded = inc;
     }
   }
+  __syncthreads();
 
-  if constexpr (kOutF32) {
-    float* dst = static_cast<float*>(out_ptr) + tok * hidden + col;
-    *reinterpret_cast<float4*>(dst) = make_float4(acc[0], acc[1], acc[2], acc[3]);
-    *reinterpret_cast<float4*>(dst + 4) = make_float4(acc[4], acc[5], acc[6], acc[7]);
-  } else {
-    __nv_bfloat162 packed[4] = {
-        __floats2bfloat162_rn(acc[0], acc[1]),
-        __floats2bfloat162_rn(acc[2], acc[3]),
-        __floats2bfloat162_rn(acc[4], acc[5]),
-        __floats2bfloat162_rn(acc[6], acc[7]),
-    };
-    *reinterpret_cast<uint4*>(static_cast<__nv_bfloat16*>(out_ptr) + tok * hidden + col) =
-        *reinterpret_cast<const uint4*>(packed);
+  if (tid < held) {
+    const int off = s_wsum[warp];
+    s_cur[tid] += off;
+    s_end[tid] += off;
+  }
+  __syncthreads();
+
+  int32_t* order_ptr = out_ptr + held;
+  int32_t* blocks_ptr = out_ptr + held + capacity;
+  const int live_cap = s_total_padded;
+  const int live_blocks = live_cap / kBlockM;
+
+  for (int i = tid; i < live_cap; i += 512) {
+    order_ptr[i] = -1;
+  }
+  for (int b = tid; b < block_count; b += 512) {
+    if (b >= live_blocks) {
+      blocks_ptr[b] = -1;
+    } else {
+      const int row = b * kBlockM;
+      int lo = 0;
+      int hi = static_cast<int>(held) - 1;
+      while (lo < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (row < s_end[mid]) {
+          hi = mid;
+        } else {
+          lo = mid + 1;
+        }
+      }
+      blocks_ptr[b] = lo;
+    }
+  }
+  __syncthreads();
+
+  for (int64_t at = tid; at < live_routes; at += 512) {
+    uint32_t local;
+    if (at < kMaxCachedRoutes) {
+      local = static_cast<uint32_t>(s_local[at]);
+    } else {
+      local = static_cast<uint32_t>(
+          static_cast<int32_t>(ld_global_u32(ids_ptr + at)) - static_cast<int32_t>(first));
+    }
+    if (local < static_cast<uint32_t>(held)) {
+      const int pos = atomicAdd(&s_cur[local], 1);
+      order_ptr[pos] = static_cast<int32_t>(at);
+    }
   }
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
 }
@@ -518,8 +726,8 @@ int32_t validate(hlse_moe_exchange_call* call) {
   if (call->tokens < 0) {
     return fail(call, "moe_exchange: negative tokens");
   }
-  if (call->op < 0 || call->op > 7) {
-    return fail(call, "moe_exchange: op must be 0..=7");
+  if (call->op < 0 || call->op > 9) {
+    return fail(call, "moe_exchange: op must be 0..=9");
   }
   if (call->tokens == 0) {
     return 0;
@@ -571,6 +779,12 @@ int32_t validate(hlse_moe_exchange_call* call) {
     if ((reinterpret_cast<uintptr_t>(call->products_ptr) & 15u) != 0u ||
         (reinterpret_cast<uintptr_t>(call->out_ptr) & 7u) != 0u) {
       return fail(call, "moe_exchange op=7: alignment violation");
+    }
+  } else if (call->op == 8 || call->op == 9) {
+    if ((call->top != 3 && call->top != 6) || call->held <= 0 || call->held > 512 ||
+        call->hidden < 0 || call->experts < 0 || call->routes_ptr == nullptr ||
+        call->ids_ptr == nullptr || call->weights_ptr == nullptr || call->out_ptr == nullptr) {
+      return fail(call, "moe_exchange op=8/9: invalid align_dispatched shape or null pointers");
     }
   }
   return 0;
@@ -655,9 +869,8 @@ extern "C" int32_t hlse_launch(hlse_moe_exchange_call* call, void* raw_stream) {
         call->tokens,
         call->hidden);
   } else if (call->op == 5 || call->op == 6) {
-    const int64_t n_u4 = call->hidden >> 3;
-    const dim3 grid(static_cast<unsigned>((n_u4 + 127) / 128), static_cast<unsigned>(call->tokens),
-                    1);
+    const unsigned grid_x = static_cast<unsigned>(call->tokens < 296 ? call->tokens : 296);
+    const dim3 grid(grid_x, 1, 1);
     const bool out_f32 = (call->op == 5);
     auto fn = out_f32
                   ? ((call->top == 6) ? combine_masked_f32_sm100<6, true>
@@ -667,7 +880,7 @@ extern "C" int32_t hlse_launch(hlse_moe_exchange_call* call, void* raw_stream) {
     err = launch_pdl(
         fn,
         grid,
-        128,
+        320,
         stream,
         static_cast<const float*>(call->products_ptr),
         static_cast<const int32_t*>(call->routes_ptr),
@@ -710,10 +923,39 @@ extern "C" int32_t hlse_launch(hlse_moe_exchange_call* call, void* raw_stream) {
         call->tokens,
         call->hidden,
         call->top);
+  } else if (call->op == 8 || call->op == 9) {
+    const bool tile32 = (call->op == 9);
+    auto fn = tile32
+                  ? ((call->top == 6) ? align_dispatched_sm100<6, 32>
+                                      : align_dispatched_sm100<3, 32>)
+                  : ((call->top == 6) ? align_dispatched_sm100<6, 16>
+                                      : align_dispatched_sm100<3, 16>);
+    err = launch_pdl(
+        fn,
+        dim3(1, 1, 1),
+        512,
+        stream,
+        static_cast<const uint32_t*>(call->ids_ptr),
+        static_cast<const float*>(call->weights_ptr),
+        static_cast<const uint32_t*>(call->live_ptr),
+        static_cast<int32_t*>(call->routes_ptr),
+        static_cast<int32_t*>(call->out_ptr),
+        static_cast<uint32_t*>(call->work_ctr_ptr),
+        call->tokens,
+        call->hidden,
+        call->experts,
+        call->first,
+        call->held);
   }
 
   if (err != cudaSuccess) {
     return fail(call, cudaGetErrorString(err));
+  } else if (call->op == 8 || call->op == 9) {
+    if ((call->top != 3 && call->top != 6) || call->held <= 0 || call->held > 512 ||
+        call->hidden < 0 || call->experts < 0 || call->routes_ptr == nullptr ||
+        call->ids_ptr == nullptr || call->weights_ptr == nullptr || call->out_ptr == nullptr) {
+      return fail(call, "moe_exchange op=8/9: invalid align_dispatched shape or null pointers");
+    }
   }
   return 0;
 }

@@ -3419,8 +3419,8 @@ __device__ __forceinline__ void router_route_align_redux_4w_coop_impl(
   ROUTER_PDL_WAIT();
 
   // Cooperatively fill `order_ptr[0..capacity-1] = -1` across ALL CTAs before the atomic barrier
-  // (route-only calls pass no `aligned_ptr` and build no tile layout).
-  if (aligned_ptr != nullptr) {
+  // (route-only `aligned_ptr == nullptr` and direct `(ids, weights)` `block_count < 0` skip it).
+  if (aligned_ptr != nullptr && block_count >= 0) {
     int32_t* order_ptr = aligned_ptr + held;
     const int gid = static_cast<int>(blockIdx.x) * kThreads + tid;
     const int gstr = static_cast<int>(gridDim.x) * kThreads;
@@ -3499,15 +3499,23 @@ __device__ __forceinline__ void router_route_align_redux_4w_coop_impl(
     }
     if (lane < kTop) {
       const float inv_scale = scale / (wsum + 1e-20f);
-      st_relaxed_gpu_i32(routes_ptr + static_cast<int64_t>(tok) * (2 * kTop) + lane, my_chosen);
-      st_relaxed_gpu_i32(routes_ptr + static_cast<int64_t>(tok) * (2 * kTop) + kTop + lane,
-                         __float_as_int(my_sc * inv_scale));
+      if (block_count < 0) {
+        st_relaxed_gpu_i32(routes_ptr + static_cast<int64_t>(tok) * kTop + lane, my_chosen);
+        st_relaxed_gpu_i32(aligned_ptr + static_cast<int64_t>(tok) * kTop + lane,
+                           __float_as_int(my_sc * inv_scale));
+      } else {
+        st_relaxed_gpu_i32(routes_ptr + static_cast<int64_t>(tok) * (2 * kTop) + lane, my_chosen);
+        st_relaxed_gpu_i32(routes_ptr + static_cast<int64_t>(tok) * (2 * kTop) + kTop + lane,
+                           __float_as_int(my_sc * inv_scale));
+      }
     }
   }
 
-  // A route-only call (no `aligned_ptr`) ends with its rows: the routes reach the next kernel at
-  // this grid's completion, so no last-CTA arrival is needed.
-  if (aligned_ptr == nullptr) {
+  // A route-only (`aligned_ptr == nullptr`) or direct `(ids, weights)` (`block_count < 0`) call
+  // ends right after its row stores and releases dependent grids via PDL.
+  if (aligned_ptr == nullptr || block_count < 0) {
+    __syncthreads();
+    ROUTER_PDL_RELEASE();
     return;
   }
 
@@ -3622,7 +3630,7 @@ __device__ __forceinline__ void router_route_align_redux_1w_e128_coop_impl(
 
   ROUTER_PDL_WAIT();
 
-  if (aligned_ptr != nullptr) {
+  if (aligned_ptr != nullptr && block_count >= 0) {
     int32_t* order_ptr = aligned_ptr + held;
     const int gid = static_cast<int>(blockIdx.x) * kThreads + tid;
     const int gstr = static_cast<int>(gridDim.x) * kThreads;
@@ -3685,15 +3693,23 @@ __device__ __forceinline__ void router_route_align_redux_1w_e128_coop_impl(
 
     if (lane < kTop) {
       const float inv_scale = scale / (wsum + 1e-20f);
-      st_relaxed_gpu_i32(routes_ptr + static_cast<int64_t>(tok) * (2 * kTop) + lane, my_chosen);
-      st_relaxed_gpu_i32(routes_ptr + static_cast<int64_t>(tok) * (2 * kTop) + kTop + lane,
-                         __float_as_int(my_sc * inv_scale));
+      if (block_count < 0) {
+        st_relaxed_gpu_i32(routes_ptr + static_cast<int64_t>(tok) * kTop + lane, my_chosen);
+        st_relaxed_gpu_i32(aligned_ptr + static_cast<int64_t>(tok) * kTop + lane,
+                           __float_as_int(my_sc * inv_scale));
+      } else {
+        st_relaxed_gpu_i32(routes_ptr + static_cast<int64_t>(tok) * (2 * kTop) + lane, my_chosen);
+        st_relaxed_gpu_i32(routes_ptr + static_cast<int64_t>(tok) * (2 * kTop) + kTop + lane,
+                           __float_as_int(my_sc * inv_scale));
+      }
     }
   }
 
-  // A route-only call (no `aligned_ptr`) ends with its rows: the routes reach the next kernel at
-  // this grid's completion, so no last-CTA arrival is needed.
-  if (aligned_ptr == nullptr) {
+  // A route-only (`aligned_ptr == nullptr`) or direct `(ids, weights)` (`block_count < 0`) call
+  // ends right after its row stores and releases dependent grids via PDL.
+  if (aligned_ptr == nullptr || block_count < 0) {
+    __syncthreads();
+    ROUTER_PDL_RELEASE();
     return;
   }
 
@@ -4591,7 +4607,8 @@ __device__ __forceinline__ void router_gate_route_cluster_impl(
   // phase 7) gathers the rows' ids like the tile layout does, but CTA 0 writes the 8-row routed
   // chain's route record (routed_route.cuh) into `aligned` instead: upstream's gate_route slot,
   // the same Build over the same ids as the chain's own route kernel, which it then skips.
-  const bool align = aligned != nullptr;
+  const bool unpack_out = (block_count < 0);
+  const bool align = (aligned != nullptr) && !unpack_out;
 
   // Pre-wait setup overlapped with `router_mma` via early PDL release.
   if (align && rank == 0u) {
@@ -4687,11 +4704,17 @@ __device__ __forceinline__ void router_gate_route_cluster_impl(
     }
     if (lane < kTop) {
       const float inv_scale = scale / (wsum + 1e-20f);
-      st_relaxed_gpu_i32(routes + static_cast<int64_t>(row) * (2 * kTop) + lane, my_chosen);
-      st_relaxed_gpu_i32(routes + static_cast<int64_t>(row) * (2 * kTop) + kTop + lane,
-                         __float_as_int(my_sc * inv_scale));
-      if (rank == 0u) {
-        s_row_ids[lane] = my_chosen;
+      if (unpack_out) {
+        st_relaxed_gpu_i32(routes + static_cast<int64_t>(row) * kTop + lane, my_chosen);
+        st_relaxed_gpu_i32(aligned + static_cast<int64_t>(row) * kTop + lane,
+                           __float_as_int(my_sc * inv_scale));
+      } else {
+        st_relaxed_gpu_i32(routes + static_cast<int64_t>(row) * (2 * kTop) + lane, my_chosen);
+        st_relaxed_gpu_i32(routes + static_cast<int64_t>(row) * (2 * kTop) + kTop + lane,
+                           __float_as_int(my_sc * inv_scale));
+        if (rank == 0u) {
+          s_row_ids[lane] = my_chosen;
+        }
       }
     }
   } else if (align && rank == 0u && record != 0) {
@@ -5409,7 +5432,8 @@ cudaError_t launch_route_align_multi_sk(const hlse_router_overlap_call* call,
                                         uint32_t* done_cnt,
                                         int device,
                                         cudaStream_t stream,
-                                        bool route_only) {
+                                        bool route_only,
+                                        bool unpack_out = false) {
   const auto* bias = static_cast<const float*>(call->bias);
   int32_t* routes = call->routes;
   int32_t* aligned = call->aligned;
@@ -5502,14 +5526,17 @@ cudaError_t launch_route_align_multi_sk(const hlse_router_overlap_call* call,
       }
     }
     // Every `redux` kernel here but the 1-CTA `tokens <= 8` wide-expert one skips the layout
-    // when `aligned` is null.
-    if (route_only && (experts <= 128 || tokens > 8)) {
+    // when `aligned` is null (`phase = 6`) or writes `(ids, weights)` directly (`phase = 8`).
+    int32_t eff_block_count = block_count;
+    if (unpack_out && (experts <= 128 || tokens > 8)) {
+      eff_block_count = -1;
+    } else if (route_only && (experts <= 128 || tokens > 8)) {
       aligned = nullptr;
     }
     return launch_pdl(
         fn, grid, threads, 0, stream,
         data_ptr, bias, done_cnt, routes, aligned,
-        tokens, experts, stride_n, splits, first, held, capacity, block_count, scale);
+        tokens, experts, stride_n, splits, first, held, capacity, eff_block_count, scale);
   }
 
   if (mw2) {
@@ -5723,7 +5750,8 @@ cudaError_t launch_router_pipeline(const hlse_router_overlap_call* call,
                                    int device,
                                    bool allow_tcgen05,
                                    bool route_only,
-                                   bool record = false) {
+                                   bool record = false,
+                                   bool unpack_out = false) {
   const auto* x = static_cast<const __nv_bfloat16*>(call->x);
   const auto* w = static_cast<const __nv_bfloat16*>(call->weight);
   const auto* bias = static_cast<const float*>(call->bias);
@@ -5759,8 +5787,9 @@ cudaError_t launch_router_pipeline(const hlse_router_overlap_call* call,
                                    : router_gate_route_cluster_e384_t3;
         return launch_pdl_cluster(
             route_fn, dim3(static_cast<unsigned>(m), 1u, 1u), 384, m, stream,
-            static_cast<const float*>(logit_buf), bias, routes, route_only ? nullptr : aligned,
-            m, first, held, capacity, block_count, scale, record ? 1 : 0);
+            static_cast<const float*>(logit_buf), bias, routes,
+            (route_only && !unpack_out) ? nullptr : aligned,
+            m, first, held, capacity, unpack_out ? -1 : block_count, scale, record ? 1 : 0);
       } else {
         err = launch_pdl_cluster(
             router_mma_cluster_e128_k5120_w4_c5,
@@ -5773,8 +5802,9 @@ cudaError_t launch_router_pipeline(const hlse_router_overlap_call* call,
                                    : router_gate_route_cluster_e128_t3;
         return launch_pdl_cluster(
             route_fn, dim3(static_cast<unsigned>(m), 1u, 1u), 128, m, stream,
-            static_cast<const float*>(logit_buf), bias, routes, route_only ? nullptr : aligned,
-            m, first, held, capacity, block_count, scale, record ? 1 : 0);
+            static_cast<const float*>(logit_buf), bias, routes,
+            (route_only && !unpack_out) ? nullptr : aligned,
+            m, first, held, capacity, unpack_out ? -1 : block_count, scale, record ? 1 : 0);
       }
     }
   }
@@ -5855,7 +5885,7 @@ cudaError_t launch_router_pipeline(const hlse_router_overlap_call* call,
         }
         return launch_route_align_multi_sk(
             call, scratch->partials, n_pad, splits, scratch->done_cnt + 1, device, stream,
-            route_only);
+            route_only, unpack_out);
       }
     }
 
@@ -5927,7 +5957,7 @@ cudaError_t launch_router_pipeline(const hlse_router_overlap_call* call,
     }
     return launch_route_align_multi_sk(
         call, scratch->partials, n_pad, splits, scratch->done_cnt + 1, device, stream,
-        route_only);
+        route_only, unpack_out);
   }
 
   cudaError_t status =
@@ -6044,16 +6074,29 @@ extern "C" int32_t hlse_launch(hlse_router_overlap_call* call, void* raw_stream)
                : fail(call->error, sizeof(call->error), cudaGetErrorString(status));
   }
 
-  if (call->phase == 2 || call->phase == 6) {
-    // Phase 6 is phase 2 without the tile layout: its caller consumes `routes` alone.
-    const cudaError_t status =
-        launch_router_pipeline(call, scratch_ptr, stream, device, true, call->phase == 6);
+  if (call->phase == 2 || call->phase == 6 || call->phase == 8) {
+    // Phase 6 writes packed `routes` without `aligned`; phase 8 writes unpacked `(ids, weights)`
+    // directly into `(call->routes, call->aligned)` for `DEP` (`collective::dispatch`).
+    if (call->phase == 8) {
+      const bool bias_aligned = (reinterpret_cast<uintptr_t>(call->bias) & 15u) == 0u;
+      const bool low_batch_ok = call->tokens <= 8 && call->hidden == 5120 &&
+                                (call->experts == 384 || call->experts == 128);
+      const bool mid_batch_ok = call->tokens > 8 && (call->hidden % 64) == 0 &&
+                                (call->experts & 7) == 0 && bias_aligned;
+      if (call->routes == nullptr || call->aligned == nullptr ||
+          (!low_batch_ok && !mid_batch_ok)) {
+        return fail(call->error, sizeof(call->error),
+                    "router_overlap_sm100 phase=8 shape or alignment unsupported");
+      }
+    }
+    const cudaError_t status = launch_router_pipeline(
+        call, scratch_ptr, stream, device, true, call->phase == 6, false, call->phase == 8);
     return status == cudaSuccess
                ? 0
                : fail(call->error, sizeof(call->error), cudaGetErrorString(status));
   }
 
-  return fail(call->error, sizeof(call->error), "router_overlap_sm100 takes phase 0, 2, 3, 4, 5, 6 or 7");
+  return fail(call->error, sizeof(call->error), "router_overlap_sm100 takes phase 0, 2, 3, 4, 5, 6, 7 or 8");
 }
 
 /// The module's plan entry (`hlse_plan.h`): the host work a launch does first on the current

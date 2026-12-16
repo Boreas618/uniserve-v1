@@ -31,6 +31,9 @@ pub enum RouterPhase {
     /// Main-stream `gate + route` at small batches whose one-cluster top-k also writes the routed
     /// chain's route record into `aligned`.
     RouteRecord = 7,
+    /// Main-stream `gate + route` writing unpacked `(ids, weights)` directly into
+    /// `(routes, aligned)` for `DEP` (`collective::dispatch`) without an intermediate pack/unpack.
+    IdsWeights = 8,
 }
 
 impl RouterPhase {
@@ -45,6 +48,7 @@ impl RouterPhase {
             5 => Ok(Self::OverlapSplitKReduce),
             6 => Ok(Self::RoutesOnly),
             7 => Ok(Self::RouteRecord),
+            8 => Ok(Self::IdsWeights),
             other => Err(Error::new(format!("unknown router_overlap phase {other}"))),
         }
     }
@@ -151,11 +155,20 @@ fn router_call(a: RouterOverlapArgs<'_>, phase: RouterPhase) -> Option<Vec<Arg<'
     let tokens = a.x.len();
     let hidden = a.x.width();
     let experts = a.weight.len();
-    let top = a.routes.width() / 2;
+    let top = if phase == RouterPhase::IdsWeights {
+        a.routes.width()
+    } else {
+        a.routes.width() / 2
+    };
     if tokens == 0 || a.held == 0 {
         return None;
     }
     let grouping = Grouping::new(tokens * top, a.held);
+    let block_count: i64 = if phase == RouterPhase::IdsWeights {
+        -1
+    } else {
+        grouping.tiles as i64
+    };
     Some(vec![
         Arg::Read(a.x),
         Arg::Read(a.weight),
@@ -172,7 +185,7 @@ fn router_call(a: RouterOverlapArgs<'_>, phase: RouterPhase) -> Option<Vec<Arg<'
         Arg::from(a.first),
         Arg::from(a.held),
         Arg::from(grouping.capacity),
-        Arg::from(grouping.tiles),
+        Arg::from(block_count),
         Arg::from(grouping.tile),
         Arg::from(phase as usize),
         Arg::from(a.scale),
