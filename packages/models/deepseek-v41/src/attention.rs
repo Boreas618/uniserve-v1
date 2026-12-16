@@ -535,6 +535,11 @@ impl Attention {
         self.compressor.is_some() || self.indexer.is_some()
     }
 
+    /// Whether `wq_kv` dispatches to `DeepGemmLinear` (consuming MN-major U32 scales) at `rows`.
+    pub fn wq_kv_uses_deepgemm(&self, rows: usize) -> Result<bool> {
+        self.wq_kv.uses_deepgemm(rows)
+    }
+
     /// Attention over pre-quantized `(x, x_codes, x_scales)` ([`NormQuant`]), returning this TP
     /// rank's pre-allreduce output as [`Partial`] so the caller can fuse `AllReduce` into
     /// hyper-connection post+reduce+norm+quant. Invokes `before_out` right before `wo_b` (after

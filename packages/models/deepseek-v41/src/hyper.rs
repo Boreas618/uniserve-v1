@@ -26,9 +26,10 @@ use crate::kernels::{
     HcPostArgs, HcPostReduceNormQuant, HcPostReduceNormQuantArgs, HcReduce, HcReduceArgs,
     HcReduceNormQuant, HcReduceNormQuantArgs, LamportAllGatherI32, LamportAllGatherI32Args,
     LamportAllReduce, LamportAllReduceArgs, LamportReduceArgmax, LamportReduceArgmaxArgs,
-    MEGA_MOE_MAX_TOKENS, MegaMoeInputOffsets, capability_at_least, lamport_hc_fits,
-    launch_add_bf16_f32, launch_hc_post_reduce_norm_stage_mega, narrow_spread_split,
-    spread_is_overlapped, start_hc_mix,
+    MEGA_MOE_MAX_TOKENS, MegaMhcOpArgs, MegaMoeInputOffsets, capability_at_least, lamport_hc_fits,
+    launch_add_bf16_f32, launch_hc_post_reduce_norm_stage_mega, launch_mega_mhc,
+    mega_mhc_num_splits, mega_mhc_scratch_bytes, narrow_spread_split, spread_is_overlapped,
+    start_hc_mix, supports_mega_mhc,
 };
 use crate::linear::quantize;
 
@@ -63,11 +64,55 @@ impl Connection {
     }
 }
 
-/// A connection's weights for a token's streams: `pre`, `post` and `comb`, FP32 `[tokens, (2 +
-/// hc) · hc]`.
+/// Backing layout of [`HcMixes`]: either packed `[tokens, 24]` FP32 (from `HcMix` /
+/// `hc_spread_overlap`) or split `[tokens, 4] / [tokens, 4] / [tokens, 16]` FP32 (direct output
+/// of Blackwell `sm100_mega_mhc_impl`, consumed zero-copy by the next boundary).
+enum HcMixStorage {
+    Packed(Tensor),
+    Split {
+        pre: Tensor,
+        post: Tensor,
+        comb: Tensor,
+    },
+}
+
+enum PackedWeights<'a> {
+    Borrowed(&'a Tensor),
+    Owned(Tensor),
+}
+
+impl PackedWeights<'_> {
+    fn as_tensor(&self) -> &Tensor {
+        match self {
+            Self::Borrowed(t) => t,
+            Self::Owned(t) => t,
+        }
+    }
+}
+
+/// A connection's weights for a token's streams: `pre`, `post` and `comb`.
 pub struct HcMixes {
-    weights: Tensor,
+    storage: HcMixStorage,
     partial: Option<Tensor>,
+}
+
+impl HcMixes {
+    fn packed_weights(&self) -> Result<PackedWeights<'_>> {
+        match &self.storage {
+            HcMixStorage::Packed(weights) => Ok(PackedWeights::Borrowed(weights)),
+            HcMixStorage::Split { pre, post, comb } => {
+                let out = layers::ops::concat(&[pre, post, comb], 1)?;
+                Ok(PackedWeights::Owned(out))
+            }
+        }
+    }
+
+    fn mega_mhc_inputs(&self) -> (&Tensor, &Tensor, &Tensor, usize, usize, usize, usize, usize) {
+        match &self.storage {
+            HcMixStorage::Packed(weights) => (weights, weights, weights, 96, 96, 96, 16, 32),
+            HcMixStorage::Split { pre, post, comb } => (pre, post, comb, 16, 16, 64, 0, 0),
+        }
+    }
 }
 
 /// Pre-normalized BF16 sublayer input alongside its per-32 MXFP8 `(codes, scales)`.
@@ -205,7 +250,7 @@ impl Streams {
             let (runs, _) = narrow_spread_split(h.len(), width)?;
             let partial = Tensor::temporary(&[runs, h.len(), padded], DType::F32);
             return Ok(HcMixes {
-                weights,
+                storage: HcMixStorage::Packed(weights),
                 partial: Some(partial),
             });
         }
@@ -221,7 +266,7 @@ impl Streams {
             out: &mut weights,
         })?;
         Ok(HcMixes {
-            weights,
+            storage: HcMixStorage::Packed(weights),
             partial: None,
         })
     }
@@ -239,6 +284,9 @@ impl Streams {
         let Some(partial) = spread.partial.as_mut() else {
             return Ok(None);
         };
+        let HcMixStorage::Packed(weights) = &mut spread.storage else {
+            return Ok(None);
+        };
         start_hc_mix(HcMixOverlapArgs {
             x: h,
             weight: &connection.weight,
@@ -248,7 +296,7 @@ impl Streams {
             norm_eps: self.config.norm_eps,
             eps: self.config.eps,
             partial,
-            out: &mut spread.weights,
+            out: weights,
         })
         .map(Some)
     }
@@ -257,9 +305,10 @@ impl Streams {
     /// `pre`, or the first stream for none: `[tokens, hidden]` BF16.
     pub fn read(&self, h: &Tensor, pre: Option<&HcMixes>) -> Result<Tensor> {
         let mut x = Tensor::temporary(&[h.len(), h.width()], h.dtype());
+        let packed = pre.map(HcMixes::packed_weights).transpose()?;
 
         call::<HcReduce>(HcReduceArgs {
-            weights: pre.map_or(h, |spread| &spread.weights),
+            weights: packed.as_ref().map_or(h, PackedWeights::as_tensor),
             x: h,
             first: usize::from(pre.is_none()),
             out: &mut x,
@@ -296,10 +345,11 @@ impl Streams {
             } else {
                 Tensor::temporary(&[tokens, width / 32], DType::E8m0)
             };
+            let packed = pre.map(HcMixes::packed_weights).transpose()?;
             // The first sublayer has no spread and reads the first stream alone.
             call::<HcReduceNormQuant>(HcReduceNormQuantArgs {
                 h,
-                weights: pre.map(|spread| &spread.weights),
+                weights: packed.as_ref().map(PackedWeights::as_tensor),
                 gamma: norm.weight(),
                 eps: norm.eps(),
                 x_out: &mut x,
@@ -320,11 +370,12 @@ impl Streams {
     /// (fusing `cast(F32 -> BF16) + hc_post` when `f` is FP32 from `all_reduce`).
     pub fn write(&self, f: &Tensor, h: &Tensor, spread: &HcMixes) -> Result<Tensor> {
         let mut out = h.like();
+        let packed = spread.packed_weights()?;
 
         call::<HcPost>(HcPostArgs {
             f,
             residual: h,
-            weights: &spread.weights,
+            weights: packed.as_tensor(),
             out: &mut out,
         })?;
         Ok(out)
@@ -401,12 +452,13 @@ impl Streams {
         } else {
             Tensor::temporary(&[tokens, width / 32], DType::E8m0)
         };
+        let packed = spread.packed_weights()?;
         if let Some(add_f32) = add_f32 {
             call::<HcPostAddReduceNormQuant>(HcPostAddReduceNormQuantArgs {
                 f: f_bf16,
                 add_f32,
                 residual: h,
-                weights: &spread.weights,
+                weights: packed.as_tensor(),
                 gamma: norm.weight(),
                 eps: norm.eps(),
                 h_out: &mut h_out,
@@ -418,7 +470,7 @@ impl Streams {
             call::<HcPostReduceNormQuant>(HcPostReduceNormQuantArgs {
                 f: f_bf16,
                 residual: h,
-                weights: &spread.weights,
+                weights: packed.as_tensor(),
                 gamma: norm.weight(),
                 eps: norm.eps(),
                 h_out: &mut h_out,
@@ -510,10 +562,11 @@ impl Streams {
         let f_bf16 = cast_f.as_ref().unwrap_or(f);
         let mut h_out = h.like();
         let mut x_out = Tensor::temporary(&[tokens, width], DType::Bf16);
+        let packed = spread.packed_weights()?;
         launch_hc_post_reduce_norm_stage_mega(
             f_bf16,
             h,
-            &spread.weights,
+            packed.as_tensor(),
             norm.weight(),
             norm.eps(),
             &mut h_out,
@@ -523,6 +576,230 @@ impl Streams {
             offsets,
         )?;
         Ok(Some((h_out, x_out)))
+    }
+
+    /// Persistent Blackwell `sm_100a` Mega-mHC boundary (`sm100_mega_mhc_impl`) targeting
+    /// DeepGEMM MegaMoE: fuses `hc_post + next_connection mix/Sinkhorn + hc_reduce + rms_norm +
+    /// MXFP8/UTCCP staging into sym.unicast` into one single kernel with zero side-stream
+    /// `hc_mix` launches and zero per-launch barrier memsets.
+    pub fn write_and_read_norm_mega_mhc_stage_mega(
+        &self,
+        f: &Tensor,
+        h: &Tensor,
+        spread: &HcMixes,
+        next: (&Connection, &RmsNorm),
+        sym: &mut collective::Symmetric,
+        offsets: MegaMoeInputOffsets,
+    ) -> Result<Option<(Tensor, Tensor, HcMixes)>> {
+        let (next_connection, norm) = next;
+        let (tokens, width) = (h.len(), h.width());
+        if tokens == 0
+            || tokens > MEGA_MOE_MAX_TOKENS
+            || !matches!(f.dtype(), DType::Bf16 | DType::F32)
+            || h.dtype() != DType::Bf16
+            || norm.weight().dtype() != DType::Bf16
+            || !supports_mega_mhc(tokens, self.config.streams.streams, width)?
+        {
+            return Ok(None);
+        }
+        let cast_f = if f.dtype() == DType::F32 {
+            Some(f.to_dtype(DType::Bf16)?)
+        } else {
+            None
+        };
+        let f_bf16 = cast_f.as_ref().unwrap_or(f);
+        let sms = crate::kernels::device_sms()?;
+        let splits = mega_mhc_num_splits(tokens, width, sms);
+        let scratch_bytes = mega_mhc_scratch_bytes(tokens, splits);
+
+        let mut h_out = h.like();
+        let mut x_out = Tensor::temporary(&[tokens, width], DType::Bf16);
+        let mut new_pre = Tensor::temporary(&[tokens, 4], DType::F32);
+        let mut new_post = Tensor::temporary(&[tokens, 4], DType::F32);
+        let mut new_comb = Tensor::temporary(&[tokens, 16], DType::F32);
+        let mut scratch = Tensor::temporary(&[scratch_bytes], DType::U8);
+
+        let (
+            prev_mix,
+            post_mix,
+            comb_mix,
+            prev_stride,
+            post_stride,
+            comb_stride,
+            post_off,
+            comb_off,
+        ) = spread.mega_mhc_inputs();
+        launch_mega_mhc(MegaMhcOpArgs {
+            x: f_bf16,
+            residual: h,
+            prev_mix,
+            post_mix,
+            comb_mix,
+            fn_weight: &next_connection.weight,
+            mix_scales: &next_connection.scale,
+            mix_bases: &next_connection.base,
+            norm_weight: norm.weight(),
+            new_residual: &mut h_out,
+            new_prev_mix: &mut new_pre,
+            new_post_mix: &mut new_post,
+            new_comb_mix: &mut new_comb,
+            y_bf16: &mut x_out,
+            y_fp8: Some(&mut sym.unicast),
+            y_primary_sf: None,
+            y_shared_sf: None,
+            scratch: &mut scratch,
+            prev_stride_bytes: prev_stride,
+            post_stride_bytes: post_stride,
+            comb_stride_bytes: comb_stride,
+            post_byte_offset: post_off,
+            comb_byte_offset: comb_off,
+            y_primary_sf_stride_token: width / 128,
+            y_primary_sf_stride_word: 1,
+            y_shared_sf_stride_word: offsets.shared_sf_tokens,
+            y_fp8_byte_offset: offsets.input_token_bytes,
+            y_primary_sf_byte_offset: offsets.input_sf_bytes,
+            y_shared_sf_byte_offset: offsets.shared_l1_sf_bytes,
+            store_bf16: 1,
+            store_fp8: 1,
+            sf_block_m: offsets.block_m,
+            sinkhorn_iters: self.config.iterations,
+            hc_norm_eps: self.config.norm_eps,
+            hc_pre_eps: self.config.eps,
+            hc_post_scale: 2.0,
+            sinkhorn_eps: self.config.eps,
+            norm_eps: norm.eps(),
+            norm_scale: 1.0,
+        })?;
+        drop(scratch);
+        let next_spread = HcMixes {
+            storage: HcMixStorage::Split {
+                pre: new_pre,
+                post: new_post,
+                comb: new_comb,
+            },
+            partial: None,
+        };
+        Ok(Some((h_out, x_out, next_spread)))
+    }
+
+    /// Persistent Blackwell `sm_100a` Mega-mHC boundary (`sm100_mega_mhc_impl`) emitting standalone
+    /// MXFP8 `(codes, scales)` (either DeepGEMM MN-major `U32 [hidden/128, aligned_m]` when
+    /// `mn_major_u32_scales` is set, or row-major `E8m0 [tokens, hidden/32]` for `BlockLinear`)
+    /// alongside `next_connection`'s fused `(pre, post, comb)` spread.
+    pub fn write_and_read_norm_mega_mhc_quant(
+        &self,
+        f: &Tensor,
+        h: &Tensor,
+        spread: &HcMixes,
+        next: (&Connection, &RmsNorm),
+        skip_x_out: bool,
+        mn_major_u32_scales: bool,
+    ) -> Result<Option<(Tensor, NormQuant, HcMixes)>> {
+        let (next_connection, norm) = next;
+        let (tokens, width) = (h.len(), h.width());
+        if tokens == 0
+            || !matches!(f.dtype(), DType::Bf16 | DType::F32)
+            || h.dtype() != DType::Bf16
+            || norm.weight().dtype() != DType::Bf16
+            || !supports_mega_mhc(tokens, self.config.streams.streams, width)?
+        {
+            return Ok(None);
+        }
+        let cast_f = if f.dtype() == DType::F32 {
+            Some(f.to_dtype(DType::Bf16)?)
+        } else {
+            None
+        };
+        let f_bf16 = cast_f.as_ref().unwrap_or(f);
+        let sms = crate::kernels::device_sms()?;
+        let splits = mega_mhc_num_splits(tokens, width, sms);
+        let scratch_bytes = mega_mhc_scratch_bytes(tokens, splits);
+
+        let mut h_out = h.like();
+        // `sm100_mega_mhc_impl` always materializes intermediate `x1` into `y_bf16` even when
+        // `store_bf16 == 0` skips the final normalized BF16 writeback.
+        let mut x_out = Tensor::temporary(&[tokens, width], DType::Bf16);
+        let mut codes = Tensor::temporary(&[tokens, width], DType::Fp8);
+        let (mut scales, stride_token, stride_word) = if mn_major_u32_scales {
+            let aligned_rows = tokens.next_multiple_of(128);
+            (
+                Tensor::temporary(&[width / 128, aligned_rows], DType::U32),
+                1usize,
+                aligned_rows,
+            )
+        } else {
+            (
+                Tensor::temporary(&[tokens, width / 32], DType::E8m0),
+                width / 128,
+                1usize,
+            )
+        };
+        let mut new_pre = Tensor::temporary(&[tokens, 4], DType::F32);
+        let mut new_post = Tensor::temporary(&[tokens, 4], DType::F32);
+        let mut new_comb = Tensor::temporary(&[tokens, 16], DType::F32);
+        let mut scratch = Tensor::temporary(&[scratch_bytes], DType::U8);
+
+        let (
+            prev_mix,
+            post_mix,
+            comb_mix,
+            prev_stride,
+            post_stride,
+            comb_stride,
+            post_off,
+            comb_off,
+        ) = spread.mega_mhc_inputs();
+        launch_mega_mhc(MegaMhcOpArgs {
+            x: f_bf16,
+            residual: h,
+            prev_mix,
+            post_mix,
+            comb_mix,
+            fn_weight: &next_connection.weight,
+            mix_scales: &next_connection.scale,
+            mix_bases: &next_connection.base,
+            norm_weight: norm.weight(),
+            new_residual: &mut h_out,
+            new_prev_mix: &mut new_pre,
+            new_post_mix: &mut new_post,
+            new_comb_mix: &mut new_comb,
+            y_bf16: &mut x_out,
+            y_fp8: Some(&mut codes),
+            y_primary_sf: Some(&mut scales),
+            y_shared_sf: None,
+            scratch: &mut scratch,
+            prev_stride_bytes: prev_stride,
+            post_stride_bytes: post_stride,
+            comb_stride_bytes: comb_stride,
+            post_byte_offset: post_off,
+            comb_byte_offset: comb_off,
+            y_primary_sf_stride_token: stride_token,
+            y_primary_sf_stride_word: stride_word,
+            y_shared_sf_stride_word: 0,
+            y_fp8_byte_offset: 0,
+            y_primary_sf_byte_offset: 0,
+            y_shared_sf_byte_offset: 0,
+            store_bf16: usize::from(!skip_x_out),
+            store_fp8: 1,
+            sf_block_m: 0,
+            sinkhorn_iters: self.config.iterations,
+            hc_norm_eps: self.config.norm_eps,
+            hc_pre_eps: self.config.eps,
+            hc_post_scale: 2.0,
+            sinkhorn_eps: self.config.eps,
+            norm_eps: norm.eps(),
+            norm_scale: 1.0,
+        })?;
+        drop(scratch);
+        let next_spread = HcMixes {
+            storage: HcMixStorage::Split {
+                pre: new_pre,
+                post: new_post,
+                comb: new_comb,
+            },
+            partial: None,
+        };
+        Ok(Some((h_out, (x_out, codes, scales), next_spread)))
     }
 
     /// Fused `AllReduce + hc_post + hc_reduce + rms_norm + quantize` over a rank-local sublayer
@@ -574,13 +851,14 @@ impl Streams {
             } else {
                 Tensor::temporary(&[tokens, width / 32], DType::E8m0)
             };
+            let packed = spread.packed_weights()?;
             call::<AllReduceHcPostReduceNormQuant>(AllReduceHcPostReduceNormQuantArgs {
                 axis: Axis::Tensor.code() as usize,
                 f: rows,
                 routes,
                 top,
                 residual: h,
-                weights: &spread.weights,
+                weights: packed.as_tensor(),
                 gamma: norm.weight(),
                 eps: norm.eps(),
                 published: usize::from(published),
@@ -640,13 +918,14 @@ impl Streams {
             && lamport_hc_fits(Axis::Tensor, tokens, width)?
         {
             let mut h_out = h.like();
+            let packed = spread.packed_weights()?;
             call::<AllReduceHcPost>(AllReduceHcPostArgs {
                 axis: Axis::Tensor.code() as usize,
                 f: rows,
                 routes,
                 top,
                 residual: h,
-                weights: &spread.weights,
+                weights: packed.as_tensor(),
                 h_out: &mut h_out,
             })?;
             return Ok(h_out);
@@ -690,13 +969,14 @@ impl Streams {
             && lamport_hc_fits(Axis::Tensor, tokens, width)?
         {
             let mut x_out = Tensor::temporary(&[tokens, width], DType::Bf16);
+            let packed = spread.packed_weights()?;
             call::<AllReduceHcPostReduceNorm>(AllReduceHcPostReduceNormArgs {
                 axis: Axis::Tensor.code() as usize,
                 f: rows,
                 routes,
                 top,
                 residual: h,
-                weights: &spread.weights,
+                weights: packed.as_tensor(),
                 gamma: norm.weight(),
                 eps: norm.eps(),
                 x_out: &mut x_out,

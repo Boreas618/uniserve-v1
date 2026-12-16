@@ -53,18 +53,21 @@ macro_rules! operator {
     (@type $lifetime:lifetime, read) => { &$lifetime hlse::tensor::Tensor };
     (@type $lifetime:lifetime, bound) => { &$lifetime hlse::tensor::Tensor };
     (@type $lifetime:lifetime, write) => { &$lifetime mut hlse::tensor::Tensor };
+    (@type $lifetime:lifetime, opt_write) => { Option<&$lifetime mut hlse::tensor::Tensor> };
     (@type $lifetime:lifetime, float) => { f32 };
     (@type $lifetime:lifetime, integer) => { usize };
 
     (@arg read, $value:expr) => { hlse::compute::Arg::Read($value) };
     (@arg bound, $value:expr) => { hlse::compute::Arg::read_bound($value) };
     (@arg write, $value:expr) => { hlse::compute::Arg::Write(&mut *$value) };
+    (@arg opt_write, $value:expr) => { hlse::compute::Arg::write_bound($value.as_deref_mut()) };
     (@arg float, $value:expr) => { hlse::compute::Arg::from($value) };
     (@arg integer, $value:expr) => { hlse::compute::Arg::from($value) };
 
     (@from read, $value:ident) => { $value.read()? };
     (@from bound, $value:ident) => { $value.bound()? };
     (@from write, $value:ident) => { $value.write()? };
+    (@from opt_write, $value:ident) => { $value.bound_mut()? };
     (@from float, $value:ident) => { $value.float()? };
     (@from integer, $value:ident) => { $value.integer()? };
 }
@@ -78,6 +81,7 @@ pub mod hyper;
 pub mod indexer;
 pub mod kv;
 pub mod linear;
+pub mod mega_mhc;
 pub mod mega_moe;
 pub mod moe;
 pub mod rope;
@@ -93,6 +97,7 @@ pub use hyper::*;
 pub use indexer::*;
 pub use kv::*;
 pub use linear::*;
+pub use mega_mhc::*;
 pub use mega_moe::*;
 pub use moe::*;
 pub use rope::*;
@@ -233,6 +238,16 @@ pub(super) const MEGA_MOE_SM100: Source = Source::Cuda {
         hlse::kernel_file!("device_state.cuh", "device_state.cuh"),
     ],
     module: "mega_moe_sm100_build",
+};
+
+/// Native Blackwell `sm_100a` persistent DeepGEMM Mega-mHC shifted boundary fusion.
+pub(super) const MEGA_MHC_SM100: Source = Source::Cuda {
+    files: &[
+        hlse::kernel_file!("mega_mhc_sm100_build.py", "mega_mhc_sm100_build.py"),
+        hlse::kernel_file!("mega_mhc_sm100.cu", "mega_mhc_sm100.cu"),
+        hlse::kernel_file!("device_state.cuh", "device_state.cuh"),
+    ],
+    module: "mega_mhc_sm100_build",
 };
 
 /// Zero-barrier 3-ring NVSwitch Multimem Lamport collectives (`AllReduce + hc_post + hc_reduce +
@@ -468,6 +483,7 @@ pub fn register() {
     linear::register();
     deepgemm_linear::register();
     moe::register();
+    mega_mhc::register();
     mega_moe::register();
     hyper::register();
     rope::register();

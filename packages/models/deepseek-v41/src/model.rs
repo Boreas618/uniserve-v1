@@ -59,6 +59,7 @@ struct StreamCarry {
     h: Option<Tensor>,
     pre: Option<HcMixes>,
     pre_input: Option<NormQuant>,
+    pre_attn_spread: Option<HcMixes>,
     final_normalized: Option<Tensor>,
     mega_max_tokens: usize,
 }
@@ -69,6 +70,7 @@ impl StreamCarry {
             h: Some(h),
             pre: None,
             pre_input: None,
+            pre_attn_spread: None,
             final_normalized: None,
             mega_max_tokens: MEGA_MOE_MAX_TOKENS,
         }
@@ -89,14 +91,16 @@ impl StreamCarry {
     fn apply(&mut self, out: BlockOut) {
         match out {
             BlockOut::Streams(streams) => {
-                let (next, spread, next_input) = *streams;
+                let (next, spread, next_input, next_attn_spread) = *streams;
                 self.h = Some(next);
                 self.pre = Some(spread);
                 self.pre_input = next_input;
+                self.pre_attn_spread = next_attn_spread;
             }
             BlockOut::Normalized(normed) => {
                 self.pre = None;
                 self.pre_input = None;
+                self.pre_attn_spread = None;
                 self.final_normalized = Some(normed);
             }
         }
@@ -124,6 +128,7 @@ struct AttnOut {
     x_codes: Tensor,
     x_scales: Tensor,
     mega_staged: Option<(collective::Symmetric, MegaMoeInputOffsets)>,
+    ffn_spread: Option<HcMixes>,
 }
 
 /// Optional Engram input for a block: already collected from the symmetric mailbox, pre-exchanged
@@ -139,7 +144,9 @@ enum EngramInput<'a> {
 enum BlockTail<'a> {
     NextNormQuant {
         norm: &'a RmsNorm,
+        connection: &'a Connection,
         needs_bf16_x: bool,
+        wq_kv_uses_deepgemm: bool,
     },
     FinalNorm(&'a RmsNorm),
     PostOnly,
@@ -149,7 +156,7 @@ enum BlockTail<'a> {
 /// input when it computed it (boxed: three tensors and a spread against the final norm's one), or
 /// the final normalized rows.
 enum BlockOut {
-    Streams(Box<(Tensor, HcMixes, Option<NormQuant>)>),
+    Streams(Box<(Tensor, HcMixes, Option<NormQuant>, Option<HcMixes>)>),
     Normalized(Tensor),
 }
 
@@ -164,13 +171,13 @@ impl Block {
     fn forward_attn(
         &self,
         h: &Tensor,
-        pre: (Option<HcMixes>, Option<NormQuant>),
+        pre: (Option<HcMixes>, Option<NormQuant>, Option<HcMixes>),
         engram: EngramInput<'_>,
         streams: &Streams,
         lent: &mut AttentionMetadata<'_>,
         mega_max_tokens: usize,
     ) -> Result<AttnOut> {
-        let (pre_spread, pre_input) = pre;
+        let (pre_spread, pre_input, pre_attn_spread) = pre;
         let sm100 = capability_at_least(10, 0).unwrap_or(false);
         let engram_h = match (engram, &self.engram) {
             (EngramInput::Ready(out), _) => Some(out),
@@ -180,8 +187,16 @@ impl Block {
         };
         let h_in = engram_h.as_ref().unwrap_or(h);
 
-        let mut attn_spread = streams.spread(&self.attn_connection, h_in)?;
-        let attn_started = streams.start_spread(&self.attn_connection, h_in, &mut attn_spread)?;
+        let (mut attn_spread, precomputed_attn_spread) = match (engram_h.is_none(), pre_attn_spread)
+        {
+            (true, Some(spread)) => (spread, true),
+            _ => (streams.spread(&self.attn_connection, h_in)?, false),
+        };
+        let attn_started = if precomputed_attn_spread {
+            None
+        } else {
+            streams.start_spread(&self.attn_connection, h_in, &mut attn_spread)?
+        };
         let inp: NormQuant = match (engram_h.is_none(), pre_input) {
             (true, Some(inp)) => inp,
             _ => {
@@ -204,7 +219,7 @@ impl Block {
             true,
         )?;
         drop(inp);
-        let (h_mid, x, x_codes, x_scales, mega_staged) = if self.attn.reduces() {
+        let (h_mid, x, x_codes, x_scales, mega_staged, ffn_spread) = if self.attn.reduces() {
             let (h_mid, x, x_codes, x_scales) = streams.all_reduce_write_and_read_norm_quant(
                 f,
                 h_in,
@@ -213,7 +228,7 @@ impl Block {
                 false,
                 false,
             )?;
-            (h_mid, x, x_codes, x_scales, None)
+            (h_mid, x, x_codes, x_scales, None, None)
         } else {
             let rows = f.into_rows()?;
             let staged = if self.ffn.is_mega_moe() {
@@ -221,33 +236,58 @@ impl Block {
                     self.ffn
                         .mega_moe_staging(h_in.len(), h_in.width(), mega_max_tokens)?
                 {
-                    let live = hlse::compute::live_rows()?;
-                    let live_opt = live.is_bound().then_some(&live);
-                    let res = streams.write_and_read_norm_stage_mega(
-                        &rows,
-                        h_in,
-                        &attn_spread,
-                        &self.ffn_norm,
-                        &mut sym,
-                        live_opt,
-                        offsets,
-                    )?;
-                    drop(live);
-                    res.map(|(h_mid, x)| (h_mid, x, sym, offsets))
+                    if let Some((h_mid, x, next_spread)) = streams
+                        .write_and_read_norm_mega_mhc_stage_mega(
+                            &rows,
+                            h_in,
+                            &attn_spread,
+                            (&self.ffn_connection, &self.ffn_norm),
+                            &mut sym,
+                            offsets,
+                        )?
+                    {
+                        Some((h_mid, x, sym, offsets, Some(next_spread)))
+                    } else {
+                        let live = hlse::compute::live_rows()?;
+                        let live_opt = live.is_bound().then_some(&live);
+                        let res = streams.write_and_read_norm_stage_mega(
+                            &rows,
+                            h_in,
+                            &attn_spread,
+                            &self.ffn_norm,
+                            &mut sym,
+                            live_opt,
+                            offsets,
+                        )?;
+                        drop(live);
+                        res.map(|(h_mid, x)| (h_mid, x, sym, offsets, None))
+                    }
                 } else {
                     None
                 }
             } else {
                 None
             };
-            if let Some((h_mid, x, sym, offsets)) = staged {
+            if let Some((h_mid, x, sym, offsets, next_spread)) = staged {
                 (
                     h_mid,
                     x,
                     Tensor::unbound(),
                     Tensor::unbound(),
                     Some((sym, offsets)),
+                    next_spread,
                 )
+            } else if let Some((h_mid, (x, x_codes, x_scales), next_spread)) = streams
+                .write_and_read_norm_mega_mhc_quant(
+                    &rows,
+                    h_in,
+                    &attn_spread,
+                    (&self.ffn_connection, &self.ffn_norm),
+                    false,
+                    false,
+                )?
+            {
+                (h_mid, x, x_codes, x_scales, None, Some(next_spread))
             } else {
                 let (h_mid, x, x_codes, x_scales) = streams.write_and_read_norm_quant_opts(
                     &rows,
@@ -257,7 +297,7 @@ impl Block {
                     false,
                     false,
                 )?;
-                (h_mid, x, x_codes, x_scales, None)
+                (h_mid, x, x_codes, x_scales, None, None)
             }
         };
         drop((engram_h, attn_spread));
@@ -267,6 +307,7 @@ impl Block {
             x_codes,
             x_scales,
             mega_staged,
+            ffn_spread,
         })
     }
 
@@ -284,9 +325,17 @@ impl Block {
             x_codes,
             x_scales,
             mega_staged,
+            ffn_spread: precomputed_ffn_spread,
         } = attn;
-        let mut ffn_spread = streams.spread(&self.ffn_connection, &h_mid)?;
-        let ffn_started = streams.start_spread(&self.ffn_connection, &h_mid, &mut ffn_spread)?;
+        let (mut ffn_spread, precomputed_spread) = match precomputed_ffn_spread {
+            Some(spread) => (spread, true),
+            None => (streams.spread(&self.ffn_connection, &h_mid)?, false),
+        };
+        let ffn_started = if precomputed_spread {
+            None
+        } else {
+            streams.start_spread(&self.ffn_connection, &h_mid, &mut ffn_spread)?
+        };
         let f = if let Some((mut sym, offsets)) = mega_staged {
             let live = hlse::compute::live_rows()?;
             let topk_staged = self.ffn.try_stage_mega_routes(
@@ -320,33 +369,64 @@ impl Block {
         match tail {
             BlockTail::NextNormQuant {
                 norm: next_norm,
+                connection: next_connection,
                 needs_bf16_x,
+                wq_kv_uses_deepgemm,
             } => {
                 let swizzle = preswizzle_wq_kv(h_mid.len(), h_mid.width(), sm100);
                 let skip_x_out = sm100 && !needs_bf16_x;
-                let (h_next, nx, nc, ns) = if self.ffn.reduces() {
-                    streams.all_reduce_write_and_read_norm_quant(
+                let (h_next, nx, nc, ns, next_attn_spread) = if self.ffn.reduces() {
+                    let (h_next, nx, nc, ns) = streams.all_reduce_write_and_read_norm_quant(
                         f,
                         &h_mid,
                         &ffn_spread,
                         next_norm,
                         skip_x_out,
                         swizzle,
-                    )?
+                    )?;
+                    (h_next, nx, nc, ns, None)
                 } else {
-                    streams.write_partial_and_read_norm_quant_opts(
-                        f,
-                        &h_mid,
-                        &ffn_spread,
-                        next_norm,
-                        skip_x_out,
-                        swizzle,
-                    )?
+                    let can_mega_mhc =
+                        wq_kv_uses_deepgemm || h_mid.len() <= crate::kernels::BLOCK_LINEAR_MAX_ROWS;
+                    let mega_res = if can_mega_mhc {
+                        if let crate::hyper::Partial::Rows(ref rows) = f {
+                            streams
+                                .write_and_read_norm_mega_mhc_quant(
+                                    rows,
+                                    &h_mid,
+                                    &ffn_spread,
+                                    (next_connection, next_norm),
+                                    skip_x_out,
+                                    wq_kv_uses_deepgemm,
+                                )?
+                                .map(|(h_next, (nx, nc, ns), next_spread)| {
+                                    (h_next, nx, nc, ns, Some(next_spread))
+                                })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(done) = mega_res {
+                        done
+                    } else {
+                        let (h_next, nx, nc, ns) = streams.write_partial_and_read_norm_quant_opts(
+                            f,
+                            &h_mid,
+                            &ffn_spread,
+                            next_norm,
+                            skip_x_out,
+                            swizzle,
+                        )?;
+                        (h_next, nx, nc, ns, None)
+                    }
                 };
                 Ok(BlockOut::Streams(Box::new((
                     h_next,
                     ffn_spread,
                     Some((nx, nc, ns)),
+                    next_attn_spread,
                 ))))
             }
             BlockTail::FinalNorm(final_norm) => {
@@ -362,7 +442,9 @@ impl Block {
             BlockTail::PostOnly => {
                 let h_next =
                     streams.all_reduce_write(f, &h_mid, &ffn_spread, self.ffn.reduces())?;
-                Ok(BlockOut::Streams(Box::new((h_next, ffn_spread, None))))
+                Ok(BlockOut::Streams(Box::new((
+                    h_next, ffn_spread, None, None,
+                ))))
             }
         }
     }
@@ -371,7 +453,7 @@ impl Block {
     fn forward(
         &self,
         h: &Tensor,
-        pre: (Option<HcMixes>, Option<NormQuant>),
+        pre: (Option<HcMixes>, Option<NormQuant>, Option<HcMixes>),
         engram: EngramInput<'_>,
         tail: BlockTail<'_>,
         streams: &Streams,
@@ -698,7 +780,11 @@ impl DeepseekV41 {
             let cur_h = carry.take_h()?;
             let attn = self.blocks[reduce_at].forward_attn(
                 &cur_h,
-                (carry.pre.take(), carry.pre_input.take()),
+                (
+                    carry.pre.take(),
+                    carry.pre_input.take(),
+                    carry.pre_attn_spread.take(),
+                ),
                 EngramInput::None,
                 &self.streams,
                 &mut lent,
@@ -715,7 +801,7 @@ impl DeepseekV41 {
             let first_started = uses_side
                 .then(|| plan.start_wkv_publish(0, engram_layers[0].1))
                 .transpose()?;
-            let tail = self.block_tail(reduce_at);
+            let tail = self.block_tail(reduce_at, reduce_attn.h_mid.len())?;
             let out = self.blocks[reduce_at].forward_ffn(
                 reduce_attn,
                 tail,
@@ -989,19 +1075,21 @@ impl DeepseekV41 {
         Ok((streams, lent))
     }
 
-    fn block_tail(&self, layer_id: usize) -> BlockTail<'_> {
+    fn block_tail(&self, layer_id: usize, tokens: usize) -> Result<BlockTail<'_>> {
         let last_layer = self.blocks.len().saturating_sub(1);
         if layer_id == last_layer {
-            BlockTail::FinalNorm(&self.norm)
+            Ok(BlockTail::FinalNorm(&self.norm))
         } else if let Some(next_block) = self.blocks.get(layer_id + 1)
             && next_block.engram.is_none()
         {
-            BlockTail::NextNormQuant {
+            Ok(BlockTail::NextNormQuant {
                 norm: &next_block.attn_norm,
+                connection: &next_block.attn_connection,
                 needs_bf16_x: next_block.attn.needs_bf16_x(),
-            }
+                wq_kv_uses_deepgemm: next_block.attn.wq_kv_uses_deepgemm(tokens)?,
+            })
         } else {
-            BlockTail::PostOnly
+            Ok(BlockTail::PostOnly)
         }
     }
 
@@ -1027,11 +1115,15 @@ impl DeepseekV41 {
         captured: &mut Captures<'_>,
         lent: &mut AttentionMetadata<'_>,
     ) -> Result<()> {
-        let tail = self.block_tail(layer_id);
         let cur_h = carry.take_h()?;
+        let tail = self.block_tail(layer_id, cur_h.len())?;
         let out = self.blocks[layer_id].forward(
             &cur_h,
-            (carry.pre.take(), carry.pre_input.take()),
+            (
+                carry.pre.take(),
+                carry.pre_input.take(),
+                carry.pre_attn_spread.take(),
+            ),
             engram,
             tail,
             &self.streams,
