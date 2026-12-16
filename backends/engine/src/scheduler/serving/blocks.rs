@@ -805,9 +805,6 @@ impl Scheduler {
             "an admission's map found blocks the pool no longer holds: the request is \
              admitted again without them"
         );
-        if let Some(entry) = self.requests.get_mut(&id) {
-            entry.binding.admission.missed = true;
-        }
         self.control
             .take(hlse_core::serving::ControlInput::ClearYielding { request: id });
         let spans = self.blocks.unpinned.entry(owner).or_default();
@@ -3063,16 +3060,6 @@ impl Scheduler {
         self.sync_catalogue_held_ids(&ids);
         self.perform();
         self.release_held(id);
-    }
-
-    /// An effect the machine asks only after an input this driver never gives (the host tier's
-    /// `Store`/`Demote`/`Prefetch`): one that arrives is a fault of the machine's composition
-    /// with this driver.
-    pub(super) fn unasked(&mut self, effect: &str, request: u64) {
-        self.fail(Error::Executor(format!(
-            "the serving machine asked to {effect} (request {request}), which this scheduler \
-             never asked of it"
-        )));
     }
 
     /// A move's old owner `from` was lent: holds `from` in `exec.detaching` until the import

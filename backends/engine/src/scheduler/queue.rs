@@ -577,12 +577,6 @@ impl Pair {
                 .any(entry_matches)
     }
 
-    /// Whether the pool owes a response to a written request.
-    #[allow(dead_code)]
-    pub(super) fn owes(&self) -> bool {
-        self.order.owes()
-    }
-
     /// Whether any `Release` or `Detach` belonging to `group` is still awaiting stamping on the
     /// worker, queued behind a `Grow`, held for ring space, or unanswered by the buffer pool.
     pub(super) fn has_pending_releases_for_group(&self, group: GroupId) -> bool {
@@ -626,7 +620,6 @@ impl Pair {
     }
 
     /// Whether an `Evict` waits to be written, behind releases or in order, or for its response.
-    #[allow(dead_code)]
     pub(super) fn evicting(&self) -> bool {
         self.order.evicting()
     }

@@ -1,17 +1,17 @@
 //! Host-tier prefix loading and tail-copy completion.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use hlse_core::Machine as _;
 use hlse_core::contexts::{Chained, Kind, passes, prefix_hit_depth};
-use hlse_core::serving::Load;
+use hlse_core::serving::{Load, Prefetch};
 use proto::request::RequestId;
 use storage::Key;
 use storage::runtime::{self, Completion, OwnerId};
 
 use crate::scheduler::Scheduler;
 use crate::scheduler::serving::admit::isolation_salt;
-use crate::scheduler::serving::{Loading, Places};
+use crate::scheduler::serving::{Loading, Places, Prefetching};
 
 impl Scheduler {
     /// `Load`: the host tier's blocks a waiting request's start reaches are copied into its
@@ -91,6 +91,258 @@ impl Scheduler {
             };
             self.begin_load(load, owner);
         }
+        self.start_prefetches();
+    }
+
+    /// `Prefetch`: speculatively loads host-tier blocks into a group's shared device cache using a
+    /// temporary helper owner, detached once every block is answered ([`Self::start_prefetches`]).
+    pub(in crate::scheduler::serving) fn prefetch(&mut self, prefetch: Prefetch) {
+        if self.control.is_draining() || self.control.is_stopped() {
+            self.take(prefetch.loaded(Vec::new()));
+            self.perform();
+            return;
+        }
+        self.tier.prefetches_waiting.push_back(prefetch);
+        self.start_prefetches();
+    }
+
+    /// Whether `owner` is a temporary helper owner carrying an active speculative [`Prefetch`].
+    pub(in crate::scheduler::serving) fn is_prefetch_owner(&self, owner: OwnerId) -> bool {
+        self.tier
+            .prefetching
+            .iter()
+            .any(|prefetching| prefetching.owner == owner)
+    }
+
+    /// Cancels all queued speculative prefetches (e.g. when a drain begins), returning empty
+    /// [`Prefetch::loaded`] answers to `Serving` so no machine token leaks.
+    pub(in crate::scheduler) fn abort_waiting_prefetches(&mut self) {
+        while let Some(prefetch) = self.tier.prefetches_waiting.pop_front() {
+            self.take(prefetch.loaded(Vec::new()));
+        }
+        self.perform();
+    }
+
+    /// Starts queued speculative prefetches in FIFO order per group whenever the target group has
+    /// no active shortage, a free open slot for the temporary helper owner, and spare device room
+    /// (or no active running requests/loads).
+    fn start_prefetches(&mut self) {
+        if self.tier.prefetches_waiting.is_empty() {
+            return;
+        }
+        if self.control.is_draining() || self.control.is_stopped() {
+            self.abort_waiting_prefetches();
+            return;
+        }
+        let mut blocked_groups = HashSet::new();
+        let mut index = 0;
+        while index < self.tier.prefetches_waiting.len() {
+            let group =
+                usize::try_from(self.tier.prefetches_waiting[index].group()).unwrap_or(usize::MAX);
+            if group >= self.groups.len() {
+                let Some(prefetch) = self.tier.prefetches_waiting.remove(index) else {
+                    break;
+                };
+                self.take(prefetch.loaded(Vec::new()));
+                self.perform();
+                continue;
+            }
+            if blocked_groups.contains(&group) {
+                index += 1;
+                continue;
+            }
+            if self.control.has_shortage(group)
+                || self.groups[group].held >= self.groups[group].open_slots()
+                || self.tier.prefetching.iter().any(|p| p.group == group)
+            {
+                blocked_groups.insert(group);
+                index += 1;
+                continue;
+            }
+            let busy =
+                self.loading_in(group).next().is_some()
+                    || self.requests.homes.iter().any(|(&request, home)| {
+                        *home == group && self.serving.view(request).is_some()
+                    });
+            if busy {
+                let needed = self.tier.prefetches_waiting[index]
+                    .digests()
+                    .len()
+                    .saturating_mul(self.arenas.block_size.max(1));
+                let spare = match self.spare_positions(group) {
+                    Ok(positions) => positions,
+                    Err(error) => {
+                        self.fail(error);
+                        return;
+                    }
+                };
+                if spare < needed {
+                    blocked_groups.insert(group);
+                    index += 1;
+                    continue;
+                }
+            }
+            let Some(prefetch) = self.tier.prefetches_waiting.remove(index) else {
+                break;
+            };
+            self.begin_prefetch(prefetch, group);
+        }
+    }
+
+    /// Attaches a temporary helper owner on `group` and submits `Request::Load` for the leading
+    /// prefix of `prefetch.digests()` whose context classes currently have an attached host tier.
+    fn begin_prefetch(&mut self, prefetch: Prefetch, group: usize) {
+        let wanted: HashSet<hlse_core::key::Key> = prefetch.digests().iter().copied().collect();
+        let mut ctx_by_digest: HashMap<hlse_core::key::Key, usize> =
+            HashMap::with_capacity(wanted.len());
+        for (digest, shared) in self.serving.contexts().tier_blocks() {
+            if wanted.contains(&digest) {
+                ctx_by_digest.insert(digest, shared.ctx);
+            }
+        }
+        let mut next_index_by_class: HashMap<u8, usize> = HashMap::new();
+        let mut blocks = Vec::new();
+        for digest in prefetch.digests() {
+            let Some(&ctx) = ctx_by_digest.get(digest) else {
+                // `Prefetch::loaded` binds identities strictly to the leading prefix of digests;
+                // stop at the first digest absent from the host tier.
+                break;
+            };
+            let Some(&class) = self.arenas.contexts.get(ctx) else {
+                break;
+            };
+            if !self.tier.has_host_class(class) {
+                break;
+            }
+            let next_idx = next_index_by_class.entry(class).or_insert(0);
+            let at = self.position(class, *next_idx);
+            *next_idx = next_idx.saturating_add(1);
+            blocks.push((class, at, Key(digest.0), None));
+        }
+        if blocks.is_empty() {
+            self.take(prefetch.loaded(Vec::new()));
+            self.perform();
+            return;
+        }
+        let owner = self.exec.alloc_owner();
+        let group_id = self.groups[group].id();
+        self.groups[group].held += 1;
+        self.pair.submit(runtime::Request::Attach {
+            owner,
+            group: group_id,
+        });
+        for &(class, at, key, _) in &blocks {
+            self.pair.submit(runtime::Request::Load {
+                owner,
+                class,
+                at,
+                keys: vec![key],
+            });
+        }
+        self.tier.prefetching.push(Prefetching {
+            prefetch,
+            owner,
+            group,
+            blocks,
+            unfilled: Vec::new(),
+            started: self.clock.now(),
+        });
+    }
+
+    /// Handles a failed `Request::Attach` for a temporary speculative prefetch helper owner:
+    /// unwinds `held` without submitting a doomed `Detach` and answers `Prefetch::loaded([])`.
+    pub(in crate::scheduler::serving) fn prefetch_attach_failed(
+        &mut self,
+        owner: OwnerId,
+        home: Option<usize>,
+    ) -> bool {
+        let Some(pos) = self
+            .tier
+            .prefetching
+            .iter()
+            .position(|prefetching| prefetching.owner == owner)
+        else {
+            return false;
+        };
+        let prefetching = self.tier.prefetching.remove(pos);
+        self.unwind_held(home.or(Some(prefetching.group)));
+        self.take(prefetching.prefetch.loaded(Vec::new()));
+        self.perform();
+        self.try_finish_detach_host();
+        self.respond_to_drain();
+        true
+    }
+
+    /// Completes the speculative [`Prefetching`] at `position`: detaches its helper owner (leaving
+    /// loaded shared blocks cached on the group's device), evicts any stray blocks past the first
+    /// failure, reports the loaded leading prefix to `Serving`, and wakes waiting loads/drains.
+    fn finish_prefetch(&mut self, position: usize) {
+        let prefetching = self.tier.prefetching.remove(position);
+        let mut ids = Vec::new();
+        let mut on_device = Vec::new();
+        let mut stray = Vec::new();
+        let mut loaded_blocks = 0usize;
+        let mut loaded_bytes = 0u64;
+        // Past the first block not loaded, `Prefetch::loaded` learns none.
+        let mut past = false;
+        for (index, (class, _at, key, ok)) in prefetching.blocks.iter().enumerate() {
+            let held = !prefetching.unfilled.contains(&index);
+            match (*ok == Some(true), past) {
+                (true, false) => {
+                    ids.push(self.blocks.catalogue.identity(*key, *class));
+                    on_device.push(*key);
+                    if held {
+                        self.tier.unfilled_loaded.remove(key);
+                        loaded_blocks += 1;
+                        loaded_bytes = loaded_bytes.saturating_add(self.class_block_bytes(*class));
+                    } else {
+                        self.tier.unfilled_loaded.insert(*key);
+                    }
+                }
+                (true, true) if held => stray.push(*key),
+                (true, true) => {}
+                (false, _) => past = true,
+            }
+        }
+        // Detach the temporary helper owner first so `BufferPool` unpins its references (keeping
+        // every shared block cached in the group) before any stray `Evict` runs behind the detach.
+        self.control
+            .take(hlse_core::serving::ControlInput::StartDetach {
+                owner: prefetching.owner.0,
+                home: prefetching.group,
+            });
+        self.pair.submit(runtime::Request::Detach {
+            owner: prefetching.owner,
+            after: Vec::new(),
+        });
+        self.submit_evicts(stray);
+
+        if loaded_blocks > 0 {
+            let load_ms = self
+                .clock
+                .now()
+                .saturating_duration_since(prefetching.started)
+                .as_secs_f64()
+                * 1e3;
+            tracing::info!(
+                phase = "prefetch",
+                scheduler = self.policy.index,
+                group = prefetching.group,
+                blocks = loaded_blocks,
+                bytes = loaded_bytes,
+                load_ms,
+                "prefetched cached KV blocks from host tier"
+            );
+        }
+
+        self.note_cache_blocks(&ids);
+        self.take(prefetching.prefetch.loaded(ids.clone()));
+        self.sync_catalogue_held_ids(&ids);
+        self.perform();
+        self.leave_closed_host(on_device);
+        self.start_loads();
+        self.try_finish_detach_host();
+        self.respond_to_drain();
     }
 
     /// Asks the pool for every block of `load` into `owner`'s pages.
@@ -346,6 +598,26 @@ impl Scheduler {
     /// the request finds cached independent of the device's occupancy. A block of a load that
     /// gives way is not loaded.
     pub(in crate::scheduler::serving) fn load_short(&mut self, owner: OwnerId, class: u8, at: u32) {
+        if let Some(position) = self
+            .tier
+            .prefetching
+            .iter()
+            .position(|prefetching| prefetching.owner == owner)
+        {
+            // Speculative prefetches never preempt running requests on device shortage.
+            let prefetching = &mut self.tier.prefetching[position];
+            if let Some(index) = prefetching
+                .blocks
+                .iter()
+                .position(|block| block.0 == class && block.1 == at && block.3.is_none())
+            {
+                prefetching.blocks[index].3 = Some(false);
+            }
+            if prefetching.blocks.iter().all(|block| block.3.is_some()) {
+                self.finish_prefetch(position);
+            }
+            return;
+        }
         let Some(position) = self
             .tier
             .loading
@@ -451,6 +723,29 @@ impl Scheduler {
         loaded: Option<bool>,
     ) {
         let ok = loaded.is_some();
+        if let Some(position) = self.tier.prefetching.iter().position(|prefetching| {
+            prefetching.owner == owner
+                && prefetching
+                    .blocks
+                    .iter()
+                    .any(|block| block.0 == class && block.1 == at && block.3.is_none())
+        }) {
+            let prefetching = &mut self.tier.prefetching[position];
+            if let Some(index) = prefetching
+                .blocks
+                .iter()
+                .position(|block| block.0 == class && block.1 == at && block.3.is_none())
+            {
+                prefetching.blocks[index].3 = Some(ok);
+                if loaded == Some(false) {
+                    prefetching.unfilled.push(index);
+                }
+            }
+            if prefetching.blocks.iter().all(|block| block.3.is_some()) {
+                self.finish_prefetch(position);
+            }
+            return;
+        }
         let Some(position) = self.tier.loading.iter().position(|loading| {
             loading.owner == owner
                 && loading

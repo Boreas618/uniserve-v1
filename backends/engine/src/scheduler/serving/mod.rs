@@ -37,10 +37,11 @@
 //!
 //! The driver gives the machine `MoveGroup` for a request the schedule's answer places on another
 //! group than its own (that work is formed in no step: the request moves first), `Lend` for a
-//! request submitted to transfer once its first token is committed, `Store` / `Demote` for
-//! host-tier offloading and eviction, and an arrival's `import` for one submitted with a lend.
-//! It does not issue `Prefetch`. A request's input images are inputs of its arrival, whose blocks
-//! each step that reaches them encodes before its forward ([`super::images`]).
+//! request submitted to transfer once its first token is committed, `Store` / `Demote` /
+//! `Prefetch` for host-tier offloading, eviction, and speculative group prefetching, and an
+//! arrival's `import` for one submitted with a lend. A request's input images are inputs of its
+//! arrival, whose blocks each step that reaches them encodes before its forward
+//! ([`super::images`]).
 
 mod admit;
 mod adoption;
@@ -63,7 +64,7 @@ use std::time::Instant;
 
 use hlse_core::Machine as _;
 use hlse_core::serving::{
-    Event as Emitted, Forget, Grow, Input, Launch, LaunchRow, Load, Output, RowOutcome,
+    Event as Emitted, Forget, Grow, Input, Launch, LaunchRow, Load, Output, Prefetch, RowOutcome,
 };
 use proto::request::{Event, FinishReason, RequestId};
 use storage::Key;
@@ -149,6 +150,21 @@ pub(super) struct Loading {
     pub(in crate::scheduler::serving) protected_by_ctx: Vec<(usize, Key)>,
     /// When the load began, for measuring the host-to-device `load` phase against its calibrated
     /// lower bound.
+    pub(in crate::scheduler::serving) started: Instant,
+}
+
+/// A speculative group `Prefetch` under way: a temporary helper owner on `group` loading host-tier
+/// blocks into the group's shared cache, detached once every block is answered.
+pub(super) struct Prefetching {
+    pub(in crate::scheduler::serving) prefetch: Prefetch,
+    pub(in crate::scheduler::serving) owner: OwnerId,
+    /// Group index in [`Scheduler::groups`] hosting this prefetch.
+    pub(in crate::scheduler::serving) group: usize,
+    pub(in crate::scheduler::serving) blocks: Vec<(u8, u32, Key, Option<bool>)>,
+    /// Indices into `blocks` answered `Completion::Loaded` without a copy (already resident on
+    /// device or absent on host).
+    pub(in crate::scheduler::serving) unfilled: Vec<usize>,
+    /// When the prefetch began, for host-to-device phase logging.
     pub(in crate::scheduler::serving) started: Instant,
 }
 
@@ -241,7 +257,7 @@ impl Scheduler {
                         issued.insert(key);
                     }
                 }
-                Output::Prefetch(_) => self.unasked("prefetch host-tier blocks", 0),
+                Output::Prefetch(prefetch) => self.prefetch(prefetch),
                 Output::Fault(fault) => {
                     faulted = true;
                     self.schedule_failed(illegal(&fault));
@@ -2953,6 +2969,9 @@ impl Scheduler {
             "the buffer pool did not attach an owner"
         );
         let home = self.group_index(group);
+        if self.prefetch_attach_failed(owner, home) {
+            return;
+        }
         if let Some(pending) = self.handoff.imports.remove(&owner) {
             match pending.phase {
                 ImportPhase::Moving { ref migrate, .. } => {

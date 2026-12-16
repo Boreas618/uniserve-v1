@@ -177,9 +177,6 @@ pub(super) struct AdmissionMap {
     /// map's pins the pool has not answered, and its clones not copied: it forms no step until
     /// none is left.
     pub(super) pins: u32,
-    /// Whether an admission map of the request found blocks the pool no longer holds and the
-    /// request was admitted again without them.
-    pub(super) missed: bool,
     /// The runs of its admission map the pool answered short, until every run is answered:
     /// each its class, the positions `[first, end)` the pool did not pin, and the machine's
     /// identities of the blocks there.

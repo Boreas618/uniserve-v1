@@ -9247,3 +9247,447 @@ fn draining_scheduler_slices_background_work_and_yields_unconditionally() {
     }
     assert!(switch_sched.tier.pending_forget_tier.is_empty());
 }
+
+#[test]
+fn prefetch_loads_host_tier_blocks_into_group_and_detaches_helper() {
+    let (mut sched, mut pool, submitted, stamped) = make_hybrid_scheduler();
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::AttachHost(vec![0], None, tx));
+    sched.step();
+    assert_eq!(rx.try_recv(), Ok(()));
+
+    let key = Key([0xA1; 32]);
+    let digest = hlse_core::key::Key(key.0);
+    // Present only in the host tier (`groups = 0`, `host_groups = 1`).
+    finish_listing(&mut sched, &mut pool, vec![(key, 0, 16, 0, 0, 1)]);
+    assert!(sched.serving.contexts().has_tier_block(&digest));
+    assert!(sched.serving.contexts().shared_entry(0, &digest).is_none());
+
+    sched.take(hlse_core::serving::Input::Prefetch {
+        group: 0,
+        digests: vec![digest],
+    });
+    sched.perform();
+    sched.step();
+    assert!(
+        !sched.control.is_stopped(),
+        "Output::Prefetch must be wired instead of failing the scheduler via unasked()"
+    );
+    assert_eq!(sched.groups[0].held, 1);
+
+    let reqs = drain_requests(&mut pool);
+    let (attach_id, helper_owner) = reqs
+        .iter()
+        .find_map(|(id, req)| match req {
+            PoolRequest::Attach { owner, .. } => Some((*id, *owner)),
+            _ => None,
+        })
+        .expect("Prefetch must attach a temporary helper owner");
+    let load_id = reqs
+        .iter()
+        .find_map(|(id, req)| match req {
+            PoolRequest::Load {
+                owner,
+                class: 0,
+                at: 0,
+                keys,
+            } if *owner == helper_owner && keys == &vec![key] => Some(*id),
+            _ => None,
+        })
+        .expect("Prefetch must submit Request::Load for the host-tier block");
+
+    push_completion(&mut pool, attach_id, Completion::Attached { slot: 0 });
+    push_completion(
+        &mut pool,
+        load_id,
+        Completion::Copy {
+            group: GroupId(0),
+            keys: vec![key],
+            from: Vec::new(),
+            to: Vec::new(),
+            encodings: None,
+            parts: Vec::new(),
+        },
+    );
+    sched.step();
+
+    // Idle group launches a copy-carrier batch; deliver its completion and copy Finish stamp.
+    for batch in std::mem::take(&mut *submitted.lock().unwrap()) {
+        sched.apply(Message::Output(
+            batch,
+            Ok(BatchOutput {
+                calls: Vec::new(),
+                timing: TimingCounters::default(),
+                forward_stats: None,
+            }),
+        ));
+    }
+    sched.apply(Message::Submit(vec![PoolRequest::Finish {
+        copy: load_id,
+        ok: true,
+        after: Vec::new(),
+    }]));
+    sched.step();
+
+    let finish_id = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| match req {
+            PoolRequest::Finish { copy, ok: true, .. } if copy == load_id => Some(id),
+            _ => None,
+        })
+        .expect("copy Finish must reach the buffer pool");
+    push_completion(&mut pool, finish_id, Completion::Loaded);
+    sched.step();
+    flush_stamped(&mut sched, &stamped);
+
+    assert!(
+        sched.serving.contexts().shared_entry(0, &digest).is_some(),
+        "completed Prefetch must teach the group's shared cache the loaded block"
+    );
+    assert!(sched.tier.prefetching.is_empty());
+
+    let detach_id = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| match req {
+            PoolRequest::Detach { owner, .. } if owner == helper_owner => Some(id),
+            _ => None,
+        })
+        .expect("completed Prefetch must detach its temporary helper owner");
+    push_completion(&mut pool, detach_id, Completion::Done);
+    sched.step();
+
+    assert_eq!(
+        sched.groups[0].held, 0,
+        "detaching the Prefetch helper owner must release its slot cleanly"
+    );
+    assert!(!sched.control.is_stopped());
+}
+
+#[test]
+fn prefetch_shortage_and_attach_failure_recover_without_preempting_or_leaking_slots() {
+    let (mut sched, mut pool, _submitted, stamped) = make_hybrid_scheduler();
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::AttachHost(vec![0], None, tx));
+    sched.step();
+    assert_eq!(rx.try_recv(), Ok(()));
+
+    let k1 = Key([0xB1; 32]);
+    let k2 = Key([0xB2; 32]);
+    let d1 = hlse_core::key::Key(k1.0);
+    let d2 = hlse_core::key::Key(k2.0);
+    finish_listing(
+        &mut sched,
+        &mut pool,
+        vec![(k1, 0, 16, 0, 0, 1), (k2, 0, 16, 0, 0, 1)],
+    );
+
+    // Case 1: `Request::Load` returns `Completion::Shortage` -> speculative prefetch gives up
+    // cleanly, detaches its helper owner, and leaves the block unlearned.
+    sched.take(hlse_core::serving::Input::Prefetch {
+        group: 0,
+        digests: vec![d1],
+    });
+    sched.perform();
+    sched.step();
+    let reqs = drain_requests(&mut pool);
+    let (attach_id, helper1) = reqs
+        .iter()
+        .find_map(|(id, req)| match req {
+            PoolRequest::Attach { owner, .. } => Some((*id, *owner)),
+            _ => None,
+        })
+        .expect("Prefetch must attach helper 1");
+    let load_id = reqs
+        .iter()
+        .find_map(|(id, req)| {
+            matches!(req, PoolRequest::Load { owner, .. } if *owner == helper1).then_some(*id)
+        })
+        .expect("Prefetch must submit Load for helper 1");
+    push_completion(&mut pool, attach_id, Completion::Attached { slot: 0 });
+    push_completion(
+        &mut pool,
+        load_id,
+        Completion::Shortage {
+            owner: Some(helper1),
+            rollback_pages: Vec::new(),
+        },
+    );
+    sched.step();
+    flush_stamped(&mut sched, &stamped);
+
+    assert!(sched.serving.contexts().shared_entry(0, &d1).is_none());
+    let detach_id = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| match req {
+            PoolRequest::Detach { owner, .. } if owner == helper1 => Some(id),
+            _ => None,
+        })
+        .expect("short Prefetch must detach helper 1");
+    push_completion(&mut pool, detach_id, Completion::Done);
+    sched.step();
+    assert_eq!(sched.groups[0].held, 0);
+
+    // Case 2: `Request::Attach` returns `Completion::Shortage` -> unwind `held` directly without
+    // submitting a doomed `Request::Detach`.
+    sched.take(hlse_core::serving::Input::Prefetch {
+        group: 0,
+        digests: vec![d2],
+    });
+    sched.perform();
+    sched.step();
+    let reqs = drain_requests(&mut pool);
+    let (attach_id, helper2) = reqs
+        .iter()
+        .find_map(|(id, req)| match req {
+            PoolRequest::Attach { owner, .. } => Some((*id, *owner)),
+            _ => None,
+        })
+        .expect("Prefetch must attach helper 2");
+    push_completion(
+        &mut pool,
+        attach_id,
+        Completion::Shortage {
+            owner: Some(helper2),
+            rollback_pages: Vec::new(),
+        },
+    );
+    sched.step();
+    flush_stamped(&mut sched, &stamped);
+
+    let after = drain_requests(&mut pool);
+    assert!(
+        !after
+            .iter()
+            .any(|(_, req)| matches!(req, PoolRequest::Detach { owner, .. } if *owner == helper2)),
+        "failed Prefetch Attach must not emit a doomed Request::Detach"
+    );
+    assert_eq!(sched.groups[0].held, 0);
+    assert!(sched.tier.prefetching.is_empty());
+    assert!(!sched.control.is_stopped());
+}
+
+#[test]
+fn admission_recovers_across_multiple_consecutive_eviction_misses() {
+    let prompt: Vec<u32> = (1..=40).collect();
+    let (mut sched, mut pool, submitted, stamped) = make_hybrid_scheduler();
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    // Request 1 prefills and publishes 2 full blocks (tokens 0..16 and 16..32) for class 0 and
+    // class 1, then finishes so both blocks stay cached unheld in group 0.
+    sched.apply(Message::AddRequest(
+        gen_request(1, prompt.clone()),
+        NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    let mut r1_committed = false;
+    let mut r1_cancelled = false;
+    for _ in 0..48 {
+        sched.step();
+        flush_stamped(&mut sched, &stamped);
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Attach { .. } => {
+                    push_completion(&mut pool, id, Completion::Attached { slot: 0 });
+                }
+                PoolRequest::Grow { items, .. } => {
+                    for (owner, reaches) in items {
+                        let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                        let blocks: Vec<(u8, u32, Vec<Page>)> = reaches
+                            .iter()
+                            .flat_map(|&(class, end)| {
+                                (0..end).map(move |at| {
+                                    (
+                                        class,
+                                        at,
+                                        vec![Page {
+                                            arena: u32::from(class),
+                                            offset: u64::from(at) * PAGE,
+                                            bytes: PAGE,
+                                        }],
+                                    )
+                                })
+                            })
+                            .collect();
+                        push_completion(
+                            &mut pool,
+                            id,
+                            Completion::Place {
+                                owner,
+                                through,
+                                blocks,
+                            },
+                        );
+                    }
+                }
+                PoolRequest::Commit { .. } => {
+                    push_completion(&mut pool, id, Completion::Committed);
+                    r1_committed = true;
+                }
+                PoolRequest::Release { .. } | PoolRequest::Detach { .. } => {
+                    push_completion(&mut pool, id, Completion::Done);
+                }
+                _ => {}
+            }
+        }
+        for batch in std::mem::take(&mut *submitted.lock().unwrap()) {
+            let committed = u32::try_from(batch.columns.tokens()).unwrap();
+            let calls = batch
+                .requests
+                .iter()
+                .map(|_| CallOutput {
+                    status: CallStatus::Ok,
+                    tokens: vec![2],
+                    committed,
+                    token_logprobs: Vec::new(),
+                    prompt_logprobs: Vec::new(),
+                    error_code: None,
+                    error_message: None,
+                    media_output: None,
+                })
+                .collect();
+            sched.apply(Message::Output(
+                batch,
+                Ok(BatchOutput {
+                    calls,
+                    timing: TimingCounters::default(),
+                    forward_stats: None,
+                }),
+            ));
+        }
+        if r1_committed && sched.blocks.publishes.is_empty() && !r1_cancelled {
+            sched.apply(Message::Cancel(
+                ProtoRequestId(1),
+                proto::request::FinishReason::Cancelled,
+            ));
+            r1_cancelled = true;
+        }
+        if r1_cancelled
+            && !sched.requests.contains_key(&ProtoRequestId(1))
+            && sched.groups[0].held == 0
+        {
+            break;
+        }
+    }
+    assert!(
+        r1_committed && sched.blocks.publishes.is_empty(),
+        "request 1's prefix blocks must finish committing before request 2 arrives"
+    );
+    assert!(
+        !sched.requests.contains_key(&ProtoRequestId(1)),
+        "request 1 must finish and leave its prefix blocks cached"
+    );
+    assert!(
+        sched.serving.contexts().shared_blocks(0).len() >= 2,
+        "group 0 must cache at least two published prefix blocks"
+    );
+
+    // Request 2 arrives with the same 40-token prompt and hits the cached blocks.
+    sched.apply(Message::AddRequest(
+        gen_request(2, prompt),
+        NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+
+    let mut short_pin_misses = 0usize;
+    let mut grew_after_misses = false;
+    for _ in 0..48 {
+        sched.step();
+        flush_stamped(&mut sched, &stamped);
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Attach { .. } => {
+                    push_completion(&mut pool, id, Completion::Attached { slot: 0 });
+                }
+                PoolRequest::Pin { class, keys, .. } => {
+                    if short_pin_misses == 0 && keys.len() >= 2 {
+                        // Miss #1: keep the first block, report the rest vanished.
+                        short_pin_misses += 1;
+                        push_completion(
+                            &mut pool,
+                            id,
+                            Completion::Pinned {
+                                blocks: vec![vec![Page {
+                                    arena: u32::from(class),
+                                    offset: 0,
+                                    bytes: PAGE,
+                                }]],
+                                host: 0,
+                            },
+                        );
+                    } else {
+                        // Miss #2 (and any companion class pin): report zero blocks pinned so the
+                        // request must recover across at least two consecutive eviction misses.
+                        short_pin_misses += 1;
+                        push_completion(
+                            &mut pool,
+                            id,
+                            Completion::Pinned {
+                                blocks: Vec::new(),
+                                host: 0,
+                            },
+                        );
+                    }
+                }
+                PoolRequest::Release { .. } => {
+                    push_completion(&mut pool, id, Completion::Done);
+                }
+                PoolRequest::Grow { items, .. } => {
+                    grew_after_misses = true;
+                    for (owner, reaches) in items {
+                        let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                        let blocks: Vec<(u8, u32, Vec<Page>)> = reaches
+                            .iter()
+                            .flat_map(|&(class, end)| {
+                                (0..end).map(move |at| {
+                                    (
+                                        class,
+                                        at,
+                                        vec![Page {
+                                            arena: u32::from(class),
+                                            offset: u64::from(at) * PAGE,
+                                            bytes: PAGE,
+                                        }],
+                                    )
+                                })
+                            })
+                            .collect();
+                        push_completion(
+                            &mut pool,
+                            id,
+                            Completion::Place {
+                                owner,
+                                through,
+                                blocks,
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        if grew_after_misses && !submitted.lock().unwrap().is_empty() {
+            break;
+        }
+    }
+
+    assert!(
+        short_pin_misses >= 2,
+        "test must exercise at least two consecutive short-pin eviction misses, got {short_pin_misses}"
+    );
+    assert!(
+        grew_after_misses,
+        "request 2 must survive repeated eviction misses without rejection and reach Grow"
+    );
+    assert!(
+        sched
+            .requests
+            .get(&ProtoRequestId(2))
+            .is_some_and(|entry| !entry.delivery.ended),
+        "request 2 must remain live after recovering from consecutive misses"
+    );
+    assert!(!sched.control.is_stopped());
+}

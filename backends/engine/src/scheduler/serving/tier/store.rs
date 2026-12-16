@@ -44,10 +44,14 @@ impl Scheduler {
                 self.tier
                     .load_copies
                     .insert(number.0, (*group, *owner, *class, *at));
+                // Request admission loads need an immediate carrier; speculative group prefetches
+                // piggyback on active decode batches unless the class is being detached (and still
+                // launch a carrier immediately whenever the group is idle).
+                let urgent = !self.is_prefetch_owner(*owner) || !self.tier.has_host_class(*class);
                 self.control
                     .take(hlse_core::serving::ControlInput::MarkCarrier {
                         group: u32::from(group.0),
-                        urgent: true,
+                        urgent,
                     });
             }
             (

@@ -179,6 +179,7 @@ impl Scheduler {
         self.abort_precopy();
         self.release_all_followers();
         self.abort_prefix_seeding();
+        self.abort_waiting_prefetches();
         let deadline_ns = deadline.map(registry::clock::at);
         let fallback_ns = fallback_instant.map(registry::clock::at);
         let wave_limit = lend.then_some(usize::MAX);
@@ -242,6 +243,7 @@ impl Scheduler {
             || !self.requests.waiting.is_empty()
             || !self.handoff.migrations.is_empty()
             || !self.tier.storing.is_empty()
+            || !self.tier.prefetching.is_empty()
             || self.pair.evicting()
         {
             return;
@@ -474,9 +476,12 @@ impl Scheduler {
         }
         self.control.take(ControlInput::Stop);
         self.tier.pending_detaches.clear();
+        self.tier.prefetches_waiting.clear();
+        self.tier.prefetching.clear();
         self.abort_precopy();
         self.release_all_followers();
         self.abort_prefix_seeding();
+        self.abort_waiting_prefetches();
         self.obs.flush_outbox();
         self.obs.emit(Output::Failed(error));
         let lost: Vec<RequestId> = self
@@ -503,9 +508,12 @@ impl Scheduler {
     pub(super) fn shutdown(&mut self) {
         self.abort_hands("the scheduler shuts down");
         self.tier.pending_detaches.clear();
+        self.tier.prefetches_waiting.clear();
+        self.tier.prefetching.clear();
         self.abort_precopy();
         self.release_all_followers();
         self.abort_prefix_seeding();
+        self.abort_waiting_prefetches();
         self.abort_all();
         self.control.take(ControlInput::Stop);
     }

@@ -7,12 +7,12 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::Sender;
 use hlse_core::Machine as _;
 use hlse_core::contexts::KeyForm;
-use hlse_core::serving::{Catalogue, Input, Load, Store};
+use hlse_core::serving::{Catalogue, Input, Load, Prefetch, Store};
 use storage::Key;
 use storage::runtime::{self, Completion, GroupId, OwnerId};
 
 use crate::scheduler::catalogue::FastBuildHasher;
-use crate::scheduler::serving::{Loading, StoreEnd};
+use crate::scheduler::serving::{Loading, Prefetching, StoreEnd};
 use crate::scheduler::types::DemotedUnheld;
 use crate::scheduler::{KeepFailure, Reservations, Scheduler, StoreLoss};
 
@@ -427,6 +427,10 @@ pub(in crate::scheduler) struct TierState {
     pub(in crate::scheduler) loading: Vec<Loading>,
     /// Machine `Load`s waiting for group room before starting.
     pub(in crate::scheduler) loads_waiting: VecDeque<Load>,
+    /// Machine `Prefetch`es whose helper-owner loads have not all been answered.
+    pub(in crate::scheduler) prefetching: Vec<Prefetching>,
+    /// Machine `Prefetch`es waiting for a free helper slot and group room before starting.
+    pub(in crate::scheduler) prefetches_waiting: VecDeque<Prefetch>,
     /// Group, owner, class, and block position each host-tier load's copy fills, by `Load`
     /// request number.
     pub(in crate::scheduler) load_copies: HashMap<u64, (GroupId, OwnerId, u8, u32)>,
@@ -489,6 +493,8 @@ impl TierState {
             relist: false,
             loading: Vec::new(),
             loads_waiting: VecDeque::new(),
+            prefetching: Vec::new(),
+            prefetches_waiting: VecDeque::new(),
             load_copies: HashMap::new(),
             pending_detaches: Vec::new(),
             demoting: None,
@@ -1232,6 +1238,12 @@ impl Scheduler {
                 .any(|&(_, _, class, _)| detached(class))
             || self.tier.loading.iter().any(|loading| {
                 loading
+                    .blocks
+                    .iter()
+                    .any(|&(class, _, _, done)| done.is_none() && detached(class))
+            })
+            || self.tier.prefetching.iter().any(|prefetching| {
+                prefetching
                     .blocks
                     .iter()
                     .any(|&(class, _, _, done)| done.is_none() && detached(class))
