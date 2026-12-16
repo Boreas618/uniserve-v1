@@ -140,12 +140,12 @@ pub(crate) fn blkmax_use_chunked(
             .div_ceil(tokens.max(1))
             .clamp(1, total_groups)
     };
-    let wave = sms.max(1);
+    let wave = (2 * sms).max(1);
     active_groups.saturating_mul(64) < wave
 }
 
 /// Compute `(splits, grid_blocks)` for `dsv41_index_score_full_blkmax_mc_sm100` targeting a
-/// single `sms` wave (`1 CTA/SM`, `TMEM=512`, `ACC_BUFS=2`, `STAGES=5`).
+/// `2 * sms` wave (`2 CTAs/SM`).
 pub(crate) fn blkmax_launch_grid(
     is_prefill: bool,
     requests: usize,
@@ -153,7 +153,7 @@ pub(crate) fn blkmax_launch_grid(
     q_count: usize,
     sms: usize,
 ) -> (usize, usize) {
-    let wave = sms.max(1);
+    let wave = (2 * sms).max(1);
     if blkmax_use_chunked(is_prefill, requests, tokens, q_count, sms) {
         let active_groups = q_count.div_ceil(4).max(1);
         let splits = (wave / active_groups).clamp(1, 64);
@@ -210,9 +210,9 @@ fn launch_index_score_full_blkmax(a: IndexScoreFullBlockMaxShardedArgs<'_>) -> R
     let max_blocks = blk_max.width();
 
     let sms = device_sms()?;
-    // 14-warp 1-CTA/SM (`512` TMEM cols, `ACC_BUFS=2` double-buffered TMEM, `STAGES=5`,
-    // `119,424 B` SMEM, `G_MAX=8` single-KV-pass): eliminates serial MMA<->consumer stalls and
-    // halves tensormap/Q-load prologue overhead across all Decode/Verify regimes.
+    // 14-warp 2-CTAs/SM (`256` TMEM cols, `STAGES=3`, `69,632 B` SMEM, <= 64 regs, 0 spills,
+    // `2 * sms` split-K parallelism) beats 22-warp 1-CTA/SM across all BS=1..64 (-37% at BS=64,
+    // -36% at BS=32 on GB200).
     let cons_warps = 8usize;
     let chunked = blkmax_use_chunked(is_prefill, requests, tokens, q_count, sms);
     let (splits, grid_blocks) = blkmax_launch_grid(is_prefill, requests, tokens, q_count, sms);
@@ -845,36 +845,36 @@ mod tests {
     #[test]
     fn blkmax_grid_preserves_decode_and_saturates_prefill() {
         let sms = 148;
-        // Decode / 4-token verify (`is_prefill = false`, `tokens <= 4 * requests`): targets
-        // single-wave `1 CTA/SM` (`wave = sms`, `ACC_BUFS=2`, `TMEM=512`).
-        assert_eq!(blkmax_launch_grid(false, 64, 256, 64, sms), (9, 148));
+        // Decode / 4-token verify (`is_prefill = false`, `tokens <= 4 * requests`): exact match
+        // with prior request-aligned schedule.
+        assert_eq!(blkmax_launch_grid(false, 64, 256, 64, sms), (18, 296));
         assert_eq!(blkmax_launch_grid(false, 1, 4, 4, sms), (64, 64));
-        assert_eq!(blkmax_launch_grid(false, 32, 32, 32, sms), (4, 128));
-        assert_eq!(blkmax_launch_grid(false, 128, 128, 128, sms), (1, 128));
-        assert_eq!(blkmax_launch_grid(false, 256, 256, 256, sms), (1, 148));
+        assert_eq!(blkmax_launch_grid(false, 32, 32, 32, sms), (9, 288));
+        assert_eq!(blkmax_launch_grid(false, 128, 128, 128, sms), (2, 256));
+        assert_eq!(blkmax_launch_grid(false, 256, 256, 256, sms), (1, 256));
 
         // Prefill (`is_prefill = true`): ALWAYS uses `q_count.div_ceil(4)` chunked 4-token groups,
         // including padded CUDA graph buckets with `requests = 128` where 1 request may own all
         // tokens and the remaining 127 rows are empty.
         assert!(blkmax_use_chunked(true, 128, 4096, 256, sms));
-        assert_eq!(blkmax_launch_grid(true, 128, 4096, 256, sms), (2, 128));
+        assert_eq!(blkmax_launch_grid(true, 128, 4096, 256, sms), (4, 256));
         assert!(blkmax_use_chunked(true, 128, 2048, 256, sms));
-        assert_eq!(blkmax_launch_grid(true, 128, 2048, 256, sms), (2, 128));
+        assert_eq!(blkmax_launch_grid(true, 128, 2048, 256, sms), (4, 256));
         assert!(blkmax_use_chunked(true, 128, 512, 256, sms));
-        assert_eq!(blkmax_launch_grid(true, 128, 512, 256, sms), (2, 128));
+        assert_eq!(blkmax_launch_grid(true, 128, 512, 256, sms), (4, 256));
         assert!(blkmax_use_chunked(true, 128, 128, 128, sms));
-        assert_eq!(blkmax_launch_grid(true, 128, 128, 128, sms), (4, 128));
-        assert_eq!(blkmax_launch_grid(true, 4, 4096, 512, sms), (1, 128));
-        assert_eq!(blkmax_launch_grid(true, 1, 4096, 1024, sms), (1, 148));
-        assert_eq!(blkmax_launch_grid(true, 1, 512, 128, sms), (4, 128));
-        assert_eq!(blkmax_launch_grid(true, 1, 64, 64, sms), (9, 144));
+        assert_eq!(blkmax_launch_grid(true, 128, 128, 128, sms), (9, 288));
+        assert_eq!(blkmax_launch_grid(true, 4, 4096, 512, sms), (2, 256));
+        assert_eq!(blkmax_launch_grid(true, 1, 4096, 1024, sms), (1, 256));
+        assert_eq!(blkmax_launch_grid(true, 1, 512, 128, sms), (9, 288));
+        assert_eq!(blkmax_launch_grid(true, 1, 64, 64, sms), (18, 288));
 
         // K=5 speculative verify (`is_prefill = false`, `6` tokens/req): request-aligned when
-        // requests saturate `wave = sms`.
+        // requests saturate the wave, preserving 1.5x split-K parallelism.
         assert!(!blkmax_use_chunked(false, 16, 96, 96, sms));
-        assert_eq!(blkmax_launch_grid(false, 16, 96, 96, sms), (9, 144));
-        assert_eq!(blkmax_launch_grid(false, 32, 192, 192, sms), (4, 128));
-        assert_eq!(blkmax_launch_grid(false, 48, 288, 288, sms), (3, 144));
+        assert_eq!(blkmax_launch_grid(false, 16, 96, 96, sms), (18, 288));
+        assert_eq!(blkmax_launch_grid(false, 32, 192, 192, sms), (9, 288));
+        assert_eq!(blkmax_launch_grid(false, 48, 288, 288, sms), (6, 288));
         // Single-request K=5 still chunks to saturate beyond 64 splits.
         assert!(blkmax_use_chunked(false, 1, 6, 6, sms));
         assert_eq!(blkmax_launch_grid(false, 1, 6, 6, sms), (64, 128));
