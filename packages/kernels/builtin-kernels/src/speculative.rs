@@ -174,7 +174,7 @@ fn argmax_parts(rows: usize, columns: usize) -> Result<usize> {
     if rows == 0 || columns < 4096 {
         return Ok(1);
     }
-    let parts = (multiprocessors()? / rows).clamp(1, (columns / 1024).clamp(1, 16));
+    let parts = (multiprocessors().unwrap_or(1) / rows).clamp(1, (columns / 1024).clamp(1, 16));
     Ok(if parts >= 4 { parts } else { 1 })
 }
 
@@ -776,7 +776,7 @@ impl Kernel<MarkovChain> for Chain {
             && vocabulary <= CHAIN_MAX_VOCAB
             && a.first + a.columns <= CHAIN_MAX_VOCAB
             && a.columns > 0
-            && a.columns.div_ceil(128) <= CHAIN_TILES_PER_CTA * multiprocessors()?;
+            && a.columns.div_ceil(128) <= CHAIN_TILES_PER_CTA * multiprocessors().unwrap_or(1);
         if let Some(mut buffer) = buffer.filter(|_| fits) {
             let module = compute::module(MARKOV_CHAIN, &[])?;
             let (region, local) = (buffer.unicast.len(), buffer.local.len());

@@ -1028,7 +1028,7 @@ impl Kernel<Index> for IndexTriton {
                     if row_bytes > 0 && row_bytes.is_multiple_of(16) {
                         let total_pairs = outer.saturating_mul(count);
                         let max_tiles = (row_bytes / 4096).max(1);
-                        let target_ctas = crate::triton::multiprocessors()? * 2;
+                        let target_ctas = crate::triton::multiprocessors().unwrap_or(1) * 2;
                         let tiles_per_row = if total_pairs >= target_ctas {
                             1
                         } else {

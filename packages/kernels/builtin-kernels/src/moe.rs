@@ -268,14 +268,14 @@ fn tactic(
     top: usize,
     (experts, held): (usize, usize),
     (width, hidden): (usize, usize),
-    cost: impl FnOnce() -> Result<TileCost>,
+    cost: impl FnOnce() -> Result<Option<TileCost>>,
 ) -> Result<Tactic> {
     let routes = tokens * top;
     if routes < held && staged(top, (width, hidden)) {
         return Ok(Tactic::Routes);
     }
 
-    let tile = token_tile(routes, experts, bf16_tiles((width, hidden)), cost()?);
+    let tile = choose_tile(routes, experts, bf16_tiles((width, hidden)), cost()?);
     let cluster = cluster(tile, (width, hidden));
 
     Ok(Tactic::Tiles { tile, cluster })
@@ -318,16 +318,21 @@ impl TileCost {
     /// (every byte of them, block scales included), whose products take `row_macs`
     /// multiply-adds a row in `operands`, on the rank's device (`compute::properties`).
     ///
+    /// Returns `Ok(None)` when the process serves no GPU (a pure meta host that states no device
+    /// properties), letting [`choose_tile`] pick the memory-bounding tile among the valid sizes.
+    ///
     /// # Errors
     ///
-    /// A device whose properties state no bandwidth, or no throughput of `operands`.
+    /// A visible device whose properties state no bandwidth, or no throughput of `operands`.
     pub(crate) fn of(
         weights: &[&Tensor],
         held: usize,
         row_macs: usize,
         operands: Operands,
-    ) -> Result<Self> {
-        let properties = compute::properties()?;
+    ) -> Result<Option<Self>> {
+        let Ok(properties) = compute::properties() else {
+            return Ok(None);
+        };
         let throughput = match operands {
             Operands::Bf16 => properties.bf16_throughput,
             Operands::Nvfp4 => properties.nvfp4_throughput,
@@ -345,22 +350,42 @@ impl TileCost {
             .iter()
             .map(|weight| numel(&weight.shape()) * weight.dtype().size())
             .sum();
-        Ok(Self {
+        Ok(Some(Self {
             pass: bytes as f64 / held.max(1) as f64 / bandwidth as f64,
             row: row_macs as f64 / throughput as f64,
-        })
+        }))
     }
 
     /// The cost of a BF16 block's tile: its `up_gate` and `down` stacks over `held` experts of
     /// `width` columns and `hidden` features, `3 · width · hidden` multiply-adds a row (the gated
     /// first product's `2 · width` rows and the second's `hidden`).
-    fn bf16(stacks: [&Tensor; 2], held: usize, (width, hidden): (usize, usize)) -> Result<Self> {
+    fn bf16(
+        stacks: [&Tensor; 2],
+        held: usize,
+        (width, hidden): (usize, usize),
+    ) -> Result<Option<Self>> {
         Self::of(&stacks, held, 3 * width * hidden, Operands::Bf16)
     }
 
     /// The cost of a tile of `rows` rows.
     fn tile(self, rows: usize) -> f64 {
         self.pass + rows as f64 * self.row
+    }
+}
+
+/// Chooses the routed token tile among `tiles` (ascending): by [`token_tile`] when device
+/// properties supply a [`TileCost`], or the largest valid tile when running on a GPU-less meta
+/// host (where `max_tiles(routes, held, tile) * tile` is largest, conservatively bounding
+/// temporary routing and scratchpad memory).
+pub(crate) fn choose_tile(
+    routes: usize,
+    experts: usize,
+    tiles: &[usize],
+    cost: Option<TileCost>,
+) -> usize {
+    match cost {
+        Some(cost) => token_tile(routes, experts, tiles, cost),
+        None => tiles.last().copied().unwrap_or(TILE_TOKENS[0]),
     }
 }
 
