@@ -209,6 +209,27 @@ __device__ __forceinline__ void store_swizzled_scale(
   }
 }
 
+// Writes one UE8M0 scale byte directly into DeepGEMM's MN-major `[K / 128, align128(rows)]` u32
+// layout (byte `c & 3` of u32 `(c >> 2) * align128(rows) + r`) and distributes `127u` (`1.0`)
+// padding across rows `rows..align128(rows)`, eliminating downstream `deepgemm_repack_sfa_sm100`.
+__device__ __forceinline__ void store_mn_major_scale(
+    uint8_t* __restrict__ out_scales_ptr,
+    int r,
+    int c,
+    int rows,
+    uint8_t ec) {
+  const int aligned_m = (rows + 127) & ~127;
+  const size_t base = static_cast<size_t>(c >> 2) * static_cast<size_t>(aligned_m);
+  const size_t sub = static_cast<size_t>(c & 3);
+  out_scales_ptr[((base + static_cast<size_t>(r)) << 2) + sub] = ec;
+  if (rows & 127) {
+#pragma unroll 1
+    for (int pr = rows + r; pr < aligned_m; pr += rows) {
+      out_scales_ptr[((base + static_cast<size_t>(pr)) << 2) + sub] = 127u;
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Blackwell sm_100a inline PTX primitives (compiled only in sm_100a pass)
 // ---------------------------------------------------------------------------
@@ -509,7 +530,8 @@ __device__ __forceinline__ void bl_stas_cluster_f4(
 
 // Quantizes one row of 32 contiguous columns held across the 32 lanes of a single epilogue warp
 // (`n_global = nt_g * 128 + warp * 32 + lane`), bit-exact with `linear_sum_quant_sm100`.
-template <bool SWIZZLE_SCALES>
+// `SCALE_LAYOUT`: 0 = 2D row-major E8M0, 1 = 1D 128x4 swizzled E8M0, 2 = MN-major U32.
+template <int SCALE_LAYOUT>
 __device__ __forceinline__ void store_quant_row(
     float raw_val,
     uint8_t* __restrict__ out_codes_ptr,
@@ -537,10 +559,13 @@ __device__ __forceinline__ void store_quant_row(
         b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
   }
   if (lane == 0) {
-    if constexpr (SWIZZLE_SCALES) {
+    if constexpr (SCALE_LAYOUT == 1) {
       store_swizzled_scale(
           out_scales_ptr, static_cast<int>(row), n_global >> 5, static_cast<int>(rows),
           static_cast<int>(out_pitch >> 5), ec);
+    } else if constexpr (SCALE_LAYOUT == 2) {
+      store_mn_major_scale(
+          out_scales_ptr, static_cast<int>(row), n_global >> 5, static_cast<int>(rows), ec);
     } else {
       out_scales_ptr[row * (out_pitch >> 5) + (n_global >> 5)] = ec;
     }
@@ -551,7 +576,7 @@ __device__ __forceinline__ void store_quant_row(
 // When `PUBLISH_MC == true` (`wo_b` `op=8`), scrubs `-0.0`, packs 8 adjacent lanes via warp
 // shuffles into coalesced 128-bit `uint4` writes to `out_ptr`, and immediately emits
 // `multimem.st.relaxed.sys.global.v4.bf16x2` directly into the Lamport data ring (`mc_lane_base`).
-template <int CHUNK, bool SPLIT_K, bool QUANT_OUT, bool SWIZZLE_SCALES, bool PUBLISH_MC = false>
+template <int CHUNK, bool SPLIT_K, bool QUANT_OUT, int SCALE_LAYOUT, bool PUBLISH_MC = false>
 __device__ __forceinline__ void store_mxfp8_chunk(
     const float (&v)[CHUNK],
     int cur_lim,
@@ -587,14 +612,14 @@ __device__ __forceinline__ void store_mxfp8_chunk(
     if (cur_lim == CHUNK) {
 #pragma unroll
       for (int m = 0; m < CHUNK; ++m) {
-        store_quant_row<SWIZZLE_SCALES>(
+        store_quant_row<SCALE_LAYOUT>(
             v[m], out_codes_ptr, out_scales_ptr, rows, row0 + m, out_pitch, n_global, lane);
       }
     } else {
 #pragma unroll
       for (int m = 0; m < CHUNK; ++m) {
         if (m < cur_lim) {
-          store_quant_row<SWIZZLE_SCALES>(
+          store_quant_row<SCALE_LAYOUT>(
               v[m], out_codes_ptr, out_scales_ptr, rows, row0 + m, out_pitch, n_global, lane);
         }
       }
@@ -665,7 +690,7 @@ template <
     int BM,
     bool SPLIT_K,
     bool QUANT_OUT,
-    bool SWIZZLE_SCALES,
+    int SCALE_LAYOUT,
     bool SWIZZLED_A_SC = false,
     bool PUBLISH_MC = false>
 __device__ __forceinline__ void block_linear_tcgen05_body(
@@ -1091,7 +1116,7 @@ __device__ __forceinline__ void block_linear_tcgen05_body(
             : "=f"(v[0]), "=f"(v[1]), "=f"(v[2]), "=f"(v[3]), "=f"(v[4]), "=f"(v[5]), "=f"(v[6]),
               "=f"(v[7])
             : "r"(td));
-        store_mxfp8_chunk<8, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES, PUBLISH_MC>(
+        store_mxfp8_chunk<8, SPLIT_K, QUANT_OUT, SCALE_LAYOUT, PUBLISH_MC>(
             v, m_lim, out_ptr, part_ptr, out_codes_ptr, out_scales_ptr, sp, rows, m0, out_pitch,
             n_global, lane, mc_lane_base);
       } else if constexpr (BM == 16) {
@@ -1104,7 +1129,7 @@ __device__ __forceinline__ void block_linear_tcgen05_body(
               "=f"(v[7]), "=f"(v[8]), "=f"(v[9]), "=f"(v[10]), "=f"(v[11]), "=f"(v[12]),
               "=f"(v[13]), "=f"(v[14]), "=f"(v[15])
             : "r"(td));
-        store_mxfp8_chunk<16, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES, PUBLISH_MC>(
+        store_mxfp8_chunk<16, SPLIT_K, QUANT_OUT, SCALE_LAYOUT, PUBLISH_MC>(
             v, m_lim, out_ptr, part_ptr, out_codes_ptr, out_scales_ptr, sp, rows, m0, out_pitch,
             n_global, lane, mc_lane_base);
       } else if constexpr (QUANT_OUT) {
@@ -1119,18 +1144,18 @@ __device__ __forceinline__ void block_linear_tcgen05_body(
               "tcgen05.wait::ld.sync.aligned;\n"
               : "=f"(v[0]), "=f"(v[1]), "=f"(v[2]), "=f"(v[3])
               : "r"(td + static_cast<uint32_t>(mc)));
-          store_quant_row<SWIZZLE_SCALES>(
+          store_quant_row<SCALE_LAYOUT>(
               v[0], out_codes_ptr, out_scales_ptr, rows, m0 + mc + 0, out_pitch, n_global, lane);
           if (mc + 1 < m_lim) {
-            store_quant_row<SWIZZLE_SCALES>(
+            store_quant_row<SCALE_LAYOUT>(
                 v[1], out_codes_ptr, out_scales_ptr, rows, m0 + mc + 1, out_pitch, n_global, lane);
           }
           if (mc + 2 < m_lim) {
-            store_quant_row<SWIZZLE_SCALES>(
+            store_quant_row<SCALE_LAYOUT>(
                 v[2], out_codes_ptr, out_scales_ptr, rows, m0 + mc + 2, out_pitch, n_global, lane);
           }
           if (mc + 3 < m_lim) {
-            store_quant_row<SWIZZLE_SCALES>(
+            store_quant_row<SCALE_LAYOUT>(
                 v[3], out_codes_ptr, out_scales_ptr, rows, m0 + mc + 3, out_pitch, n_global, lane);
           }
         }
@@ -1154,7 +1179,7 @@ __device__ __forceinline__ void block_linear_tcgen05_body(
                 "=f"(v[31])
               : "r"(td + static_cast<uint32_t>(mc)));
           const int cur_lim = min(32, m_lim - mc);
-          store_mxfp8_chunk<32, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES, PUBLISH_MC>(
+          store_mxfp8_chunk<32, SPLIT_K, QUANT_OUT, SCALE_LAYOUT, PUBLISH_MC>(
               v, cur_lim, out_ptr, part_ptr, out_codes_ptr, out_scales_ptr, sp, rows, m0 + mc,
               out_pitch, n_global, lane, mc_lane_base);
         }
@@ -1208,7 +1233,7 @@ __device__ __forceinline__ void block_linear_tcgen05_body(
 #endif
 }
 
-template <int BM, bool SPLIT_K, bool QUANT_OUT, bool SWIZZLE_SCALES>
+template <int BM, bool SPLIT_K, bool QUANT_OUT, int SCALE_LAYOUT>
 __global__ void __launch_bounds__(224, (BM >= 64) ? 2 : 3)
 block_linear_mxfp8_small_kernel(
     const __grid_constant__ CUtensorMap w_tmap,
@@ -1234,12 +1259,12 @@ block_linear_mxfp8_small_kernel(
   HLSE_PDL_CONSTANT(rows);
   HLSE_PDL_CONSTANT(depth);
   HLSE_PDL_CONSTANT(chunk_k);
-  block_linear_tcgen05_body<BM, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES>(
+  block_linear_tcgen05_body<BM, SPLIT_K, QUANT_OUT, SCALE_LAYOUT>(
       &w_tmap, nullptr, a_ptr, a_sc_ptr, w_sc_ptr, out_ptr, part_ptr, out_codes_ptr,
       out_scales_ptr, rows, width, depth, a_pitch, s_pitch, out_pitch, groups, splits, chunk_k);
 }
 
-template <int BM, bool SPLIT_K, bool QUANT_OUT, bool SWIZZLE_SCALES, bool SWIZZLED_A_SC = false>
+template <int BM, bool SPLIT_K, bool QUANT_OUT, int SCALE_LAYOUT, bool SWIZZLED_A_SC = false>
 __global__ void __launch_bounds__(224, (BM >= 64) ? 2 : 3)
 block_linear_mxfp8_tma_kernel(
     const __grid_constant__ CUtensorMap w_tmap,
@@ -1265,7 +1290,7 @@ block_linear_mxfp8_tma_kernel(
   HLSE_PDL_CONSTANT(rows);
   HLSE_PDL_CONSTANT(depth);
   HLSE_PDL_CONSTANT(chunk_k);
-  block_linear_tcgen05_body<BM, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES, SWIZZLED_A_SC>(
+  block_linear_tcgen05_body<BM, SPLIT_K, QUANT_OUT, SCALE_LAYOUT, SWIZZLED_A_SC>(
       &w_tmap, &a_tmap, nullptr, a_sc_ptr, w_sc_ptr, out_ptr, part_ptr, out_codes_ptr,
       out_scales_ptr, rows, width, depth, a_pitch, s_pitch, out_pitch, groups, splits, chunk_k);
 }
@@ -2425,9 +2450,8 @@ __global__ void __launch_bounds__(256) linear_sum_publish_sm100(
 // 128 threads/CTA, 8 lanes per 32-element scale block (16 blocks/CTA), 4-way batched 128-bit
 // `float4` partial loads, 3-shuffle sub-warp amax reduction, exact power-of-2 reciprocal, and
 // coalesced 32-bit `uint32_t` E4M3 stores (bit-exact with `linear_sum_sm100 -> BF16 -> quantize`).
-// When `SWIZZLE_SCALES == true`, emits scales directly into 1D 128x4 VEC32_UE8M0 layout with
-// `127u` padding so downstream `Mxfp8Gemm` (`wo_b`) skips `swizzle_a_scale` completely.
-template <bool SWIZZLE_SCALES>
+// `SCALE_LAYOUT`: 0 = 2D row-major E8M0, 1 = 1D 128x4 VEC32_UE8M0 swizzled, 2 = MN-major U32.
+template <int SCALE_LAYOUT>
 __global__ void __launch_bounds__(128) linear_sum_quant_sm100(
     const float* __restrict__ part_ptr,
     uint8_t* __restrict__ out_codes_ptr,
@@ -2488,7 +2512,7 @@ __global__ void __launch_bounds__(128) linear_sum_quant_sm100(
     const uint32_t pk4 = static_cast<uint32_t>(p01) | (static_cast<uint32_t>(p23) << 16);
     *reinterpret_cast<uint32_t*>(out_codes_ptr + idx4) = pk4;
     if (lane8 == 0) {
-      if constexpr (SWIZZLE_SCALES) {
+      if constexpr (SCALE_LAYOUT == 1 || SCALE_LAYOUT == 2) {
         int r, c;
         if (k_sf_shift >= 0) {
           r = static_cast<int>(static_cast<uint64_t>(blk) >> k_sf_shift);
@@ -2498,8 +2522,12 @@ __global__ void __launch_bounds__(128) linear_sum_quant_sm100(
           r = static_cast<int>(bu / k_sf_u32);
           c = static_cast<int>(bu - static_cast<uint32_t>(r) * k_sf_u32);
         }
-        store_swizzled_scale(
-            out_scales_ptr, r, c, static_cast<int>(rows), static_cast<int>(k_sf_u32), ec);
+        if constexpr (SCALE_LAYOUT == 1) {
+          store_swizzled_scale(
+              out_scales_ptr, r, c, static_cast<int>(rows), static_cast<int>(k_sf_u32), ec);
+        } else {
+          store_mn_major_scale(out_scales_ptr, r, c, static_cast<int>(rows), ec);
+        }
       } else {
         (void)rows;
         (void)k_sf_u32;
@@ -3362,7 +3390,7 @@ bool encode_tmap_u8_2d(
              CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
 
-template <Use U, int BM, bool SPLIT_K, bool QUANT_OUT, bool SWIZZLE_SCALES, bool SWIZZLED_A_SC = false>
+template <Use U, int BM, bool SPLIT_K, bool QUANT_OUT, int SCALE_LAYOUT, bool SWIZZLED_A_SC = false>
 cudaError_t launch_mxfp8_variant(
     int device,
     int kid,
@@ -3374,7 +3402,7 @@ cudaError_t launch_mxfp8_variant(
   constexpr size_t kSmem = bl_smem_bytes<BM>();
   if constexpr (BM <= 16) {
     static_assert(!SWIZZLED_A_SC, "SWIZZLED_A_SC requires BM >= 32");
-    auto kernel = block_linear_mxfp8_small_kernel<BM, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES>;
+    auto kernel = block_linear_mxfp8_small_kernel<BM, SPLIT_K, QUANT_OUT, SCALE_LAYOUT>;
     const cudaError_t attr_err = ensure_smem(device, kid, kernel, kSmem);
     if (attr_err != cudaSuccess || U == Use::kPlan) return attr_err;
     return launch_pdl(
@@ -3390,7 +3418,7 @@ cudaError_t launch_mxfp8_variant(
         call->groups, call->splits, call->chunk_k);
   } else {
     auto kernel =
-        block_linear_mxfp8_tma_kernel<BM, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES, SWIZZLED_A_SC>;
+        block_linear_mxfp8_tma_kernel<BM, SPLIT_K, QUANT_OUT, SCALE_LAYOUT, SWIZZLED_A_SC>;
     const cudaError_t attr_err = ensure_smem(device, kid, kernel, kSmem);
     if (attr_err != cudaSuccess || U == Use::kPlan) return attr_err;
     return launch_pdl(
@@ -3406,7 +3434,7 @@ cudaError_t launch_mxfp8_variant(
   }
 }
 
-template <Use U, bool SPLIT_K, bool QUANT_OUT, bool SWIZZLE_SCALES>
+template <Use U, bool SPLIT_K, bool QUANT_OUT, int SCALE_LAYOUT>
 cudaError_t dispatch_mxfp8_bm(
     int device,
     int base_kid,
@@ -3417,19 +3445,19 @@ cudaError_t dispatch_mxfp8_bm(
     cudaStream_t stream) {
   switch (call->bm) {
     case 8:
-      return launch_mxfp8_variant<U, 8, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES, false>(
+      return launch_mxfp8_variant<U, 8, SPLIT_K, QUANT_OUT, SCALE_LAYOUT, false>(
           device, base_kid + 0, call, w_tmap, a_tmap, grid_blocks, stream);
     case 16:
-      return launch_mxfp8_variant<U, 16, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES, false>(
+      return launch_mxfp8_variant<U, 16, SPLIT_K, QUANT_OUT, SCALE_LAYOUT, false>(
           device, base_kid + 1, call, w_tmap, a_tmap, grid_blocks, stream);
     case 32:
-      return launch_mxfp8_variant<U, 32, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES, false>(
+      return launch_mxfp8_variant<U, 32, SPLIT_K, QUANT_OUT, SCALE_LAYOUT, false>(
           device, base_kid + 2, call, w_tmap, a_tmap, grid_blocks, stream);
     case 64:
-      return launch_mxfp8_variant<U, 64, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES, false>(
+      return launch_mxfp8_variant<U, 64, SPLIT_K, QUANT_OUT, SCALE_LAYOUT, false>(
           device, base_kid + 3, call, w_tmap, a_tmap, grid_blocks, stream);
     case 128:
-      return launch_mxfp8_variant<U, 128, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES, false>(
+      return launch_mxfp8_variant<U, 128, SPLIT_K, QUANT_OUT, SCALE_LAYOUT, false>(
           device, base_kid + 4, call, w_tmap, a_tmap, grid_blocks, stream);
     default:
       return cudaErrorInvalidValue;
@@ -3898,11 +3926,12 @@ int32_t use_block_linear(hlse_block_linear_call* call, void* raw_stream) {
     return (err == cudaSuccess) ? 0 : fail(call, cudaGetErrorString(err));
   }
 
-  if (call->op != 0 && call->op != 1 && call->op != 2 && call->op != 4 && call->op != 9) {
+  if (call->op != 0 && call->op != 1 && call->op != 2 && call->op != 4 && call->op != 9 &&
+      call->op != 15) {
     return fail(
         call,
-        "block_linear_sm100: op must be 0 (BF16), 1 (MXFP8 2D), 2 (MXFP8 1D swz), 3 (WarpSplitK), "
-        "4 (BF16 1D swz a_scale), 5 (grouped WarpSplitK quant), 6/8/9/10 (Lamport publish), or 7");
+        "block_linear_sm100: op must be 0 (BF16), 1 (MXFP8 2D), 2 (MXFP8 1D swz), 15 (MXFP8 MN-major u32), "
+        "3 (WarpSplitK), 4 (BF16 1D swz a_scale), 5 (grouped WarpSplitK quant), 6/8/9/10 (Lamport publish), or 7");
   }
   const bool swizzled_a_sc = (call->op == 4 || call->op == 9);
   const bool skip_split_sum = (call->op == 9);
@@ -3925,8 +3954,11 @@ int32_t use_block_linear(hlse_block_linear_call* call, void* raw_stream) {
   if (swizzled_a_sc && call->s_pitch != (call->a_pitch >> 7)) {
     return fail(call, "block_linear_sm100: op=4 requires s_pitch == a_pitch / 128 (k_sf_tiles)");
   }
-  const bool quant_out = (call->op == 1 || call->op == 2);
-  const bool swizzle_scales = (call->op == 2);
+  const bool quant_out = (call->op == 1 || call->op == 2 || call->op == 15);
+  const int scale_layout = (call->op == 15) ? 2 : ((call->op == 2) ? 1 : 0);
+  if (scale_layout == 2 && (call->out_pitch & 127) != 0) {
+    return fail(call, "block_linear_sm100: op=15 requires 128-aligned out_pitch");
+  }
   if (call->a_ptr == nullptr || call->a_sc_ptr == nullptr || call->w_ptr == nullptr ||
       call->w_sc_ptr == nullptr || call->out_ptr == nullptr ||
       (quant_out && call->out_scales_ptr == nullptr)) {
@@ -3977,16 +4009,19 @@ int32_t use_block_linear(hlse_block_linear_call* call, void* raw_stream) {
           device, 20, call, w_tmap, a_tmap_ptr, grid_blocks, stream);
     }
   } else if (is_split) {
-    err = dispatch_mxfp8_bm<U, true, false, false>(
+    err = dispatch_mxfp8_bm<U, true, false, 0>(
         device, 5, call, w_tmap, a_tmap_ptr, grid_blocks, stream);
-  } else if (swizzle_scales) {
-    err = dispatch_mxfp8_bm<U, false, true, true>(
+  } else if (scale_layout == 2) {
+    err = dispatch_mxfp8_bm<U, false, true, 2>(
+        device, 67, call, w_tmap, a_tmap_ptr, grid_blocks, stream);
+  } else if (scale_layout == 1) {
+    err = dispatch_mxfp8_bm<U, false, true, 1>(
         device, 15, call, w_tmap, a_tmap_ptr, grid_blocks, stream);
   } else if (quant_out) {
-    err = dispatch_mxfp8_bm<U, false, true, false>(
+    err = dispatch_mxfp8_bm<U, false, true, 0>(
         device, 10, call, w_tmap, a_tmap_ptr, grid_blocks, stream);
   } else {
-    err = dispatch_mxfp8_bm<U, false, false, false>(
+    err = dispatch_mxfp8_bm<U, false, false, 0>(
         device, 0, call, w_tmap, a_tmap_ptr, grid_blocks, stream);
   }
   if (err != cudaSuccess) {
@@ -4000,15 +4035,21 @@ int32_t use_block_linear(hlse_block_linear_call* call, void* raw_stream) {
       const uint32_t k_sf_u32 = static_cast<uint32_t>(call->out_pitch >> 5);
       const int k_sf_shift =
           (k_sf_u32 != 0u && (k_sf_u32 & (k_sf_u32 - 1u)) == 0u) ? __builtin_ctz(k_sf_u32) : -1;
-      if (swizzle_scales) {
+      if (scale_layout == 2) {
         err = launch_pdl(
-            linear_sum_quant_sm100<true>, dim3(blocks, 1, 1), 128, 0, stream,
+            linear_sum_quant_sm100<2>, dim3(blocks, 1, 1), 128, 0, stream,
+            static_cast<const float*>(call->part_ptr), static_cast<uint8_t*>(call->out_ptr),
+            static_cast<uint8_t*>(call->out_scales_ptr), count, call->splits, call->rows, k_sf_u32,
+            k_sf_shift);
+      } else if (scale_layout == 1) {
+        err = launch_pdl(
+            linear_sum_quant_sm100<1>, dim3(blocks, 1, 1), 128, 0, stream,
             static_cast<const float*>(call->part_ptr), static_cast<uint8_t*>(call->out_ptr),
             static_cast<uint8_t*>(call->out_scales_ptr), count, call->splits, call->rows, k_sf_u32,
             k_sf_shift);
       } else {
         err = launch_pdl(
-            linear_sum_quant_sm100<false>, dim3(blocks, 1, 1), 128, 0, stream,
+            linear_sum_quant_sm100<0>, dim3(blocks, 1, 1), 128, 0, stream,
             static_cast<const float*>(call->part_ptr), static_cast<uint8_t*>(call->out_ptr),
             static_cast<uint8_t*>(call->out_scales_ptr), count, call->splits, call->rows, k_sf_u32,
             k_sf_shift);

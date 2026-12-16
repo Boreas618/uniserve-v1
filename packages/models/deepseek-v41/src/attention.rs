@@ -624,16 +624,35 @@ impl Attention {
         let pools = compressor.map(|c| c.rows);
         let ratio = pools.map_or(0, |r| r.ratio);
         let mut qr_codes = Tensor::temporary(&[tokens, self.q_lora_rank], DType::Fp8);
-        // Emit 1D 128x4 pre-swizzled `VEC32_UE8M0` scales when `tokens > 16` on `sm_100+` so both
-        // `wq_b` (40 layers) and `indexer.wq_b` (8 layers) skip `swizzle_a_scale` (`-48`/step).
-        let swizzle_qr_scales = tokens > 16
+        // Emit DeepGEMM MN-major `[1280 / 128, align128(tokens)]` U32 scales directly whenever
+        // every consumer of `qr_scales` (`wq_b`, and `indexer.wq_b` on unsharded indexer layers)
+        // dispatches to 2SM `DeepGemmLinear`, eliminating up to 48 `repack_sfa` launches/step.
+        let mn_major_qr_scales = sm100_plus
+            && self.q_lora_rank == 1280
+            && q_kv.width().saturating_sub(self.q_lora_rank) == 512
+            && rotation.freq.len() == 32
+            && !q_norm_in_wq_b
+            && self.wq_b.uses_deepgemm(tokens)?
+            && match &self.indexer {
+                None => true,
+                Some(idx) => idx.ranks == 1 && idx.wq_b.uses_deepgemm(tokens)?,
+            };
+        // Otherwise emit 1D 128x4 pre-swizzled `VEC32_UE8M0` scales when `tokens > 16` on `sm_100+`
+        // so both `wq_b` (40 layers) and `indexer.wq_b` (8 layers) skip `swizzle_a_scale`.
+        let swizzle_qr_scales = !mn_major_qr_scales
+            && tokens > 16
             && sm100_plus
             && self.q_lora_rank == 1280
             && q_kv.width().saturating_sub(self.q_lora_rank) == 512
             && rotation.freq.len() == 32
             && self.wq_b.is_fp8()
             && self.indexer.as_ref().is_none_or(|idx| idx.wq_b.is_fp8());
-        let mut qr_scales = if swizzle_qr_scales {
+        let mut qr_scales = if mn_major_qr_scales {
+            Tensor::temporary(
+                &[self.q_lora_rank / 128, tokens.next_multiple_of(128)],
+                DType::U32,
+            )
+        } else if swizzle_qr_scales {
             Tensor::temporary(
                 &[tokens.next_multiple_of(128) * (self.q_lora_rank / 32).next_multiple_of(4)],
                 DType::E8m0,
@@ -834,9 +853,17 @@ impl Attention {
         }
         drop(query);
         if self.wo_b.is_fp8() && !self.wo_a.reduces() {
-            let (grp_codes, grp_scales) =
-                self.wo_a
-                    .forward_quantized_to_mxfp8(&att_codes, &att_scales, self.groups)?;
+            let mn_major_wo = if publish {
+                self.wo_b.uses_deepgemm_publish(Axis::Tensor, tokens)?
+            } else {
+                self.wo_b.uses_deepgemm(tokens)?
+            };
+            let (grp_codes, grp_scales) = self.wo_a.forward_quantized_to_mxfp8(
+                &att_codes,
+                &att_scales,
+                self.groups,
+                mn_major_wo,
+            )?;
             drop((att_codes, att_scales));
             before_out()?;
             if publish {

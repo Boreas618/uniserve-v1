@@ -214,13 +214,24 @@ impl DraftAttention {
             .wq_kv
             .forward_quantized(x_codes, x_scales, 1, DType::Bf16)?;
         let mut qr_codes = Tensor::temporary(&[tokens, self.q_lora_rank], DType::Fp8);
-        let swizzle_qr_scales = tokens > 16
+        let mn_major_qr_scales = capability_at_least(10, 0)?
+            && self.q_lora_rank == 1280
+            && dim == 512
+            && rotation.freq.len() == 32
+            && self.wq_b.uses_deepgemm(tokens)?;
+        let swizzle_qr_scales = !mn_major_qr_scales
+            && tokens > 16
             && capability_at_least(10, 0)?
             && self.q_lora_rank == 1280
             && dim == 512
             && rotation.freq.len() == 32
             && self.wq_b.is_fp8();
-        let mut qr_scales = if swizzle_qr_scales {
+        let mut qr_scales = if mn_major_qr_scales {
+            Tensor::temporary(
+                &[self.q_lora_rank / 128, tokens.next_multiple_of(128)],
+                DType::U32,
+            )
+        } else if swizzle_qr_scales {
             Tensor::temporary(
                 &[tokens.next_multiple_of(128) * (self.q_lora_rank / 32).next_multiple_of(4)],
                 DType::E8m0,
@@ -312,9 +323,13 @@ impl DraftAttention {
             drop(attended);
         }
         if self.wo_b.is_fp8() && !self.wo_a.reduces() {
-            let (grp_codes, grp_scales) =
-                self.wo_a
-                    .forward_quantized_to_mxfp8(&att_codes, &att_scales, self.groups)?;
+            let mn_major_wo = self.wo_b.uses_deepgemm_publish(Axis::Tensor, tokens)?;
+            let (grp_codes, grp_scales) = self.wo_a.forward_quantized_to_mxfp8(
+                &att_codes,
+                &att_scales,
+                self.groups,
+                mn_major_wo,
+            )?;
             drop((att_codes, att_scales));
             before_out()?;
             let (out, published) =

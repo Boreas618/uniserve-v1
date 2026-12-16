@@ -573,14 +573,17 @@ fn fused_split_serves(a: &SplitQKvNormCommitArgs<'_>) -> Result<bool> {
         && a.rotation.freq.len() == 32
         && a.q_kv.dtype() == DType::Bf16
         && a.qr_codes.dtype() == DType::Fp8
-        && a.qr_scales.dtype() == DType::E8m0
+        && matches!(a.qr_scales.dtype(), DType::E8m0 | DType::U32)
         && a.projections.dtype() == DType::F32)
 }
 
 /// The fused kernel's module and arguments for `a` (one CTA a token, see [`fused_split_serves`]);
-/// 1D `qr_scales` select the 128x4 pre-swizzled scale layout.
-fn fused_split<'a>(a: SplitQKvNormCommitArgs<'a>) -> Result<(compute::Module, Vec<Arg<'a>>)> {
-    let swizzle_scales = a.qr_scales.shape().len() == 1;
+/// 2D U32 `qr_scales` select DeepGEMM MN-major layout (`scale_layout = 2`), 1D E8M0 selects 128x4
+/// pre-swizzled layout (`scale_layout = 1`), and 2D E8M0 selects row-major (`scale_layout = 0`).
+fn fused_split<'a>(
+    a: SplitQKvNormCommitArgs<'a>,
+    scale_layout: usize,
+) -> Result<(compute::Module, Vec<Arg<'a>>)> {
     let width = a.win_plane.width();
     let page_size = a.win_plane.shape()[1];
     let page_stride = shared_stride(&[a.win_plane, a.pool_kv_plane, a.pool_sc_plane])?;
@@ -591,7 +594,7 @@ fn fused_split<'a>(a: SplitQKvNormCommitArgs<'a>) -> Result<(compute::Module, Ve
             ("kernel", Value::Text("split_q_kv_norm_commit_sm100")),
             ("yarn", Value::Bool(a.rotation.yarn.is_some())),
             ("ratio", Value::from(a.ratio)),
-            ("swizzle_scales", Value::Bool(swizzle_scales)),
+            ("scale_layout", Value::from(scale_layout)),
             ("after_query", Value::Bool(a.after_query)),
         ],
     )?;
@@ -630,8 +633,17 @@ impl Kernel<SplitQKvNormCommit> for SplitQKvNormCommitKernel {
         }
         let q_dim = a.qr_codes.width();
         let kv_dim = a.q_kv.width().saturating_sub(q_dim);
-        let swizzle_scales = a.qr_scales.shape().len() == 1;
-        if swizzle_scales {
+        let scale_layout: usize = if a.qr_scales.dtype() == DType::U32 {
+            if a.qr_scales.shape() != [q_dim / 128, tokens.next_multiple_of(128)] {
+                return Err(Error::new(format!(
+                    "split_q_kv_norm_commit MN-major U32 qr_scales shape {:?} != [{}, {}]",
+                    a.qr_scales.shape(),
+                    q_dim / 128,
+                    tokens.next_multiple_of(128),
+                )));
+            }
+            2
+        } else if a.qr_scales.shape().len() == 1 {
             let expected = tokens.next_multiple_of(128) * (q_dim / 32).next_multiple_of(4);
             if a.qr_scales.len() != expected {
                 return Err(Error::new(format!(
@@ -639,9 +651,12 @@ impl Kernel<SplitQKvNormCommit> for SplitQKvNormCommitKernel {
                     a.qr_scales.len()
                 )));
             }
-        }
+            1
+        } else {
+            0
+        };
         if fused_split_serves(&a)? {
-            let (module, mut args) = fused_split(a)?;
+            let (module, mut args) = fused_split(a, scale_layout)?;
             return compute::launch(&module, Grid::linear(tokens), &mut args);
         }
 

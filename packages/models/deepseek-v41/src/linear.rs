@@ -189,14 +189,44 @@ impl BlockScaled {
         self.scale.is_some()
     }
 
+    /// Whether a single-group BF16 forward of `rows` tokens on this linear will dispatch to 2SM
+    /// `DeepGemmLinear` (consuming pre-packed MN-major `[K / 128, align128(rows)]` U32 scales
+    /// directly without `deepgemm_repack_sfa_sm100`).
+    pub fn uses_deepgemm(&self, rows: usize) -> Result<bool> {
+        Ok(self.dg_scale.is_some()
+            && supports_tcgen05_sm10x().unwrap_or(false)
+            && deepgemm_linear_eligible(rows, self.features(), self.weight.width(), device_sms()?))
+    }
+
+    /// Whether [`Self::local_quantized_publish`] for `(axis, rows)` falls through to 2SM
+    /// `DeepGemmLinear` rather than taking the Lamport `BlockLinearPublish` epilogue.
+    pub fn uses_deepgemm_publish(&self, axis: Axis, rows: usize) -> Result<bool> {
+        let takes_lamport_publish = self.reduces
+            && rows > 0
+            && self.features() == 5120
+            && self.weight.width() == 2048
+            && self
+                .scale
+                .as_ref()
+                .is_some_and(|s| s.len() == self.features() / 32)
+            && supports_tcgen05_sm10x()?
+            && lamport_publish_fits(axis, rows)?;
+        if takes_lamport_publish {
+            return Ok(false);
+        }
+        self.uses_deepgemm(rows)
+    }
+
     /// Local E4M3 `codes · weightᵀ` over `groups` groups fused with per-32 MXFP8 quantization
     /// of the BF16-rounded output (`wo_a -> wo_b`), eliminating the intermediate BF16 tensor
-    /// and standalone `quantize` launch.
+    /// and standalone `quantize` launch. When `mn_major_u32` is true, emits DeepGEMM MN-major
+    /// `[features / 128, align128(rows)]` U32 scales directly to eliminate `repack_sfa`.
     pub fn forward_quantized_to_mxfp8(
         &self,
         codes: &Tensor,
         a_scale: &Tensor,
         groups: usize,
+        mn_major_u32: bool,
     ) -> Result<(Tensor, Tensor)> {
         let Some(scale) = &self.scale else {
             return Err(Error::new(
@@ -222,13 +252,19 @@ impl BlockScaled {
             && scale.len() == groups * (columns / 32)
         {
             let mut out_codes = Tensor::temporary(&[rows, self.features()], DType::Fp8);
-            // When `rows > 16`, downstream `wo_b` dispatches to cuBLASLt `Mxfp8Gemm`; emit 1D
-            // 128x4 pre-swizzled `VEC32_UE8M0` scales directly on sm_100+ to eliminate 43
-            // `swizzle_a_scale` launches per step while preserving 2D scales for `rows <= 16`.
-            let swizzle_scales = rows > 16
-                && self.features().is_multiple_of(32)
-                && supports_tcgen05_sm10x().unwrap_or(false);
-            let mut out_scales = if swizzle_scales {
+            // Emit MN-major U32 scales directly when downstream `wo_b` runs 2SM `DeepGemmLinear`
+            // (eliminating 43 `repack_sfa` launches/step); else 1D 128x4 swizzled E8M0 when
+            // `rows > 16` (`BlockLinear`/`Mxfp8Gemm`), or 2D E8M0 for `rows <= 16`.
+            let tcgen05 = supports_tcgen05_sm10x().unwrap_or(false);
+            let emit_mn_major = mn_major_u32 && self.features().is_multiple_of(128) && tcgen05;
+            let swizzle_scales =
+                !emit_mn_major && rows > 16 && self.features().is_multiple_of(32) && tcgen05;
+            let mut out_scales = if emit_mn_major {
+                Tensor::temporary(
+                    &[self.features() / 128, rows.next_multiple_of(128)],
+                    DType::U32,
+                )
+            } else if swizzle_scales {
                 Tensor::temporary(
                     &[rows.next_multiple_of(128) * (self.features() / 32).next_multiple_of(4)],
                     DType::E8m0,

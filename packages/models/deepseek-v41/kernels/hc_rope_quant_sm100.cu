@@ -30,6 +30,9 @@
 #ifndef HLSE_SWIZZLE_SCALES
 #define HLSE_SWIZZLE_SCALES 0
 #endif
+#ifndef HLSE_SCALE_LAYOUT
+#define HLSE_SCALE_LAYOUT HLSE_SWIZZLE_SCALES
+#endif
 #ifndef HLSE_SKIP_X_OUT
 #define HLSE_SKIP_X_OUT 0
 #endif
@@ -1899,7 +1902,11 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_commit_sm100(
     const float* __restrict__ freq_ptr,
     const float* __restrict__ proj_ptr,
     uint8_t* __restrict__ qr_codes_ptr,
+#if HLSE_SCALE_LAYOUT == 2
+    uint32_t* __restrict__ qr_scales_ptr,
+#else
     uint8_t* __restrict__ qr_scales_ptr,
+#endif
     __nv_bfloat16* __restrict__ win_plane_ptr,
     __nv_bfloat16* __restrict__ pool_kv_plane_ptr,
     __nv_bfloat16* __restrict__ pool_sc_plane_ptr,
@@ -2020,15 +2027,40 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_commit_sm100(
         }
         *reinterpret_cast<uint2*>(qr_codes_ptr + tok * 1280 + c8) =
             *reinterpret_cast<const uint2*>(pk);
+#if HLSE_SCALE_LAYOUT == 2
+        // Pack 4 consecutive 32-channel E8M0 scales held at lanes `base+{0,4,8,12}` of the same
+        // warp into one DeepGEMM MN-major `[1280 / 128, align128(tokens)]` u32, with distributed
+        // `0x7F7F7F7Fu` padding across `tokens..align128(tokens)`.
+        {
+            const uint32_t b0 = static_cast<uint32_t>(ec);
+            const uint32_t b1 = __shfl_down_sync(0xFFFFFFFFu, b0, 4);
+            const uint32_t b2 = __shfl_down_sync(0xFFFFFFFFu, b0, 8);
+            const uint32_t b3 = __shfl_down_sync(0xFFFFFFFFu, b0, 12);
+            if ((tid & 15) == 0) {
+                const uint32_t packed = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                const int64_t rows = static_cast<int64_t>(gridDim.x);
+                const int64_t aligned_m = (rows + 127) & ~127LL;
+                const int64_t base = static_cast<int64_t>(tid >> 4) * aligned_m;
+                qr_scales_ptr[base + tok] = packed;
+                if (rows & 127) {
+#pragma unroll 1
+                    for (int64_t pr = rows + tok; pr < aligned_m; pr += rows) {
+                        qr_scales_ptr[base + pr] = 0x7F7F7F7Fu;
+                    }
+                }
+            }
+        }
+#else
         if ((tid & 3) == 0) {
             const int c = tid >> 2;
-            if constexpr (HLSE_SWIZZLE_SCALES != 0) {
+            if constexpr (HLSE_SCALE_LAYOUT == 1) {
                 dsv41_store_sf_swizzled(
                     qr_scales_ptr, static_cast<int>(tok), c, static_cast<int>(gridDim.x), 40, ec);
             } else {
                 qr_scales_ptr[tok * 40 + c] = ec;
             }
         }
+#endif
     } else {
         const int64_t slot = dsv41_ld_i64(slots_ptr + tok);
         if (slot >= 0) {
@@ -2612,7 +2644,11 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_sm100(
     const int32_t* __restrict__ positions_ptr,
     const float* __restrict__ freq_ptr,
     uint8_t* __restrict__ qr_codes_ptr,
+#if HLSE_SCALE_LAYOUT == 2
+    uint32_t* __restrict__ qr_scales_ptr,
+#else
     uint8_t* __restrict__ qr_scales_ptr,
+#endif
     uint8_t* __restrict__ key_codes_ptr,
     uint8_t* __restrict__ key_scales_ptr,
     float eps,
@@ -2699,15 +2735,37 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_sm100(
         }
         *reinterpret_cast<uint2*>(qr_codes_ptr + tok * 1280 + c8) =
             *reinterpret_cast<const uint2*>(pk);
+#if HLSE_SCALE_LAYOUT == 2
+        {
+            const uint32_t b0 = static_cast<uint32_t>(ec);
+            const uint32_t b1 = __shfl_down_sync(0xFFFFFFFFu, b0, 4);
+            const uint32_t b2 = __shfl_down_sync(0xFFFFFFFFu, b0, 8);
+            const uint32_t b3 = __shfl_down_sync(0xFFFFFFFFu, b0, 12);
+            if ((tid & 15) == 0) {
+                const uint32_t packed = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                const int64_t rows = static_cast<int64_t>(gridDim.x);
+                const int64_t aligned_m = (rows + 127) & ~127LL;
+                const int64_t base = static_cast<int64_t>(tid >> 4) * aligned_m;
+                qr_scales_ptr[base + tok] = packed;
+                if (rows & 127) {
+#pragma unroll 1
+                    for (int64_t pr = rows + tok; pr < aligned_m; pr += rows) {
+                        qr_scales_ptr[base + pr] = 0x7F7F7F7Fu;
+                    }
+                }
+            }
+        }
+#else
         if ((tid & 3) == 0) {
             const int c = tid >> 2;
-            if constexpr (HLSE_SWIZZLE_SCALES != 0) {
+            if constexpr (HLSE_SCALE_LAYOUT == 1) {
                 dsv41_store_sf_swizzled(
                     qr_scales_ptr, static_cast<int>(tok), c, static_cast<int>(gridDim.x), 40, ec);
             } else {
                 qr_scales_ptr[tok * 40 + c] = ec;
             }
         }
+#endif
         DSV41_PDL_RELEASE();
     } else {
         const int ktid = tid - 160;

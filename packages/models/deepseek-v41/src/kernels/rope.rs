@@ -438,8 +438,17 @@ impl Kernel<SplitQKvNorm> for SplitQKvNormKernel {
             return Ok(());
         }
         let (q_dim, kv_dim) = (a.qr_codes.width(), a.key_codes.width());
-        let swizzle_scales = a.qr_scales.shape().len() == 1;
-        if swizzle_scales {
+        let scale_layout: usize = if a.qr_scales.dtype() == DType::U32 {
+            if a.qr_scales.shape() != [q_dim / 128, tokens.next_multiple_of(128)] {
+                return Err(Error::new(format!(
+                    "split_q_kv_norm MN-major U32 qr_scales shape {:?} != [{}, {}]",
+                    a.qr_scales.shape(),
+                    q_dim / 128,
+                    tokens.next_multiple_of(128),
+                )));
+            }
+            2
+        } else if a.qr_scales.shape().len() == 1 {
             let expected = tokens.next_multiple_of(128) * (q_dim / 32).next_multiple_of(4);
             if a.qr_scales.len() != expected {
                 return Err(Error::new(format!(
@@ -447,7 +456,10 @@ impl Kernel<SplitQKvNorm> for SplitQKvNormKernel {
                     a.qr_scales.len()
                 )));
             }
-        }
+            1
+        } else {
+            0
+        };
         if capability_at_least(10, 0)?
             && q_dim == 1280
             && kv_dim == 512
@@ -458,7 +470,7 @@ impl Kernel<SplitQKvNorm> for SplitQKvNormKernel {
             && a.positions.dtype() == DType::I32
             && a.rotation.freq.dtype() == DType::F32
             && a.qr_codes.dtype() == DType::Fp8
-            && a.qr_scales.dtype() == DType::E8m0
+            && matches!(a.qr_scales.dtype(), DType::E8m0 | DType::U32)
             && a.key_codes.dtype() == DType::Fp8
             && a.key_scales.dtype() == DType::E8m0
         {
@@ -468,7 +480,7 @@ impl Kernel<SplitQKvNorm> for SplitQKvNormKernel {
                 &[
                     ("kernel", Value::Text("split_q_kv_norm_sm100")),
                     ("yarn", Value::Bool(a.rotation.yarn.is_some())),
-                    ("swizzle_scales", Value::Bool(swizzle_scales)),
+                    ("scale_layout", Value::from(scale_layout)),
                 ],
             )?;
             let mut args = vec![
@@ -488,9 +500,9 @@ impl Kernel<SplitQKvNorm> for SplitQKvNormKernel {
             ];
             return compute::launch(&module, Grid::linear(tokens), &mut args);
         }
-        if swizzle_scales {
+        if scale_layout != 0 {
             return Err(Error::new(
-                "split_q_kv_norm 1D pre-swizzled qr_scales requires sm_100a (q_dim=1280, kv_dim=512)",
+                "split_q_kv_norm pre-swizzled/MN-major qr_scales requires sm_100a (q_dim=1280, kv_dim=512)",
             ));
         }
         let mut params = vec![

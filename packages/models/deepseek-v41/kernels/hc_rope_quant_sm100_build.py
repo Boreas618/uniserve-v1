@@ -317,9 +317,12 @@ def compile(request):
     if kernel == "split_q_kv_norm_commit_sm100":
         yarn = 1 if bool(request.field("yarn")) else 0
         ratio = int(request.field("ratio"))
-        swizzle_scales = (
-            1 if bool(request.fields.get("swizzle_scales", False)) else 0
-        )
+        if "scale_layout" in request.fields:
+            scale_layout = int(request.field("scale_layout"))
+        else:
+            scale_layout = (
+                1 if bool(request.fields.get("swizzle_scales", False)) else 0
+            )
         after_query = 1 if bool(request.fields.get("after_query", False)) else 0
         unit = cuda.Unit(
             source=source,
@@ -328,7 +331,7 @@ def compile(request):
                 "HLSE_KERNEL_SPLIT_Q_KV_NORM_COMMIT": 1,
                 "HLSE_YARN": yarn,
                 "HLSE_RATIO": ratio,
-                "HLSE_SWIZZLE_SCALES": swizzle_scales,
+                "HLSE_SCALE_LAYOUT": scale_layout,
                 "HLSE_AFTER_QUERY": after_query,
             },
         )
@@ -354,7 +357,7 @@ def compile(request):
             "freq_ptr": "*fp32",
             "proj_ptr": "*fp32",
             "qr_codes_ptr": "*fp8e4nv",
-            "qr_scales_ptr": "*u8",
+            "qr_scales_ptr": "*u32" if scale_layout == 2 else "*u8",
             "win_plane_ptr": "*bf16",
             "pool_kv_plane_ptr": "*bf16",
             "pool_sc_plane_ptr": "*bf16",
@@ -522,16 +525,19 @@ def compile(request):
 
     if kernel == "split_q_kv_norm_sm100":
         yarn = 1 if bool(request.field("yarn")) else 0
-        swizzle_scales = (
-            1 if bool(request.fields.get("swizzle_scales", False)) else 0
-        )
+        if "scale_layout" in request.fields:
+            scale_layout = int(request.field("scale_layout"))
+        else:
+            scale_layout = (
+                1 if bool(request.fields.get("swizzle_scales", False)) else 0
+            )
         unit = cuda.Unit(
             source=source,
             standard="c++20",
             definitions={
                 "HLSE_KERNEL_SPLIT_Q_KV_NORM": 1,
                 "HLSE_YARN": yarn,
-                "HLSE_SWIZZLE_SCALES": swizzle_scales,
+                "HLSE_SCALE_LAYOUT": scale_layout,
             },
         )
         signature = {
@@ -541,7 +547,7 @@ def compile(request):
             "positions_ptr": "*i32",
             "freq_ptr": "*fp32",
             "qr_codes_ptr": "*fp8e4nv",
-            "qr_scales_ptr": "*u8",
+            "qr_scales_ptr": "*u32" if scale_layout == 2 else "*u8",
             "key_codes_ptr": "*fp8e4nv",
             "key_scales_ptr": "*u8",
             "eps": "fp32",

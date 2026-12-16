@@ -729,8 +729,19 @@ impl Kernel<BlockLinearQuant> for BlockLinearQuantKernel {
         }
         let out_pitch = a.out_codes.width();
         let out_scales_shape = a.out_scales.shape();
-        let swizzle_scales = out_scales_shape.len() == 1;
-        if swizzle_scales {
+        let scale_layout: usize = if a.out_scales.dtype() == DType::U32 {
+            if !out_pitch.is_multiple_of(128)
+                || out_scales_shape != [out_pitch / 128, rows.next_multiple_of(128)]
+            {
+                return Err(Error::new(format!(
+                    "block_linear_quant_sm100 MN-major U32 out_scales mismatch: got {:?}, expected [{}, {}]",
+                    out_scales_shape,
+                    out_pitch / 128,
+                    rows.next_multiple_of(128),
+                )));
+            }
+            2
+        } else if out_scales_shape.len() == 1 {
             let expected = rows.next_multiple_of(128) * (out_pitch / 32).next_multiple_of(4);
             if out_scales_shape[0] != expected || a.out_scales.dtype() != DType::E8m0 {
                 return Err(Error::new(format!(
@@ -739,11 +750,14 @@ impl Kernel<BlockLinearQuant> for BlockLinearQuantKernel {
                     a.out_scales.dtype().name()
                 )));
             }
-        }
+            1
+        } else {
+            0
+        };
         if !supports_tcgen05_sm10x()? {
-            if swizzle_scales {
+            if scale_layout != 0 {
                 return Err(Error::new(
-                    "block_linear_quant_sm100 pre-swizzled 1D scales require sm_100+",
+                    "block_linear_quant_sm100 pre-swizzled/MN-major scales require sm_100+",
                 ));
             }
             let mut tmp = Tensor::temporary(&[rows, a.groups * columns], DType::Bf16);
@@ -768,7 +782,7 @@ impl Kernel<BlockLinearQuant> for BlockLinearQuantKernel {
         let groups = a.groups;
         // Small-batch (`rows <= 16`, BS=1..4) grouped `wo_a` (`op=5`): zero-TMEM WarpSplitK.
         if rows <= 16
-            && !swizzle_scales
+            && scale_layout == 0
             && depth.is_multiple_of(512)
             && columns.is_multiple_of(32)
             && a_pitch.is_multiple_of(16)
@@ -815,7 +829,11 @@ impl Kernel<BlockLinearQuant> for BlockLinearQuantKernel {
                 chunk_k,
                 bm,
                 grid_blocks,
-                op: if swizzle_scales { 2 } else { 1 },
+                op: match scale_layout {
+                    2 => 15,
+                    1 => 2,
+                    _ => 1,
+                },
                 release: 0,
             },
         )
