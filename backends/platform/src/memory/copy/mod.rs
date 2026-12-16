@@ -735,15 +735,18 @@ impl CopyBatch {
         self.submit_impl(stream, 0, None, false)
     }
 
-    /// Submits every copy on `stream` with explicit `CUmemcpyAttributes::flags` and optional
-    /// background [`crate::driver_gate`] pacing (used by [`crate::runtime::CopyEngine`]).
+    /// Submits every copy on `stream` with explicit `CUmemcpyAttributes::flags`, optional
+    /// background [`crate::driver_gate`] pacing, and caller-controlled source address-space
+    /// tracing (`trace_source = false` for page-tracked KV/state arenas; used by
+    /// [`crate::runtime::CopyEngine`]).
     pub(crate) fn submit_with(
         &self,
         stream: &Stream,
         flags: u32,
         background: Option<&Background>,
+        trace_source: bool,
     ) -> Result<Event<Recording>> {
-        self.submit_impl(stream, flags, background, true)
+        self.submit_impl(stream, flags, background, trace_source)
     }
 
     fn submit_impl(

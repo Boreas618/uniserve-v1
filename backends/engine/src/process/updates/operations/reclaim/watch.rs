@@ -159,9 +159,15 @@ impl PlanSubmitter for EngineCopySubmitter<'_> {
         &self,
         ops: &[(platform::DeviceId, platform::DeviceId, platform::Pitched<A>)],
     ) -> platform::Result<Self::Ticket> {
+        // In-process `Event::LocalCopy` moves page-tracked KV/state arena blocks whose source
+        // contents were written in `Range::Page` space during model forwards; use `*_paged` so
+        // `CopyEngine` keeps every source/destination lease pinned and traces destination writes
+        // without double-tracing page-tracked sources in `Range::Address` space.
         match self.lane {
-            LocalCopyLane::Critical => self.engine.submit_critical(ops),
-            LocalCopyLane::Background(background) => self.engine.submit_background(background, ops),
+            LocalCopyLane::Critical => self.engine.submit_critical_paged(ops),
+            LocalCopyLane::Background(background) => {
+                self.engine.submit_background_paged(background, ops)
+            }
         }
     }
 }

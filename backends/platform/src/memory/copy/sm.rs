@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};
 
 use super::pitched::Pitched;
-use super::{require_batch_stream, require_same_length, trace_copy_ends, trace_copy_entry};
+use super::{require_batch_stream, require_same_length, trace_copy_entry};
 use crate::memory::lease::{Access, CopyDst, Event, Lease, Memory, Pending, Recording};
 use crate::{
     CudaEvent, Device, DeviceId, Error, Function, LaunchConfig, Library, PinnedBuffer, Result,
@@ -637,6 +637,27 @@ impl SmCopier {
         copies: &[Pitched<A>],
         stream: &Stream,
     ) -> Result<Event<Recording>> {
+        self.submit_pitched_impl(copies, stream, true)
+    }
+
+    /// Like [`Self::submit_pitched`], for page-tracked KV/state transfers whose source ranges
+    /// were written in `Range::Page` space rather than `Range::Address` space: keeps every source
+    /// and destination [`Lease`] held until completion and traces every destination write in
+    /// `Range::Address` space, while omitting redundant `Range::Address` source-read checks.
+    pub fn submit_pitched_paged<A: Access>(
+        &mut self,
+        copies: &[Pitched<A>],
+        stream: &Stream,
+    ) -> Result<Event<Recording>> {
+        self.submit_pitched_impl(copies, stream, false)
+    }
+
+    fn submit_pitched_impl<A: Access>(
+        &mut self,
+        copies: &[Pitched<A>],
+        stream: &Stream,
+        trace_source: bool,
+    ) -> Result<Event<Recording>> {
         if stream.device() != self.device {
             return Err(Error::invalid(format!(
                 "SM copier belongs to {} but stream belongs to {}",
@@ -656,7 +677,14 @@ impl SmCopier {
             if desc.width == 0 || desc.height == 0 || desc.depth == 0 {
                 continue;
             }
-            trace_copy_ends(stream, &copy.destination, &copy.source, false)?;
+            trace_copy_entry(
+                stream.raw(),
+                copy.destination.raw_address(),
+                copy.destination.trace_id(),
+                &copy.source,
+                false,
+                trace_source,
+            )?;
             issued.hold(copy.destination.clone());
             issued.hold(copy.source.clone());
             descs.push(desc);

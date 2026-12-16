@@ -37,16 +37,19 @@ struct DeviceCopyStreams {
 /// live ownership and read-only / guard rules with zero `Rule::Lease` refusals.
 pub(super) fn issue_ops_for_pitched<A: Access>(
     ops: &[(DeviceId, Pitched<A>)],
+    trace_source: bool,
 ) -> Vec<crate::trace::IssueOp> {
-    let mut issue_ops = Vec::with_capacity(ops.len() * 2);
+    let mut issue_ops = Vec::with_capacity(ops.len() * if trace_source { 2 } else { 1 });
     for (_, op) in ops {
-        issue_ops.push(crate::trace::IssueOp {
-            range: crate::trace::Range::Address(op.src_address()),
-            write: false,
-            fill: false,
-            moved: false,
-            lease: op.src_trace_id(),
-        });
+        if trace_source {
+            issue_ops.push(crate::trace::IssueOp {
+                range: crate::trace::Range::Address(op.src_address()),
+                write: false,
+                fill: false,
+                moved: false,
+                lease: op.src_trace_id(),
+            });
+        }
         issue_ops.push(crate::trace::IssueOp {
             range: crate::trace::Range::Address(op.dst_address()),
             write: true,
@@ -364,10 +367,10 @@ impl CudaCopyBackend {
         drv: &crate::driver::Driver,
         target: (DeviceId, &Stream, &PrimaryContext, Option<&Mutex<SmCopier>>),
         device_ops: Vec<(DeviceId, Pitched<A>)>,
-        options: (u32, bool, Option<&Background>),
+        options: (u32, bool, bool, Option<&Background>),
     ) -> (Vec<HeldLease>, Result<Point>) {
         let (dst_device, stream, dst_ctx, sm_copier) = target;
-        let (batch_flags, trace_issue, background) = options;
+        let (batch_flags, trace_issue, trace_source, background) = options;
         let mut held = Vec::with_capacity(device_ops.len() * 2);
         let res = (|| {
             let _scope = stream.enter()?;
@@ -440,11 +443,19 @@ impl CudaCopyBackend {
                 {
                     let mut copier = lock(copier_mutex);
                     if !sm_linear.is_empty() {
-                        let mut rec = copier.submit(&sm_linear, stream)?;
+                        let mut rec = if trace_source {
+                            copier.submit(&sm_linear, stream)?
+                        } else {
+                            copier.submit_paged(&sm_linear, stream)?
+                        };
                         held.extend(rec.take_leases());
                     }
                     if !batched_strided.is_empty() {
-                        let mut rec = copier.submit_pitched(batched_strided.copies(), stream)?;
+                        let mut rec = if trace_source {
+                            copier.submit_pitched(batched_strided.copies(), stream)?
+                        } else {
+                            copier.submit_pitched_paged(batched_strided.copies(), stream)?
+                        };
                         held.extend(rec.take_leases());
                     }
                 }
@@ -452,19 +463,37 @@ impl CudaCopyBackend {
                 // Same-device and peer-accessible cross-device 1D copies via `CopyBatch`
                 // (`cuMemcpyBatchAsync_v2`, coalesced and chunked by `COPY_BATCH_CAPACITY`).
                 if !batched_linear.is_empty() {
-                    let mut rec = batched_linear.submit_with(stream, batch_flags, background)?;
+                    let mut rec = batched_linear.submit_with(
+                        stream,
+                        batch_flags,
+                        background,
+                        trace_source,
+                    )?;
                     held.extend(rec.take_leases());
                 }
 
                 // Same-device and peer-accessible cross-device 2D/3D strided copies via
                 // `PitchedBatch` (`cuMemcpy3DBatchAsync_v2`, chunked by `COPY_BATCH_CAPACITY`).
                 if !batched_strided.is_empty() {
-                    let mut rec = batched_strided.submit_with(stream, batch_flags, background)?;
+                    let mut rec = batched_strided.submit_with(
+                        stream,
+                        batch_flags,
+                        background,
+                        trace_source,
+                    )?;
                     held.extend(rec.take_leases());
                 }
             }
 
             if !peer_linear.is_empty() || !peer_strided.is_empty() {
+                // Hold every fallback operand's lease BEFORE tracing or submitting DMA so even a
+                // mid-batch ledger error parks every already-traced lease behind `stream` via
+                // `DrainOnError` instead of dropping it unobserved (`Rule::Return`).
+                for (_, op) in peer_linear.iter().chain(&peer_strided) {
+                    held.push(op.source.clone().into_held());
+                    held.push(op.destination.clone().into_held());
+                }
+
                 if trace_issue {
                     let mut fallback_ops =
                         Vec::with_capacity(peer_linear.len() + peer_strided.len());
@@ -474,15 +503,8 @@ impl CudaCopyBackend {
                             .chain(&peer_strided)
                             .map(|(dev, op)| (*dev, op.clone())),
                     );
-                    let issue_ops = issue_ops_for_pitched(&fallback_ops);
+                    let issue_ops = issue_ops_for_pitched(&fallback_ops, trace_source);
                     crate::trace::try_issue_batch(stream.raw(), &issue_ops)?;
-                }
-
-                // Hold every fallback operand's lease before submitting DMA so `drain`
-                // synchronizes any partial failure while all leases remain live.
-                for (_, op) in peer_linear.iter().chain(&peer_strided) {
-                    held.push(op.source.clone().into_held());
-                    held.push(op.destination.clone().into_held());
                 }
 
                 // Fallback cross-device 1D (`cuMemcpyPeerAsync`) and 2D/3D strided
@@ -524,6 +546,7 @@ impl CudaCopyBackend {
         ops: Vec<(DeviceId, DeviceId, Pitched<A>)>,
         priority: CopyPriority,
         background: Option<&Background>,
+        trace_source: bool,
         drain: &mut DrainOnError,
     ) -> Result<Vec<Point>> {
         let mut by_dst: BTreeMap<DeviceId, Vec<(DeviceId, Pitched<A>)>> = BTreeMap::new();
@@ -576,7 +599,7 @@ impl CudaCopyBackend {
                                     drv,
                                     (dst_device, &stream, &dst_ctx, sm_copier.as_deref()),
                                     device_ops,
-                                    (batch_flags, trace_issue, None),
+                                    (batch_flags, trace_issue, trace_source, None),
                                 )
                             })
                         })
@@ -585,7 +608,7 @@ impl CudaCopyBackend {
                         drv,
                         (first.0, &first.1, &first.2, first.3.as_deref()),
                         first.4,
-                        (batch_flags, trace_issue, None),
+                        (batch_flags, trace_issue, trace_source, None),
                     );
                     let mut all = Vec::with_capacity(1 + handles.len());
                     all.push(first_outcome);
@@ -610,7 +633,7 @@ impl CudaCopyBackend {
                             drv,
                             (dst_device, &stream, &dst_ctx, sm_copier.as_deref()),
                             device_ops,
-                            (batch_flags, trace_issue, background),
+                            (batch_flags, trace_issue, trace_source, background),
                         )
                     })
                     .collect()
@@ -646,6 +669,7 @@ impl CudaCopyBackend {
         &self,
         background: &Background,
         ops: Vec<(DeviceId, DeviceId, Pitched<A>)>,
+        trace_source: bool,
     ) -> Result<(CopyTicket, u64)> {
         if ops.is_empty() {
             return Ok((CopyTicket::completed(), 0));
@@ -654,8 +678,13 @@ impl CudaCopyBackend {
         let wave_count = waves.len();
         for (idx, wave) in waves.into_iter().enumerate() {
             let mut drain = DrainOnError::new(wave.len() * 2);
-            let points =
-                self.submit_chunk(wave, CopyPriority::Background, Some(background), &mut drain)?;
+            let points = self.submit_chunk(
+                wave,
+                CopyPriority::Background,
+                Some(background),
+                trace_source,
+                &mut drain,
+            )?;
             let is_last = idx + 1 == wave_count;
             if is_last {
                 let held_leases = drain.disarm();
@@ -680,12 +709,14 @@ impl CudaCopyBackend {
     pub(super) fn submit_critical<A: Access>(
         &self,
         ops: Vec<(DeviceId, DeviceId, Pitched<A>)>,
+        trace_source: bool,
     ) -> Result<CopyTicket> {
         if ops.is_empty() {
             return Ok(CopyTicket::completed());
         }
         let mut drain = DrainOnError::new(ops.len() * 2);
-        let points = self.submit_chunk(ops, CopyPriority::Critical, None, &mut drain)?;
+        let points =
+            self.submit_chunk(ops, CopyPriority::Critical, None, trace_source, &mut drain)?;
         let held_leases = drain.disarm();
         Ok(CopyTicket::from_event(Event::pending_erased(
             (),

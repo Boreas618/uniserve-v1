@@ -561,7 +561,19 @@ impl CopyEngine {
         background: &Background,
         ops: &[(DeviceId, DeviceId, Pitched<A>)],
     ) -> Result<CopyTicket> {
-        self.submit_inner(Some(background), ops, CopyPriority::Background)
+        self.submit_inner(Some(background), ops, CopyPriority::Background, true)
+    }
+
+    /// Like [`Self::submit_background`], for page-tracked KV/state arenas whose source contents
+    /// were written in `Range::Page` space rather than `Range::Address` space: keeps every source
+    /// and destination [`Lease`] held until completion and traces every destination write in
+    /// `Range::Address` space without double-tracing source reads as `Range::Address`.
+    pub fn submit_background_paged<A: Access>(
+        &self,
+        background: &Background,
+        ops: &[(DeviceId, DeviceId, Pitched<A>)],
+    ) -> Result<CopyTicket> {
+        self.submit_inner(Some(background), ops, CopyPriority::Background, false)
     }
 
     /// Submits latency-critical same-device and cross-device P2P [`Pitched`] copies directly on
@@ -571,7 +583,17 @@ impl CopyEngine {
         &self,
         ops: &[(DeviceId, DeviceId, Pitched<A>)],
     ) -> Result<CopyTicket> {
-        self.submit_inner(None, ops, CopyPriority::Critical)
+        self.submit_inner(None, ops, CopyPriority::Critical, true)
+    }
+
+    /// Like [`Self::submit_critical`], for page-tracked KV/state arenas (such as in-process PD
+    /// `LocalCopy` transfers) whose source contents were written in `Range::Page` space rather
+    /// than `Range::Address` space.
+    pub fn submit_critical_paged<A: Access>(
+        &self,
+        ops: &[(DeviceId, DeviceId, Pitched<A>)],
+    ) -> Result<CopyTicket> {
+        self.submit_inner(None, ops, CopyPriority::Critical, false)
     }
 
     fn submit_inner<A: Access>(
@@ -579,6 +601,7 @@ impl CopyEngine {
         background: Option<&Background>,
         ops: &[(DeviceId, DeviceId, Pitched<A>)],
         priority: CopyPriority,
+        trace_source: bool,
     ) -> Result<CopyTicket> {
         let coalesced = coalesce_pitched(ops)?;
         if coalesced.is_empty() {
@@ -602,9 +625,9 @@ impl CopyEngine {
         let (ticket, bg_chunks) = match &self.backend {
             CopyBackend::Cuda(cuda) => match (priority, background) {
                 (CopyPriority::Background, Some(background)) => {
-                    cuda.submit_background(background, prepared)?
+                    cuda.submit_background(background, prepared, trace_source)?
                 }
-                _ => (cuda.submit_critical(prepared)?, 0),
+                _ => (cuda.submit_critical(prepared, trace_source)?, 0),
             },
             CopyBackend::Simulated {
                 record_ops,
@@ -1616,7 +1639,7 @@ mod tests {
             .into_iter()
             .map(|(src_dev, _, op)| (src_dev, op))
             .collect();
-        let issue_ops = cuda::issue_ops_for_pitched(&device_ops);
+        let issue_ops = cuda::issue_ops_for_pitched(&device_ops, true);
         assert_eq!(issue_ops.len(), 4);
         for op in &issue_ops {
             assert_ne!(
@@ -1664,7 +1687,7 @@ mod tests {
         };
         let ro_write = Pitched::linear(dst_ro_lease, src_base.slice(0, 1024).unwrap()).unwrap();
         let ro_ops = [(DeviceId(0), ro_write)];
-        let ro_issue = cuda::issue_ops_for_pitched(&ro_ops);
+        let ro_issue = cuda::issue_ops_for_pitched(&ro_ops, true);
         let err = crate::trace::try_issue_batch(stream_raw, &ro_issue)
             .expect_err("writing ReadOnly region must be refused with Rule::ReadOnly");
         assert!(
@@ -1676,6 +1699,66 @@ mod tests {
                 })
             ),
             "expected Rule::ReadOnly, got: {err}"
+        );
+
+        // 3b. Paged mode (`trace_source = false`, used by in-process PD `LocalCopy` for
+        //     page-tracked KV/state arenas): an unwritten-in-Address-space source passes without
+        //     `Rule::Unwritten`, while `trace_source = true` refuses it and `Rule::ReadOnly` on
+        //     the destination remains enforced.
+        let unwritten_src_addr = 0x6800_0000u64;
+        let _unwritten_src_reg = Region::map(
+            DeviceId(0),
+            unwritten_src_addr,
+            len,
+            RegionAccess::ReadWrite,
+        )
+        .expect("map unwritten paged src region");
+        crate::trace::map(crate::trace::Range::Address(unwritten_src_addr));
+        let unwritten_owner = Arc::new(());
+        // SAFETY: synthetic pure-CPU address mapped in `AddressSpace` above; never dereferenced.
+        let unwritten_src_lease = unsafe {
+            Lease::new(
+                Arc::clone(&unwritten_owner),
+                DeviceRange::new(DevicePtr::from_address(unwritten_src_addr), 1024),
+            )
+        };
+        let paged_op = Pitched::linear(
+            dst_rw_base.slice(0, 1024).unwrap(),
+            unwritten_src_lease.clone(),
+        )
+        .unwrap();
+        let paged_ops = [(DeviceId(0), paged_op)];
+        let direct_err = crate::trace::try_issue_batch(
+            stream_raw,
+            &cuda::issue_ops_for_pitched(&paged_ops, true),
+        )
+        .expect_err("trace_source=true must refuse unwritten Range::Address source");
+        assert!(
+            matches!(
+                direct_err,
+                Error::Ledger(DeviceRuleError {
+                    op: "issue",
+                    rule: Rule::Unwritten,
+                })
+            ),
+            "expected Rule::Unwritten, got: {direct_err}"
+        );
+        let paged_issue = cuda::issue_ops_for_pitched(&paged_ops, false);
+        assert_eq!(paged_issue.len(), 1);
+        crate::trace::try_issue_batch(stream_raw, &paged_issue)
+            .expect("trace_source=false must accept page-tracked source while tracing dst write");
+        let ro_paged_err =
+            crate::trace::try_issue_batch(stream_raw, &cuda::issue_ops_for_pitched(&ro_ops, false))
+                .expect_err("trace_source=false must still refuse writing a ReadOnly destination");
+        assert!(
+            matches!(
+                ro_paged_err,
+                Error::Ledger(DeviceRuleError {
+                    op: "issue",
+                    rule: Rule::ReadOnly,
+                })
+            ),
+            "expected Rule::ReadOnly, got: {ro_paged_err}"
         );
 
         // 4. Regression proof (P1-2): two adjacent independent `AddressSpace` regions sharing the
@@ -1733,7 +1816,7 @@ mod tests {
             .into_iter()
             .map(|(src_dev, _, op)| (src_dev, op))
             .collect();
-        let cross_lin_issues = cuda::issue_ops_for_pitched(&cross_lin_ops);
+        let cross_lin_issues = cuda::issue_ops_for_pitched(&cross_lin_ops, true);
         assert_eq!(cross_lin_issues.len(), 4);
         assert!(
             cross_lin_issues.iter().all(|op| op.lease != 0),
@@ -1788,7 +1871,7 @@ mod tests {
             .into_iter()
             .map(|(src_dev, _, op)| (src_dev, op))
             .collect();
-        let cross_strided_issues = cuda::issue_ops_for_pitched(&cross_strided_ops);
+        let cross_strided_issues = cuda::issue_ops_for_pitched(&cross_strided_ops, true);
         assert_eq!(cross_strided_issues.len(), 4);
         assert!(
             cross_strided_issues.iter().all(|op| op.lease != 0),
