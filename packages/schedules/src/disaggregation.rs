@@ -27,7 +27,9 @@ use std::num::NonZeroU32;
 use hlse::decision::Candidates;
 use hlse::register;
 use hlse::request::Request;
-use hlse::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
+use hlse::schedule::{
+    self, Batch, Block, Bucket, Budget, Group, Packing, Schedule, Shortage, Victim,
+};
 use hlse::time::Instant;
 
 use crate::checkpoint::{self, checkpoint_state};
@@ -44,12 +46,16 @@ pub struct DemandSplit {
     idle_prefill_share: f64,
     /// Static placement order of prefill vs. decode groups (`PrefillFirst` by default).
     order: RoleOrder,
-    /// The smoothed tokens waiting in prefill and in decode. Soft state: a replaced package
-    /// starts again from the next queue it reads.
+    /// The smoothed compute-time demand in prefill and in decode (microseconds when `budget.buckets`
+    /// carries measured timings, else normalized step units). Soft state: a replaced package starts
+    /// again from the next queue it reads.
     prefill: f64,
     decode: f64,
     /// When the averages last took a queue in; `None` before the first.
     at: Option<Instant>,
+    /// Last active `(groups, prefill_count)` split for deadband hysteresis and smooth 1-group-per-
+    /// step transitions (prevents oscillation / migration storms across the `k ± 0.5` boundary).
+    active_prefill: Option<(usize, usize)>,
     /// Smooth deficit turn tracker for groups holding both running decodes and running prompts.
     phase_turn: PhaseTurn,
     /// Round-robin tie-breaking cursor across equally roomy prefill groups.
@@ -80,6 +86,7 @@ impl DemandSplit {
             prefill: 0.0,
             decode: 0.0,
             at: None,
+            active_prefill: None,
             phase_turn: PhaseTurn::decode_first(),
             prefill_turn: 0,
             decode_turn: 0,
@@ -92,16 +99,94 @@ impl DemandSplit {
         self
     }
 
-    /// Takes the demand the step's `requests` show into the averages, at the step's instant.
-    fn observe(&mut self, requests: &Candidates<'_, Request>) {
-        let (mut prefill, mut decode) = (0.0, 0.0);
+    /// Measures queued prefill and decode work in compatible GPU-time units:
+    /// - When `budget.buckets` carries profiled timings for both phases, prefill demand is
+    ///   `prefill_tokens * (t_prefill / bucket_prefill_tokens)` (compute-bound µs) and decode
+    ///   demand is `t_decode * max(1, decode_requests / bucket_decode_requests)` (bandwidth-bound
+    ///   µs).
+    /// - When no profiled buckets are present, compares normalized step units
+    ///   (`prefill_tokens / step_prefill_tokens` vs `max(1, decode_requests / step_decode_cap)`).
+    fn measure_demand(
+        requests: &Candidates<'_, Request>,
+        budget: &Budget,
+        chunk: NonZeroU32,
+    ) -> (f64, f64) {
+        let mut prefill_tokens: u64 = 0;
+        let mut decode_requests: u32 = 0;
         for request in requests.iter() {
-            let pending = f64::from(request.pending());
             match Role::of(request) {
-                Role::Prefill => prefill += pending,
-                Role::Decode => decode += pending,
+                Role::Prefill => {
+                    prefill_tokens = prefill_tokens.saturating_add(u64::from(request.pending()));
+                }
+                Role::Decode => {
+                    if request.pending() > 0 {
+                        decode_requests = decode_requests.saturating_add(1);
+                    }
+                }
             }
         }
+
+        let wanted_rows = decode_requests.max(1);
+        let decode_bucket = budget
+            .buckets
+            .iter()
+            .filter(|b| b.flags & Bucket::PROGRESS != 0 && b.micros > 0 && b.requests > 0)
+            .filter(|b| b.requests >= wanted_rows)
+            .min_by_key(|b| (b.requests, b.tokens))
+            .or_else(|| {
+                budget
+                    .buckets
+                    .iter()
+                    .filter(|b| b.flags & Bucket::PROGRESS != 0 && b.micros > 0 && b.requests > 0)
+                    .max_by_key(|b| (b.requests, b.tokens))
+            });
+
+        let wanted_tokens = chunk.get().min(budget.tokens).max(1);
+        let prefill_bucket = budget
+            .buckets
+            .iter()
+            .filter(|b| b.flags == 0 && b.micros > 0 && b.tokens > 0)
+            .filter(|b| b.tokens >= wanted_tokens)
+            .min_by_key(|b| (b.tokens, b.requests))
+            .or_else(|| {
+                budget
+                    .buckets
+                    .iter()
+                    .filter(|b| b.flags == 0 && b.micros > 0 && b.tokens > 0)
+                    .max_by_key(|b| (b.tokens, b.requests))
+            });
+
+        if let (Some(d_bucket), Some(p_bucket)) = (decode_bucket, prefill_bucket) {
+            let prefill_us =
+                (prefill_tokens as f64) * ((p_bucket.micros as f64) / f64::from(p_bucket.tokens));
+            let decode_us = if decode_requests == 0 {
+                0.0
+            } else {
+                let steps = (f64::from(decode_requests) / f64::from(d_bucket.requests)).max(1.0);
+                (d_bucket.micros as f64) * steps
+            };
+            return (prefill_us, decode_us);
+        }
+
+        let max_running = schedule::options().max_running_requests;
+        let decode_cap = if max_running > 0 {
+            budget.requests.min(max_running)
+        } else {
+            budget.requests
+        }
+        .max(1);
+        let prefill_steps = (prefill_tokens as f64) / f64::from(wanted_tokens);
+        let decode_steps = if decode_requests == 0 {
+            0.0
+        } else {
+            (f64::from(decode_requests) / f64::from(decode_cap)).max(1.0)
+        };
+        (prefill_steps, decode_steps)
+    }
+
+    /// Takes the demand the step's `requests` show into the averages, at the step's instant.
+    fn observe(&mut self, requests: &Candidates<'_, Request>, budget: &Budget, chunk: NonZeroU32) {
+        let (prefill, decode) = Self::measure_demand(requests, budget, chunk);
 
         // The weight of the new reading grows with the time since the last one.
         let now = Instant::now();
@@ -115,20 +200,52 @@ impl DemandSplit {
         self.at = Some(now);
     }
 
-    /// Divides `groups` into prefill and decode roles in proportion to smoothed demand.
-    fn roles(&self, groups: usize) -> RoleSplit {
+    /// Current smoothed prefill work fraction in `[0.0, 1.0]`.
+    fn prefill_share(&self) -> f64 {
         let total = self.prefill + self.decode;
-        let share = if total > 0.0 {
+        if total > 0.0 {
             self.prefill / total
         } else {
             self.idle_prefill_share
+        }
+    }
+
+    /// Divides `groups` into prefill and decode roles in proportion to smoothed compute-time
+    /// demand, applying quarter-group deadband hysteresis and stepping at most 1 group per
+    /// transition to prevent boundary oscillation and whole-cluster migration storms.
+    fn update_roles(&mut self, groups: usize) -> RoleSplit {
+        if groups < 2 {
+            return RoleSplit::shared(groups);
+        }
+        let share = self.prefill_share();
+        let count = match self.active_prefill {
+            Some((prev_groups, current)) if prev_groups == groups => {
+                let target = (groups as f64 * share).clamp(1.0, (groups - 1) as f64);
+                // Require crossing half a quantization step plus a quarter-group deadband
+                // (`±0.75`) before moving by at most one group.
+                if target >= (current as f64) + 0.75 && current + 1 < groups {
+                    current + 1
+                } else if target <= (current as f64) - 0.75 && current > 1 {
+                    current - 1
+                } else {
+                    current
+                }
+            }
+            _ => RoleSplit::from_share(groups, share).prefill_count(),
         };
-        RoleSplit::from_share(groups, share).with_order(self.order)
+        self.active_prefill = Some((groups, count));
+        RoleSplit::from_count(groups, count).with_order(self.order)
     }
 
     #[cfg(test)]
     fn prefill_groups(&self, groups: usize) -> usize {
-        self.roles(groups).prefill_count()
+        if groups < 2 {
+            return groups;
+        }
+        match self.active_prefill {
+            Some((prev_groups, current)) if prev_groups == groups => current,
+            _ => RoleSplit::from_share(groups, self.prefill_share()).prefill_count(),
+        }
     }
 }
 
@@ -170,6 +287,7 @@ checkpoint_state! {
         prefill: f64,
         decode: f64,
         at_nanos: Option<u64>,
+        active_prefill: Option<(u64, u64)>,
         phase_turn: PhaseTurn,
         prefill_turn: u64,
         decode_turn: u64,
@@ -182,6 +300,9 @@ impl hlse::Checkpointable for DemandSplit {
             prefill: self.prefill,
             decode: self.decode,
             at_nanos: self.at.map(Instant::as_nanos),
+            active_prefill: self
+                .active_prefill
+                .map(|(groups, count)| (groups as u64, count as u64)),
             phase_turn: self.phase_turn,
             prefill_turn: self.prefill_turn as u64,
             decode_turn: self.decode_turn as u64,
@@ -201,6 +322,15 @@ impl hlse::Checkpointable for DemandSplit {
         {
             return;
         }
+        let active_prefill = match saved.active_prefill {
+            Some((g, c)) => {
+                let (Ok(g), Ok(c)) = (usize::try_from(g), usize::try_from(c)) else {
+                    return;
+                };
+                Some((g, c))
+            }
+            None => None,
+        };
         let (Ok(prefill_turn), Ok(decode_turn)) = (
             usize::try_from(saved.prefill_turn),
             usize::try_from(saved.decode_turn),
@@ -210,6 +340,7 @@ impl hlse::Checkpointable for DemandSplit {
         self.prefill = saved.prefill;
         self.decode = saved.decode;
         self.at = saved.at_nanos.map(Instant::from_nanos);
+        self.active_prefill = active_prefill;
         self.phase_turn = saved.phase_turn;
         self.prefill_turn = prefill_turn;
         self.decode_turn = decode_turn;
@@ -223,11 +354,11 @@ impl Schedule for DemandSplit {
         groups: Candidates<'s, Group>,
         budget: Budget,
     ) -> Vec<Batch<'s>> {
-        self.observe(&requests);
-
         let chunk = schedule::chunk();
+        self.observe(&requests, &budget, chunk);
+
         let mut step = Packing::new(groups, &budget);
-        let roles = self.roles(step.groups().len());
+        let roles = self.update_roles(step.groups().len());
 
         let (running, waiting) = requests.partition(|request| request.group().is_some());
         let mut policy = DemandPhasePolicy {
@@ -353,7 +484,9 @@ mod tests {
     #[test]
     fn waiting_continuations_admit_directly_to_decode_groups() {
         let mut base = Base::default();
-        // Equal prefill and decode pending demand splits 4 groups into 2P2D (`0..2` / `2..4`).
+        base.options_mut().chunked_prefill_size = 2048;
+        // 1 chunk of prefill (2048 tokens = 1.0 step) and 2 active decodes (1.0 decode step) split
+        // 4 groups into 2P2D (`0..2` / `2..4`).
         base.record(1, decoding(1, 2));
         base.record(
             2,
@@ -364,13 +497,13 @@ mod tests {
                 ..Record::default()
             },
         );
-        base.record(3, waiting(3, 2049));
+        base.record(3, waiting(3, 2048));
 
         let work = base.pick(&mut split(), &[8192; 4], budget(8192, 256));
 
         // Waiting continuation 2 lands directly on idle decode group 3 (not prefill 0..2) with
         // 1 budget token; waiting new prompt 3 lands on prefill group 0.
-        assert_eq!(work, [(0, 3, 2049), (2, 1, 1), (3, 2, 1)]);
+        assert_eq!(work, [(0, 3, 2048), (2, 1, 1), (3, 2, 1)]);
     }
 
     #[test]
@@ -385,17 +518,18 @@ mod tests {
 
     #[test]
     fn the_ratio_follows_the_demand_the_queue_shows() {
-        // Four groups and prompts that outweigh the decodes three to one: three prefill.
+        // Four groups and 3 chunks of prefill demand (3.0 steps) against 1 active decode step
+        // (1.0 step): 3P 1D (`0..3` prefill, `3` decode).
         let mut base = Base::default();
+        base.options_mut().chunked_prefill_size = 50;
         base.record(1, decoding(1, 3));
         for id in 2..=4 {
-            base.record(id, waiting(id, 1));
+            base.record(id, waiting(id, 50));
         }
         let work = base.pick(&mut split(), &[100, 201, 200, 100], budget(8192, 256));
-        // Each prompt goes to the prefill group with the most room (breaking equal-room ties
-        // round-robin): 1 (201 -> 200), then 2 (tied at 200 after 1 -> 199), then 1 (200 > 199);
-        // the decode stays on group 3.
-        assert_eq!(work, [(1, 2, 1), (1, 4, 1), (2, 3, 1), (3, 1, 1)]);
+        // Each prompt goes to the prefill group with the most room: 1 (201 -> 151), then 2
+        // (200 -> 150), then 1 (151 -> 101); the decode stays on group 3.
+        assert_eq!(work, [(1, 2, 50), (1, 4, 50), (2, 3, 50), (3, 1, 1)]);
 
         // Decodes that outweigh the prompts: one group prefills, three decode.
         let mut base = Base::default();
@@ -411,22 +545,27 @@ mod tests {
     #[test]
     fn one_step_s_burst_does_not_move_the_ratio_but_a_lasting_change_does() {
         let mut base = Base::default();
+        base.options_mut().chunked_prefill_size = 2048;
         let mut schedule = split();
         for id in 1..=6 {
             base.record(id, decoding(id, 3));
         }
-        base.pick(&mut schedule, &[4096; 4], budget(8192, 256));
+        base.pick(&mut schedule, &[8192; 4], budget(8192, 256));
         assert_eq!(schedule.prefill_groups(4), 1);
 
-        // A burst of prompts 10 ms later: the average barely moves.
-        base.record(7, waiting(7, 60));
+        // A burst of 4 prefill chunks 10 ms later: the EWMA barely moves.
+        base.record(7, waiting(7, 8192));
         base.at(10_000_000);
-        base.pick(&mut schedule, &[4096; 4], budget(8192, 256));
+        base.pick(&mut schedule, &[8192; 4], budget(8192, 256));
         assert_eq!(schedule.prefill_groups(4), 1);
 
-        // The prompts still wait five seconds later: three groups prefill.
+        // The sustained prefill demand stays five seconds later: smooth 1-group-per-step ramp
+        // moves 1 -> 2 -> 3 without flipping multiple groups in a single step.
         base.at(5_000_000_000);
-        base.pick(&mut schedule, &[4096; 4], budget(8192, 256));
+        base.pick(&mut schedule, &[8192; 4], budget(8192, 256));
+        assert_eq!(schedule.prefill_groups(4), 2);
+        base.at(10_000_000_000);
+        base.pick(&mut schedule, &[8192; 4], budget(8192, 256));
         assert_eq!(schedule.prefill_groups(4), 3);
     }
 
@@ -546,6 +685,7 @@ mod tests {
             prefill: 120.5,
             decode: 34.25,
             at: Some(Instant::from_nanos(5_000_000)),
+            active_prefill: Some((8, 5)),
             phase_turn: PhaseTurn {
                 scaled_deficit: 180_180_000,
                 start_prefill: false,
@@ -557,6 +697,7 @@ mod tests {
         sched.prefill = 0.0;
         sched.decode = 0.0;
         sched.at = None;
+        sched.active_prefill = None;
         sched.phase_turn = PhaseTurn::decode_first();
         sched.prefill_turn = 0;
         sched.decode_turn = 0;
@@ -564,6 +705,7 @@ mod tests {
         assert_eq!(sched.prefill, 120.5);
         assert_eq!(sched.decode, 34.25);
         assert_eq!(sched.at, Some(Instant::from_nanos(5_000_000)));
+        assert_eq!(sched.active_prefill, Some((8, 5)));
         assert_eq!(sched.phase_turn.scaled_deficit, 180_180_000);
         assert_eq!(sched.prefill_turn, 2);
         assert_eq!(sched.decode_turn, 5);
@@ -664,6 +806,7 @@ mod tests {
                     prefill: bad_p,
                     decode: bad_d,
                     at_nanos: None,
+                    active_prefill: None,
                     phase_turn: PhaseTurn::decode_first(),
                     prefill_turn: 0,
                     decode_turn: 0,
@@ -715,15 +858,15 @@ mod tests {
     fn dep4_plus_dep4_demand_split_balances_both_units_and_swaps_roles_cleanly() {
         use hlse::Checkpointable;
 
-        // 1. P0+D1 (`PrefillFirst`): with balanced EWMA demand (`prefill == decode` -> 4P/4D), 4
-        //    consecutive single-request routes (`Router::route` pattern) spread evenly across
+        // 1. P0+D1 (`PrefillFirst`): with balanced step-time demand (`prefill == decode` -> 4P/4D),
+        //    4 consecutive single-request routes (`Router::route` pattern) spread evenly across
         //    Unit 0 (`0..4`) for prefill AND Unit 1 (`4..8`) for decode.
         let mut p0_d1 = DemandSplit::new(1.0, 0.5).with_order(RoleOrder::PrefillFirst);
         {
             let mut warmup = Base::default();
+            warmup.options_mut().chunked_prefill_size = 64;
             warmup.record(100, waiting(100, 64));
             warmup.record(101, decoding(101, 4));
-            warmup.record_mut(101).pending = 64;
             let _ = warmup.pick(&mut p0_d1, &[4096; 8], budget(8192, 256));
             // Reset turns after warmup so the 4-request check starts from turn 0.
             p0_d1.prefill_turn = 0;
@@ -733,6 +876,7 @@ mod tests {
         let mut decodes = Vec::new();
         for id in 1..=4u64 {
             let mut base = Base::default();
+            base.options_mut().chunked_prefill_size = 64;
             base.record(id, waiting(id, 64));
             let first = base.pick(&mut p0_d1, &[4096; 8], budget(8192, 256));
             assert_eq!(first.len(), 1);
@@ -755,7 +899,8 @@ mod tests {
         d0_p1.restore(snap);
 
         let mut base = Base::default();
-        // 4 active decodes on Unit 1 (`4..8`) + 4 new prompts (balanced 50/50 demand -> 4P/4D).
+        base.options_mut().chunked_prefill_size = 4;
+        // 4 active decodes (1 decode step) + 4 new prompts of 1 token each (1 prefill step) -> 4P/4D.
         for i in 0..4u64 {
             base.record(10 + i, decoding(10 + i, (4 + i) as usize));
             base.record(20 + i, waiting(20 + i, 1));
@@ -782,6 +927,74 @@ mod tests {
             p_targets,
             [4, 5, 6, 7],
             "D0+P1 must spread all 4 new prompts evenly across Unit 1"
+        );
+    }
+
+    #[test]
+    fn measured_bucket_step_time_prevents_long_prompt_from_starving_active_decodes_and_uses_hysteresis()
+     {
+        use std::borrow::Cow;
+
+        let profiled = Budget {
+            tokens: 4096,
+            requests: 64,
+            buckets: vec![
+                Bucket {
+                    function: Cow::Borrowed("decode"),
+                    tokens: 16,
+                    requests: 16,
+                    micros: 15_000,
+                    capacity: 0,
+                    flags: Bucket::PROGRESS,
+                    microbatches: 1,
+                },
+                Bucket {
+                    function: Cow::Borrowed("prefill"),
+                    tokens: 4096,
+                    requests: 1,
+                    micros: 25_000,
+                    capacity: 0,
+                    flags: 0,
+                    microbatches: 1,
+                },
+            ],
+        };
+
+        // 1 × 4096-token prompt (25 ms GPU compute) vs 16 active decodes (15 ms GPU bandwidth):
+        // previously raw token ratio gave `4096 / 4112 = 99.6%` -> 7P 1D starving decode!
+        // With measured step-time demand: `25 / (25 + 15) = 62.5%` -> 5P 3D on 8 GPUs.
+        let mut base = Base::default();
+        base.options_mut().chunked_prefill_size = 4096;
+        for id in 1..=16u64 {
+            base.record(id, decoding(id, 4 + (id as usize % 4)));
+        }
+        base.record(100, waiting(100, 4096));
+        let mut schedule = DemandSplit::new(0.0, 0.5);
+        let _ = base.pick(&mut schedule, &[1 << 20; 8], profiled.clone());
+        assert_eq!(
+            schedule.prefill_groups(8),
+            5,
+            "25ms prefill vs 15ms decode must yield 5P 3D, never 7P 1D decode starvation"
+        );
+
+        // 64 active decodes (4 × 15ms = 60ms) vs 1 × 4096-token prompt (25ms) -> target ~2.35P.
+        // Smooth transition steps down by at most 1 group per observation (`5 -> 4 -> 3 -> 2`).
+        for id in 17..=64u64 {
+            base.record(id, decoding(id, 4 + (id as usize % 4)));
+        }
+        let _ = base.pick(&mut schedule, &[1 << 20; 8], profiled.clone());
+        assert_eq!(schedule.prefill_groups(8), 4);
+        let _ = base.pick(&mut schedule, &[1 << 20; 8], profiled.clone());
+        assert_eq!(schedule.prefill_groups(8), 3);
+
+        // Small jitter around the `3 - 0.5 = 2.5` midpoint (`2.4` is within the `±0.75` deadband of
+        // `3`, i.e., `> 2.25`): must NOT thrash down to 2!
+        base.record_mut(100).pending = 4400; // ~26.85ms vs 60ms -> share = 0.309 -> target = 2.47
+        let _ = base.pick(&mut schedule, &[1 << 20; 8], profiled);
+        assert_eq!(
+            schedule.prefill_groups(8),
+            3,
+            "quarter-group deadband hysteresis must prevent boundary oscillation"
         );
     }
 }

@@ -104,7 +104,10 @@ impl Schedule for Priority {
                 None if !admitting || admission_slots == 0 => continue,
                 None => {
                     // The first waiting request no group holds ends admission for the step.
-                    let Some(index) = step.worst_fit(0..step.groups().len(), pending.get()) else {
+                    let tie_start = (request.id().0 as usize).saturating_sub(1);
+                    let Some(index) =
+                        step.worst_fit_from(0..step.groups().len(), pending.get(), tie_start)
+                    else {
                         admitting = false;
                         continue;
                     };

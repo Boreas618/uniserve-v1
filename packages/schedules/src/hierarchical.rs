@@ -39,7 +39,8 @@
 //! Its soft state (whose turn it is) and its children's are checkpointed to the schedule that
 //! replaces it (`Schedule::save`, `Schedule::restore`).
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 
 use hlse::decision::{Candidates, Pick};
@@ -49,7 +50,7 @@ use hlse::request::Request;
 use hlse::schedule::{Batch, Block, Budget, Group, Schedule, Shortage, Victim};
 
 use crate::checkpoint::{self, checkpoint_state};
-use crate::roles::{self, Role, RoleSplit};
+use crate::roles::{self, Role, RoleOrder, RoleSplit};
 
 /// The child path of the prefill groups' schedule in [`Division::role`].
 pub const PREFILL: &str = "schedule/prefill";
@@ -130,8 +131,12 @@ enum Class {
 #[derive(Debug)]
 pub struct Hierarchical {
     division: Division,
+    /// Static placement order of prefill vs. decode groups under [`Division::Role`].
+    order: RoleOrder,
     /// The child a decision of fewer groups than children goes to next. Soft state.
     turn: usize,
+    /// Round-robin tie-breaking cursor across equally loaded decode groups receiving migrations.
+    migrate_turn: usize,
     /// The child the last such decision went to, which a shortage of its group is lent to.
     last: usize,
     /// How many groups the last step lent, which a shortage names one of.
@@ -139,9 +144,10 @@ pub struct Hierarchical {
 }
 
 checkpoint_state! {
-    /// The soft state the schedule saves: its turn and each child's own, by path.
+    /// The soft state the schedule saves: its turns and each child's own, by path.
     struct HierarchicalCheckpoint {
         turn: u64,
+        migrate_turn: u64,
         children: Vec<(String, Vec<u8>)>,
     }
 }
@@ -159,10 +165,19 @@ impl Hierarchical {
         }
         Self {
             division,
+            order: RoleOrder::PrefillFirst,
             turn: 0,
+            migrate_turn: 0,
             last: 0,
             groups: 0,
         }
+    }
+
+    /// Configures whether prefill groups occupy the leading or trailing slice under
+    /// [`Division::Role`] (no-op for [`Division::Tenant`]).
+    pub fn with_order(mut self, order: RoleOrder) -> Self {
+        self.order = order;
+        self
     }
 
     /// How many children divide a decision.
@@ -179,6 +194,7 @@ impl Hierarchical {
     fn owner(&self, group: usize, groups: usize) -> usize {
         match self.division {
             Division::Role { prefill_share, .. } => RoleSplit::from_share(groups, prefill_share)
+                .with_order(self.order)
                 .owner(group)
                 .part(),
             Division::Tenant { .. } => group % self.children(),
@@ -227,7 +243,8 @@ impl Hierarchical {
             // first token on a prefill group migrates to decode.
             Some(held) if held < total_groups => match self.division {
                 Division::Role { prefill_share, .. } => {
-                    let roles = RoleSplit::from_share(total_groups, prefill_share);
+                    let roles =
+                        RoleSplit::from_share(total_groups, prefill_share).with_order(self.order);
                     if roles.migrates(held, Role::of(request)) {
                         Class::Migrate
                     } else {
@@ -374,31 +391,90 @@ impl Hierarchical {
         let weights: Vec<usize> = groups.iter().map(Candidates::len).collect();
         let budgets = shares(budget, &weights);
 
+        let decode_part = Role::Decode.part();
+        let mut idle_decode_batches: Vec<(usize, u32, Batch<'s>)> = Vec::new();
         let mut answer: Vec<Vec<Batch<'s>>> = Vec::with_capacity(children);
-        for (((path, requests), groups), budget) in
-            paths.iter().zip(requests).zip(groups).zip(budgets)
+        for (part, (((path, requests), groups), budget)) in paths
+            .iter()
+            .zip(requests)
+            .zip(groups)
+            .zip(budgets)
+            .enumerate()
         {
             if groups.is_empty() {
                 answer.push(Vec::new());
                 continue;
             }
+            // When migrating requests target the decode pool, preserve idle decode groups as empty
+            // candidate batches instead of letting `dispatch` consume and drop them when the decode
+            // child has no requests, no remaining budget, or idle groups alongside active ones.
+            if part == decode_part && !migrating.is_empty() {
+                let budget_empty = budget.tokens == 0 || budget.requests == 0;
+                let has_waiting = requests.iter().any(|request| request.group().is_none());
+                if requests.is_empty() || budget_empty {
+                    for (pick, group) in groups.split() {
+                        idle_decode_batches.push((group.load(), group.free(), Batch::new(pick)));
+                    }
+                    answer.push(Vec::new());
+                    continue;
+                }
+                if !has_waiting {
+                    let active_ids: HashSet<usize> =
+                        requests.iter().filter_map(Request::group).collect();
+                    let (active_groups, idle_groups) =
+                        groups.partition(|group| active_ids.contains(&group.id()));
+                    for (pick, group) in idle_groups.split() {
+                        idle_decode_batches.push((group.load(), group.free(), Batch::new(pick)));
+                    }
+                    if active_groups.is_empty() {
+                        answer.push(Vec::new());
+                    } else {
+                        answer.push(dispatch(path, requests, active_groups, budget));
+                    }
+                    continue;
+                }
+            }
             answer.push(dispatch(path, requests, groups, budget));
         }
 
-        // A migrating request joins the decode child's batch of the fewest requests, within the
-        // tokens reserved for it.
-        if let Some(decode) = answer.get_mut(Role::Decode.part()) {
+        // Migrating requests join the least-loaded decode batch (preferring idle decode groups,
+        // then roomier free space, then round-robin `migrate_turn`), within the reserved budget.
+        if let Some(decode) = answer.get_mut(decode_part) {
+            let mut candidates: Vec<(usize, u32, Batch<'s>)> =
+                Vec::with_capacity(decode.len() + idle_decode_batches.len());
+            for batch in decode.drain(..) {
+                let load = batch.work.len();
+                candidates.push((load, 0, batch));
+            }
+            candidates.extend(idle_decode_batches);
+
+            let total = candidates.len();
             let mut left = reserved.tokens.min(reserved.requests);
             for (pick, _) in migrating {
-                let Some(batch) = decode.iter_mut().min_by_key(|batch| batch.work.len()) else {
-                    break;
-                };
-                if left == 0 {
+                if left == 0 || total == 0 {
                     break;
                 }
+                let Some(chosen) = (0..total).min_by_key(|&idx| {
+                    let (load, free, _) = &candidates[idx];
+                    (
+                        *load,
+                        Reverse(*free),
+                        roles::tie_order(total, self.migrate_turn, idx),
+                    )
+                }) else {
+                    break;
+                };
                 left -= 1;
-                batch.push(pick, NonZeroU32::MIN);
+                candidates[chosen].0 += 1;
+                candidates[chosen].2.push(pick, NonZeroU32::MIN);
+                self.migrate_turn = chosen + 1;
             }
+            decode.extend(
+                candidates
+                    .into_iter()
+                    .map(|(_, _, batch)| batch)
+                    .filter(|batch| !batch.work.is_empty()),
+            );
         }
 
         answer.into_iter().flatten().collect()
@@ -489,6 +565,7 @@ impl hlse::Checkpointable for Hierarchical {
             .collect();
         let state = HierarchicalCheckpoint {
             turn: self.turn as u64,
+            migrate_turn: self.migrate_turn as u64,
             children,
         };
         checkpoint::encode(CHECKPOINT_MAGIC, &state)
@@ -499,10 +576,14 @@ impl hlse::Checkpointable for Hierarchical {
         else {
             return;
         };
-        let Ok(turn) = usize::try_from(state.turn) else {
+        let (Ok(turn), Ok(migrate_turn)) = (
+            usize::try_from(state.turn),
+            usize::try_from(state.migrate_turn),
+        ) else {
             return;
         };
         self.turn = turn;
+        self.migrate_turn = migrate_turn;
         for (path, saved) in state.children {
             if self.division.paths().contains(&path.as_str()) {
                 let _ = interface::mounted::<dyn Schedule, _>(&path, |child| child.restore(saved));
@@ -513,7 +594,12 @@ impl hlse::Checkpointable for Hierarchical {
 
 /// Registers `Hierarchical` of `division` at `"schedule"`.
 pub fn register(division: Division) {
-    register::policy::schedule(Hierarchical::new(division));
+    register_with_order(division, RoleOrder::PrefillFirst);
+}
+
+/// Registers `Hierarchical` of `division` with explicit [`RoleOrder`] at `"schedule"`.
+pub fn register_with_order(division: Division, order: RoleOrder) {
+    register::policy::schedule(Hierarchical::new(division).with_order(order));
 }
 
 /// Registers `schedule` at the child path `path`, where a [`Hierarchical`] mounted above it lends
@@ -861,6 +947,164 @@ mod tests {
             prefill: PREFILL.to_owned(),
             decode: DECODE.to_owned(),
             prefill_share: 1.25,
+        });
+    }
+
+    /// Regression for the P0 `Hierarchical(Division::Role)` idle-decode-pool deadlock:
+    /// 1. When the decode pool is completely idle (0 decode requests) and the first prefilled
+    ///    requests produce their first token (`Class::Migrate`), `pick_with` must place them on
+    ///    the idle decode groups directly instead of dropping them when `dispatch` returns empty.
+    /// 2. Under `Router::route`-style 1-request budget (`budget.requests == 1`) where `reserved`
+    ///    consumes the sole request slot, migrating requests still land on idle decode groups and
+    ///    rotate evenly across all 4 GPUs of Unit 1 (`4..8`).
+    /// 3. Under `RoleOrder::DecodeFirst`, Unit 1 decodes migrate cleanly onto idle Unit 0 (`0..4`).
+    #[test]
+    fn role_division_migrates_into_idle_decode_pool_without_deadlock_and_supports_decode_first() {
+        let mut base = hlse_testing::Base::default();
+        for id in 1..=4u64 {
+            base.record(
+                id,
+                hlse_testing::Record {
+                    pending: 1,
+                    generated: 1,
+                    group: Some((id - 1) as usize),
+                    ..hlse_testing::Record::default()
+                },
+            );
+        }
+        // Request 10 is already decoding on decode group 4 (used in subtest 3).
+        base.record(
+            10,
+            hlse_testing::Record {
+                pending: 1,
+                generated: 5,
+                group: Some(4),
+                ..hlse_testing::Record::default()
+            },
+        );
+
+        base.run(|| {
+            // 1. Idle decode pool (`4..8` have 0 requests): all 4 migrating requests off Unit 0
+            //    (`0..4`) must land evenly on `4, 5, 6, 7` even when child dispatch returns empty.
+            let mut p0_d1 = Hierarchical::new(Division::role(0.5));
+            let batches = Brand::new(|brand| {
+                let reqs = brand.candidates(
+                    (1..=4u64)
+                        .map(|id| Request::new(RequestId(id), Some((id - 1) as usize)))
+                        .collect(),
+                );
+                let groups = brand.candidates(
+                    (0..8usize)
+                        .map(|id| Group::new(id, 4096, Vec::new()))
+                        .collect(),
+                );
+                p0_d1
+                    .pick_with(reqs, groups, budget(64, 8), |_, _, _, _| Vec::new())
+                    .into_iter()
+                    .map(|batch| {
+                        (
+                            brand.integer(batch.group),
+                            batch
+                                .work
+                                .into_iter()
+                                .map(|w| (brand.integer(w.request), w.tokens.get()))
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let mut dest_groups: Vec<usize> = batches.iter().map(|(g, _)| *g).collect();
+            dest_groups.sort_unstable();
+            assert_eq!(
+                dest_groups,
+                [4, 5, 6, 7],
+                "all 4 migrating requests must land evenly on idle decode pool 4..8, got {batches:?}"
+            );
+
+            // 2. Single-request `Router::route` Stage-2 probe (`budget.requests == 1`) rotates
+            //    round-robin across `4, 5, 6, 7`.
+            let mut single_dests = Vec::new();
+            for id in 1..=4u64 {
+                let dest = Brand::new(|brand| {
+                    let reqs =
+                        brand.candidates(vec![Request::new(RequestId(id), Some((id - 1) as usize))]);
+                    let groups = brand.candidates(
+                        (0..8usize)
+                            .map(|g| Group::new(g, 4096, Vec::new()))
+                            .collect(),
+                    );
+                    let out = p0_d1.pick_with(reqs, groups, budget(64, 1), |_, _, _, _| Vec::new());
+                    assert_eq!(out.len(), 1);
+                    brand.integer(out.into_iter().next().unwrap().group)
+                });
+                single_dests.push(dest);
+            }
+            single_dests.sort_unstable();
+            assert_eq!(single_dests, [4, 5, 6, 7]);
+
+            // 3. Decode group 4 busy with request 10, decode groups 5..8 idle: migrating request 1
+            //    must prefer an idle decode group (5..8) rather than piling onto busy group 4.
+            let mut busy_vs_idle = Hierarchical::new(Division::role(0.5));
+            let placed_for_1 = Brand::new(|brand| {
+                let reqs = brand.candidates(vec![
+                    Request::new(RequestId(1), Some(0)),
+                    Request::new(RequestId(10), Some(4)),
+                ]);
+                let groups = brand.candidates(
+                    (0..8usize)
+                        .map(|g| {
+                            if g == 4 {
+                                Group::with_load(g, 4096, 1, vec![Request::new(RequestId(10), Some(4))])
+                            } else {
+                                Group::new(g, 4096, Vec::new())
+                            }
+                        })
+                        .collect(),
+                );
+                let out = busy_vs_idle.pick_with(reqs, groups, budget(64, 8), |path, c_reqs, c_groups, _| {
+                    if path == DECODE {
+                        let mut batches: Vec<Batch<'_>> =
+                            c_groups.split().into_iter().map(|(p, _)| Batch::new(p)).collect();
+                        for (r_pick, _) in c_reqs.split() {
+                            batches[0].push(r_pick, NonZeroU32::MIN);
+                        }
+                        batches
+                    } else {
+                        Vec::new()
+                    }
+                });
+                out.into_iter()
+                    .find_map(|b| {
+                        let g = brand.integer(b.group);
+                        b.work
+                            .into_iter()
+                            .any(|w| brand.integer(w.request) == 0)
+                            .then_some(g)
+                    })
+                    .expect("migrating request 1 must be placed")
+            });
+            assert!(
+                (5..8).contains(&placed_for_1),
+                "migrating request must prefer idle decode group 5..8 over busy group 4, got {placed_for_1}"
+            );
+
+            // 4. `RoleOrder::DecodeFirst` swaps Unit 0 (`0..4` = Decode) and Unit 1 (`4..8` = Prefill).
+            let mut d0_p1 = Hierarchical::new(Division::role(0.5)).with_order(RoleOrder::DecodeFirst);
+            let swapped_dest = Brand::new(|brand| {
+                let reqs = brand.candidates(vec![Request::new(RequestId(10), Some(4))]);
+                let groups = brand.candidates(
+                    (0..8usize)
+                        .map(|g| Group::new(g, 4096, Vec::new()))
+                        .collect(),
+                );
+                let out = d0_p1.pick_with(reqs, groups, budget(64, 8), |_, _, _, _| Vec::new());
+                assert_eq!(out.len(), 1);
+                brand.integer(out.into_iter().next().unwrap().group)
+            });
+            assert!(
+                swapped_dest < 4,
+                "DecodeFirst must migrate Unit 1 decode onto idle Unit 0 (0..4), got {swapped_dest}"
+            );
         });
     }
 }

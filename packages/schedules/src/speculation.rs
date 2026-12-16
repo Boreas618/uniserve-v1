@@ -150,6 +150,8 @@ pub struct Speculation {
     keep: f64,
     /// Per decoding request in the queue.
     measured: HashMap<RequestId, Acceptance>,
+    /// Round-robin tie-breaking cursor across equally roomy groups during admission.
+    turn: usize,
 }
 
 impl Speculation {
@@ -158,6 +160,7 @@ impl Speculation {
         Self {
             keep,
             measured: HashMap::new(),
+            turn: 0,
         }
     }
 
@@ -218,6 +221,7 @@ const CHECKPOINT_MAGIC: [u8; 4] = *b"SPEC";
 checkpoint_state! {
     struct SpeculationCheckpoint {
         measured: Vec<(u64, u32, u32, u32)>,
+        turn: u64,
     }
 }
 
@@ -233,13 +237,19 @@ impl hlse::Checkpointable for Speculation {
         entries.sort_unstable_by_key(|(id, _, _, _)| *id);
         checkpoint::encode(
             CHECKPOINT_MAGIC,
-            &SpeculationCheckpoint { measured: entries },
+            &SpeculationCheckpoint {
+                measured: entries,
+                turn: self.turn as u64,
+            },
         )
     }
 
     fn restore(&mut self, state: Vec<u8>) {
         let Some(saved) = checkpoint::decode::<SpeculationCheckpoint>(CHECKPOINT_MAGIC, &state)
         else {
+            return;
+        };
+        let Ok(turn) = usize::try_from(saved.turn) else {
             return;
         };
         let mut measured = HashMap::with_capacity(saved.measured.len());
@@ -255,6 +265,7 @@ impl hlse::Checkpointable for Speculation {
             );
         }
         self.measured = measured;
+        self.turn = turn;
     }
 }
 
@@ -367,7 +378,9 @@ impl Schedule for Speculation {
         }
 
         let groups = 0..step.groups().len();
-        for (request, take) in step.admit_waiting(waiting.split(), groups, chunk) {
+        for (request, take) in
+            step.admit_waiting_from(waiting.split(), groups, chunk, &mut self.turn)
+        {
             self.measured
                 .entry(request.id())
                 .or_default()

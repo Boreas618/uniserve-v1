@@ -335,7 +335,10 @@ pub fn pick_class<'s, C: SchedClass>(
             AdmissionDecision::Admit { group, reserved } => (group, reserved),
             AdmissionDecision::NoRoom => break,
             AdmissionDecision::Defer => {
-                let Some(group) = step.worst_fit(0..step.groups().len(), pending.get()) else {
+                let tie_start = (request.id().0 as usize).saturating_sub(1);
+                let Some(group) =
+                    step.worst_fit_from(0..step.groups().len(), pending.get(), tie_start)
+                else {
                     break;
                 };
                 (group, pending.get())

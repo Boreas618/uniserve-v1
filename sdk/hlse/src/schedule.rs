@@ -220,12 +220,30 @@ impl<'s> Packing<'s> {
             .position(|candidate| candidate.id() == group)
     }
 
+    /// The group of `range` with the most free positions, breaking equal-free ties round-robin
+    /// starting at `turn`, when its free positions hold `positions` (worst fit); `None` when it
+    /// does not, or for an empty range. Since it is the roomiest, no other group of the range
+    /// holds them either.
+    pub fn worst_fit_from(
+        &self,
+        range: Range<usize>,
+        positions: u32,
+        turn: usize,
+    ) -> Option<usize> {
+        let count = self.groups.len();
+        let start = if count == 0 { 0 } else { turn % count };
+        let index = range.max_by_key(|&index| {
+            let tie = (index + count - start) % count;
+            (self.free[index], Reverse(tie))
+        })?;
+        (positions <= self.free[index]).then_some(index)
+    }
+
     /// The group of `range` with the most free positions, the lowest index among equals, when its
     /// free positions hold `positions` (worst fit); `None` when it does not, or for an empty
     /// range. Since it is the roomiest, no other group of the range holds them either.
     pub fn worst_fit(&self, range: Range<usize>, positions: u32) -> Option<usize> {
-        let index = range.max_by_key(|&index| (self.free[index], Reverse(index)))?;
-        (positions <= self.free[index]).then_some(index)
+        self.worst_fit_from(range, positions, 0)
     }
 
     /// Computes up to `wanted` tokens of the running request `pick` on group `index`, the one
@@ -292,17 +310,19 @@ impl<'s> Packing<'s> {
     }
 
     /// Admits the `waiting` requests in their order, each to the group of `range` with the most
-    /// free positions ([`Packing::worst_fit`]), reserving its whole pending prompt there so its
-    /// later chunks fit and computing up to `chunk` of its tokens in the step
+    /// free positions ([`Packing::worst_fit_from`]), breaking equal-free ties round-robin from
+    /// `*turn` and advancing `*turn` on each admission, reserving its whole pending prompt there
+    /// so its later chunks fit and computing up to `chunk` of its tokens in the step
     /// ([`Packing::admit`]). A request with nothing pending is passed over. Admission stops at
     /// the first request the roomiest group cannot hold, which holds the order's fairness, or
     /// once the step's tokens or requests are spent. Returns each admitted request with the tokens
     /// it computes in the step.
-    pub fn admit_waiting(
+    pub fn admit_waiting_from(
         &mut self,
         waiting: impl IntoIterator<Item = (Pick<'s, Request>, Request)>,
         range: Range<usize>,
         chunk: NonZeroU32,
+        turn: &mut usize,
     ) -> Vec<(Request, NonZeroU32)> {
         let mut admitted = Vec::new();
         for (pick, request) in waiting {
@@ -312,16 +332,30 @@ impl<'s> Packing<'s> {
             if self.room().is_none() {
                 break;
             }
-            let Some(index) = self.worst_fit(range.clone(), pending.get()) else {
+            let Some(index) = self.worst_fit_from(range.clone(), pending.get(), *turn) else {
                 break;
             };
             let Some(tokens) = self.admit(index, pick, pending.min(chunk).get(), pending.get())
             else {
                 break;
             };
+            *turn = index + 1;
             admitted.push((request, tokens));
         }
         admitted
+    }
+
+    /// Admits the `waiting` requests in their order, each to the group of `range` with the most
+    /// free positions ([`Packing::worst_fit_from`], rotating equal-free ties across admissions
+    /// starting at group 0).
+    pub fn admit_waiting(
+        &mut self,
+        waiting: impl IntoIterator<Item = (Pick<'s, Request>, Request)>,
+        range: Range<usize>,
+        chunk: NonZeroU32,
+    ) -> Vec<(Request, NonZeroU32)> {
+        let mut turn = 0;
+        self.admit_waiting_from(waiting, range, chunk, &mut turn)
     }
 
     /// Counts a running request moving from group `from` to group `to` (a transfer): one request

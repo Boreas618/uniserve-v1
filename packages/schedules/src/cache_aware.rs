@@ -27,6 +27,7 @@ use hlse::schedule::{Batch, Block, Budget, Group, Packing, Schedule, Shortage, V
 
 use crate::class::{AdmissionDecision, SchedClass, pick_class, preempt_class};
 use crate::placement;
+use crate::roles;
 
 /// Each waiting request to the group with the largest hit.
 #[derive(Clone, Copy, Debug, Default)]
@@ -56,7 +57,11 @@ impl SchedClass for CacheAware {
                 (needed <= step.free(index)).then_some(index)
             })
             .collect();
-        match placement::pick_group(step, request, &candidates, |index| index) {
+        let count = step.groups().len();
+        let tie_start = (request.id().0 as usize).saturating_sub(1);
+        match placement::pick_group(step, request, &candidates, |index| {
+            roles::tie_order(count, tie_start, index)
+        }) {
             Some((group, hit)) => AdmissionDecision::Admit {
                 group,
                 reserved: pending.get().saturating_sub(hit),
@@ -196,5 +201,18 @@ mod tests {
         let given = base.preempt(&mut CacheAware, Shortage::new(1, 16), blocks);
 
         assert_eq!(given, ["block 3", "request 2", "request 1"]);
+    }
+
+    #[test]
+    fn cold_equal_load_requests_rotate_across_groups_without_zero_index_bias() {
+        let mut chosen = Vec::new();
+        for id in 1..=4u64 {
+            let mut base = Base::default();
+            base.record(id, waiting(id, 64));
+            let work = base.pick(&mut CacheAware, &[4096; 4], budget(8192, 256));
+            assert_eq!(work.len(), 1);
+            chosen.push(work[0].0);
+        }
+        assert_eq!(chosen, [0, 1, 2, 3]);
     }
 }
