@@ -115,6 +115,7 @@ mod tests {
             "epoch",
             "revision",
             "replica",
+            "scheduler_base",
             "predecessor",
             "deployment",
             "host",
@@ -138,6 +139,7 @@ mod tests {
         assert_eq!(value["deployment"], json!("model"));
         assert_eq!(value["epoch"], json!(12));
         assert_eq!(value["replica"], json!(1));
+        assert_eq!(value["scheduler_base"], json!(1));
         assert_eq!(value["devices"], json!([0, 1]));
         assert_eq!(value["world_size"], json!(1));
         assert_eq!(value["predecessor"]["epoch"], json!(11));
@@ -151,6 +153,14 @@ mod tests {
         // `scheduler_base` are omitted on the wire, and non-default values round-trip.
         let read: EngineArgs = serde_json::from_str(&text).expect("the launch reads back");
         assert_eq!(read, launch());
+        let mut zero_base = launch();
+        zero_base.scheduler_base = 0;
+        let mut zero_text = String::new();
+        std::fs::File::from(memfd(&zero_base).expect("launch with zero scheduler_base"))
+            .read_to_string(&mut zero_text)
+            .expect("the launch reads");
+        let zero_value: Value = serde_json::from_str(&zero_text).expect("JSON");
+        assert!(zero_value.get("scheduler_base").is_none());
         let mut with_peers = launch();
         with_peers.weight_peers = vec!["10.0.0.1:9000".to_owned()];
         with_peers.scheduler_base = 4;
