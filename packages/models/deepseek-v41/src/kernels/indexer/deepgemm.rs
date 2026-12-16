@@ -12,8 +12,8 @@ use crate::kernels::kv::{KvPlacement, SourceRows, page_stride};
 /// Required byte size for `meta_buf` (`MetaHeader` + `schedule[sms + 1]` + `ReqChunk[max_chunks]`).
 pub fn deepgemm_mqa_meta_bytes(sms: usize, requests: usize, q_count: usize) -> usize {
     let header_and_sched = (16 + (sms + 1) * 8).next_multiple_of(16);
-    // Worst case: every request plus every 8-token chunk of long prefill requests.
-    let max_chunks = requests.saturating_add(q_count / 8).saturating_add(2);
+    // Worst case: every request plus every 6-token chunk of long prefill requests.
+    let max_chunks = requests.saturating_add(q_count / 6).saturating_add(2);
     header_and_sched + max_chunks * 32
 }
 
