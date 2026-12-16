@@ -811,6 +811,38 @@ impl HostMapping {
         })
     }
 
+    /// Maps `total_bytes` of `descriptor` read-only (`MAP_SHARED | PROT_READ`) and registers the
+    /// full range in `device`'s context for zero-copy read-only GPU kernel access
+    /// ([`HostRegistration::device_mapped_read_only`]).
+    fn map_device_mapped(
+        background: &Background,
+        descriptor: &OwnedFd,
+        total_bytes: usize,
+        device: DeviceId,
+    ) -> Result<Self> {
+        let memory = Self::mmap_shared(descriptor, total_bytes, false)?;
+        let pointer = memory.address as *mut u8;
+        // SAFETY: `[pointer, pointer + total_bytes)` is the whole of `memory`, which the
+        // registration keeps mapped until after unregistration.
+        let registration = unsafe {
+            HostRegistration::device_mapped_read_only(
+                background,
+                device,
+                Arc::clone(&memory),
+                pointer,
+                total_bytes,
+            )
+        }?;
+        let base_address = registration.device_address();
+
+        Ok(Self {
+            registrations: HostRegistrations::Whole(registration),
+            address: base_address,
+            bytes: total_bytes,
+            _memory: memory,
+        })
+    }
+
     /// Maps a unit-addressed host KV part covering `limit_units × part_bytes` once (`MAP_SHARED`,
     /// touching zero sparse pages) and incrementally registers only the segments covering
     /// `0..active_units`, releasing `driver_gate` between segments so live GPU work is never
@@ -2193,6 +2225,27 @@ impl Storage {
         writable: bool,
     ) -> Result<Arc<Self>> {
         let mapping = HostMapping::map(background, &descriptor, bytes, device, writable)?;
+        Ok(Arc::new(Self {
+            kind: Kind::HostMapped(mapping),
+            peer_mask: 0,
+        }))
+    }
+
+    /// Maps read-only host storage the Storage Server keeps, `bytes` long, through `descriptor`,
+    /// registering it in `device`'s context for zero-copy read-only GPU kernel access
+    /// ([`HostRegistration::device_mapped_read_only`]).
+    ///
+    /// The returned storage exposes the driver's device-mapped address (`cuMemHostGetDevicePointer_v2`)
+    /// through [`Self::address`], [`Self::range`], and [`Self::lease`], and records the range as
+    /// read-only in the live device ledger.
+    #[allow(dead_code)]
+    pub(crate) fn map_host_device_mapped(
+        background: &Background,
+        descriptor: &OwnedFd,
+        bytes: usize,
+        device: DeviceId,
+    ) -> Result<Arc<Self>> {
+        let mapping = HostMapping::map_device_mapped(background, descriptor, bytes, device)?;
         Ok(Arc::new(Self {
             kind: Kind::HostMapped(mapping),
             peer_mask: 0,

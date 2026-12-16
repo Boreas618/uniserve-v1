@@ -467,6 +467,9 @@ impl DeviceAllocation {
 pub struct HostRegistration {
     context: PrimaryContext,
     pointer: NonNull<u8>,
+    /// Device-accessible address returned by `cuMemHostGetDevicePointer_v2` when registered with
+    /// `CU_MEMHOSTREGISTER_DEVICEMAP`, or `pointer as u64` for copy-only host registrations.
+    device_address: u64,
     bytes: usize,
     /// What keeps `[pointer, pointer + bytes)` mapped, dropped after the unregistration.
     mapping: Option<Box<dyn std::any::Any + Send + Sync>>,
@@ -502,6 +505,7 @@ impl HostRegistration {
                 pointer,
                 bytes,
                 flags,
+                RegionAccess::ReadWrite,
                 true,
             )
         }
@@ -537,6 +541,60 @@ impl HostRegistration {
                 pointer,
                 bytes,
                 flags,
+                RegionAccess::ReadOnly,
+                true,
+            )
+        }
+    }
+
+    /// Registers `[pointer, pointer + bytes)` in `device`'s primary context for zero-copy
+    /// read-only GPU kernel access (`CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP`,
+    /// plus `CU_MEMHOSTREGISTER_READ_ONLY` when supported by `device`), queries its device-visible
+    /// address via `cuMemHostGetDevicePointer_v2`, and unconditionally records the mapped range as
+    /// [`RegionAccess::ReadOnly`] in the process memory trace and live device ledger.
+    ///
+    /// Pages are prefaulted read-only in `DeviceAllocation::granularity` chunks outside
+    /// `driver_gate` before `cuMemHostRegister_v2`, preserving the underlying mapping's NUMA
+    /// placement policy (for example, a Storage Server `memfd` bound via `mbind`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidArgument`] when `device` reports
+    /// `CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY == 0`, [`Error::HostMemory`] when prefaulting
+    /// exhausts host memory, or the CUDA driver's error when registration or device-pointer lookup
+    /// fails.
+    ///
+    /// # Safety
+    ///
+    /// `[pointer, pointer + bytes)` must lie inside storage that `mapping` keeps mapped until
+    /// after unregistration, and must not overlap any active registration on `device`.
+    pub unsafe fn device_mapped_read_only(
+        background: &Background,
+        device: DeviceId,
+        mapping: impl Send + Sync + 'static,
+        pointer: *mut u8,
+        bytes: usize,
+    ) -> Result<Self> {
+        if !Self::can_map_host_memory(device)? {
+            return Err(Error::invalid(format!(
+                "{device} does not support device-mapped host memory \
+                 (CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY == 0)"
+            )));
+        }
+        let mut flags = sys::CU_MEMHOSTREGISTER_PORTABLE | sys::CU_MEMHOSTREGISTER_DEVICEMAP;
+        if Self::read_only_supported(device)? {
+            flags |= sys::CU_MEMHOSTREGISTER_READ_ONLY;
+        }
+        // SAFETY: forwarded from the caller.
+        unsafe {
+            Self::register(
+                background,
+                device,
+                Box::new(mapping),
+                pointer,
+                bytes,
+                flags,
+                RegionAccess::ReadOnly,
                 true,
             )
         }
@@ -577,10 +635,13 @@ impl HostRegistration {
         bytes: usize,
         read_only: bool,
     ) -> Result<Self> {
-        let flags = if read_only {
-            sys::CU_MEMHOSTREGISTER_PORTABLE | sys::CU_MEMHOSTREGISTER_READ_ONLY
+        let (flags, access) = if read_only {
+            (
+                sys::CU_MEMHOSTREGISTER_PORTABLE | sys::CU_MEMHOSTREGISTER_READ_ONLY,
+                RegionAccess::ReadOnly,
+            )
         } else {
-            sys::CU_MEMHOSTREGISTER_PORTABLE
+            (sys::CU_MEMHOSTREGISTER_PORTABLE, RegionAccess::ReadWrite)
         };
         // SAFETY: forwarded from the caller.
         unsafe {
@@ -591,9 +652,17 @@ impl HostRegistration {
                 pointer,
                 bytes,
                 flags,
+                access,
                 false,
             )
         }
+    }
+
+    /// Whether `device` can map registered host memory into its device address space
+    /// ([`HostRegistration::device_mapped_read_only`]); queried directly from
+    /// `CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY`.
+    pub fn can_map_host_memory(device: DeviceId) -> Result<bool> {
+        Ok(device.attribute(crate::DeviceAttribute::CanMapHostMemory)? != 0)
     }
 
     /// Whether `device` supports read-only host memory registration
@@ -604,6 +673,7 @@ impl HostRegistration {
 
     /// # Safety
     /// As for [`HostRegistration::new`].
+    #[allow(clippy::too_many_arguments)]
     unsafe fn register(
         background: &Background,
         device: DeviceId,
@@ -611,6 +681,7 @@ impl HostRegistration {
         pointer: *mut u8,
         bytes: usize,
         flags: u32,
+        access: RegionAccess,
         prefault: bool,
     ) -> Result<Self> {
         require_bytes(bytes)?;
@@ -621,7 +692,8 @@ impl HostRegistration {
         let driver = driver()?;
 
         if prefault {
-            let read_only = (flags & sys::CU_MEMHOSTREGISTER_READ_ONLY) != 0;
+            let read_only = access == RegionAccess::ReadOnly
+                || (flags & sys::CU_MEMHOSTREGISTER_READ_ONLY) != 0;
             let chunk = DeviceAllocation::granularity(background, device)
                 .ok()
                 .filter(|&g| g > 0)
@@ -641,13 +713,31 @@ impl HostRegistration {
             )?;
         }
 
-        let access = if (flags & sys::CU_MEMHOSTREGISTER_READ_ONLY) != 0 {
-            RegionAccess::ReadOnly
+        let device_address = if (flags & sys::CU_MEMHOSTREGISTER_DEVICEMAP) != 0 {
+            let mut address = 0_u64;
+            if let Err(error) = driver.check(
+                // SAFETY: `pointer` is a live `CU_MEMHOSTREGISTER_DEVICEMAP` registration in
+                // `context`.
+                unsafe {
+                    (driver.mem_host_get_device_pointer)(&mut address, pointer.as_ptr().cast(), 0)
+                },
+                "cuMemHostGetDevicePointer_v2",
+            ) {
+                let gate = crate::driver_gate::enter_serialized_driver_op(
+                    background,
+                    "cuMemHostUnregister",
+                );
+                // SAFETY: undo the registration just made before returning the error.
+                let _ = unsafe { driver.mem_host_unregister(&gate, pointer.as_ptr().cast()) };
+                return Err(error);
+            }
+            address
         } else {
-            RegionAccess::ReadWrite
+            pointer.as_ptr() as u64
         };
+
         crate::trace::map_range(
-            crate::trace::Range::Address(pointer.as_ptr() as u64),
+            crate::trace::Range::Address(device_address),
             bytes as u64,
             access,
         );
@@ -655,13 +745,22 @@ impl HostRegistration {
         Ok(Self {
             context,
             pointer,
+            device_address,
             bytes,
             mapping: Some(mapping),
         })
     }
 
+    /// The host-side address of the registered mapping.
     pub fn address(&self) -> u64 {
         self.pointer.as_ptr() as u64
+    }
+
+    /// The device-accessible address (`cuMemHostGetDevicePointer_v2` for
+    /// [`HostRegistration::device_mapped_read_only`], or [`Self::address`] for copy-only
+    /// registrations).
+    pub fn device_address(&self) -> u64 {
+        self.device_address
     }
 
     /// The registered length in bytes.
@@ -681,7 +780,7 @@ impl Drop for HostRegistration {
         if reclaim::discarding() {
             return;
         }
-        let range = crate::trace::Range::Address(self.pointer.as_ptr() as u64);
+        let range = crate::trace::Range::Address(self.device_address);
         crate::trace::release(range);
         crate::trace::unmap(range);
         let (context, pointer) = (self.context.clone(), self.pointer.as_ptr() as usize);
@@ -1003,10 +1102,11 @@ impl From<&crate::PinnedBuffer> for DeviceRange {
 }
 
 impl From<&HostRegistration> for DeviceRange {
-    /// The registered host range at its unified address, which copies on a stream take.
+    /// The registered host range at its device-accessible address (or unified host address for
+    /// copy-only registrations), which streams and kernels take.
     fn from(registration: &HostRegistration) -> Self {
         Self::new(
-            DevicePtr::from_address(registration.address()),
+            DevicePtr::from_address(registration.device_address()),
             registration.len(),
         )
     }
@@ -1063,5 +1163,126 @@ mod tests {
         unsafe {
             assert_eq!(libc::munmap(rw, len), 0);
         }
+    }
+
+    #[test]
+    fn device_mapped_host_registration_constants_and_read_only_ledger_lifecycle() {
+        assert_eq!(crate::sys::cuda::CU_MEMHOSTREGISTER_DEVICEMAP, 0x02);
+        assert_eq!(
+            crate::DeviceAttribute::CanMapHostMemory as u32,
+            crate::sys::cuda::CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY
+        );
+
+        const CHILD_ENV: &str = "HLSE_TEST_DEVICE_MAPPED_RO_HOST_LEDGER";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let exe = std::env::current_exe().expect("current test binary");
+            let output = std::process::Command::new(exe)
+                .arg("--exact")
+                .arg("memory::allocation::tests::device_mapped_host_registration_constants_and_read_only_ledger_lifecycle")
+                .arg("--nocapture")
+                .env(CHILD_ENV, "1")
+                .env("HLSE_DEVICE_LEDGER", "1")
+                .env("CUDA_VISIBLE_DEVICES", "")
+                .output()
+                .expect("spawn child with HLSE_DEVICE_LEDGER=1");
+            assert!(
+                output.status.success(),
+                "child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        use std::sync::Arc;
+
+        use crate::ledger::{DeviceRuleError, Rule};
+        use crate::regions::RegionAccess;
+        use crate::trace::{self, Range};
+        use crate::{DevicePtr, DeviceRange, Lease};
+
+        let stream_raw = 0x7777_0001usize;
+        let device_address = 0x07a0_0000_0000_u64;
+        let bytes = 0x20_0000usize;
+        let owner = Arc::new(());
+
+        // Mirrors `HostRegistration::device_mapped_read_only` -> `Storage::lease()` -> `ops::lent`.
+        trace::map_range(
+            Range::Address(device_address),
+            bytes as u64,
+            RegionAccess::ReadOnly,
+        );
+        // SAFETY: synthetic pure-CPU device-mapped host address; never dereferenced.
+        let root_lease = unsafe {
+            Lease::page_locked(
+                Arc::clone(&owner),
+                DeviceRange::new(DevicePtr::from_address(device_address), bytes),
+            )
+        };
+        let operand_lease = root_lease
+            .narrow_reservation(device_address + 0x1000, 0x4000)
+            .expect("narrow page-locked read-only host weight");
+        assert_ne!(root_lease.trace_id(), 0);
+        assert_ne!(operand_lease.trace_id(), 0);
+
+        // GPU kernel read succeeds with 0 DeviceModel refusals.
+        trace::try_issue(
+            stream_raw,
+            Range::Address(device_address + 0x1000),
+            (false, false),
+            false,
+            operand_lease.trace_id(),
+        )
+        .expect("read-only GPU kernel read of device-mapped host weight must pass");
+        let point = trace::try_record(stream_raw).expect("record point");
+        trace::try_observe(point).expect("observe read point");
+
+        let conformance = trace::conformance();
+        let dm = conformance
+            .iter()
+            .find(|c| c.checker == "device_model")
+            .expect("device_model active");
+        assert_eq!(
+            dm.refusals, 0,
+            "valid read-only host-mapped weight access must incur 0 refusals: {:?}",
+            dm.refused
+        );
+
+        // A stray write to the read-only host-mapped weight is caught immediately (`Rule::ReadOnly`).
+        let write_err = trace::try_issue(
+            stream_raw,
+            Range::Address(device_address + 0x1000),
+            (true, false),
+            false,
+            operand_lease.trace_id(),
+        )
+        .expect_err("write to read-only device-mapped host weight must be refused");
+        assert!(
+            matches!(
+                write_err,
+                Error::Ledger(DeviceRuleError {
+                    op: "issue",
+                    rule: Rule::ReadOnly,
+                })
+            ),
+            "expected Rule::ReadOnly, got {write_err:?}"
+        );
+
+        // Dropping leases returns both grants, allowing `HostRegistration::drop` release + unmap.
+        drop(operand_lease);
+        drop(root_lease);
+        trace::release(Range::Address(device_address));
+        trace::unmap(Range::Address(device_address));
+
+        let final_conformance = trace::conformance();
+        let final_dm = final_conformance
+            .iter()
+            .find(|c| c.checker == "device_model")
+            .expect("device_model active");
+        assert_eq!(
+            final_dm.refusals, 1,
+            "only the deliberate Rule::ReadOnly probe should have refused: {:?}",
+            final_dm.refused
+        );
     }
 }

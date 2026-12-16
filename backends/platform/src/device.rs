@@ -55,6 +55,9 @@ pub enum DeviceAttribute {
     ComputeCapabilityMajor = sys::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
     ComputeCapabilityMinor = sys::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
     VirtualMemoryManagementSupported = sys::CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED,
+    /// Whether host storage can be mapped into the device address space for zero-copy kernel
+    /// reads (`CU_MEMHOSTREGISTER_DEVICEMAP`, [`crate::HostRegistration::device_mapped_read_only`]).
+    CanMapHostMemory = sys::CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY,
     /// Whether host storage registers for reads alone
     /// (`CU_MEMHOSTREGISTER_READ_ONLY`, [`crate::HostRegistration::read_only`]).
     ReadOnlyHostRegisterSupported = sys::CU_DEVICE_ATTRIBUTE_READ_ONLY_HOST_REGISTER_SUPPORTED,
@@ -193,6 +196,13 @@ impl DeviceId {
             self.attribute(DeviceAttribute::ComputeCapabilityMajor)?,
             self.attribute(DeviceAttribute::ComputeCapabilityMinor)?,
         ))
+    }
+
+    /// The host NUMA node closest to this device (`DeviceAttribute::HostNumaId`), or `None` when
+    /// the host reports no NUMA affinity (`-1`). Read without creating a context.
+    pub fn host_numa_node(self) -> Result<Option<u32>> {
+        let node = self.attribute(DeviceAttribute::HostNumaId)?;
+        Ok(u32::try_from(node).ok())
     }
 
     /// The device's multiprocessors (`MultiprocessorCount`), read without creating a context:
