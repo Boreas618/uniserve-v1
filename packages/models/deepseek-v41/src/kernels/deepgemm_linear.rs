@@ -68,15 +68,28 @@ impl Kernel<DeepGemmPackWeightScales> for DeepGemmPackWeightScalesKernel {
                 "deepgemm_pack_weight_scales requires Blackwell sm_100a tcgen05",
             ));
         }
-        let k_sf_u32 = a.out.len();
-        let n = a.out.width();
-        let k = k_sf_u32 * 128;
+        // `scale` is `[groups * (N_g / 32), K_g / 32]` E8M0 and `out` is
+        // `[groups * (K_g / 128), N_g]` U32, so `groups = (scale.len() * 32) / out.width()`.
+        let n_g = a.out.width();
+        let total_out = a.scale.len().saturating_mul(32);
+        if n_g == 0 || !total_out.is_multiple_of(n_g) {
+            return Err(Error::new(
+                "deepgemm_pack_weight_scales: incompatible scale and output widths",
+            ));
+        }
+        let groups = total_out / n_g;
+        if groups == 0 || !a.out.len().is_multiple_of(groups) {
+            return Err(Error::new(
+                "deepgemm_pack_weight_scales: output rows not divisible by groups",
+            ));
+        }
+        let k_g_sf_u32 = a.out.len() / groups;
+        let k_g = k_g_sf_u32 * 128;
         if a.scale.dtype() != DType::E8m0
             || a.out.dtype() != DType::U32
-            || a.scale.len() != n / 32
-            || a.scale.width() != k / 32
-            || !n.is_multiple_of(256)
-            || !k.is_multiple_of(128)
+            || a.scale.width() != k_g / 32
+            || !n_g.is_multiple_of(256)
+            || !k_g.is_multiple_of(128)
         {
             return Err(Error::new(
                 "deepgemm_pack_weight_scales: incompatible scale shapes or dtypes",
@@ -94,9 +107,9 @@ impl Kernel<DeepGemmPackWeightScales> for DeepGemmPackWeightScalesKernel {
             Arg::Write(a.out),
             Arg::from(0usize), // out_scales_ptr
             Arg::from(0usize), // m
-            Arg::from(n),
-            Arg::from(k),
-            Arg::from(1usize), // groups
+            Arg::from(n_g),
+            Arg::from(k_g),
+            Arg::from(groups),
             Arg::from(0usize), // a_scale_layout
             Arg::from(0usize), // op = 0 (pack_weight_scales)
         ];
@@ -255,26 +268,48 @@ impl Kernel<DeepGemmBatchedQuant> for DeepGemmBatchedQuantKernel {
         let features = a.weight.len();
         let n_g = features / a.groups;
         let aligned_rows = rows.next_multiple_of(128);
-        let a_scale_layout = usize::from(a.a_scale.shape().len() == 1);
-        let total_depth = a.groups * depth_g;
-        let a_scale_ok = if a_scale_layout == 1 {
-            a.a_scale.dtype() == DType::E8m0
-                && a.a_scale.len() == aligned_rows * (total_depth / 32).next_multiple_of(4)
+        let a_scale_layout = if a.a_scale.dtype() == DType::U32 {
+            2usize
+        } else if a.a_scale.shape().len() == 1 {
+            1usize
         } else {
-            a.a_scale.dtype() == DType::E8m0
-                && a.a_scale.shape().len() == 2
-                && a.a_scale.len() == rows
-                && a.a_scale.width() == total_depth / 32
+            0usize
+        };
+        let total_depth = a.groups * depth_g;
+        let a_scale_ok = match a_scale_layout {
+            2 => {
+                a.a_scale.shape().len() == 2
+                    && a.a_scale.len() == total_depth / 128
+                    && a.a_scale.width() == aligned_rows
+            }
+            1 => {
+                a.a_scale.dtype() == DType::E8m0
+                    && a.a_scale.len() == aligned_rows * (total_depth / 32).next_multiple_of(4)
+            }
+            _ => {
+                a.a_scale.dtype() == DType::E8m0
+                    && a.a_scale.shape().len() == 2
+                    && a.a_scale.len() == rows
+                    && a.a_scale.width() == total_depth / 32
+            }
+        };
+        let b_scale_prepacked = a.scale.dtype() == DType::U32;
+        let b_scale_ok = if b_scale_prepacked {
+            a.scale.shape().len() == 2
+                && a.scale.len() == total_depth / 128
+                && a.scale.width() == n_g
+        } else {
+            a.scale.dtype() == DType::E8m0
+                && a.scale.len() == features / 32
+                && a.scale.width() == depth_g / 32
         };
         if a.codes.dtype() != DType::Fp8
             || a.weight.dtype() != DType::Fp8
-            || a.scale.dtype() != DType::E8m0
+            || !b_scale_ok
             || a.out_codes.dtype() != DType::Fp8
             || a.out_scales.dtype() != DType::U32
             || a.codes.width() != total_depth
             || a.weight.width() != depth_g
-            || a.scale.len() != features / 32
-            || a.scale.width() != depth_g / 32
             || a.out_codes.len() != rows
             || a.out_codes.width() != features
             || a.out_scales.len() != features / 128
@@ -289,16 +324,24 @@ impl Kernel<DeepGemmBatchedQuant> for DeepGemmBatchedQuantKernel {
         }
 
         let sms = (device_sms()? & !1).max(2);
-        let mut sfa_scratch = Tensor::temporary(&[total_depth / 128, aligned_rows], DType::U32);
-        let mut sfb_scratch = Tensor::temporary(&[total_depth / 128, n_g], DType::U32);
         let module = compute::module(DEEPGEMM_LINEAR_SM100, &[("sms", Value::from(sms))])?;
+        let mut sfa_scratch = (a_scale_layout != 2)
+            .then(|| Tensor::temporary(&[total_depth / 128, aligned_rows], DType::U32));
+        let mut sfb_scratch =
+            (!b_scale_prepacked).then(|| Tensor::temporary(&[total_depth / 128, n_g], DType::U32));
         let mut args = [
             Arg::Read(a.codes),
             Arg::Read(a.a_scale),
             Arg::Read(a.weight),
             Arg::Read(a.scale),
-            Arg::Write(&mut sfa_scratch),
-            Arg::Write(&mut sfb_scratch),
+            match &mut sfa_scratch {
+                Some(t) => Arg::Write(t),
+                None => Arg::from(0usize),
+            },
+            match &mut sfb_scratch {
+                Some(t) => Arg::Write(t),
+                None => Arg::from(0usize),
+            },
             Arg::Write(a.out_codes),
             Arg::Write(a.out_scales),
             Arg::from(rows),

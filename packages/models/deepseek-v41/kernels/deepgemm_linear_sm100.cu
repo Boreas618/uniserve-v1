@@ -5,15 +5,22 @@
 // `kNumMulticast = 2`, `kIsMulticastOnA = true`, `BM in {32, 64, 128, 192, 256}`).
 //
 // Operations:
-// - `op = 0` (`deepgemm_pack_weight_scales_sm100`): one-shot load-time conversion of checkpoint
-//   2D block scales `[N / 32, K / 32]` E8M0 into DeepGEMM's MN-major `[K / 128, N]` u32 layout.
+// - `op = 0` (`deepgemm_pack_weight_scales_sm100` / `deepgemm_pack_batched_sfb_sm100`): one-shot
+//   load-time conversion of checkpoint 2D block scales `[groups * (N_g / 32), K_g / 32]` E8M0 into
+//   DeepGEMM's MN-major `[groups * (K_g / 128), N_g]` u32 layout.
 // - `op = 1` (`deepgemm_mxfp8_linear_sm100`): single-group MXFP8xMXFP8 -> BF16 linear. Accepts
 //   activation scales in 2D row-major (`a_scale_layout = 0`), 1D NVIDIA `128x4` swizzled
 //   (`a_scale_layout = 1`), or already-packed MN-major `[K / 128, align128(M)]` u32
-//   (`a_scale_layout = 2`, zero-repack fast path from `op = 2` `wo_a` -> `wo_b`).
+//   (`a_scale_layout = 2`, zero-repack fast path). Uses 2SM `kSwapAB = true` for `BM <= 192` and
+//   2SM non-swapped `128x256` (`kSwapAB = false`, `kIsMulticastOnA = false`, non-transposed 128x64
+//   TMA store + early TMEM overlap release) whenever roofline physics selects `BM = 256` and
+//   `ceil(M / 128)` is even.
 // - `op = 2` (`deepgemm_batched_mxfp8_quant_sm100`): 8-group batched MXFP8xMXFP8 -> MXFP8
-//   (`wo_a`, `GemmType::Batched`, `EpilogueDynamicScaledFP8`), emitting FP8 `[M, 8 * N_g]` and
-//   MN-major `[8 * N_g / 128, align128(M)]` u32 `sfd` ready for zero-repack consumption by `wo_b`.
+//   (`wo_a`, `GemmType::Batched`, `EpilogueDynamicScaledFP8`), consuming load-time pre-packed
+//   `b_scales` when `aux_ptr == nullptr` (zero runtime `sfb` pack) and emitting FP8 `[M, 8 * N_g]`
+//   plus MN-major `[8 * N_g / 128, align128(M)]` u32 `sfd` ready for zero-repack `wo_b`.
+//   Uses non-swapped `128x256` (`store_whole_sf_word = true` coalesced u32 `sfd` stores + 128x128
+//   TMA stores) whenever `BM = 256` and `ceil(M / 128)` is even.
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -54,9 +61,9 @@ typedef struct hlse_deepgemm_linear_call {
   const void* a_codes_ptr;   // *fp8  [M, K] (op=1) or [M, groups * K_g] (op=2)
   const void* a_scales_ptr;  // *u8   2D/swizzled or *u32 MN-major (op=1,2)
   const void* b_codes_ptr;   // *fp8  [N, K] (op=1) or [groups * N_g, K_g] (op=2)
-  const void* b_scales_ptr;  // *u8   [N/32, K/32] (op=0,2) or *u32 [K/128, N] MN-major (op=1)
-  void* sfa_scratch_ptr;     // *u32  [total_k/128, align128(M)] (op=1 when layout<2, op=2)
-  void* aux_ptr;             // *u32  sfb_scratch [groups*K_g/128, N_g] (op=2)
+  const void* b_scales_ptr;  // *u8 [G*N_g/32, K_g/32] (op=0, op=2 fallback) or *u32 MN-major (op=1, op=2 prepacked)
+  void* sfa_scratch_ptr;     // *u32 [total_k/128, align128(M)] (op=1/2 when a_scale_layout < 2)
+  void* aux_ptr;             // *u32 sfb_scratch [G*K_g/128, N_g] (op=2 fallback; nullptr when b_scales_ptr is u32)
   void* out_ptr;             // *u32  [K/128, N] (op=0), *bf16 [M, N] (op=1), *fp8 [M, G*N_g] (op=2)
   void* out_scales_ptr;      // *u32  [groups*N_g/128, align128(M)] MN-major sfd (op=2)
   int64_t m;
@@ -84,8 +91,9 @@ static constexpr uint32_t kNumMulticast = 2u;
 static constexpr bool kIsMulticastOnA = true;
 static constexpr bool kSwapAB = true;
 
-// 5 Normal BM tiers (0..4: 32,64,128,192,256) + 4 Batched-8g Quant BM tiers (5..8: 64,128,192,256).
-static constexpr int kNumKernelSlots = 9;
+// 5 Normal swap-AB BM tiers (0..4: 32,64,128,192,256) + 1 Normal non-swap 128x256 (5) +
+// 4 Batched-8g Quant swap-AB BM tiers (6..9: 64,128,192,256) + 1 Batched-8g non-swap 128x256 (10).
+static constexpr int kNumKernelSlots = 11;
 
 struct LinearDeviceState {
   std::mutex init_mu;
@@ -177,8 +185,60 @@ __global__ void __launch_bounds__(128) deepgemm_repack_sfa_sm100(
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
 }
 
+// Coalesced bank-conflict-free 32x32 SMEM transpose of 2D row-major `[M, total_k / 32]` E8M0
+// (`[M, total_k / 128]` u32) activation scales into DeepGEMM MN-major `[total_k / 128, aligned_m]`
+// u32 (eliminates 32x uncoalesced strided-read amplification on `wo_a` `[M, 256]` u32). Also writes
+// unit `0x7F7F7F7Fu` scales into `sfd` tail padding rows `m .. aligned_m` when `sfd_pad_u32 != null`.
+__global__ void __launch_bounds__(256) deepgemm_repack_sfa_2d_sm100(
+    const uint32_t* __restrict__ a_scales_u32,
+    uint32_t* __restrict__ dst_sfa_u32,
+    uint32_t* __restrict__ sfd_pad_u32,
+    uint32_t m,
+    uint32_t aligned_m,
+    uint32_t total_k_sf_u32,
+    uint32_t sfd_k_sf_u32) {
+  asm volatile("griddepcontrol.wait;" : : : "memory");
+  a_scales_u32 = launder_after_wait(a_scales_u32);
+
+  __shared__ uint32_t smem[32][33];
+  const uint32_t tx = threadIdx.x & 31u;
+  const uint32_t ty = threadIdx.x >> 5;
+  const uint32_t row0 = blockIdx.x * 32u;
+  const uint32_t kg0 = blockIdx.y * 32u;
+
+  const uint32_t kg_in = kg0 + tx;
+#pragma unroll
+  for (uint32_t i = 0u; i < 4u; ++i) {
+    const uint32_t r_off = ty + i * 8u;
+    const uint32_t row = row0 + r_off;
+    uint32_t v = 0x7F7F7F7Fu;
+    if (row < m && kg_in < total_k_sf_u32) {
+      v = ld_global_u32(a_scales_u32 + static_cast<size_t>(row) * total_k_sf_u32 + kg_in);
+    }
+    smem[r_off][tx] = v;
+  }
+  __syncthreads();
+
+  const uint32_t row_out = row0 + tx;
+  if (row_out < aligned_m) {
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+      const uint32_t k_off = ty + i * 8u;
+      const uint32_t kg_out = kg0 + k_off;
+      if (kg_out < total_k_sf_u32) {
+        dst_sfa_u32[static_cast<size_t>(kg_out) * aligned_m + row_out] = smem[tx][k_off];
+      }
+      if (sfd_pad_u32 != nullptr && row_out >= m && kg_out < sfd_k_sf_u32) {
+        sfd_pad_u32[static_cast<size_t>(kg_out) * aligned_m + row_out] = 0x7F7F7F7Fu;
+      }
+    }
+  }
+  asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
+}
+
 // Packs batched 2D `[groups * (N_g / 32), K_g / 32]` E8M0 weight scales into DeepGEMM Batched
-// MN-major `[groups * (K_g / 128), N_g]` u32 (`wo_a`: 8 KB input -> 256 KB L2-resident output).
+// MN-major `[groups * (K_g / 128), N_g]` u32 (load-time `op=0` with `groups > 1` or `op=2`
+// fallback).
 __global__ void __launch_bounds__(256) deepgemm_pack_batched_sfb_sm100(
     const uint32_t* __restrict__ src_scales_u32,
     uint32_t* __restrict__ dst_sfb_u32,
@@ -199,21 +259,48 @@ __global__ void __launch_bounds__(256) deepgemm_pack_batched_sfb_sm100(
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
 }
 
-template <uint32_t BLOCK_M, uint32_t kNumStages, typename cd_dtype_t>
+// Initializes `sfd` tail padding rows `m .. aligned_m` to unit `0x7F7F7F7Fu` when `op = 2`
+// consumes pre-packed MN-major `a_scales` (`a_scale_layout == 2`) with unaligned `m < aligned_m`.
+__global__ void __launch_bounds__(128) deepgemm_pad_sfd_tail_sm100(
+    uint32_t* __restrict__ sfd_u32,
+    uint32_t m,
+    uint32_t aligned_m,
+    uint32_t sfd_k_sf_u32) {
+  asm volatile("griddepcontrol.wait;" : : : "memory");
+  const uint32_t kg = blockIdx.y;
+  const uint32_t row = m + blockIdx.x * 128u + threadIdx.x;
+  if (kg < sfd_k_sf_u32 && row < aligned_m) {
+    sfd_u32[static_cast<size_t>(kg) * aligned_m + row] = 0x7F7F7F7Fu;
+  }
+  asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
+}
+
+template <
+    uint32_t BLOCK_M,
+    uint32_t BLOCK_N,
+    uint32_t kNumStages,
+    bool kMulticastOnA,
+    bool kDoSwapAB,
+    typename cd_dtype_t>
 constexpr size_t gemm_smem_bytes() {
-  constexpr uint32_t kLoadBlockM = BLOCK_M / kNumMulticast;
+  constexpr uint32_t kLoadBlockM = kMulticastOnA ? (BLOCK_M / kNumMulticast) : BLOCK_M;
+  constexpr uint32_t kLoadBlockN = kMulticastOnA ? BLOCK_N : (BLOCK_N / kNumMulticast);
+  constexpr uint32_t kStoreBlockM = kDoSwapAB ? 16u : (BLOCK_M < 128u ? BLOCK_M : 128u);
+  constexpr uint32_t kStoreBlockN =
+      kDoSwapAB ? BLOCK_N : static_cast<uint32_t>(128u / sizeof(cd_dtype_t));
   constexpr uint32_t kSFBlockM = (BLOCK_M + 127u) & ~127u;
+  constexpr uint32_t kSFBlockN = (BLOCK_N + 127u) & ~127u;
   using Storage = layout::SM100FP8FP4GemmSharedStorage<
       kNumStages,
       2u,
       2u,
       kLoadBlockM,
-      kBlockN,
+      kLoadBlockN,
       kBlockK,
-      16u,
-      kBlockN,
+      kStoreBlockM,
+      kStoreBlockN,
       kSFBlockM,
-      kBlockN,
+      kSFBlockN,
       1u,
       cutlass::float_e4m3_t,
       cutlass::float_e4m3_t,
@@ -246,6 +333,42 @@ constexpr auto kNormalGemmKernel = &sm100_fp8_fp4_gemm_1d1d_impl<
     kIsMulticastOnA,
     kNumSMs,
     kSwapAB,
+    true,
+    GemmType::Normal,
+    false,
+    cutlass::float_e4m3_t,
+    cutlass::float_e4m3_t,
+    cutlass::bfloat16_t,
+    epilogue::transform::EpilogueIdentity,
+    true>;
+
+// Non-swapped 2SM (`cta_group::2`, multicast on B) 128x256 BF16 kernel for even-128M large batches:
+// uses non-transposed 128x64 TMA stores (8x fewer stores than 16x128 swap-AB) and releases
+// overlapped TMEM columns after the first 2/8 loads instead of stalling at epilogue end.
+constexpr auto kNormalNonSwapKernel = &sm100_fp8_fp4_gemm_1d1d_impl<
+    cute::UMMA::Major::K,
+    cute::UMMA::Major::K,
+    32u,
+    32u,
+    128u,
+    0u,
+    0u,
+    0u,
+    128u,
+    256u,
+    kBlockK,
+    1u,
+    128u,
+    128u,
+    128u,
+    5u,
+    2u,
+    128u,
+    128u,
+    kNumMulticast,
+    false,
+    kNumSMs,
+    false,
     true,
     GemmType::Normal,
     false,
@@ -289,6 +412,42 @@ constexpr auto kBatched8QuantKernel = &sm100_fp8_fp4_gemm_1d1d_impl<
     epilogue::transform::EpilogueDynamicScaledFP8,
     true>;
 
+// Non-swapped 2SM 128x256 8-group Batched FP8+SFD kernel for even-128M batches (`M >= 512`):
+// uses coalesced 32-bit `store_whole_sf_word` SFD stores, non-transposed 128x128 FP8 TMA stores,
+// and early TMEM overlap release after 1/4 loads.
+constexpr auto kBatched8QuantNonSwapKernel = &sm100_fp8_fp4_gemm_1d1d_impl<
+    cute::UMMA::Major::K,
+    cute::UMMA::Major::K,
+    32u,
+    32u,
+    128u,
+    0u,
+    0u,
+    0u,
+    128u,
+    256u,
+    kBlockK,
+    8u,
+    128u,
+    128u,
+    128u,
+    5u,
+    2u,
+    128u,
+    128u,
+    kNumMulticast,
+    false,
+    kNumSMs,
+    false,
+    true,
+    GemmType::Batched,
+    false,
+    cutlass::float_e4m3_t,
+    cutlass::float_e4m3_t,
+    cutlass::float_e4m3_t,
+    epilogue::transform::EpilogueDynamicScaledFP8,
+    true>;
+
 template <typename KernelFn>
 cudaError_t ensure_smem(LinearDeviceState& state, int kid, KernelFn kernel, size_t smem) {
   if (state.smem_ready[kid].load(std::memory_order_acquire)) {
@@ -311,27 +470,60 @@ cudaError_t ensure_smem(LinearDeviceState& state, int kid, KernelFn kernel, size
 cudaError_t ensure_all_smem(LinearDeviceState& state) {
   const cudaError_t errs[kNumKernelSlots] = {
       ensure_smem(
-          state, 0, kNormalGemmKernel<32u, 8u>, gemm_smem_bytes<32u, 8u, cutlass::bfloat16_t>()),
+          state,
+          0,
+          kNormalGemmKernel<32u, 8u>,
+          gemm_smem_bytes<32u, kBlockN, 8u, true, true, cutlass::bfloat16_t>()),
       ensure_smem(
-          state, 1, kNormalGemmKernel<64u, 8u>, gemm_smem_bytes<64u, 8u, cutlass::bfloat16_t>()),
+          state,
+          1,
+          kNormalGemmKernel<64u, 8u>,
+          gemm_smem_bytes<64u, kBlockN, 8u, true, true, cutlass::bfloat16_t>()),
       ensure_smem(
-          state, 2, kNormalGemmKernel<128u, 7u>, gemm_smem_bytes<128u, 7u, cutlass::bfloat16_t>()),
+          state,
+          2,
+          kNormalGemmKernel<128u, 7u>,
+          gemm_smem_bytes<128u, kBlockN, 7u, true, true, cutlass::bfloat16_t>()),
       ensure_smem(
-          state, 3, kNormalGemmKernel<192u, 6u>, gemm_smem_bytes<192u, 6u, cutlass::bfloat16_t>()),
+          state,
+          3,
+          kNormalGemmKernel<192u, 6u>,
+          gemm_smem_bytes<192u, kBlockN, 6u, true, true, cutlass::bfloat16_t>()),
       ensure_smem(
-          state, 4, kNormalGemmKernel<256u, 5u>, gemm_smem_bytes<256u, 5u, cutlass::bfloat16_t>()),
+          state,
+          4,
+          kNormalGemmKernel<256u, 5u>,
+          gemm_smem_bytes<256u, kBlockN, 5u, true, true, cutlass::bfloat16_t>()),
       ensure_smem(
-          state, 5, kBatched8QuantKernel<64u, 8u>,
-          gemm_smem_bytes<64u, 8u, cutlass::float_e4m3_t>()),
+          state,
+          5,
+          kNormalNonSwapKernel,
+          gemm_smem_bytes<128u, 256u, 5u, false, false, cutlass::bfloat16_t>()),
       ensure_smem(
-          state, 6, kBatched8QuantKernel<128u, 7u>,
-          gemm_smem_bytes<128u, 7u, cutlass::float_e4m3_t>()),
+          state,
+          6,
+          kBatched8QuantKernel<64u, 8u>,
+          gemm_smem_bytes<64u, kBlockN, 8u, true, true, cutlass::float_e4m3_t>()),
       ensure_smem(
-          state, 7, kBatched8QuantKernel<192u, 6u>,
-          gemm_smem_bytes<192u, 6u, cutlass::float_e4m3_t>()),
+          state,
+          7,
+          kBatched8QuantKernel<128u, 7u>,
+          gemm_smem_bytes<128u, kBlockN, 7u, true, true, cutlass::float_e4m3_t>()),
       ensure_smem(
-          state, 8, kBatched8QuantKernel<256u, 5u>,
-          gemm_smem_bytes<256u, 5u, cutlass::float_e4m3_t>()),
+          state,
+          8,
+          kBatched8QuantKernel<192u, 6u>,
+          gemm_smem_bytes<192u, kBlockN, 6u, true, true, cutlass::float_e4m3_t>()),
+      ensure_smem(
+          state,
+          9,
+          kBatched8QuantKernel<256u, 5u>,
+          gemm_smem_bytes<256u, kBlockN, 5u, true, true, cutlass::float_e4m3_t>()),
+      ensure_smem(
+          state,
+          10,
+          kBatched8QuantNonSwapKernel,
+          gemm_smem_bytes<128u, 256u, 5u, false, false, cutlass::float_e4m3_t>()),
   };
   for (int i = 0; i < kNumKernelSlots; ++i) {
     if (errs[i] != cudaSuccess) {
@@ -417,6 +609,52 @@ cudaError_t launch_pdl(
   return cudaLaunchKernelEx(&config, kernel, args...);
 }
 
+// Dispatches activation-scale repack (coalesced 32x32 SMEM transpose for 2D `layout == 0`,
+// zero-SMEM unswizzle for 1D `128x4` `layout == 1`).
+cudaError_t launch_repack_sfa(
+    const void* a_scales_ptr,
+    void* dst_sfa_ptr,
+    void* sfd_pad_ptr,
+    uint32_t m,
+    uint32_t aligned_m,
+    uint32_t total_k_sf_u32,
+    uint32_t sfd_k_sf_u32,
+    int64_t a_scale_layout,
+    cudaStream_t stream) {
+  if (a_scale_layout == 0) {
+    const uint32_t max_k = (sfd_pad_ptr != nullptr && sfd_k_sf_u32 > total_k_sf_u32)
+                               ? sfd_k_sf_u32
+                               : total_k_sf_u32;
+    const dim3 sf_grid(aligned_m >> 5, (max_k + 31u) >> 5, 1u);
+    return launch_pdl(
+        deepgemm_repack_sfa_2d_sm100,
+        sf_grid,
+        256,
+        stream,
+        static_cast<const uint32_t*>(a_scales_ptr),
+        static_cast<uint32_t*>(dst_sfa_ptr),
+        static_cast<uint32_t*>(sfd_pad_ptr),
+        m,
+        aligned_m,
+        total_k_sf_u32,
+        sfd_k_sf_u32);
+  }
+  const dim3 sf_grid(aligned_m >> 7, total_k_sf_u32, 1u);
+  return launch_pdl(
+      deepgemm_repack_sfa_sm100,
+      sf_grid,
+      128,
+      stream,
+      static_cast<const uint32_t*>(a_scales_ptr),
+      static_cast<uint32_t*>(dst_sfa_ptr),
+      static_cast<uint32_t*>(sfd_pad_ptr),
+      m,
+      aligned_m,
+      total_k_sf_u32,
+      sfd_k_sf_u32,
+      1u);
+}
+
 int32_t fail(hlse_deepgemm_linear_call* call, const char* msg) {
   std::snprintf(call->error, sizeof(call->error), "%s", msg);
   return 1;
@@ -424,32 +662,34 @@ int32_t fail(hlse_deepgemm_linear_call* call, const char* msg) {
 
 enum class Use { kPlan, kLaunch };
 
-// Picks the `BLOCK_M` that minimizes weight re-reads (`num_m_blocks`) while filling >=75% of SMs,
-// and breaks ties on equal `num_m_blocks` in favor of the SMALLEST `BLOCK_M` (minimizing wasted
-// M-tile MMA work, maximizing SMEM pipeline stages, and avoiding TMEM overlap at M=257..384).
+// Selects `BLOCK_M` from Blackwell roofline wave + HBM-reuse physics using only `kNumSMs` and
+// `kBlockN = 128`:
+// - Compute per SM (in M-row equivalents): `waves * max(bm, 64)` (`UMMA_N = 32` issues at the
+//   same minimum width as 64 on Blackwell 2SM `tcgen05`).
+// - Weight HBM traffic per SM (at the 256 FLOP/B = `kBlockN` rows/read MXFP8 ridge point):
+//   `ceil(total_blocks * kBlockN / kNumSMs)`.
+// Ties break by fewest weight reads (`m_blocks`), then smallest `bm` (more SMEM pipeline stages,
+// less M-tile waste, zero TMEM overlap).
 uint32_t select_block_m(uint32_t m, uint32_t n_blocks_total, bool allow_32) {
-  const uint32_t target_blocks = (kNumSMs * 3u) / 4u;
   constexpr uint32_t kAll[5] = {32u, 64u, 128u, 192u, 256u};
   const int start = allow_32 ? 0 : 1;
 
   uint32_t best_bm = kAll[start];
+  uint64_t best_cost = UINT64_MAX;
   uint32_t best_m_blocks = UINT32_MAX;
-  bool found_full = false;
 
   for (int i = start; i < 5; ++i) {
     const uint32_t bm = kAll[i];
     const uint32_t m_blocks = (m + bm - 1u) / bm;
-    const bool fills_gpu = (m_blocks * n_blocks_total >= target_blocks);
-    if (fills_gpu) {
-      // Because candidates are visited in ascending order of `bm`, strictly `<` prefers the
-      // smallest `bm` that achieves the fewest `m_blocks` (e.g. BM=192 over BM=256 at M=384).
-      if (!found_full || m_blocks < best_m_blocks) {
-        best_bm = bm;
-        best_m_blocks = m_blocks;
-        found_full = true;
-      }
-    } else if (!found_full && m_blocks < best_m_blocks) {
+    const uint64_t total_blocks = static_cast<uint64_t>(m_blocks) * n_blocks_total;
+    const uint64_t waves = (total_blocks + kNumSMs - 1u) / kNumSMs;
+    const uint64_t eff_bm = (bm < 64u) ? 64u : bm;
+    const uint64_t comp = waves * eff_bm;
+    const uint64_t mem = (total_blocks * kBlockN + kNumSMs - 1u) / kNumSMs;
+    const uint64_t cost = (comp > mem) ? comp : mem;
+    if (cost < best_cost || (cost == best_cost && m_blocks < best_m_blocks)) {
       best_bm = bm;
+      best_cost = cost;
       best_m_blocks = m_blocks;
     }
   }
@@ -463,7 +703,8 @@ int32_t launch_normal_bm(
     hlse_deepgemm_linear_call* call,
     uint32_t aligned_m,
     cudaStream_t stream) {
-  constexpr size_t kSmem = gemm_smem_bytes<BLOCK_M, kNumStages, cutlass::bfloat16_t>();
+  constexpr size_t kSmem =
+      gemm_smem_bytes<BLOCK_M, kBlockN, kNumStages, true, true, cutlass::bfloat16_t>();
   constexpr uint32_t kLoadBlockM = BLOCK_M / kNumMulticast;
   constexpr uint32_t kSFBlockM = (BLOCK_M + 127u) & ~127u;
   auto* kernel = kNormalGemmKernel<BLOCK_M, kNumStages>;
@@ -480,21 +721,16 @@ int32_t launch_normal_bm(
 
   const void* sfa_ptr = call->a_scales_ptr;
   if (call->a_scale_layout != 2) {
-    // Repack 2D or 1D 128x4 swizzled activation scales into MN-major `[K / 128, aligned_m]` u32.
-    const dim3 sf_grid(aligned_m >> 7, k_sf_u32, 1u);
-    const cudaError_t sf_err = launch_pdl(
-        deepgemm_repack_sfa_sm100,
-        sf_grid,
-        128,
-        stream,
-        static_cast<const uint32_t*>(call->a_scales_ptr),
-        static_cast<uint32_t*>(call->sfa_scratch_ptr),
-        static_cast<uint32_t*>(nullptr),
+    const cudaError_t sf_err = launch_repack_sfa(
+        call->a_scales_ptr,
+        call->sfa_scratch_ptr,
+        nullptr,
         m,
         aligned_m,
         k_sf_u32,
         0u,
-        static_cast<uint32_t>(call->a_scale_layout == 1));
+        call->a_scale_layout,
+        stream);
     if (sf_err != cudaSuccess) {
       return fail(call, cudaGetErrorString(sf_err));
     }
@@ -603,6 +839,145 @@ int32_t launch_normal_bm(
   return 0;
 }
 
+int32_t launch_normal_nonswap_128x256(
+    LinearDeviceState& state,
+    hlse_deepgemm_linear_call* call,
+    uint32_t aligned_m,
+    cudaStream_t stream) {
+  constexpr size_t kSmem =
+      gemm_smem_bytes<128u, 256u, 5u, false, false, cutlass::bfloat16_t>();
+  auto* kernel = kNormalNonSwapKernel;
+
+  const cudaError_t attr_err = ensure_smem(state, 5, kernel, kSmem);
+  if (attr_err != cudaSuccess) {
+    return fail(call, cudaGetErrorString(attr_err));
+  }
+
+  const uint32_t m = static_cast<uint32_t>(call->m);
+  const uint32_t n = static_cast<uint32_t>(call->n);
+  const uint32_t k = static_cast<uint32_t>(call->k);
+  const uint32_t k_sf_u32 = k >> 7;
+
+  const void* sfa_ptr = call->a_scales_ptr;
+  if (call->a_scale_layout != 2) {
+    const cudaError_t sf_err = launch_repack_sfa(
+        call->a_scales_ptr,
+        call->sfa_scratch_ptr,
+        nullptr,
+        m,
+        aligned_m,
+        k_sf_u32,
+        0u,
+        call->a_scale_layout,
+        stream);
+    if (sf_err != cudaSuccess) {
+      return fail(call, cudaGetErrorString(sf_err));
+    }
+    sfa_ptr = call->sfa_scratch_ptr;
+  }
+
+  cute::TmaDescriptor tma_a{}, tma_b{}, tma_sfa{}, tma_sfb{}, tma_cd{};
+  const bool ok =
+      encode_tma_2d(
+          reinterpret_cast<CUtensorMap*>(&tma_a),
+          call->a_codes_ptr,
+          CU_TENSOR_MAP_DATA_TYPE_UINT8,
+          k,
+          m,
+          k,
+          kBlockK,
+          128u,
+          CU_TENSOR_MAP_SWIZZLE_128B) &&
+      encode_tma_2d(
+          reinterpret_cast<CUtensorMap*>(&tma_b),
+          call->b_codes_ptr,
+          CU_TENSOR_MAP_DATA_TYPE_UINT8,
+          k,
+          n,
+          k,
+          kBlockK,
+          128u,
+          CU_TENSOR_MAP_SWIZZLE_128B) &&
+      encode_tma_2d(
+          reinterpret_cast<CUtensorMap*>(&tma_sfa),
+          sfa_ptr,
+          CU_TENSOR_MAP_DATA_TYPE_UINT32,
+          aligned_m,
+          k_sf_u32,
+          static_cast<uint64_t>(aligned_m) * 4u,
+          128u,
+          1u,
+          CU_TENSOR_MAP_SWIZZLE_NONE) &&
+      encode_tma_2d(
+          reinterpret_cast<CUtensorMap*>(&tma_sfb),
+          call->b_scales_ptr,
+          CU_TENSOR_MAP_DATA_TYPE_UINT32,
+          n,
+          k_sf_u32,
+          static_cast<uint64_t>(n) * 4u,
+          256u,
+          1u,
+          CU_TENSOR_MAP_SWIZZLE_NONE) &&
+      encode_tma_2d(
+          reinterpret_cast<CUtensorMap*>(&tma_cd),
+          call->out_ptr,
+          CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
+          n,
+          m,
+          static_cast<uint64_t>(n) * 2u,
+          64u,
+          128u,
+          CU_TENSOR_MAP_SWIZZLE_128B);
+  if (!ok) {
+    return fail(call, "deepgemm_linear_sm100 ns: cuTensorMapEncodeTiled failed");
+  }
+
+  const uint32_t num_m_blocks = (m + 127u) >> 7;
+  const uint32_t num_n_blocks = n >> 8;
+  const uint32_t num_blocks = num_m_blocks * num_n_blocks;
+  const uint32_t grid_x = (num_blocks < kNumSMs) ? num_blocks : kNumSMs;
+
+  cudaLaunchConfig_t config = {};
+  config.gridDim = dim3(grid_x, 1u, 1u);
+  config.blockDim = dim3(256u, 1u, 1u);
+  config.dynamicSmemBytes = kSmem;
+  config.stream = stream;
+
+  cudaLaunchAttribute attrs[2] = {};
+  attrs[0].id = cudaLaunchAttributeClusterDimension;
+  attrs[0].val.clusterDim.x = kNumMulticast;
+  attrs[0].val.clusterDim.y = 1u;
+  attrs[0].val.clusterDim.z = 1u;
+  attrs[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attrs[1].val.programmaticStreamSerializationAllowed = 1;
+  config.attrs = attrs;
+  config.numAttrs = 2;
+
+  epilogue::transform::EpilogueIdentity epilogue_op{};
+  epilogue_op.shape_m = m;
+  epilogue_op.shape_n = n;
+  epilogue_op.alpha = 1.0f;
+
+  int* grouped_layout = nullptr;
+  const cudaError_t err = cudaLaunchKernelEx(
+      &config,
+      kernel,
+      grouped_layout,
+      m,
+      n,
+      k,
+      epilogue_op,
+      tma_a,
+      tma_b,
+      tma_sfa,
+      tma_sfb,
+      tma_cd);
+  if (err != cudaSuccess) {
+    return fail(call, cudaGetErrorString(err));
+  }
+  return 0;
+}
+
 template <uint32_t BLOCK_M, uint32_t kNumStages>
 int32_t launch_batched8_quant_bm(
     LinearDeviceState& state,
@@ -611,7 +986,8 @@ int32_t launch_batched8_quant_bm(
     uint32_t aligned_m,
     cudaStream_t stream) {
   constexpr uint32_t kGroups = 8u;
-  constexpr size_t kSmem = gemm_smem_bytes<BLOCK_M, kNumStages, cutlass::float_e4m3_t>();
+  constexpr size_t kSmem =
+      gemm_smem_bytes<BLOCK_M, kBlockN, kNumStages, true, true, cutlass::float_e4m3_t>();
   constexpr uint32_t kLoadBlockM = BLOCK_M / kNumMulticast;
   constexpr uint32_t kSFBlockM = (BLOCK_M + 127u) & ~127u;
   auto* kernel = kBatched8QuantKernel<BLOCK_M, kNumStages>;
@@ -628,40 +1004,57 @@ int32_t launch_batched8_quant_bm(
   const uint32_t total_k_sf_u32 = kGroups * k_g_sf_u32;
   const uint32_t sfd_k_sf_u32 = (kGroups * n_g) >> 7;
 
-  // 1. Repack 2D/swizzled activation scales `[M, 8 * K_g / 32]` into `[8 * K_g / 128, aligned_m]`
-  //    u32 and initialize `sfd` padding rows `m .. aligned_m` to unit `0x7F7F7F7Fu`.
-  const dim3 sfa_grid(aligned_m >> 7, total_k_sf_u32, 1u);
-  const cudaError_t sfa_err = launch_pdl(
-      deepgemm_repack_sfa_sm100,
-      sfa_grid,
-      128,
-      stream,
-      static_cast<const uint32_t*>(call->a_scales_ptr),
-      static_cast<uint32_t*>(call->sfa_scratch_ptr),
-      static_cast<uint32_t*>(call->out_scales_ptr),
-      m,
-      aligned_m,
-      total_k_sf_u32,
-      sfd_k_sf_u32,
-      static_cast<uint32_t>(call->a_scale_layout == 1));
-  if (sfa_err != cudaSuccess) {
-    return fail(call, cudaGetErrorString(sfa_err));
+  // 1. Prepare MN-major `sfa` and ensure `sfd` padding rows `m .. aligned_m` hold unit 0x7F7F7F7Fu.
+  const void* sfa_ptr = call->a_scales_ptr;
+  if (call->a_scale_layout != 2) {
+    const cudaError_t sfa_err = launch_repack_sfa(
+        call->a_scales_ptr,
+        call->sfa_scratch_ptr,
+        call->out_scales_ptr,
+        m,
+        aligned_m,
+        total_k_sf_u32,
+        sfd_k_sf_u32,
+        call->a_scale_layout,
+        stream);
+    if (sfa_err != cudaSuccess) {
+      return fail(call, cudaGetErrorString(sfa_err));
+    }
+    sfa_ptr = call->sfa_scratch_ptr;
+  } else if (aligned_m > m) {
+    const dim3 pad_grid(1u, sfd_k_sf_u32, 1u);
+    const cudaError_t pad_err = launch_pdl(
+        deepgemm_pad_sfd_tail_sm100,
+        pad_grid,
+        128,
+        stream,
+        static_cast<uint32_t*>(call->out_scales_ptr),
+        m,
+        aligned_m,
+        sfd_k_sf_u32);
+    if (pad_err != cudaSuccess) {
+      return fail(call, cudaGetErrorString(pad_err));
+    }
   }
 
-  // 2. Pack 8 KB of checkpoint 2D `wo_a` weight scales into Batched MN-major `[8*K_g/128, N_g]`.
-  const dim3 sfb_grid((n_g + 255u) / 256u, total_k_sf_u32, 1u);
-  const cudaError_t sfb_err = launch_pdl(
-      deepgemm_pack_batched_sfb_sm100,
-      sfb_grid,
-      256,
-      stream,
-      static_cast<const uint32_t*>(call->b_scales_ptr),
-      static_cast<uint32_t*>(call->aux_ptr),
-      n_g,
-      k_g_sf_u32,
-      kGroups);
-  if (sfb_err != cudaSuccess) {
-    return fail(call, cudaGetErrorString(sfb_err));
+  // 2. Use load-time pre-packed `sfb` when `aux_ptr == nullptr`; otherwise pack on the fly.
+  const void* sfb_ptr = call->b_scales_ptr;
+  if (call->aux_ptr != nullptr) {
+    const dim3 sfb_grid((n_g + 255u) / 256u, total_k_sf_u32, 1u);
+    const cudaError_t sfb_err = launch_pdl(
+        deepgemm_pack_batched_sfb_sm100,
+        sfb_grid,
+        256,
+        stream,
+        static_cast<const uint32_t*>(call->b_scales_ptr),
+        static_cast<uint32_t*>(call->aux_ptr),
+        n_g,
+        k_g_sf_u32,
+        kGroups);
+    if (sfb_err != cudaSuccess) {
+      return fail(call, cudaGetErrorString(sfb_err));
+    }
+    sfb_ptr = call->aux_ptr;
   }
 
   // 3. Encode 3D TMA descriptors for `[M, 8, K_g] x [8, N_g, K_g]^T -> [M, 8, N_g]` FP8 + sfd.
@@ -693,7 +1086,7 @@ int32_t launch_batched8_quant_bm(
           CU_TENSOR_MAP_SWIZZLE_128B) &&
       encode_tma_2d(
           reinterpret_cast<CUtensorMap*>(&tma_sfa),
-          call->sfa_scratch_ptr,
+          sfa_ptr,
           CU_TENSOR_MAP_DATA_TYPE_UINT32,
           aligned_m,
           total_k_sf_u32,
@@ -703,7 +1096,7 @@ int32_t launch_batched8_quant_bm(
           CU_TENSOR_MAP_SWIZZLE_NONE) &&
       encode_tma_2d(
           reinterpret_cast<CUtensorMap*>(&tma_sfb),
-          call->aux_ptr,
+          sfb_ptr,
           CU_TENSOR_MAP_DATA_TYPE_UINT32,
           n_g,
           total_k_sf_u32,
@@ -775,6 +1168,189 @@ int32_t launch_batched8_quant_bm(
   return 0;
 }
 
+int32_t launch_batched8_quant_nonswap_128x256(
+    LinearDeviceState& state,
+    hlse_deepgemm_linear_call* call,
+    uint32_t aligned_m,
+    cudaStream_t stream) {
+  constexpr uint32_t kGroups = 8u;
+  constexpr size_t kSmem =
+      gemm_smem_bytes<128u, 256u, 5u, false, false, cutlass::float_e4m3_t>();
+  auto* kernel = kBatched8QuantNonSwapKernel;
+
+  const cudaError_t attr_err = ensure_smem(state, 10, kernel, kSmem);
+  if (attr_err != cudaSuccess) {
+    return fail(call, cudaGetErrorString(attr_err));
+  }
+
+  const uint32_t m = static_cast<uint32_t>(call->m);
+  const uint32_t n_g = static_cast<uint32_t>(call->n);
+  const uint32_t k_g = static_cast<uint32_t>(call->k);
+  const uint32_t k_g_sf_u32 = k_g >> 7;
+  const uint32_t total_k_sf_u32 = kGroups * k_g_sf_u32;
+  const uint32_t sfd_k_sf_u32 = (kGroups * n_g) >> 7;
+
+  const void* sfa_ptr = call->a_scales_ptr;
+  if (call->a_scale_layout != 2) {
+    const cudaError_t sfa_err = launch_repack_sfa(
+        call->a_scales_ptr,
+        call->sfa_scratch_ptr,
+        call->out_scales_ptr,
+        m,
+        aligned_m,
+        total_k_sf_u32,
+        sfd_k_sf_u32,
+        call->a_scale_layout,
+        stream);
+    if (sfa_err != cudaSuccess) {
+      return fail(call, cudaGetErrorString(sfa_err));
+    }
+    sfa_ptr = call->sfa_scratch_ptr;
+  } else if (aligned_m > m) {
+    const dim3 pad_grid(1u, sfd_k_sf_u32, 1u);
+    const cudaError_t pad_err = launch_pdl(
+        deepgemm_pad_sfd_tail_sm100,
+        pad_grid,
+        128,
+        stream,
+        static_cast<uint32_t*>(call->out_scales_ptr),
+        m,
+        aligned_m,
+        sfd_k_sf_u32);
+    if (pad_err != cudaSuccess) {
+      return fail(call, cudaGetErrorString(pad_err));
+    }
+  }
+
+  const void* sfb_ptr = call->b_scales_ptr;
+  if (call->aux_ptr != nullptr) {
+    const dim3 sfb_grid((n_g + 255u) / 256u, total_k_sf_u32, 1u);
+    const cudaError_t sfb_err = launch_pdl(
+        deepgemm_pack_batched_sfb_sm100,
+        sfb_grid,
+        256,
+        stream,
+        static_cast<const uint32_t*>(call->b_scales_ptr),
+        static_cast<uint32_t*>(call->aux_ptr),
+        n_g,
+        k_g_sf_u32,
+        kGroups);
+    if (sfb_err != cudaSuccess) {
+      return fail(call, cudaGetErrorString(sfb_err));
+    }
+    sfb_ptr = call->aux_ptr;
+  }
+
+  cute::TmaDescriptor tma_a{}, tma_b{}, tma_sfa{}, tma_sfb{}, tma_cd{};
+  const bool ok =
+      encode_tma_3d(
+          reinterpret_cast<CUtensorMap*>(&tma_a),
+          call->a_codes_ptr,
+          CU_TENSOR_MAP_DATA_TYPE_UINT8,
+          k_g,
+          m,
+          kGroups,
+          static_cast<uint64_t>(kGroups) * k_g,
+          k_g,
+          kBlockK,
+          128u,
+          CU_TENSOR_MAP_SWIZZLE_128B) &&
+      encode_tma_3d(
+          reinterpret_cast<CUtensorMap*>(&tma_b),
+          call->b_codes_ptr,
+          CU_TENSOR_MAP_DATA_TYPE_UINT8,
+          k_g,
+          n_g,
+          kGroups,
+          k_g,
+          static_cast<uint64_t>(n_g) * k_g,
+          kBlockK,
+          128u,
+          CU_TENSOR_MAP_SWIZZLE_128B) &&
+      encode_tma_2d(
+          reinterpret_cast<CUtensorMap*>(&tma_sfa),
+          sfa_ptr,
+          CU_TENSOR_MAP_DATA_TYPE_UINT32,
+          aligned_m,
+          total_k_sf_u32,
+          static_cast<uint64_t>(aligned_m) * 4u,
+          128u,
+          1u,
+          CU_TENSOR_MAP_SWIZZLE_NONE) &&
+      encode_tma_2d(
+          reinterpret_cast<CUtensorMap*>(&tma_sfb),
+          sfb_ptr,
+          CU_TENSOR_MAP_DATA_TYPE_UINT32,
+          n_g,
+          total_k_sf_u32,
+          static_cast<uint64_t>(n_g) * 4u,
+          256u,
+          1u,
+          CU_TENSOR_MAP_SWIZZLE_NONE) &&
+      encode_tma_3d(
+          reinterpret_cast<CUtensorMap*>(&tma_cd),
+          call->out_ptr,
+          CU_TENSOR_MAP_DATA_TYPE_UINT8,
+          n_g,
+          m,
+          kGroups,
+          static_cast<uint64_t>(kGroups) * n_g,
+          n_g,
+          128u,
+          128u,
+          CU_TENSOR_MAP_SWIZZLE_128B);
+  if (!ok) {
+    return fail(call, "deepgemm_linear_sm100 op=2 ns: cuTensorMapEncodeTiled failed");
+  }
+
+  const uint32_t num_m_blocks = (m + 127u) >> 7;
+  const uint32_t num_n_blocks = n_g >> 8;
+  const uint32_t num_blocks = num_m_blocks * num_n_blocks * kGroups;
+  const uint32_t grid_x = (num_blocks < kNumSMs) ? num_blocks : kNumSMs;
+
+  cudaLaunchConfig_t config = {};
+  config.gridDim = dim3(grid_x, 1u, 1u);
+  config.blockDim = dim3(256u, 1u, 1u);
+  config.dynamicSmemBytes = kSmem;
+  config.stream = stream;
+
+  cudaLaunchAttribute attrs[2] = {};
+  attrs[0].id = cudaLaunchAttributeClusterDimension;
+  attrs[0].val.clusterDim.x = kNumMulticast;
+  attrs[0].val.clusterDim.y = 1u;
+  attrs[0].val.clusterDim.z = 1u;
+  attrs[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attrs[1].val.programmaticStreamSerializationAllowed = 1;
+  config.attrs = attrs;
+  config.numAttrs = 2;
+
+  epilogue::transform::EpilogueDynamicScaledFP8 epilogue_op{};
+  epilogue_op.sfd = static_cast<uint32_t*>(call->out_scales_ptr);
+  epilogue_op.sfd_stride = aligned_m;
+  epilogue_op.shape_m = m;
+  epilogue_op.shape_n = n_g;
+  epilogue_op.alpha = 1.0f;
+
+  int* grouped_layout = nullptr;
+  const cudaError_t err = cudaLaunchKernelEx(
+      &config,
+      kernel,
+      grouped_layout,
+      m,
+      n_g,
+      k_g,
+      epilogue_op,
+      tma_a,
+      tma_b,
+      tma_sfa,
+      tma_sfb,
+      tma_cd);
+  if (err != cudaSuccess) {
+    return fail(call, cudaGetErrorString(err));
+  }
+  return 0;
+}
+
 template <Use U>
 int32_t use_deepgemm_linear(hlse_deepgemm_linear_call* call, void* raw_stream) {
   if (call == nullptr) {
@@ -790,24 +1366,39 @@ int32_t use_deepgemm_linear(hlse_deepgemm_linear_call* call, void* raw_stream) {
 
   const cudaStream_t stream = static_cast<cudaStream_t>(raw_stream);
   if (call->op == 0) {
-    if (call->b_scales_ptr == nullptr || call->out_ptr == nullptr) {
-      return fail(call, "deepgemm_linear_sm100 op=0: null scale pointer");
+    if (call->b_scales_ptr == nullptr || call->out_ptr == nullptr || call->groups <= 0) {
+      return fail(call, "deepgemm_linear_sm100 op=0: invalid scale pointer or groups");
     }
     if constexpr (U == Use::kPlan) {
       return 0;
     }
     const uint32_t n = static_cast<uint32_t>(call->n);
     const uint32_t k_sf_u32 = static_cast<uint32_t>(call->k >> 7);
-    const dim3 grid((n + 255u) / 256u, k_sf_u32, 1u);
+    const uint32_t groups = static_cast<uint32_t>(call->groups);
+    if (groups == 1u) {
+      const dim3 grid((n + 255u) / 256u, k_sf_u32, 1u);
+      const cudaError_t err = launch_pdl(
+          deepgemm_pack_weight_scales_sm100,
+          grid,
+          256,
+          stream,
+          static_cast<const uint32_t*>(call->b_scales_ptr),
+          static_cast<uint32_t*>(call->out_ptr),
+          n,
+          k_sf_u32);
+      return (err == cudaSuccess) ? 0 : fail(call, cudaGetErrorString(err));
+    }
+    const dim3 grid((n + 255u) / 256u, groups * k_sf_u32, 1u);
     const cudaError_t err = launch_pdl(
-        deepgemm_pack_weight_scales_sm100,
+        deepgemm_pack_batched_sfb_sm100,
         grid,
         256,
         stream,
         static_cast<const uint32_t*>(call->b_scales_ptr),
         static_cast<uint32_t*>(call->out_ptr),
         n,
-        k_sf_u32);
+        k_sf_u32,
+        groups);
     return (err == cudaSuccess) ? 0 : fail(call, cudaGetErrorString(err));
   }
 
@@ -819,13 +1410,11 @@ int32_t use_deepgemm_linear(hlse_deepgemm_linear_call* call, void* raw_stream) {
       call->out_ptr == nullptr) {
     return fail(call, "deepgemm_linear_sm100: null operand pointer");
   }
-  if (call->op == 1 && call->a_scale_layout != 2 && call->sfa_scratch_ptr == nullptr) {
-    return fail(call, "deepgemm_linear_sm100 op=1: null sfa_scratch_ptr");
+  if (call->a_scale_layout != 2 && call->sfa_scratch_ptr == nullptr) {
+    return fail(call, "deepgemm_linear_sm100: null sfa_scratch_ptr for non-MN-major a_scales");
   }
-  if (call->op == 2 &&
-      (call->groups != 8 || call->sfa_scratch_ptr == nullptr || call->aux_ptr == nullptr ||
-       call->out_scales_ptr == nullptr)) {
-    return fail(call, "deepgemm_linear_sm100 op=2: requires groups==8 and scratch/sfd pointers");
+  if (call->op == 2 && (call->groups != 8 || call->out_scales_ptr == nullptr)) {
+    return fail(call, "deepgemm_linear_sm100 op=2: requires groups==8 and out_scales_ptr");
   }
 
   uintptr_t align_mask = reinterpret_cast<uintptr_t>(call->a_codes_ptr) |
@@ -863,6 +1452,9 @@ int32_t use_deepgemm_linear(hlse_deepgemm_linear_call* call, void* raw_stream) {
   const uint32_t m = static_cast<uint32_t>(call->m);
   const uint32_t n = static_cast<uint32_t>(call->n);
   const uint32_t aligned_m = (m + 127u) & ~127u;
+  // Non-swapped 2SM 128x256 (`kIsMulticastOnA = false`) pairs consecutive 128-row M-blocks inside
+  // each 2-CTA cluster, so it requires an even number of 128-row M-blocks (`aligned_m % 256 == 0`).
+  const bool even_128m = ((aligned_m >> 7) & 1u) == 0u;
 
   if (call->op == 1) {
     const uint32_t bm = select_block_m(m, n / kBlockN, true);
@@ -876,6 +1468,9 @@ int32_t use_deepgemm_linear(hlse_deepgemm_linear_call* call, void* raw_stream) {
       case 192u:
         return launch_normal_bm<192u, 6u>(state, 3, call, aligned_m, stream);
       default:
+        if (even_128m) {
+          return launch_normal_nonswap_128x256(state, call, aligned_m, stream);
+        }
         return launch_normal_bm<256u, 5u>(state, 4, call, aligned_m, stream);
     }
   }
@@ -883,13 +1478,16 @@ int32_t use_deepgemm_linear(hlse_deepgemm_linear_call* call, void* raw_stream) {
   const uint32_t bm = select_block_m(m, (n / kBlockN) * 8u, false);
   switch (bm) {
     case 64u:
-      return launch_batched8_quant_bm<64u, 8u>(state, 5, call, aligned_m, stream);
+      return launch_batched8_quant_bm<64u, 8u>(state, 6, call, aligned_m, stream);
     case 128u:
-      return launch_batched8_quant_bm<128u, 7u>(state, 6, call, aligned_m, stream);
+      return launch_batched8_quant_bm<128u, 7u>(state, 7, call, aligned_m, stream);
     case 192u:
-      return launch_batched8_quant_bm<192u, 6u>(state, 7, call, aligned_m, stream);
+      return launch_batched8_quant_bm<192u, 6u>(state, 8, call, aligned_m, stream);
     default:
-      return launch_batched8_quant_bm<256u, 5u>(state, 8, call, aligned_m, stream);
+      if (even_128m) {
+        return launch_batched8_quant_nonswap_128x256(state, call, aligned_m, stream);
+      }
+      return launch_batched8_quant_bm<256u, 5u>(state, 9, call, aligned_m, stream);
   }
 }
 

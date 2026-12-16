@@ -497,10 +497,11 @@ impl Attention {
                 .at("kv_norm")
                 .at("weight")
                 .tensor(&[dim], Parallel::None)?,
-            wo_a: BlockScaled::new(
+            wo_a: BlockScaled::new_grouped(
                 fp8.at("wo_a"),
                 total_heads * dim / total_groups,
                 total_groups * o_lora_rank,
+                total_groups / parts,
                 column,
             )?,
             wo_b: BlockScaled::new(fp8.at("wo_b"), total_groups * o_lora_rank, hidden, row)?,

@@ -88,6 +88,20 @@ impl BlockScaled {
         output: usize,
         parallel: Parallel,
     ) -> Result<Self> {
+        Self::new_grouped(weights, input, output, 1, parallel)
+    }
+
+    /// Grouped linear map (`groups >= 1` independent `[output / groups, input]` weight blocks on
+    /// this rank, e.g. `wo_a`). Pre-packs DeepGEMM MN-major U32 weight scales at load time in the
+    /// exact `[groups * (input / 128), output / groups]` layout consumed by `DeepGemmLinear`
+    /// (`groups == 1`) or `DeepGemmBatchedQuant` (`groups == 8`).
+    pub fn new_grouped(
+        weights: Weights<'_>,
+        input: usize,
+        output: usize,
+        groups: usize,
+        parallel: Parallel,
+    ) -> Result<Self> {
         let weight = weights.at("weight").tensor(&[output, input], parallel)?;
         let scales = weights.with_dtype(DType::E8m0).at("scale");
         let (scale, product_scale, dg_scale) = match weight.dtype() {
@@ -99,14 +113,24 @@ impl BlockScaled {
                 let elements = arranged.shape().iter().product();
                 let shard_out = weight.len();
                 let shard_in = weight.width();
-                let dg_scale = if shard_out >= DEEPGEMM_MIN_FEATURES
-                    && shard_out.is_multiple_of(256)
-                    && shard_in.is_multiple_of(128)
+                let groups = groups.max(1);
+                let n_g = shard_out / groups;
+                let dg_eligible = if groups == 1 {
+                    shard_out >= DEEPGEMM_MIN_FEATURES
+                        && shard_out.is_multiple_of(256)
+                        && shard_in.is_multiple_of(128)
+                } else {
+                    groups == 8
+                        && shard_out.is_multiple_of(groups)
+                        && n_g.is_multiple_of(256)
+                        && shard_in.is_multiple_of(128)
+                };
+                let dg_scale = if dg_eligible
                     && scale.len() == shard_out / 32
                     && scale.width() == shard_in / 32
                     && supports_tcgen05_sm10x().unwrap_or(false)
                 {
-                    let mut packed = Tensor::new(&[shard_in / 128, shard_out], DType::U32);
+                    let mut packed = Tensor::new(&[groups * (shard_in / 128), n_g], DType::U32);
                     call::<DeepGemmPackWeightScales>(DeepGemmPackWeightScalesArgs {
                         scale: &scale,
                         out: &mut packed,
@@ -299,11 +323,21 @@ impl BlockScaled {
                 &[self.features() / 128, rows.next_multiple_of(128)],
                 DType::U32,
             );
+            let b_scale = match self.dg_scale.as_deref() {
+                Some(packed)
+                    if packed.dtype() == DType::U32
+                        && packed.len() == groups * (depth / 128)
+                        && packed.width() == columns =>
+                {
+                    packed
+                }
+                _ => scale,
+            };
             call::<DeepGemmBatchedQuant>(DeepGemmBatchedQuantArgs {
                 codes,
                 a_scale,
                 weight: &self.weight,
-                scale,
+                scale: b_scale,
                 groups,
                 out_codes: &mut out_codes,
                 out_scales: &mut out_scales,
@@ -490,6 +524,8 @@ impl BlockScaled {
         if groups == 1
             && dtype == DType::Bf16
             && let Some(dg_scale) = &self.dg_scale
+            && dg_scale.len() == depth / 128
+            && dg_scale.width() == self.features()
             && codes.dtype() == DType::Fp8
             && matches!(a_scale.dtype(), DType::E8m0 | DType::U32)
             && supports_tcgen05_sm10x().unwrap_or(false)
