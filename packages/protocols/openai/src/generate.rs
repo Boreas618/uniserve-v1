@@ -134,6 +134,9 @@ struct ChatBody {
     priority: Option<i32>,
     cache_salt: Option<String>,
     cache: Option<CacheOverride>,
+    /// OpenAI Chat Completions `store` flag: stateless inference accepts `false`/`null` and
+    /// refuses `true` with HTTP 400.
+    store: Option<bool>,
     stream: Option<bool>,
 }
 
@@ -329,6 +332,13 @@ impl ChatBody {
     }
 
     fn into_generate(self) -> Result<Generate, Failure> {
+        if self.store == Some(true) {
+            return Err(invalid_request(
+                Some("store"),
+                "storing chat completions (`store: true`) is not served",
+            ));
+        }
+
         let stream = self.stream.unwrap_or(false);
         validate_stream_options(self.stream_options.as_ref(), stream)?;
 

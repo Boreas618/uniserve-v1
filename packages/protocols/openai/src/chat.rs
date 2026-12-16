@@ -1377,6 +1377,41 @@ mod tests {
         }))
         .expect_err("top_logprobs with logprobs=false must be refused");
         assert_eq!(bad_lp.status(), 400);
+
+        // OpenAI standard `store` field: `false` and `null` are accepted (stateless server),
+        // while `true` and non-boolean values are refused with HTTP 400.
+        post(serde_json::json!({
+            "model": "qwen3-test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "store": false,
+        }))
+        .expect("store: false must be accepted");
+
+        post(serde_json::json!({
+            "model": "qwen3-test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "store": null,
+        }))
+        .expect("store: null must be accepted");
+
+        let bad_store = post(serde_json::json!({
+            "model": "qwen3-test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "store": true,
+        }))
+        .expect_err("store: true must be refused");
+        assert_eq!(bad_store.status(), 400);
+        let bad_store_body: Value = serde_json::from_slice(bad_store.bytes()).unwrap();
+        assert_eq!(bad_store_body["error"]["type"], "invalid_request_error");
+        assert_eq!(bad_store_body["error"]["param"], "store");
+
+        let bad_store_type = post(serde_json::json!({
+            "model": "qwen3-test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "store": "false",
+        }))
+        .expect_err("non-boolean store must be refused");
+        assert_eq!(bad_store_type.status(), 400);
     }
 
     #[test]
