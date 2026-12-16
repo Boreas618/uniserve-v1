@@ -1890,7 +1890,10 @@ mod tests {
 
         g.take(PrecopyInput::OwnersListed { has_missing: false });
         assert_eq!(g.phase(), PrecopyPhase::Confirmed);
-        assert_eq!(drain(&mut g), vec![PrecopyOutput::ConfirmTargets { ok: true }]);
+        assert_eq!(
+            drain(&mut g),
+            vec![PrecopyOutput::ConfirmTargets { ok: true }]
+        );
 
         g.take(PrecopyInput::CheckReady {
             any_waiting: false,

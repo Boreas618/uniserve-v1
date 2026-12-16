@@ -1852,16 +1852,14 @@ mod tests {
 
                 let _successor = attached.then(|| attach_successor(&mut main));
                 if attached {
-                    main.input(
-                        frame(
-                            1,
-                            SUCCESSOR,
-                            command::Kind::Takeover(wire::Takeover {
-                                events: 0,
-                                engine_request: streamed.0,
-                            }),
-                        ),
-                    );
+                    main.input(frame(
+                        1,
+                        SUCCESSOR,
+                        command::Kind::Takeover(wire::Takeover {
+                            events: 0,
+                            engine_request: streamed.0,
+                        }),
+                    ));
                 }
                 main.input(Input::FrontClosed(0));
 

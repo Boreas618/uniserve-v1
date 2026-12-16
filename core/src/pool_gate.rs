@@ -3714,7 +3714,8 @@ mod tests {
     }
 
     #[test]
-    fn commit_on_kv_ro_does_not_block_batched_grow_or_disjoint_class_release_but_serializes_same_class_release_and_detach() {
+    fn commit_on_kv_ro_does_not_block_batched_grow_or_disjoint_class_release_but_serializes_same_class_release_and_detach()
+     {
         let mut gate = PoolGate::new();
         let q = (1u32, 0u16);
         gate.take(PoolGateInput::OpenQueue { queue: q });
@@ -3764,10 +3765,7 @@ mod tests {
             request: Request::Grow {
                 group: GroupId(0),
                 stamp: 1,
-                items: vec![
-                    (OwnerId(10), vec![(0, 8)]),
-                    (OwnerId(11), vec![(0, 8)]),
-                ],
+                items: vec![(OwnerId(10), vec![(0, 8)]), (OwnerId(11), vec![(0, 8)])],
             },
             arenas: RequestArenas::Only(vec![3]),
             shrinking_set_target: false,

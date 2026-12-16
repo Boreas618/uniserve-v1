@@ -1,4 +1,4 @@
-"""Accepts a fixed draft prefix per request in a speculative verification step."""
+"""Accepts a fixed draft prefix per request in speculative verification."""
 
 import triton
 import triton.language as tl
@@ -14,8 +14,8 @@ def prefix(
     committed_ptr,
     rows,
     tokens,
-    BLOCK: tl.constexpr,
-    ACCEPT: tl.constexpr,
+    BLOCK: tl.constexpr,  # noqa: N803
+    ACCEPT: tl.constexpr,  # noqa: N803
 ):
     row = tl.program_id(0)
     if row >= rows:
@@ -34,7 +34,9 @@ def prefix(
 
         valid_draft = (j > 0) & in_row & (parents >= 0) & (parents < count)
         max_drafts = tl.sum(valid_draft.to(tl.uint32), axis=0)
-        kept = tl.minimum(tl.full((), ACCEPT, tl.uint32), max_drafts).to(tl.int32)
+        kept = tl.minimum(tl.full((), ACCEPT, tl.uint32), max_drafts).to(
+            tl.int32
+        )
 
         standing = in_row & ((j == 0) | (valid_draft & (j <= kept)))
         has_next = in_row & ((j + 1) < count) & ((j + 1) <= kept)

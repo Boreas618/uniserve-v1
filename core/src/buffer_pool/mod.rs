@@ -70,7 +70,9 @@ use crate::storage::{GroupId, OwnerId, RequestId};
 pub use crate::storage::Class;
 
 pub use image::{FORMATS, Snapshot};
-pub use lends::{ImportWork, LentBlocks, LentRead, NamedPage, REVOKING, Revoke, Revoked, TRANSFERRED};
+pub use lends::{
+    ImportWork, LentBlocks, LentRead, NamedPage, REVOKING, Revoke, Revoked, TRANSFERRED,
+};
 pub use state::{
     TailReclaimEntry, allows_switch_reclaim_bound, reclaimable_tail_order, safe_reclaim_bound,
 };

@@ -1,11 +1,12 @@
-"""The product over FP16 weights: the Triton source of the package's ``gemm/f16`` kernel.
+"""The product over FP16 weights: the Triton source of ``gemm/f16``.
 
-One program computes a ``BLOCK_M x BLOCK_N`` tile of ``out = x · wᵀ``: ``x`` is ``[m, k]`` rows
-of BF16 or FP16, contiguous, ``w`` the ``[n, k]`` FP16 weight, contiguous, and ``out`` ``[m, n]``
-in ``x``'s type. The rows are read in FP16 (an FP16 model's activations are FP16 already), the
-tensor-core product accumulates in FP32, and the accumulator rounds once into the output. The
-programs are ordered in groups of ``GROUP`` row tiles so that consecutive programs share the
-weight's column tiles in cache.
+One program computes a ``BLOCK_M x BLOCK_N`` tile of ``out = x · wᵀ``: ``x`` is
+``[m, k]`` rows of BF16 or FP16, contiguous, ``w`` the ``[n, k]`` FP16 weight,
+contiguous, and ``out`` ``[m, n]`` in ``x``'s type. The rows are read in FP16
+(an FP16 model's activations are FP16 already), the tensor-core product
+accumulates in FP32, and the accumulator rounds once into the output. The
+programs are ordered in groups of ``GROUP`` row tiles so that consecutive
+programs share the weight's column tiles in cache.
 """
 
 import triton

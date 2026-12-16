@@ -14,9 +14,6 @@ use crate::key::Key;
 use crate::storage::{Cause, Completion, GroupId, OwnerId, Page};
 
 use super::util::bytes32_eq;
-use super::{
-    BlockId, BufferPool, ClientId, Deferred, Encoding, Held, Memories, Owner, QueueId, Taken,
-};
 #[cfg(verus_keep_ghost)]
 use super::{
     Block, block_refs_ok_fields, block_roles_ok_fields, block_seen_map, deferred_commits_wf,
@@ -29,6 +26,9 @@ use super::{
     owner_names_host, owner_pins, owner_shared_refs, owner_table_priv_refs, owner_table_refs,
     owner_table_shared_refs, owner_tables_wf, owners_priv_valid_wf, roles_ok_fields,
     spec_visible_client, table_has_pos, table_lookup_spec, table_sorted,
+};
+use super::{
+    BlockId, BufferPool, ClientId, Deferred, Encoding, Held, Memories, Owner, QueueId, Taken,
 };
 
 verus! {
