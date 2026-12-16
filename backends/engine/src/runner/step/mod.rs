@@ -387,8 +387,8 @@ impl StepFlight {
     ) -> Result<()> {
         let readback = Arc::clone(self.readback()?);
         let landed = Arc::new(Landed::default());
-        let landing = Landing {
-            flight,
+        let landing = Landing::Step {
+            flight: Box::new(flight),
             batch: Arc::clone(batch),
             readback,
             store: Arc::clone(store),
@@ -401,11 +401,50 @@ impl StepFlight {
         };
         // A step no thread lands would never be read: it is read here, which frees its turn,
         // and the batch fails.
-        if let Err(landing) = watched {
-            let _ = land(&landing.readback, &landing.store, batch, landing.flight);
+        if let Err(boxed) = watched {
+            if let Landing::Step {
+                flight,
+                batch: landed_batch,
+                readback,
+                store,
+                ..
+            } = *boxed
+            {
+                let _ = land(&readback, &store, &landed_batch, *flight);
+            }
             return Err(Error::State("a runner's lander thread has stopped"));
         }
         self.flights.push_back((batch.id, landed));
+        Ok(())
+    }
+
+    /// Hands a launched expert-union join step's stream event and collective lease to the lander
+    /// thread so the worker thread never blocks synchronously in `observe()` while GPU kernels
+    /// execute.
+    fn submit_join(
+        &mut self,
+        pending: Event<platform::Pending>,
+        step_lease: Option<Arc<crate::process::control::collective_lease::StepLeaseGuard>>,
+    ) -> Result<()> {
+        let landing = Landing::Join {
+            pending,
+            step_lease,
+        };
+        let watched = match &self.lander {
+            Some(lander) => lander.submit(landing),
+            None => Err(Box::new(landing)),
+        };
+        if let Err(boxed) = watched {
+            if let Landing::Join {
+                pending,
+                step_lease,
+            } = *boxed
+            {
+                let _ = pending.wait();
+                drop(step_lease);
+            }
+            return Err(Error::State("a runner's lander thread has stopped"));
+        }
         Ok(())
     }
 
@@ -560,15 +599,22 @@ struct Flight {
 #[derive(Default)]
 struct Landed(Mutex<Option<Result<Event<Completed, BatchOutput>>>>);
 
-/// A step the lander thread lands: its flight, the batch it serves, the readback its outputs
-/// are copied to, where it leaves them and whom it wakes then.
-struct Landing {
-    flight: Flight,
-    batch: Arc<ScheduleOutput>,
-    readback: Arc<Mutex<Readback>>,
-    store: Arc<crate::stats::Store>,
-    landed: Arc<Landed>,
-    resume: Waker,
+/// Work the runner's lander thread settles off the worker thread: either a real step's flight
+/// (readback + decode + worker wake) or an expert-union join step's stream completion and
+/// collective step lease release.
+enum Landing {
+    Step {
+        flight: Box<Flight>,
+        batch: Arc<ScheduleOutput>,
+        readback: Arc<Mutex<Readback>>,
+        store: Arc<crate::stats::Store>,
+        landed: Arc<Landed>,
+        resume: Waker,
+    },
+    Join {
+        pending: Event<platform::Pending>,
+        step_lease: Option<Arc<crate::process::control::collective_lease::StepLeaseGuard>>,
+    },
 }
 
 impl Landing {
@@ -578,9 +624,27 @@ impl Landing {
     /// step's (`crate::worker`, "Copies"). Both the device wait and host decoding run lock-free,
     /// so the worker thread never contends on `self.readback` while issuing subsequent steps.
     fn land(self) {
-        let output = land(&self.readback, &self.store, &self.batch, self.flight);
-        *lock(&self.landed.0) = Some(output);
-        (self.resume)();
+        match self {
+            Self::Step {
+                flight,
+                batch,
+                readback,
+                store,
+                landed,
+                resume,
+            } => {
+                let output = land(&readback, &store, &batch, *flight);
+                *lock(&landed.0) = Some(output);
+                (resume)();
+            }
+            Self::Join {
+                pending,
+                step_lease,
+            } => {
+                let _ = pending.wait();
+                drop(step_lease);
+            }
+        }
     }
 }
 
@@ -1700,8 +1764,10 @@ impl ModelRunner {
         Ok(Box::new(self.instance(shape)))
     }
 
-    /// Launches this member's `expert_join` forward for an already-agreed union step `agreed`.
-    fn run_agreed_join(&mut self, agreed: Agreed) -> Result<Instant> {
+    /// Launches this member's `expert_join` forward for an already-agreed union step `agreed`,
+    /// preferring the join bucket matching `function` when provided and propagating `agreed.eager`
+    /// or `self.eager` into `launch_step`.
+    fn run_agreed_join(&mut self, agreed: Agreed, function: Option<&str>) -> Result<Instant> {
         if agreed.kernels > 0 {
             self.active.graphs.stamp(agreed.kernels);
         }
@@ -1710,11 +1776,19 @@ impl ModelRunner {
         self.active.graphs.set_align_step(agreed.round);
 
         (|| -> Result<Instant> {
-            let join_bucket = self
-                .active
-                .buckets
-                .iter()
-                .find(|bucket| bucket.is_expert_join())
+            let join_bucket = function
+                .and_then(|func| {
+                    self.active
+                        .buckets
+                        .iter()
+                        .find(|bucket| bucket.is_expert_join() && bucket.function.as_ref() == func)
+                })
+                .or_else(|| {
+                    self.active
+                        .buckets
+                        .iter()
+                        .find(|bucket| bucket.is_expert_join())
+                })
                 .cloned()
                 .ok_or_else(|| {
                     Error::Invalid(format!(
@@ -1733,7 +1807,8 @@ impl ModelRunner {
                 .prepare_inputs(writer, &bucket, |columns| self.join_inputs(columns))?;
 
             let launched = Instant::now();
-            self.active.graphs.launch_step(writer, &bucket, false)?;
+            let eager = agreed.eager || self.eager.get();
+            self.active.graphs.launch_step(writer, &bucket, eager)?;
             Ok(launched)
         })()
         .inspect_err(|_| self.active.graphs.abort_pending_launch(None))
@@ -1761,8 +1836,31 @@ impl ModelRunner {
             return Ok(Event::pending(BatchOutput::default(), Vec::new(), Vec::new()).wait()?);
         };
         let result = (|| -> Result<Event<Completed, BatchOutput>> {
-            let launched = self.run_agreed_join(agreed)?;
+            let launched = self.run_agreed_join(agreed, Some(batch.function.as_ref()))?;
+            let step_lease = self.union.as_mut().and_then(Member::take_step_lease);
+            if self.flight.has_device() {
+                // Keep the worker thread non-blocking on expert-union joins: record a stream
+                // event behind the join forward and release `step_lease` on the lander thread
+                // once the GPU finishes, preserving 2-step pipelining across the union.
+                self.flight.ensure_lander()?;
+                let pending = self.active.graphs.behind()?;
+                self.flight.submit_join(pending, step_lease)?;
+                let end = Event::pending((), Vec::new(), Vec::new()).wait()?;
+                return Ok(end.map(|()| BatchOutput {
+                    calls: Vec::new(),
+                    timing: TimingCounters {
+                        queued_us: 0,
+                        device_us: 0,
+                        gpu_exec_us: 0,
+                        copy_us: 0,
+                        host_us: launched.duration_since(started).as_micros() as u64,
+                    },
+                    forward_stats: None,
+                }));
+            }
+
             let end = self.active.graphs.observe()?;
+            drop(step_lease);
 
             Ok(end.map(|()| BatchOutput {
                 calls: Vec::new(),
@@ -1776,7 +1874,9 @@ impl ModelRunner {
                 forward_stats: None,
             }))
         })();
-        if let Some(member) = self.union.as_mut() {
+        if result.is_err()
+            && let Some(member) = self.union.as_mut()
+        {
             member.release_step_lease();
         }
         result

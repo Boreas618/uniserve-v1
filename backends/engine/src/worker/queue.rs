@@ -379,18 +379,46 @@ impl State {
     /// Takes the next job the worker, having come as far as `progress`, can perform: the oldest
     /// step when what it runs behind has happened, otherwise the oldest table job when what it
     /// runs behind has.
+    ///
+    /// An `expert_join` is strictly a fallback for when this rank has no real step of its own:
+    /// when an `expert_join` sits at the front of `self.steps`, any ready real `Job::Execute` or
+    /// `Job::Resume` (preserving relative order among non-join steps) or ready table job runs
+    /// first so queued real work is never starved behind a peer's dummy join.
     fn take(&mut self, progress: Progress) -> Option<Entry> {
         let ready = |lane: &VecDeque<Entry>| {
             lane.front()
                 .is_some_and(|entry| self.passed(entry.behind, progress))
         };
+        let is_expert_join = |entry: &Entry| matches!(&entry.job, Job::Execute { batch, .. } if batch.shape.is_expert_join());
+        let is_real_step_or_resume = |entry: &Entry| {
+            matches!(&entry.job, Job::Execute { batch, .. } if !batch.shape.is_expert_join())
+                || matches!(&entry.job, Job::Resume { .. })
+        };
 
-        if ready(&self.steps) {
-            let entry = self.steps.pop_front()?;
-            if matches!(entry.job, Job::Control { .. }) {
-                self.controls_taken += 1;
+        if let Some(front) = self.steps.front() {
+            if is_expert_join(front) {
+                if let Some(pos) = self.steps.iter().position(|entry| !is_expert_join(entry)) {
+                    let candidate = &self.steps[pos];
+                    if is_real_step_or_resume(candidate) && self.passed(candidate.behind, progress)
+                    {
+                        return self.steps.remove(pos);
+                    }
+                }
+                if ready(&self.tables) {
+                    let entry = self.tables.pop_front()?;
+                    if matches!(entry.behind, Behind::Steps { .. }) && entry.job.waits().is_none() {
+                        self.tables_taken += 1;
+                    }
+                    return Some(entry);
+                }
             }
-            return Some(entry);
+            if self.passed(front.behind, progress) {
+                let entry = self.steps.pop_front()?;
+                if matches!(entry.job, Job::Control { .. }) {
+                    self.controls_taken += 1;
+                }
+                return Some(entry);
+            }
         }
 
         if ready(&self.tables) {
@@ -1210,5 +1238,84 @@ mod tests {
                 assert!(matches!(sub.wait(), Status::Success(_)));
             }
         })
+    }
+
+    /// Real `Job::Execute` and ready table jobs run ahead of fallback `expert_join` steps so
+    /// queued real work is never starved behind a peer's dummy join; when no real step or table
+    /// job is ready, the `expert_join` executes immediately.
+    #[test]
+    fn real_steps_and_tables_preempt_expert_join() {
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let queue = Queue::new(vec!["decode".to_owned()]);
+            let join_batch = ScheduleOutput {
+                id: BatchId(0),
+                group: storage::runtime::GroupId(0),
+                function: std::borrow::Cow::Borrowed("decode"),
+                kernels: 1,
+                schedule: 1,
+                revision: 1,
+                copy_budget: 0,
+                shape: crate::batch::Shape::expert_join_as("decode"),
+                requests: Vec::new(),
+                columns: crate::batch::Columns::default(),
+                media: Vec::new(),
+                new_slots: Vec::new(),
+            };
+            let real_batch = ScheduleOutput {
+                id: BatchId(7),
+                group: storage::runtime::GroupId(0),
+                function: std::borrow::Cow::Borrowed("decode"),
+                kernels: 1,
+                schedule: 1,
+                revision: 1,
+                copy_budget: 0,
+                shape: crate::batch::Shape::step(
+                    "decode",
+                    crate::batch::StepMode::DECODE_GREEDY,
+                    1,
+                    1,
+                ),
+                requests: Vec::new(),
+                columns: crate::batch::Columns::default(),
+                media: Vec::new(),
+                new_slots: Vec::new(),
+            };
+
+            let _join_sub = queue
+                .submit(Job::Execute {
+                    batch: Arc::new(join_batch),
+                    sequence: None,
+                    tables: 0,
+                    guard: None,
+                    prepare: None,
+                })
+                .unwrap();
+            let _real_sub = queue
+                .submit(Job::Execute {
+                    batch: Arc::new(real_batch),
+                    sequence: Some(1),
+                    tables: 0,
+                    guard: None,
+                    prepare: None,
+                })
+                .unwrap();
+
+            let (first, _) = queue.next(background, Progress::default()).unwrap();
+            assert_eq!(
+                first
+                    .job
+                    .batch()
+                    .map(|b| (b.id.0, b.shape.is_expert_join())),
+                Some((7, false))
+            );
+            queue.complete(first.submission, Ok((BatchOutput::default(), Vec::new())));
+
+            let (second, _) = queue.next(background, Progress::default()).unwrap();
+            assert_eq!(
+                second.job.batch().map(|b| b.shape.is_expert_join()),
+                Some(true)
+            );
+            queue.complete(second.submission, Ok((BatchOutput::default(), Vec::new())));
+        });
     }
 }

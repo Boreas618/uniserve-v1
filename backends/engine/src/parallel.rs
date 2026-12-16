@@ -43,7 +43,7 @@ use std::net::TcpListener;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use ops::collective::Meeting;
@@ -109,6 +109,134 @@ pub(crate) fn meeting(ranks: usize) -> Arc<Meeting> {
     meeting
 }
 
+/// Zero-syscall in-process fixed-width all-gather for [`HostGroup::local`].
+///
+/// Replaces per-step Unix-socket framing and `poll(2)` syscalls on in-process expert unions with
+/// a double-buffered shared memory gather woken immediately on [`HostGroup::abort`] or epoch
+/// cancellation.
+struct LocalGather {
+    size: usize,
+    state: Mutex<LocalGatherState>,
+    ready: Condvar,
+}
+
+struct LocalGatherState {
+    round: u64,
+    arrived: usize,
+    width: usize,
+    aborted: bool,
+    /// Double-buffered gather payloads indexed by `round & 1`.
+    slots: [Vec<u8>; 2],
+    /// Remaining readers for each slot; a round never overwrites a slot until every prior reader
+    /// has copied its output out.
+    slot_readers: [usize; 2],
+}
+
+impl LocalGather {
+    fn new(size: usize) -> Arc<Self> {
+        let gather = Arc::new(Self {
+            size,
+            state: Mutex::new(LocalGatherState {
+                round: 0,
+                arrived: 0,
+                width: 0,
+                aborted: false,
+                slots: [Vec::new(), Vec::new()],
+                slot_readers: [0, 0],
+            }),
+            ready: Condvar::new(),
+        });
+        if let Some(cancel) = current_cancel() {
+            let weak = Arc::downgrade(&gather);
+            cancel.on_cancel(move || {
+                if let Some(gather) = weak.upgrade() {
+                    gather.abort();
+                }
+            });
+        }
+        gather
+    }
+
+    fn abort(&self) {
+        let mut state = lock(&self.state);
+        state.aborted = true;
+        self.ready.notify_all();
+    }
+
+    fn all_gather_fixed(
+        &self,
+        rank: usize,
+        abort: &AbortSignal,
+        local: &[u8],
+        records: &mut [u8],
+    ) -> Result<()> {
+        let width = local.len();
+        let cancel = current_cancel();
+        let mut state = lock(&self.state);
+
+        // Wait if the slot for `state.round` still has slow readers from `round - 2`.
+        loop {
+            if state.aborted || abort.is_aborted() {
+                return Err(Error::transport("host group aborted"));
+            }
+            if cancel.as_deref().is_some_and(CancelSignal::is_cancelled) {
+                return Err(Error::transport("epoch shutting down"));
+            }
+            let slot = (state.round & 1) as usize;
+            if state.slot_readers[slot] == 0 {
+                break;
+            }
+            state = service::wait(&self.ready, state);
+        }
+
+        let my_round = state.round;
+        let slot = (my_round & 1) as usize;
+        if state.arrived == 0 {
+            state.width = width;
+            let total = self.size * width;
+            if state.slots[slot].len() != total {
+                state.slots[slot].resize(total, 0);
+            }
+        } else if state.width != width {
+            state.aborted = true;
+            self.ready.notify_all();
+            return Err(Error::transport(format!(
+                "host group member {rank} sent a record of width {width}, expected {}",
+                state.width
+            )));
+        }
+
+        state.slots[slot][rank * width..(rank + 1) * width].copy_from_slice(local);
+        state.arrived += 1;
+
+        if state.arrived == self.size {
+            state.arrived = 0;
+            state.round += 1;
+            state.slot_readers[slot] = self.size - 1;
+            records.copy_from_slice(&state.slots[slot]);
+            self.ready.notify_all();
+            return Ok(());
+        }
+
+        while state.round == my_round {
+            if state.aborted || abort.is_aborted() {
+                return Err(Error::transport("host group aborted"));
+            }
+            if cancel.as_deref().is_some_and(CancelSignal::is_cancelled) {
+                return Err(Error::transport("epoch shutting down"));
+            }
+            state = service::wait(&self.ready, state);
+        }
+
+        records.copy_from_slice(&state.slots[slot]);
+        state.slot_readers[slot] = state.slot_readers[slot].saturating_sub(1);
+        if state.slot_readers[slot] == 0 {
+            self.ready.notify_all();
+        }
+        Ok(())
+    }
+}
+
 /// One member's connections to every other member of a group.
 pub(crate) struct HostGroup {
     /// This member's index in the group.
@@ -125,6 +253,9 @@ pub(crate) struct HostGroup {
     /// `round` or had an `expert_join(round)` claimed for delivery by another local union member.
     /// Shared across all local members of the group to prevent redundant `N*(N-1)` join broadcasts.
     peer_rounds: Arc<[AtomicU64]>,
+    /// Zero-syscall in-process fixed-width gather when every member of the group lives in this
+    /// process ([`HostGroup::local`]); `None` for cross-process [`HostGroup::world`] groups.
+    local_gather: Option<Arc<LocalGather>>,
     /// Where the group's members in this process meet before each device launch in which they
     /// wait for one another ([`HostGroup::meeting`]); shared by them.
     meeting: Arc<Meeting>,
@@ -173,6 +304,7 @@ impl HostGroup {
 
         let abort = Arc::new(AbortSignal::new()?);
         let peer_rounds: Arc<[AtomicU64]> = (0..size).map(|_| AtomicU64::new(0)).collect();
+        let local_gather = LocalGather::new(size);
         let meeting = meeting(size);
         Ok(socket_pairs(size)?
             .into_iter()
@@ -183,6 +315,7 @@ impl HostGroup {
                 peers: Mutex::new(peers),
                 abort: Arc::clone(&abort),
                 peer_rounds: Arc::clone(&peer_rounds),
+                local_gather: Some(Arc::clone(&local_gather)),
                 meeting: Arc::clone(&meeting),
             })
             .collect())
@@ -283,6 +416,7 @@ impl HostGroup {
                 peers: Mutex::new(peers),
                 abort: Arc::clone(&abort),
                 peer_rounds: Arc::clone(&peer_rounds),
+                local_gather: None,
                 meeting: Arc::clone(&meeting),
             })
             .collect())
@@ -311,6 +445,9 @@ impl HostGroup {
     /// or host group.
     pub(crate) fn abort(&self) {
         self.abort.trigger();
+        if let Some(gather) = &self.local_gather {
+            gather.abort();
+        }
         self.meeting.end("the host group of the ranks was aborted");
     }
 
@@ -388,6 +525,10 @@ impl HostGroup {
                  {} bytes",
                 records.len()
             )));
+        }
+
+        if let Some(gather) = &self.local_gather {
+            return gather.all_gather_fixed(self.rank, &self.abort, local, records);
         }
 
         records[self.rank * width..(self.rank + 1) * width].copy_from_slice(local);
@@ -1626,5 +1767,48 @@ mod tests {
         // A rank that arrives after the end fails at once.
         assert!(of_epoch.meet().is_err());
         assert!(of_group.meet().is_err());
+    }
+
+    /// In-process `HostGroup::local` fixed-width gather runs back-to-back rounds across concurrent
+    /// threads without socket syscalls and wakes immediately on `HostGroup::abort`.
+    #[test]
+    fn local_fixed_gather_runs_pipelined_rounds_and_wakes_on_abort() {
+        let members = HostGroup::local(4).unwrap();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = members
+                .iter()
+                .map(|member| {
+                    scope.spawn(move || {
+                        let mut records = [0u8; 4 * 8];
+                        for round in 0_u64..128 {
+                            let val = (round << 4) | (member.rank() as u64);
+                            member
+                                .all_gather_fixed(&val.to_le_bytes(), &mut records)
+                                .unwrap();
+                            for peer in 0..4 {
+                                let got = u64::from_le_bytes(
+                                    records[peer * 8..(peer + 1) * 8].try_into().unwrap(),
+                                );
+                                assert_eq!(got, (round << 4) | (peer as u64));
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
+
+        let aborted = HostGroup::local(2).unwrap();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let mut records = [0u8; 16];
+                aborted[0].all_gather_fixed(&[1u8; 8], &mut records)
+            });
+            std::thread::sleep(Duration::from_millis(5));
+            aborted[1].abort();
+            assert!(waiter.join().unwrap().is_err());
+        });
     }
 }

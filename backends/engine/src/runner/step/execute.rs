@@ -250,7 +250,10 @@ impl ModelRunner {
         // per-rank slot stride.
         let tokens = union_live_tokens(batch, &base);
         let asked = plan::asked_parts(&self.active.buckets, &base);
-        let agreed = member.enter(tokens, asked, batch)?;
+        let agreed = member.enter(tokens, asked, self.eager.get(), batch)?;
+        if agreed.eager {
+            self.eager.set(true);
+        }
         self.active.graphs.set_align_step(agreed.round);
 
         let prepared = (|| -> Result<Bucket> {
@@ -993,7 +996,7 @@ impl Runner for ModelRunner {
             None => None,
         } {
             let result = (|| -> Result<()> {
-                let _ = self.run_agreed_join(agreed)?;
+                let _ = self.run_agreed_join(agreed, None)?;
                 let _ = self.active.graphs.observe()?;
                 Ok(())
             })();
@@ -2306,6 +2309,7 @@ mod tests {
                 parts: 1,
                 round: 1,
                 kernels: 0,
+                eager: false,
             },
         )
         .unwrap();
@@ -2319,6 +2323,7 @@ mod tests {
                 parts: 1,
                 round: 2,
                 kernels: 0,
+                eager: false,
             },
         )
         .unwrap();
@@ -2332,6 +2337,7 @@ mod tests {
                 parts: 2,
                 round: 3,
                 kernels: 0,
+                eager: false,
             },
         )
         .unwrap();
@@ -2345,6 +2351,7 @@ mod tests {
                 parts: 1,
                 round: 4,
                 kernels: 0,
+                eager: false,
             },
         );
         assert!(too_large.is_err());

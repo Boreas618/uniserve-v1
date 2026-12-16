@@ -205,7 +205,21 @@ pub(crate) mod experts {
 
     /// Flag bit in `record[16..20]` indicating rank 0 acquired the `Exclusive` fast-path lease
     /// (or no collective lease is attached) before `all_gather_fixed`.
+    /// Step record flag bit indicating rank 0 acquired the collective lease via the fast path.
     const FLAG_LEASE_FAST: u32 = 1;
+    /// Step record flag bit indicating this active member is executing the step eagerly.
+    const FLAG_EAGER: u32 = 1 << 1;
+
+    /// Deterministic non-zero 64-bit FNV-1a tag for a step's function name so heterogeneous
+    /// function mismatches across union peers are rejected cleanly before entering GPU collectives.
+    fn function_tag(name: &str) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for byte in name.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash | 1
+    }
 
     /// What submits a join batch to the worker of every other member of the union.
     pub(crate) type JoinHook = Arc<dyn Fn(ScheduleOutput) -> Result<()> + Send + Sync>;
@@ -519,6 +533,7 @@ pub(crate) mod experts {
             &mut self,
             tokens: u32,
             parts: u32,
+            eager: bool,
             step: &ScheduleOutput,
         ) -> Result<Agreed> {
             if tokens == 0 || tokens > self.shape.max_tokens || parts == 0 {
@@ -550,7 +565,13 @@ pub(crate) mod experts {
                 })?;
                 self.group.mark_all_peers_notified(self.round);
             }
-            self.agree(tokens, parts, step.kernels)
+            self.agree(
+                tokens,
+                parts,
+                step.kernels,
+                function_tag(step.function.as_ref()),
+                eager,
+            )
         }
 
         /// Takes part in the step the join batch `batch` asks for, with no token of this member's
@@ -572,7 +593,7 @@ pub(crate) mod experts {
                 )));
             }
             self.group.mark_round_entered(self.round);
-            self.agree(0, 0, 0).map(Some)
+            self.agree(0, 0, 0, 0, false).map(Some)
         }
 
         /// Participates in a union quiescence barrier (used by coordinated `Job::SanitizerSlot`
@@ -588,7 +609,7 @@ pub(crate) mod experts {
         ///   batches and reached the barrier together.
         pub(crate) fn agree_barrier(&mut self) -> Result<Option<Agreed>> {
             self.group.mark_round_entered(self.round);
-            self.gather_round(0, 0, 0)
+            self.gather_round(0, 0, 0, 0, false)
         }
 
         /// Writes `capacity`, the agreed rows a member of the step, on `stream`, ahead of the
@@ -607,29 +628,39 @@ pub(crate) mod experts {
 
         /// Gathers the members' token counts, asked parts, and kernel generation for a non-empty
         /// step, rejecting a zero-capacity round.
-        fn agree(&mut self, tokens: u32, parts: u32, kernels: u64) -> Result<Agreed> {
+        fn agree(
+            &mut self,
+            tokens: u32,
+            parts: u32,
+            kernels: u64,
+            fn_tag: u64,
+            eager: bool,
+        ) -> Result<Agreed> {
             let round = self.round;
-            self.gather_round(tokens, parts, kernels)?.ok_or_else(|| {
-                Error::Invariant(format!(
-                    "expert step {round} was agreed at 0 rows a member, and a member sends \
-                     between one and {}",
-                    self.shape.max_tokens
-                ))
-            })
+            self.gather_round(tokens, parts, kernels, fn_tag, eager)?
+                .ok_or_else(|| {
+                    Error::Invariant(format!(
+                        "expert step {round} was agreed at 0 rows a member, and a member sends \
+                         between one and {}",
+                        self.shape.max_tokens
+                    ))
+                })
         }
 
-        /// Gathers every member's `(tokens, parts, kernels)` for `self.round` and always advances
-        /// `self.round` by 1 across all members. Returns `Ok(None)` when every member contributed
-        /// zero tokens (all members reached a union quiescence barrier together).
+        /// Gathers every member's `(tokens, parts, kernels, flags, fn_tag)` for `self.round` and
+        /// always advances `self.round` by 1 across all members. Returns `Ok(None)` when every
+        /// member contributed zero tokens (all members reached a union quiescence barrier together).
         fn gather_round(
             &mut self,
             tokens: u32,
             parts: u32,
             kernels: u64,
+            fn_tag: u64,
+            eager: bool,
         ) -> Result<Option<Agreed>> {
             let round = self.round;
             let mut fast_guard: Option<Arc<StepLeaseGuard>> = None;
-            let mut flags = 0u32;
+            let mut flags = if eager { FLAG_EAGER } else { 0u32 };
             if self.shape.rank == 0 {
                 match self.collective_lease.as_ref() {
                     Some(lease) => {
@@ -651,6 +682,7 @@ pub(crate) mod experts {
             record[4..8].copy_from_slice(&parts.to_le_bytes());
             record[8..16].copy_from_slice(&kernels.to_le_bytes());
             record[16..20].copy_from_slice(&flags.to_le_bytes());
+            record[20..28].copy_from_slice(&fn_tag.to_le_bytes());
             if let Err(error) = self.group.all_gather_fixed(&record, &mut self.records) {
                 if self.shape.rank == 0
                     && let Some(lease) = self.collective_lease.as_ref()
@@ -663,6 +695,8 @@ pub(crate) mod experts {
 
             let mut entered: Vec<(u32, u32)> = Vec::with_capacity(self.group.size());
             let mut step_kernels = 0u64;
+            let mut step_fn_tag = 0u64;
+            let mut step_eager = false;
             let mut rank0_flags = FLAG_LEASE_FAST;
             for (idx, record) in self.records.as_chunks::<RECORD>().0.iter().enumerate() {
                 let rank_tokens = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
@@ -671,13 +705,39 @@ pub(crate) mod experts {
                     record[8], record[9], record[10], record[11], record[12], record[13],
                     record[14], record[15],
                 ]);
+                let rank_flags =
+                    u32::from_le_bytes([record[16], record[17], record[18], record[19]]);
+                let rank_fn_tag = u64::from_le_bytes([
+                    record[20], record[21], record[22], record[23], record[24], record[25],
+                    record[26], record[27],
+                ]);
                 if idx == 0 {
-                    rank0_flags =
-                        u32::from_le_bytes([record[16], record[17], record[18], record[19]]);
+                    rank0_flags = rank_flags;
                 }
                 entered.push((rank_tokens, rank_parts));
-                if rank_tokens > 0 && rank_kernels > step_kernels {
-                    step_kernels = rank_kernels;
+                if rank_tokens > 0 {
+                    if rank_kernels > step_kernels {
+                        step_kernels = rank_kernels;
+                    }
+                    if rank_flags & FLAG_EAGER != 0 {
+                        step_eager = true;
+                    }
+                    if rank_fn_tag != 0 {
+                        if step_fn_tag != 0 && step_fn_tag != rank_fn_tag {
+                            if self.shape.rank == 0
+                                && let Some(lease) = self.collective_lease.as_ref()
+                            {
+                                lease.clear_round(round);
+                            }
+                            drop(fast_guard);
+                            self.round += 1;
+                            return Err(Error::Invariant(format!(
+                                "expert step {round} members entered incompatible functions \
+                                 ({step_fn_tag:#x} vs {rank_fn_tag:#x})"
+                            )));
+                        }
+                        step_fn_tag = rank_fn_tag;
+                    }
                 }
             }
             let capacity = entered.iter().map(|(tokens, _)| *tokens).max().unwrap_or(0);
@@ -760,13 +820,15 @@ pub(crate) mod experts {
                 capacity,
                 parts: step_parts(&entered),
                 kernels: step_kernels,
+                eager: step_eager,
             }))
         }
     }
 
     /// The bytes one member states of a step it enters: its tokens (`u32`), the parts its bucket
-    /// asks for (`u32`), its kernel generation (`u64`), and step flags (`u32`).
-    const RECORD: usize = 20;
+    /// asks for (`u32`), its kernel generation (`u64`), step flags (`u32`), and function tag
+    /// (`u64`).
+    const RECORD: usize = 28;
 
     /// The buckets a member of an expert union captures, from those its runner planned at their
     /// capacity classes (`planned`): each of them, a bucket the runner cuts into parts also whole,
@@ -883,6 +945,8 @@ pub(crate) mod experts {
         pub(crate) parts: u32,
         /// The kernel generation carried by active entering peers (0 when unspecified).
         pub(crate) kernels: u64,
+        /// Whether any active entering peer requires eager execution for this round.
+        pub(crate) eager: bool,
     }
 
     /// The parts every member cuts a step into, from each member's `(tokens, parts)`: the count the
@@ -1132,7 +1196,7 @@ pub(crate) mod experts {
                         media: Vec::new(),
                         new_slots: Vec::new(),
                     };
-                    rounds.push(attention.enter(1, 1, &step).unwrap());
+                    rounds.push(attention.enter(1, 1, false, &step).unwrap());
                 }
                 (rounds, expert_thread.join().unwrap())
             });
@@ -1219,7 +1283,7 @@ pub(crate) mod experts {
                         for r in 0..ROUNDS {
                             barrier.wait();
                             let step = make_step(100 + r, rank as u8);
-                            out.push(member.enter((rank as u32) + 1, 1, &step).unwrap());
+                            out.push(member.enter((rank as u32) + 1, 1, false, &step).unwrap());
                         }
                         out
                     }));
@@ -1289,7 +1353,7 @@ pub(crate) mod experts {
                             for r in 0..MIXED_ROUNDS {
                                 busy_barrier.wait();
                                 let step = make_step(200 + r, rank as u8);
-                                out.push(member.enter((rank as u32) + 2, 1, &step).unwrap());
+                                out.push(member.enter((rank as u32) + 2, 1, false, &step).unwrap());
                             }
                         } else {
                             for r in 0..MIXED_ROUNDS {
@@ -1417,7 +1481,7 @@ pub(crate) mod experts {
                         handles.push(scope.spawn(move || {
                             for (i, tokens) in batches.into_iter().enumerate() {
                                 let step = make_step(100 + i as u64, rank as u8, 7);
-                                let agreed = member.enter(tokens, 1, &step).unwrap();
+                                let agreed = member.enter(tokens, 1, false, &step).unwrap();
                                 assert_eq!(agreed.kernels, 7);
                             }
 
@@ -1442,7 +1506,7 @@ pub(crate) mod experts {
                             // `peer_rounds` must still wake ranks 1..3 for round 3!
                             let post = if rank == 0 {
                                 let step = make_step(500, 0, 9);
-                                member.enter(11, 1, &step).unwrap()
+                                member.enter(11, 1, false, &step).unwrap()
                             } else {
                                 loop {
                                     let msg = rx.recv().expect("post-barrier expert_join wakeup");
@@ -1473,7 +1537,8 @@ pub(crate) mod experts {
                     round: 1,
                     capacity: 8,
                     parts: 1,
-                    kernels: 7
+                    kernels: 7,
+                    eager: false,
                 }]
             );
             assert_eq!(drained_by_rank[2], drained_by_rank[1]);
@@ -1484,13 +1549,15 @@ pub(crate) mod experts {
                         round: 0,
                         capacity: 15,
                         parts: 1,
-                        kernels: 7
+                        kernels: 7,
+                        eager: false,
                     },
                     Agreed {
                         round: 1,
                         capacity: 8,
                         parts: 1,
-                        kernels: 7
+                        kernels: 7,
+                        eager: false,
                     },
                 ]
             );
@@ -1502,6 +1569,7 @@ pub(crate) mod experts {
                 capacity: 11,
                 parts: 1,
                 kernels: 9,
+                eager: false,
             };
             for agreed in &post_agreed {
                 assert_eq!(*agreed, expected_post);
@@ -1513,6 +1581,73 @@ pub(crate) mod experts {
                     "idle peer {peer} must receive post-barrier expert_join for round 3"
                 );
             }
+        }
+
+        /// Active union peers agree on `eager` (OR across active ranks) and reject heterogeneous
+        /// function names cleanly before launching mismatched GPU collectives.
+        #[test]
+        fn union_agreement_propagates_eager_and_rejects_mismatched_functions() {
+            let groups: Vec<Arc<HostGroup>> = HostGroup::local(2)
+                .unwrap()
+                .into_iter()
+                .map(Arc::new)
+                .collect();
+            let hook: JoinHook = Arc::new(|_| Ok(()));
+            let shape_of = |rank: u32| TransportShape {
+                ranks: 2,
+                rank,
+                attention_ranks: 0,
+                device: 0,
+                max_tokens: 64,
+                hidden: 128,
+                dtype: tensor::DType::BF16,
+                top: 2,
+                experts: 4,
+                multiprocessors: 1,
+            };
+            let make_step = |function: &'static str| ScheduleOutput {
+                id: BatchId(0),
+                group: storage::runtime::GroupId(0),
+                function: std::borrow::Cow::Borrowed(function),
+                kernels: 3,
+                schedule: 1,
+                revision: 1,
+                copy_budget: 0,
+                shape: BatchShape::step(function, crate::batch::StepMode::DECODE_GREEDY, 1, 1),
+                requests: Vec::new(),
+                columns: Columns::default(),
+                media: Vec::new(),
+                new_slots: Vec::new(),
+            };
+
+            std::thread::scope(|scope| {
+                let mut m0 =
+                    Member::new(Arc::clone(&groups[0]), shape_of(0), Arc::clone(&hook), 16)
+                        .unwrap();
+                let mut m1 = Member::new(Arc::clone(&groups[1]), shape_of(1), hook, 16).unwrap();
+
+                let h0 = scope.spawn(move || {
+                    let step = make_step("decode");
+                    let a0 = m0.enter(8, 1, true, &step).unwrap();
+                    assert!(a0.eager);
+                    assert_eq!(a0.capacity, 12);
+
+                    let mismatch = m0.enter(4, 1, false, &step);
+                    assert!(mismatch.is_err());
+                });
+                let h1 = scope.spawn(move || {
+                    let step = make_step("decode");
+                    let a1 = m1.enter(12, 1, false, &step).unwrap();
+                    assert!(a1.eager);
+                    assert_eq!(a1.capacity, 12);
+
+                    let other = make_step("encode_image");
+                    let mismatch = m1.enter(4, 1, false, &other);
+                    assert!(mismatch.is_err());
+                });
+                h0.join().unwrap();
+                h1.join().unwrap();
+            });
         }
     }
 }

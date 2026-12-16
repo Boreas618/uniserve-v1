@@ -58,6 +58,9 @@ pub(crate) struct WorkerGroup {
     pub submitted: u64,
     /// The batches submitted whose output has not returned.
     pub in_flight: u32,
+    /// Whether this group was last reported active (`in_flight > 0` with real batches) to
+    /// [`Executor::set_group_active`] so expert-union workers defer fallback joins while busy.
+    pub reported_active: bool,
     /// Batches of launched steps the group's queue has no place for yet, in launch order: each
     /// is submitted once a batch of the group returns (`config.queue_depth` on the device).
     pub queued: std::collections::VecDeque<crate::batch::ScheduleOutput>,
@@ -84,6 +87,7 @@ impl WorkerGroup {
             unbacked_rows: 0,
             submitted: 0,
             in_flight: 0,
+            reported_active: false,
             queued: std::collections::VecDeque::new(),
         }
     }

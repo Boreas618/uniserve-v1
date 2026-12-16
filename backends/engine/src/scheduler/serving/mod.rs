@@ -1213,6 +1213,12 @@ impl Scheduler {
                 return;
             };
             group.in_flight += 1;
+            let activates =
+                (!batch.requests.is_empty() || batch.columns.calls() > 0) && !group.reported_active;
+            let group_id = group.layout.id;
+            if activates {
+                group.reported_active = true;
+            }
             self.record_batches_in_flight();
             self.control
                 .take(hlse_core::serving::ControlInput::ClearCarrier {
@@ -1233,6 +1239,9 @@ impl Scheduler {
                 let step = launched.step();
                 let rows = launched.rows_at(positions);
                 self.restate(&mut batch, step, &rows);
+            }
+            if activates {
+                self.executor.set_group_active(group_id, true);
             }
             self.executor.submit(batch);
         }

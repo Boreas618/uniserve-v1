@@ -5061,3 +5061,66 @@ fn a_shape_takes_its_own_region_when_its_call_state_or_its_forwards_outgrow_the_
     // Forwards that do not fit.
     assert!(shape(held, 11 * ALIGNMENT, (14 * ALIGNMENT, held)).needs_region());
 }
+
+#[test]
+fn worker_join_gate_defers_while_active_and_flushes_highest_round_when_idle() {
+    let join_batch = |id: u64| ScheduleOutput {
+        id: BatchId(id),
+        group: GROUP,
+        function: Cow::Borrowed(FUNCTIONS[0]),
+        kernels: 1,
+        schedule: 1,
+        revision: 0,
+        copy_budget: BUDGET,
+        shape: BatchShape::expert_join_as(FUNCTIONS[0]),
+        requests: Vec::new(),
+        columns: Columns::default(),
+        media: Vec::new(),
+        new_slots: Vec::new(),
+    };
+
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let (worker, _) = worker(background, &["r0"], &log);
+
+        // While the scheduler reports active in-flight real batches, fallback joins are deferred
+        // and coalesced to the highest round instead of stealing worker turns.
+        worker.set_scheduler_active(true);
+        for round in [10, 12, 11] {
+            let sub = worker.join(join_batch(round)).unwrap();
+            let _ = returned_by(&sub);
+        }
+
+        // Submitting and awaiting a real batch proves none of the deferred joins ran while active.
+        let sub1 = worker.submit(1, batch(1, FUNCTIONS[0], 1)).unwrap();
+        let _ = returned_by(&sub1);
+
+        let during_active = lock(&log).clone();
+        assert!(
+            during_active.iter().all(|entry| !entry.contains("10")
+                && !entry.contains("11")
+                && !entry.contains("12")),
+            "no deferred join may run while scheduler is active, got {during_active:?}"
+        );
+
+        // Transitioning to inactive flushes only the highest deferred round (12).
+        // Submitting a follow-up join (14; 13 is `REFUSED` in `LoggingRunner`) while inactive runs
+        // strictly behind the flushed join (12) in FIFO order, synchronizing completion
+        // deterministically.
+        worker.set_scheduler_active(false);
+        let sub2 = worker.join(join_batch(14)).unwrap();
+        let _ = returned_by(&sub2);
+
+        let after_idle = lock(&log).clone();
+        assert!(
+            after_idle.iter().any(|entry| entry.contains("12")),
+            "highest deferred join (12) must flush when scheduler goes inactive, got {after_idle:?}"
+        );
+        assert!(
+            after_idle
+                .iter()
+                .all(|entry| !entry.contains("10") && !entry.contains("11")),
+            "superseded deferred joins (10, 11) must not execute, got {after_idle:?}"
+        );
+    });
+}

@@ -1622,6 +1622,7 @@ impl Scheduler {
                     break;
                 }
                 Err(error) => {
+                    self.deactivate_all_groups();
                     self.fail(error);
                     return StepOutcome::default();
                 }
@@ -1662,11 +1663,13 @@ impl Scheduler {
             self.dispatch_or_coalesce(&mut coalesced, number, request, completion);
             spans::completion(number.0, read, applied);
             if self.control.is_stopped() {
+                self.deactivate_all_groups();
                 return StepOutcome::default();
             }
         }
         coalesced.flush(self);
         if self.control.is_stopped() {
+            self.deactivate_all_groups();
             return StepOutcome::default();
         }
         if saw_hold_shrink_progress {
@@ -1769,6 +1772,7 @@ impl Scheduler {
         self.advance_compact_bounds(halted);
         self.pair.flush(self.executor.as_ref());
         if let Err(error) = self.post_pair() {
+            self.deactivate_all_groups();
             self.fail(error);
             return StepOutcome::default();
         }
@@ -1777,12 +1781,14 @@ impl Scheduler {
         if self.advance_background(step_start, should_yield) {
             self.pair.flush(self.executor.as_ref());
             if let Err(error) = self.post_pair() {
+                self.deactivate_all_groups();
                 self.fail(error);
                 return StepOutcome::default();
             }
         }
         self.reply_at_boundary();
         self.flush_cache_deltas();
+        self.sync_group_activity();
         self.obs.report_idle(self.requests.is_idle());
         self.sync_live_counters();
         let now = self.clock.now();
@@ -1795,6 +1801,28 @@ impl Scheduler {
             self.publish_stats(now);
         }
         StepOutcome { formed, more_work }
+    }
+
+    /// Marks any worker group whose in-flight batch count drained to zero as inactive so
+    /// expert-union peers flush deferred fallback joins immediately.
+    fn sync_group_activity(&mut self) {
+        for group in &mut self.groups {
+            if group.in_flight == 0 && group.reported_active {
+                group.reported_active = false;
+                self.executor.set_group_active(group.layout.id, false);
+            }
+        }
+    }
+
+    /// Marks every currently active worker group inactive on stop, failure, or scheduler drop so
+    /// deferred expert-union joins never remain withheld.
+    fn deactivate_all_groups(&mut self) {
+        for group in &mut self.groups {
+            if group.reported_active {
+                group.reported_active = false;
+                self.executor.set_group_active(group.layout.id, false);
+            }
+        }
     }
 
     /// The batches submitted to every group so far.
@@ -2250,6 +2278,12 @@ impl CoalescedCompletions {
         } else {
             self.deferred_forgets.clear();
         }
+    }
+}
+
+impl Drop for Scheduler {
+    fn drop(&mut self) {
+        self.deactivate_all_groups();
     }
 }
 

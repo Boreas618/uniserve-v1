@@ -1324,6 +1324,17 @@ impl Route {
             })
     }
 
+    /// Updates the scheduler-activity state on every local worker of `group` so expert-union
+    /// fallback joins are deferred while the group's scheduler has in-flight real batches and
+    /// flushed immediately once it transitions to `in_flight == 0`.
+    pub(crate) fn set_group_active(&self, group: GroupId, active: bool) {
+        if let Ok(route) = self.group(group) {
+            for worker in &route.workers {
+                worker.set_scheduler_active(active);
+            }
+        }
+    }
+
     /// Hands `batch` (owned or shared `Arc<ScheduleOutput>`) to every rank of its group under the
     /// group's next number: the ranks that run it run it, the others pass its number. The
     /// submission completes with the batch's output and the start of each copy that started with it

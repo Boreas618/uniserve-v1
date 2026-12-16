@@ -1275,9 +1275,23 @@ pub struct Worker {
     /// epoch shutdown can abort stuck collectives before joining the worker thread without
     /// holding an extra strong reference to [`ops::Group`].
     communicators: Vec<platform::nccl::AbortHandle>,
+    /// Activity gate for expert-union fallback joins: defers a peer's `expert_join` while this
+    /// worker's scheduler holds in-flight real batches and flushes it immediately if the
+    /// scheduler transitions to `in_flight == 0`.
+    join_gate: Mutex<JoinGate>,
     #[cfg(test)]
     on_abort: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
     thread: Option<JoinHandle<()>>,
+}
+
+/// Coordinates expert-union fallback joins with scheduler activity on one worker.
+#[derive(Default)]
+struct JoinGate {
+    /// True while the worker's scheduler holds at least one in-flight real batch (`in_flight > 0`).
+    active: bool,
+    /// Latest deferred `expert_join` withheld while `active` was true; flushed immediately when
+    /// `active` transitions to `false`.
+    deferred: Option<ScheduleOutput>,
 }
 
 /// Per-slot profiling telemetry wired into a [`Worker`] thread (range markers and live NVTX
@@ -1475,6 +1489,7 @@ impl Worker {
             counters,
             fault,
             communicators,
+            join_gate: Mutex::new(JoinGate::default()),
             #[cfg(test)]
             on_abort: Mutex::new(Vec::new()),
             thread: Some(thread),
@@ -1539,6 +1554,11 @@ impl Worker {
     /// inside `Queue::next()` so it cannot enter `Thread::retire()` / `Communicator::try_destroy`
     /// before [`Self::abort_communicators`] runs.
     pub(crate) fn begin_close_queue(&self) -> queue::CloseReport {
+        {
+            let mut gate = service::lock(&self.join_gate);
+            gate.active = false;
+            gate.deferred = None;
+        }
         self.queue.begin_close()
     }
 
@@ -1562,6 +1582,11 @@ impl Worker {
     ///
     /// Returns `true` if closing the queue cancelled a pending or parked batch execution turn.
     pub(crate) fn close_queue(&self) -> bool {
+        {
+            let mut gate = service::lock(&self.join_gate);
+            gate.active = false;
+            gate.deferred = None;
+        }
         self.readiness.shutdown();
         self.queue.close()
     }
@@ -1652,9 +1677,29 @@ impl Worker {
         self.queue.submit(Job::Pass { sequence, wait })
     }
 
+    /// Updates whether this worker's scheduler currently holds in-flight real batches
+    /// (`in_flight > 0`). When transitioning to `false`, immediately flushes any deferred
+    /// `expert_join` so waiting union peers never stall when a rank goes idle.
+    pub(crate) fn set_scheduler_active(&self, active: bool) {
+        let deferred = {
+            let mut gate = service::lock(&self.join_gate);
+            gate.active = active;
+            if active { None } else { gate.deferred.take() }
+        };
+        if let Some(batch) = deferred {
+            let _ = self.enqueue_join(batch);
+        }
+    }
+
     /// Submits `batch`, a member's part in an expert union's step it has no tokens for (variant
     /// `ExpertJoin`), which another member asks for: it addresses no device block table, so it
     /// takes no number and starts no copy.
+    ///
+    /// When this worker's scheduler currently has active in-flight real batches, the fallback join
+    /// is deferred in `join_gate` so a slightly faster union peer never forces an active rank to
+    /// waste a step on a dummy join; if the scheduler goes inactive (`in_flight == 0`) before
+    /// entering that round with a real batch, `set_scheduler_active(false)` flushes it
+    /// immediately.
     ///
     /// # Errors
     ///
@@ -1669,6 +1714,29 @@ impl Worker {
             )));
         }
 
+        {
+            let mut gate = service::lock(&self.join_gate);
+            if gate.active {
+                if gate
+                    .deferred
+                    .as_ref()
+                    .is_none_or(|prev| prev.id.0 < batch.id.0)
+                {
+                    gate.deferred = Some(batch);
+                }
+                let (submission, state) = Submission::pending(completion::SubmissionId(0));
+                state.finish(Status::Success((
+                    crate::batch::BatchOutput::default(),
+                    Vec::new(),
+                )));
+                return Ok(submission);
+            }
+        }
+
+        self.enqueue_join(batch)
+    }
+
+    fn enqueue_join(&self, batch: ScheduleOutput) -> Result<Submission> {
         self.queue.submit(Job::Execute {
             batch: Arc::new(batch),
             sequence: None,

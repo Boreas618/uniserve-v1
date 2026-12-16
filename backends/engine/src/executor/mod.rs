@@ -281,6 +281,10 @@ impl Executor for WorkerExecutor {
         };
         self.send(group, wait);
     }
+
+    fn set_group_active(&self, group: GroupId, active: bool) {
+        self.route.set_group_active(group, active);
+    }
 }
 
 impl Drop for WorkerExecutor {

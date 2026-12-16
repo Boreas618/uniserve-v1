@@ -74,6 +74,11 @@ pub trait Executor: Send {
 
     /// Applies requests to `group`'s device tables and returns them stamped.
     fn stamp(&self, group: GroupId, requests: Vec<storage::runtime::Request>);
+
+    /// Reports whether the scheduler currently holds in-flight real batches on `group` so
+    /// expert-union workers defer fallback `expert_join`s while active and flush them immediately
+    /// on transitioning to idle.
+    fn set_group_active(&self, _group: GroupId, _active: bool) {}
 }
 
 /// A completion of the buffer pool for a group's device tables ([`Executor::map`]): the slot row
