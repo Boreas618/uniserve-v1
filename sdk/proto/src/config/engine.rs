@@ -1038,7 +1038,7 @@ pub struct EngineArgs {
     /// global ordinal `scheduler_base + local` across both homogeneous and heterogeneous pools.
     /// It offsets the ports of each scheduler's own endpoints (`kv_events_config.endpoint`) and
     /// keys precopy ownership without collision.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub scheduler_base: u32,
     /// The deployment, by its package's name: the name its daemon and storage server on every
     /// node serve it under, which keys its claims and pages at the storage server.
@@ -1097,6 +1097,10 @@ pub struct EngineArgs {
     /// epoch launch and restored before the engine's first scheduling step or controller call.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub policy_states: Vec<PolicyState>,
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
 }
 
 /// What the `engine` command's describe mode reads on its standard input (`process::Describe`):
