@@ -46,6 +46,9 @@ pub(crate) struct VirtualRange {
     payloads: Mutex<Vec<Box<dyn Any + Send>>>,
     /// The reservation's region in the permission map, from [`Self::reserve`] on.
     region: Option<Region>,
+    /// Whether this range emitted a top-level `trace::map_range` (false for backing segments
+    /// whose carved sub-allocations trace their own lifecycles).
+    traced_map: bool,
 }
 
 impl VirtualRange {
@@ -61,11 +64,20 @@ impl VirtualRange {
             private_reservations: Vec::new(),
             payloads: Mutex::new(Vec::new()),
             region: None,
+            traced_map: false,
         }
+    }
+
+    pub(crate) fn device(&self) -> DeviceId {
+        self.context.device()
     }
 
     pub(crate) fn address(&self) -> u64 {
         self.address
+    }
+
+    pub(crate) fn reserved(&self) -> usize {
+        self.reserved
     }
 
     /// Creates a physical allocation owned by this range and returns its handle.
@@ -164,6 +176,7 @@ impl VirtualRange {
         if let Some(region) = self.region.take() {
             region.leak();
         }
+        self.traced_map = false;
     }
 
     /// Reserves `bytes` of addresses, aligned to `alignment`, and takes them as one read-write
@@ -182,6 +195,26 @@ impl VirtualRange {
         self.reserve_access(background, bytes, alignment, RegionAccess::ReadWrite)
     }
 
+    /// Reserves `bytes` of addresses as a read-write permission-map segment whose carved
+    /// sub-allocations (such as [`crate::private::PrivateAllocation`]) emit their own per-block
+    /// trace lifecycle events.
+    pub(crate) fn reserve_segment(
+        &mut self,
+        background: &Background,
+        bytes: usize,
+        alignment: usize,
+    ) -> Result<()> {
+        self.reserve_untracked(background, bytes, alignment)?;
+        self.region = Some(Region::map(
+            self.context.device(),
+            self.address,
+            self.reserved,
+            RegionAccess::ReadWrite,
+        )?);
+        self.traced_map = false;
+        Ok(())
+    }
+
     /// Reserves `bytes` of addresses, aligned to `alignment`, and takes them as one region of
     /// the device's permission map carrying initial access permission `access`.
     pub(crate) fn reserve_access(
@@ -198,6 +231,12 @@ impl VirtualRange {
             self.reserved,
             access,
         )?);
+        crate::trace::map_range(
+            crate::trace::Range::Address(self.address),
+            self.reserved as u64,
+            access,
+        );
+        self.traced_map = true;
         Ok(())
     }
 
@@ -417,6 +456,7 @@ impl VirtualRange {
                 .get_mut()
                 .unwrap_or_else(PoisonError::into_inner),
         );
+        let traced_map = std::mem::take(&mut self.traced_map);
         self.address = 0;
         self.reserved = 0;
         if (address == 0
@@ -442,6 +482,11 @@ impl VirtualRange {
                 reclaim::quarantine(payloads);
             }
             return None;
+        }
+        if traced_map && address != 0 {
+            let range = crate::trace::Range::Address(address);
+            crate::trace::release(range);
+            crate::trace::unmap(range);
         }
         Some(move |background: &Reclaim| {
             if reclaim::discarding() {

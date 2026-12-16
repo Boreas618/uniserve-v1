@@ -32,13 +32,11 @@ use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::Write;
 
-use hlse_core::device::{DeviceInput, DeviceModel, DeviceOutput, Item};
+use hlse_core::device::{DeviceInput, DeviceModel, DeviceOutput};
 use hlse_core::machine::Machine;
 
 use self::points::StreamPoints;
-use self::ranges::{
-    FLAG_FOLLOWED, FLAG_IMPLICIT_FOLLOWED, FLAG_UNOBSERVED_WRITE, FLAG_WRITTEN,
-};
+use self::ranges::{FLAG_MAPPED, FLAG_SUBSLICE};
 use self::tables::{TableRegistry, UNSET_ENTRY};
 use crate::trace::{EntryWrite, IssueOp, KEPT, Range, Rank, RefusalLog, Refused};
 
@@ -46,9 +44,9 @@ pub use self::ranges::RangeRegistry;
 pub use hlse_core::device::Rule;
 pub use hlse_core::regions::RegionAccess;
 
-pub(crate) use self::ranges::MapState;
 #[cfg(test)]
 pub(crate) use self::ranges::MAX_UNMAPPED_TOMBSTONES;
+pub(crate) use self::ranges::MapState;
 
 /// What a refused operation does to the operation itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,10 +138,6 @@ type FastSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
 ///   filter), disabled otherwise.
 pub const ENV: &str = "HLSE_DEVICE_LEDGER";
 
-/// Dedicated model stream used to synthesize an initial observed fill for a read of memory whose
-/// contents predate the ledger (never mapped or placed through the ledger).
-const UNTRACKED_STREAM: usize = 0;
-
 /// A single refusal produced by [`DeviceModel`] when an operation breaks a device-interface rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceRuleError {
@@ -200,9 +194,6 @@ struct LedgerCounters {
     leases: u64,
     unmaps: u64,
     passes: u64,
-    untracked_maps: u64,
-    untracked_fills: u64,
-    unknown_points: u64,
     own_waits: u64,
 }
 
@@ -234,13 +225,13 @@ impl Default for DeviceMonitor {
 }
 
 impl DeviceMonitor {
-    /// Creates an empty enforcing ledger with stream 0 reserved for untracked-content fills.
+    /// Creates an empty enforcing ledger with zero synthetic streams.
     pub fn new() -> Self {
         Self::with_mode(Mode::Enforce)
     }
 
-    /// Creates an empty standalone ledger in `mode`, with stream 0 reserved for untracked-content
-    /// fills (does not consult process-global [`crate::regions`] state).
+    /// Creates an empty standalone ledger in `mode` (does not consult process-global
+    /// [`crate::regions`] state).
     pub fn with_mode(mode: Mode) -> Self {
         Self::build(mode, false)
     }
@@ -252,7 +243,7 @@ impl DeviceMonitor {
     }
 
     fn build(mode: Mode, use_permission_map: bool) -> Self {
-        let model = DeviceModel::new(1, 0, &Vec::new(), 0, &Vec::new());
+        let model = DeviceModel::new(0, 0, &Vec::new(), 0, &Vec::new());
         Self {
             model,
             streams: StreamPoints::new(),
@@ -484,7 +475,7 @@ impl DeviceMonitor {
             if self.range_access(id) == desired {
                 return Ok(id);
             }
-            if ranges.flags(id) & FLAG_FOLLOWED == 0 && !self.model.is_guard(id) {
+            if ranges.flags(id) & FLAG_MAPPED == 0 && !self.model.is_guard(id) {
                 // Previously unmapped at a different permission (for example a freed read-only
                 // VA reused as read-write): allocate a fresh model range with `desired` access.
                 ranges.remove_direct(address);
@@ -564,22 +555,8 @@ impl DeviceMonitor {
             });
             return Err(refusal);
         };
-        self.tables
-            .insert_entry(stream_handle, stream, arena, entry, id);
+        self.tables.insert_entry(stream_handle, arena, entry, id);
         Ok(id)
-    }
-
-    fn follow(
-        &mut self,
-        ranges: &mut RangeRegistry,
-        range: usize,
-    ) -> std::result::Result<(), DeviceRuleError> {
-        if ranges.flags(range) & FLAG_FOLLOWED == 0 {
-            self.counters.untracked_maps += 1;
-            self.take(ranges, "map", DeviceInput::Map { range })?;
-            ranges.add_flags(range, FLAG_FOLLOWED | FLAG_IMPLICIT_FOLLOWED);
-        }
-        Ok(())
     }
 
     /// Migrates an already-registered direct range at `address` from `old_id` to a new model
@@ -596,7 +573,7 @@ impl DeviceMonitor {
         old_id: usize,
         new_access: RegionAccess,
     ) -> std::result::Result<usize, DeviceRuleError> {
-        if ranges.flags(old_id) & FLAG_FOLLOWED == 0 {
+        if ranges.flags(old_id) & FLAG_MAPPED == 0 {
             return self.alloc_direct_range(ranges, address, new_access);
         }
 
@@ -618,13 +595,11 @@ impl DeviceMonitor {
         self.take(ranges, "release", DeviceInput::Release { range: old_id })?;
         self.take(ranges, "unmap", DeviceInput::Unmap { range: old_id })?;
         let old_flags = ranges.flags(old_id);
-        ranges.clear_flags(old_id, FLAG_FOLLOWED | FLAG_IMPLICIT_FOLLOWED);
+        ranges.clear_flags(old_id, FLAG_MAPPED | FLAG_SUBSLICE);
 
         let new_id = self.alloc_direct_range(ranges, address, new_access)?;
         self.take(ranges, "map", DeviceInput::Map { range: new_id })?;
-        // `new_id` starts unwritten in `DeviceModel`; leave `FLAG_WRITTEN` clear so a read after
-        // transitioning back to `ReadWrite` synthesizes an untracked fill cleanly.
-        ranges.set_flags(new_id, FLAG_FOLLOWED | (old_flags & FLAG_IMPLICIT_FOLLOWED));
+        ranges.set_flags(new_id, FLAG_MAPPED | (old_flags & FLAG_SUBSLICE));
 
         for &(traced, _) in &live_leases {
             let new_model_lease = self.model.counts().3;
@@ -634,6 +609,7 @@ impl DeviceMonitor {
         Ok(new_id)
     }
 
+    /// Advances device stream progress strictly to witness a hardware-observed `Observe { point }`.
     fn pass_one(
         &mut self,
         ranges: &RangeRegistry,
@@ -670,107 +646,8 @@ impl DeviceMonitor {
         }
     }
 
-    fn fill_untracked(
-        &mut self,
-        ranges: &mut RangeRegistry,
-        on_stream: usize,
-        range: usize,
-        lease: Option<usize>,
-    ) -> std::result::Result<(), DeviceRuleError> {
-        if ranges.flags(range) & FLAG_WRITTEN != 0 {
-            return Ok(());
-        }
-        self.counters.untracked_fills += 1;
-        if ranges.flags(range) & FLAG_UNOBSERVED_WRITE != 0 {
-            // An unobserved partial write (such as a forward `step` on its runner region) already
-            // exists on `range`: issue the synthetic fill on the reader's own stream so same-stream
-            // readback succeeds while a cross-stream read without a wait still triggers Rule::Order.
-            self.take(
-                ranges,
-                "untracked-fill",
-                DeviceInput::Issue {
-                    stream: on_stream,
-                    rank: None,
-                    batch: 0,
-                    range,
-                    write: true,
-                    fill: true,
-                    moved: false,
-                    lease,
-                    tables: false,
-                },
-            )?;
-            ranges.add_flags(range, FLAG_WRITTEN);
-            return Ok(());
-        }
-        self.take(
-            ranges,
-            "untracked-fill",
-            DeviceInput::Issue {
-                stream: UNTRACKED_STREAM,
-                rank: None,
-                batch: 0,
-                range,
-                write: true,
-                fill: true,
-                moved: false,
-                lease,
-                tables: false,
-            },
-        )?;
-        ranges.add_flags(range, FLAG_WRITTEN);
-        let point = self.model.counts().1;
-        self.take(
-            ranges,
-            "untracked-record",
-            DeviceInput::Record {
-                stream: UNTRACKED_STREAM,
-            },
-        )?;
-        self.pass_to(ranges, point)?;
-        self.take(ranges, "untracked-observe", DeviceInput::Observe { point })?;
-        let _ = self.take_admin(DeviceInput::ForgetPoint { point });
-        Ok(())
-    }
-
-    /// Passes table writes sitting at the head of streams whose host entries already cleared
-    /// `unit`, before a `Grow` of `unit` (`Grow` requires neither `tbl` nor `dtbl` to name it).
-    fn pass_cleared_tables(
-        &mut self,
-        ranges: &RangeRegistry,
-        unit: usize,
-    ) -> std::result::Result<(), DeviceRuleError> {
-        if self.model.unit_dtbl_refs(unit) == 0 {
-            return Ok(());
-        }
-        for entry in self.tables.unit_entries_snapshot(unit) {
-            if self.model.dtbl_unit(entry) == Some(unit) && self.model.tbl_unit(entry) != Some(unit)
-            {
-                let stream = self.tables.entry_stream(entry);
-                while !self.model.is_lost(stream)
-                    && matches!(self.model.next_item(stream), Some(Item::Table(_)))
-                {
-                    self.counters.passes += 1;
-                    self.take(ranges, "pass", DeviceInput::Pass { stream })?;
-                    if self.model.dtbl_unit(entry) != Some(unit) {
-                        break;
-                    }
-                }
-            }
-            if self.model.tbl_unit(entry) != Some(unit) && self.model.dtbl_unit(entry) != Some(unit)
-            {
-                self.tables.remove_unit_entry(unit, entry);
-            }
-            if self.model.unit_dtbl_refs(unit) == 0 {
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    /// Shared core for [`Self::issue`] and [`Self::issue_batch`]: resolves the lease, updates
-    /// range fill/write flags, synthesizes untracked fills for writable pre-existing contents,
-    /// and feeds `DeviceInput::Issue` to `DeviceModel`.
+    /// Shared core for [`Self::issue`] and [`Self::issue_batch`]: resolves the lease and feeds
+    /// `DeviceInput::Issue` directly to `DeviceModel` with zero fabricated writes.
     fn apply_issue(
         &mut self,
         ranges: &mut RangeRegistry,
@@ -789,20 +666,6 @@ impl DeviceMonitor {
                 .get(&op.lease)
                 .map_or(usize::MAX, |&(model_lease, _)| model_lease)
         });
-        // Read-only and guard ranges never accept synthetic writes: reads of read-only ranges are
-        // allowed directly by `DeviceModel` without a prior write, while any access to a guard
-        // range or write to a read-only range flows directly to `DeviceModel` to produce the
-        // exact `Rule::Guard` / `Rule::ReadOnly` refusal on `"issue"`.
-        if !self.model.is_read_only(range_id) && !self.model.is_guard(range_id) {
-            if op.fill {
-                let flags = (ranges.flags(range_id) | FLAG_WRITTEN) & !FLAG_UNOBSERVED_WRITE;
-                ranges.set_flags(range_id, flags);
-            } else if op.write {
-                ranges.add_flags(range_id, FLAG_UNOBSERVED_WRITE);
-            } else if ranges.flags(range_id) & FLAG_WRITTEN == 0 {
-                self.fill_untracked(ranges, stream, range_id, lease)?;
-            }
-        }
         self.counters.uses += 1;
         self.counters.moves += u64::from(op.moved);
         self.take(
@@ -941,8 +804,14 @@ impl DeviceMonitor {
     ) -> std::result::Result<(), DeviceRuleError> {
         let stream = self.ensure_stream(stream)?;
         let Some((model_point, on_stream)) = self.streams.get_point(point) else {
-            self.counters.unknown_points += 1;
-            return Ok(());
+            return self.take(
+                ranges,
+                "wait",
+                DeviceInput::Wait {
+                    stream,
+                    point: usize::MAX,
+                },
+            );
         };
         if on_stream == stream {
             self.counters.own_waits += 1;
@@ -966,8 +835,11 @@ impl DeviceMonitor {
         point: u64,
     ) -> std::result::Result<(), DeviceRuleError> {
         let Some((model_point, stream)) = self.streams.get_point(point) else {
-            self.counters.unknown_points += 1;
-            return Ok(());
+            return self.take(
+                ranges,
+                "observe",
+                DeviceInput::Observe { point: usize::MAX },
+            );
         };
         self.counters.observations += 1;
         self.pass_to(ranges, model_point)?;
@@ -1015,6 +887,10 @@ impl DeviceMonitor {
     }
 
     /// Grants traced lease `lease` of directly addressed `range`.
+    ///
+    /// A range must be explicitly mapped (or a sub-slice strictly inside an already explicitly
+    /// mapped, currently `Owned` non-guard parent region span); granting a lease on an unmapped,
+    /// retired, or guard address is refused directly by `DeviceModel` (`Rule::Owner`).
     pub fn grant(
         &mut self,
         ranges: &mut RangeRegistry,
@@ -1024,8 +900,16 @@ impl DeviceMonitor {
         let range_id = self.ensure_range(ranges, range)?;
         if let Range::Address(address) = range {
             ranges.clear_unmapped(address);
+            if ranges.flags(range_id) & FLAG_MAPPED == 0
+                && let Some((base, _, access)) = ranges.span_containing(address)
+                && base != address
+                && access != RegionAccess::Guard
+                && ranges.mapping_state(base) == Some(MapState::Owned)
+            {
+                self.take(ranges, "map", DeviceInput::Map { range: range_id })?;
+                ranges.add_flags(range_id, FLAG_MAPPED | FLAG_SUBSLICE);
+            }
         }
-        self.follow(ranges, range_id)?;
         let model_lease = self.model.counts().3;
         self.counters.leases += 1;
         self.take(ranges, "grant", DeviceInput::Grant { range: range_id })?;
@@ -1062,24 +946,12 @@ impl DeviceMonitor {
             let stale: Vec<(u64, usize)> = ranges
                 .direct_addresses_in(start, end)
                 .into_iter()
-                .filter(|&(_, id)| {
-                    !self.model.is_guard(id) && ranges.flags(id) & FLAG_FOLLOWED == 0
-                })
+                .filter(|&(_, id)| !self.model.is_guard(id) && ranges.flags(id) & FLAG_MAPPED == 0)
                 .collect();
             for (addr, _) in stale {
                 ranges.remove_direct(addr);
             }
             ranges.insert_span(start, bytes, RegionAccess::Guard);
-        }
-        if let Some(old_id) = ranges.get_direct(start)
-            && !self.model.is_guard(old_id)
-            && ranges.flags(old_id) & FLAG_IMPLICIT_FOLLOWED != 0
-        {
-            ranges.clear_flags(old_id, FLAG_IMPLICIT_FOLLOWED);
-            self.take(ranges, "release", DeviceInput::Release { range: old_id })?;
-            self.take(ranges, "unmap", DeviceInput::Unmap { range: old_id })?;
-            ranges.clear_flags(old_id, FLAG_FOLLOWED);
-            ranges.remove_direct(start);
         }
         let _ = self.ensure_direct_range(ranges, start, Some(RegionAccess::Guard))?;
         Ok(())
@@ -1119,7 +991,6 @@ impl DeviceMonitor {
         if let Some(unit) = self.tables.get_unit(address) {
             let first_seen = self.tables.mark_unit_seen(unit);
             if !(first_seen && self.model.unit_held(unit)) {
-                self.pass_cleared_tables(ranges, unit)?;
                 self.take(ranges, "grow", DeviceInput::Grow { unit })?;
             }
         }
@@ -1132,25 +1003,12 @@ impl DeviceMonitor {
             access
         };
         let range_id = self.ensure_direct_range(ranges, address, Some(effective_access))?;
-        if ranges.flags(range_id) & FLAG_IMPLICIT_FOLLOWED != 0 {
-            ranges.clear_flags(range_id, FLAG_IMPLICIT_FOLLOWED);
-            self.take(ranges, "release", DeviceInput::Release { range: range_id })?;
-            ranges.set_mapping(address, MapState::Retiring);
-            self.take(ranges, "unmap", DeviceInput::Unmap { range: range_id })?;
-            ranges.clear_flags(range_id, FLAG_FOLLOWED);
-        }
-        let range_id = self.ensure_direct_range(ranges, address, Some(effective_access))?;
         self.take(ranges, "map", DeviceInput::Map { range: range_id })?;
         ranges.set_mapping(address, MapState::Owned);
         if bytes > 0 {
             ranges.insert_span(address, bytes, effective_access);
         }
-        // Direct ranges may be populated by uninstrumented CUDA kernels, CPU writes into
-        // page-locked buffers, or imported cross-epoch storage; do not prohibit their first read
-        // via `fill_untracked`, while `place` on pages still enforces strict `NoUninitRead`.
-        let flags =
-            (ranges.flags(range_id) | FLAG_FOLLOWED) & !(FLAG_WRITTEN | FLAG_UNOBSERVED_WRITE);
-        ranges.set_flags(range_id, flags);
+        ranges.set_flags(range_id, FLAG_MAPPED);
         Ok(())
     }
 
@@ -1163,11 +1021,11 @@ impl DeviceMonitor {
         let Range::Address(address) = range else {
             return Ok(());
         };
-        if ranges.mapping_state(address) == Some(MapState::Retiring) || ranges.is_unmapped(address) {
+        if ranges.mapping_state(address) == Some(MapState::Retiring) || ranges.is_unmapped(address)
+        {
             return Ok(());
         }
         let range_id = self.ensure_range(ranges, range)?;
-        self.follow(ranges, range_id)?;
         self.take(ranges, "release", DeviceInput::Release { range: range_id })?;
         ranges.set_mapping(address, MapState::Retiring);
         Ok(())
@@ -1213,7 +1071,6 @@ impl DeviceMonitor {
             return Err(refusal);
         }
         let range_id = self.ensure_range(ranges, range)?;
-        self.follow(ranges, range_id)?;
         if self.range_access(range_id) != access {
             let _ = self.migrate_range_access(ranges, address, range_id, access)?;
         } else {
@@ -1283,9 +1140,9 @@ impl DeviceMonitor {
                 continue;
             }
             let flags = ranges.flags(id);
-            if flags & FLAG_FOLLOWED == 0 {
+            if flags & FLAG_MAPPED == 0 {
                 ranges.remove_direct(addr);
-            } else if flags & FLAG_IMPLICIT_FOLLOWED != 0 {
+            } else if flags & FLAG_SUBSLICE != 0 {
                 let has_lease = self.leases.values().any(|&(_, rid)| rid == id);
                 if !has_lease {
                     if ranges.mapping_state(addr) != Some(MapState::Retiring) {
@@ -1294,7 +1151,7 @@ impl DeviceMonitor {
                     }
                     self.take(ranges, "unmap", DeviceInput::Unmap { range: id })?;
                     ranges.clear_mapping(addr);
-                    ranges.clear_flags(id, FLAG_FOLLOWED | FLAG_IMPLICIT_FOLLOWED);
+                    ranges.clear_flags(id, FLAG_MAPPED | FLAG_SUBSLICE);
                     ranges.remove_direct(addr);
                 }
             }
@@ -1349,8 +1206,8 @@ impl DeviceMonitor {
             }
             self.take(ranges, "giveback", DeviceInput::GiveBack { unit })?;
         }
-        // Retire any implicitly-followed sub-slices inside this region span first so an active
-        // sub-slice lease is caught by `Rule::Leased` and clean sub-slices are freed for reuse.
+        // Retire any sub-slices inside this parent region span first so an active sub-slice lease
+        // is caught by `Rule::Leased` and clean sub-slices are freed for reuse.
         if let Some((end, _)) = ranges.span_starting_at(address) {
             let mut subs = ranges.direct_addresses_in(address, end);
             subs.sort_unstable_by_key(|&(addr, _)| addr);
@@ -1358,24 +1215,23 @@ impl DeviceMonitor {
                 if sub_addr == address {
                     continue;
                 }
-                if ranges.flags(sub_id) & FLAG_IMPLICIT_FOLLOWED != 0 {
+                if ranges.flags(sub_id) & FLAG_SUBSLICE != 0 {
                     if ranges.mapping_state(sub_addr) != Some(MapState::Retiring) {
                         self.take(ranges, "release", DeviceInput::Release { range: sub_id })?;
                         ranges.set_mapping(sub_addr, MapState::Retiring);
                     }
                     self.take(ranges, "unmap", DeviceInput::Unmap { range: sub_id })?;
                     ranges.clear_mapping(sub_addr);
-                    ranges.clear_flags(sub_id, FLAG_FOLLOWED | FLAG_IMPLICIT_FOLLOWED);
+                    ranges.clear_flags(sub_id, FLAG_MAPPED | FLAG_SUBSLICE);
                 }
             }
         }
         let range_id = self.ensure_range(ranges, range)?;
-        self.follow(ranges, range_id)?;
         self.counters.unmaps += 1;
         self.take(ranges, "unmap", DeviceInput::Unmap { range: range_id })?;
         ranges.remove_span(address);
         ranges.mark_unmapped(address);
-        ranges.clear_flags(range_id, FLAG_FOLLOWED | FLAG_IMPLICIT_FOLLOWED);
+        ranges.clear_flags(range_id, FLAG_MAPPED | FLAG_SUBSLICE);
         Ok(())
     }
 
@@ -1387,7 +1243,6 @@ impl DeviceMonitor {
         range: Range,
     ) -> std::result::Result<(), DeviceRuleError> {
         let range_id = self.ensure_range(ranges, range)?;
-        ranges.add_flags(range_id, FLAG_WRITTEN);
         self.take(ranges, "place", DeviceInput::Place { range: range_id })
     }
 
@@ -1490,7 +1345,7 @@ impl DeviceMonitor {
                             return Err(refusal);
                         };
                         self.tables
-                            .push_entry_metadata(stream_id, (stream, arena, class, slot, position));
+                            .push_entry_metadata((stream, arena, class, slot, position));
                         positions[pos] = id;
                         id
                     };
@@ -1575,8 +1430,7 @@ impl DeviceMonitor {
     pub fn summary(&self, records: usize) -> String {
         format!(
             "{records} records, {} inputs ({} uses of which {} page-move copies, {} reports, {} \
-             observations, {} leases, {} unmaps, {} passes added), {} untracked mappings, {} \
-             untracked contents, {} unknown points, {} own-stream waits",
+             observations, {} leases, {} unmaps, {} passes observed), {} own-stream waits",
             self.counters.inputs,
             self.counters.uses,
             self.counters.moves,
@@ -1585,9 +1439,6 @@ impl DeviceMonitor {
             self.counters.leases,
             self.counters.unmaps,
             self.counters.passes,
-            self.counters.untracked_maps,
-            self.counters.untracked_fills,
-            self.counters.unknown_points,
             self.counters.own_waits,
         )
     }

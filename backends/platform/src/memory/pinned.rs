@@ -709,6 +709,11 @@ impl PinnedBuffer {
         let raw_ptr = unsafe { slab.pointer.as_ptr().add(offset) };
         let pointer = NonNull::new(raw_ptr).unwrap_or(slab.pointer);
         let device_address = slab.device_address + offset as u64;
+        crate::trace::map_range(
+            crate::trace::Range::Address(pointer.as_ptr() as u64),
+            len as u64,
+            crate::regions::RegionAccess::ReadWrite,
+        );
         Self {
             slab,
             offset,
@@ -897,6 +902,11 @@ impl PinnedBuffer {
 
 impl Drop for PinnedBuffer {
     fn drop(&mut self) {
+        // Release and unmap the traced address before returning the slice to the slab free list so
+        // another thread cannot carve the same address before teardown is recorded.
+        let range = crate::trace::Range::Address(self.address());
+        crate::trace::release(range);
+        crate::trace::unmap(range);
         self.slab.release(self.offset, self.aligned);
     }
 }

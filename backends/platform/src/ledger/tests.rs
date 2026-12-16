@@ -415,13 +415,15 @@ fn multi_rank_pages_with_distinct_bases_do_not_collide_while_same_base_does() {
 }
 
 #[test]
-fn direct_range_partial_write_permits_same_stream_read_and_refuses_cross_stream_race() {
+fn direct_range_partial_write_requires_initial_fill_and_refuses_cross_stream_race() {
     let mut ledger = DeviceMonitor::new();
     let mut ranges = RangeRegistry::new();
     let region = Range::Address(0x5000_0000);
     assert_eq!(ledger.map(&mut ranges, region), Ok(()));
     assert_eq!(ledger.grant(&mut ranges, 1, region), Ok(()));
-    // Forward step writes region partially on s0.
+
+    // A partial write alone does not initialize every byte of a writable direct range:
+    // reading it before any filling write is honestly refused with `Rule::Unwritten`.
     assert_eq!(
         ledger.issue(
             &mut ranges,
@@ -432,7 +434,42 @@ fn direct_range_partial_write_permits_same_stream_read_and_refuses_cross_stream_
         ),
         Ok(())
     );
-    // Unordered read on s1 refuses with Order.
+    assert_eq!(
+        ledger.issue(
+            &mut ranges,
+            0x10,
+            None,
+            op(region, (false, false), false, 1),
+            false
+        ),
+        Err(DeviceRuleError {
+            op: "issue",
+            rule: Rule::Unwritten,
+        })
+    );
+
+    // Once initialized by a real filling write on s0, a subsequent partial write on s0 permits
+    // same-stream readback on s0 while an unordered read on s1 refuses `Rule::Order`.
+    assert_eq!(
+        ledger.issue(
+            &mut ranges,
+            0x10,
+            None,
+            op(region, (true, true), false, 1),
+            false
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        ledger.issue(
+            &mut ranges,
+            0x10,
+            None,
+            op(region, (true, false), false, 1),
+            false
+        ),
+        Ok(())
+    );
     assert_eq!(
         ledger.issue(
             &mut ranges,
@@ -442,11 +479,10 @@ fn direct_range_partial_write_permits_same_stream_read_and_refuses_cross_stream_
             false
         ),
         Err(DeviceRuleError {
-            op: "untracked-fill",
+            op: "issue",
             rule: Rule::Order,
         })
     );
-    // Same-stream readback on s0 succeeds cleanly.
     assert_eq!(
         ledger.issue(
             &mut ranges,
@@ -460,19 +496,44 @@ fn direct_range_partial_write_permits_same_stream_read_and_refuses_cross_stream_
 }
 
 #[test]
-fn va_reuse_between_untracked_and_tracked_mappings_enforces_leases_and_double_map() {
+fn unmapped_grant_release_remap_unmap_refuse_owner_and_tracked_reuse_enforces_leases_and_double_map()
+ {
     let mut ledger = DeviceMonitor::new();
     let mut ranges = RangeRegistry::new();
     let va = Range::Address(0x6000_0000);
 
-    // Untracked allocation grants and returns a lease at `va`.
-    assert_eq!(ledger.grant(&mut ranges, 1, va), Ok(()));
-    assert_eq!(ledger.return_lease(&ranges, 1), Ok(()));
+    // Unmapped operations must never fabricate a `Map`: each refuses with `Rule::Owner`.
+    assert_eq!(
+        ledger.grant(&mut ranges, 1, va),
+        Err(DeviceRuleError {
+            op: "grant",
+            rule: Rule::Owner,
+        })
+    );
+    assert_eq!(
+        ledger.release(&mut ranges, va),
+        Err(DeviceRuleError {
+            op: "release",
+            rule: Rule::Owner,
+        })
+    );
+    assert_eq!(
+        ledger.remap(&mut ranges, va),
+        Err(DeviceRuleError {
+            op: "remap",
+            rule: Rule::Owner,
+        })
+    );
+    assert_eq!(
+        ledger.unmap(&mut ranges, va, false),
+        Err(DeviceRuleError {
+            op: "unmap",
+            rule: Rule::Leased,
+        })
+    );
 
-    // Tracked mapping reusing `va` retires the implicit mapping and maps cleanly.
+    // Explicit mapping succeeds; double explicit map refuses `Rule::Address`.
     assert_eq!(ledger.map(&mut ranges, va), Ok(()));
-
-    // Double explicit map of a tracked mapping still refuses `Rule::Address`.
     assert_eq!(
         ledger.map(&mut ranges, va),
         Err(DeviceRuleError {
@@ -481,24 +542,20 @@ fn va_reuse_between_untracked_and_tracked_mappings_enforces_leases_and_double_ma
         })
     );
 
-    // Explicit release + unmap frees `va`.
-    assert_eq!(ledger.release(&mut ranges, va), Ok(()));
-    assert_eq!(ledger.unmap(&mut ranges, va, false), Ok(()));
-
-    // A later untracked allocation reusing `va` can grant a lease without hitting `Rule::Owner`.
+    // Live lease blocks unmap (`Rule::Leased`) until returned.
     assert_eq!(ledger.grant(&mut ranges, 2, va), Ok(()));
-
-    // While lease 2 is still live, a tracked map over `va` refuses `Rule::Leased`.
+    assert_eq!(ledger.release(&mut ranges, va), Ok(()));
     assert_eq!(
-        ledger.map(&mut ranges, va),
+        ledger.unmap(&mut ranges, va, false),
         Err(DeviceRuleError {
             op: "unmap",
             rule: Rule::Leased,
         })
     );
-
-    // Once lease 2 returns, the tracked map succeeds.
     assert_eq!(ledger.return_lease(&ranges, 2), Ok(()));
+    assert_eq!(ledger.unmap(&mut ranges, va, false), Ok(()));
+
+    // After unmap, VA reuse maps cleanly again.
     assert_eq!(ledger.map(&mut ranges, va), Ok(()));
 }
 
@@ -510,6 +567,11 @@ fn between_batches_copy_after_report_is_allowed_while_batched_copy_before_report
     let host = Range::Address(0x7000_0000);
     let dev = Range::Address(0x7100_0000);
 
+    assert_eq!(ledger.map(&mut ranges, host), Ok(()));
+    assert_eq!(
+        ledger.map_with(&mut ranges, dev, 4096, RegionAccess::ReadOnly),
+        Ok(())
+    );
     assert_eq!(ledger.grant(&mut ranges, 1, host), Ok(()));
     assert_eq!(ledger.grant(&mut ranges, 2, dev), Ok(()));
     // An unawaited copy tagged with batch 1 prevents reporting batch 1 completed.
@@ -942,8 +1004,8 @@ fn guard_region_refuses_read_write_grant_and_map_until_released() {
     assert_eq!(
         ledger.grant(&mut ranges, 1, sub),
         Err(DeviceRuleError {
-            op: "map",
-            rule: Rule::Guard,
+            op: "grant",
+            rule: Rule::Owner,
         })
     );
     assert_eq!(
@@ -1209,5 +1271,130 @@ fn logical_pages_remain_writable_inside_read_only_arena_base() {
             op: "issue",
             rule: Rule::ReadOnly,
         })
+    );
+}
+
+#[test]
+fn unknown_or_forgotten_points_refuse_wait_and_observe_with_unknown() {
+    let mut ledger = DeviceMonitor::new();
+    let ranges = RangeRegistry::new();
+    let s0 = 0x10;
+    let s1 = 0x20;
+
+    // Waiting on or observing an unrecorded point must refuse `Rule::Unknown` rather than
+    // silently succeeding.
+    assert_eq!(
+        ledger.wait(&ranges, s1, 42),
+        Err(DeviceRuleError {
+            op: "wait",
+            rule: Rule::Unknown,
+        })
+    );
+    assert_eq!(
+        ledger.observe(&ranges, 42),
+        Err(DeviceRuleError {
+            op: "observe",
+            rule: Rule::Unknown,
+        })
+    );
+
+    // After recording and forgetting a point, subsequent wait/observe must also refuse `Unknown`.
+    assert_eq!(ledger.record(&ranges, s0, 7), Ok(()));
+    ledger.forget_point(7);
+    assert_eq!(
+        ledger.wait(&ranges, s1, 7),
+        Err(DeviceRuleError {
+            op: "wait",
+            rule: Rule::Unknown,
+        })
+    );
+    assert_eq!(
+        ledger.observe(&ranges, 7),
+        Err(DeviceRuleError {
+            op: "observe",
+            rule: Rule::Unknown,
+        })
+    );
+}
+
+#[test]
+fn grow_refuses_when_cleared_table_entry_was_not_observed_passed() {
+    let mut ledger = DeviceMonitor::new();
+    let mut ranges = RangeRegistry::new();
+    let s0 = 0x10;
+    let arena = 0x5000_0000;
+    let unit = 0x8000_0000;
+    let unit_range = Range::Address(unit);
+
+    // Map unit, write an entry naming it on s0, and observe that write so `dtbl` names `unit`.
+    assert_eq!(ledger.map(&mut ranges, unit_range), Ok(()));
+    assert_eq!(
+        ledger.entry(&ranges, s0, arena, (0, 0, 0), Some(unit)),
+        Ok(())
+    );
+    assert_eq!(ledger.record(&ranges, s0, 1), Ok(()));
+    assert_eq!(ledger.observe(&ranges, 1), Ok(()));
+
+    // Clear the host entry and give back the unit WITHOUT observing the clearing write on s0:
+    // `dtbl` still names `unit`, so regrowing (`map`) MUST refuse `Rule::Table` (no fabricated
+    // `Pass`!).
+    assert_eq!(ledger.entry(&ranges, s0, arena, (0, 0, 0), None), Ok(()));
+    assert_eq!(ledger.release(&mut ranges, unit_range), Ok(()));
+    assert_eq!(ledger.unmap(&mut ranges, unit_range, false), Ok(()));
+    assert_eq!(
+        ledger.map(&mut ranges, unit_range),
+        Err(DeviceRuleError {
+            op: "grow",
+            rule: Rule::Table,
+        })
+    );
+
+    // Once a point behind the clearing write is genuinely observed, regrowing succeeds.
+    assert_eq!(ledger.record(&ranges, s0, 2), Ok(()));
+    assert_eq!(ledger.observe(&ranges, 2), Ok(()));
+    assert_eq!(ledger.map(&mut ranges, unit_range), Ok(()));
+}
+
+#[test]
+fn sub_slice_grant_requires_owned_parent_span_and_blocks_parent_unmap_while_leased() {
+    let mut ledger = DeviceMonitor::new();
+    let mut ranges = RangeRegistry::new();
+    let base = 0xc000_0000u64;
+    let sub1 = Range::Address(base + 0x1000);
+    let sub2 = Range::Address(base + 0x2000);
+
+    assert_eq!(
+        ledger.map_with(
+            &mut ranges,
+            Range::Address(base),
+            0x10_0000,
+            RegionAccess::ReadWrite
+        ),
+        Ok(())
+    );
+    assert_eq!(ledger.grant(&mut ranges, 1, sub1), Ok(()));
+
+    // Once the parent region is released (`Retiring`), no new sub-slice lease may be granted.
+    assert_eq!(ledger.release(&mut ranges, Range::Address(base)), Ok(()));
+    assert_eq!(
+        ledger.grant(&mut ranges, 2, sub2),
+        Err(DeviceRuleError {
+            op: "grant",
+            rule: Rule::Owner,
+        })
+    );
+
+    // Unmapping the parent while `sub1`'s lease lives must refuse `Rule::Leased`.
+    assert_eq!(
+        ledger.unmap(&mut ranges, Range::Address(base), false),
+        Err(DeviceRuleError {
+            op: "unmap",
+            rule: Rule::Leased,
+        })
+    );
+    assert_eq!(ledger.return_lease(&ranges, 1), Ok(()));
+    assert_eq!(
+        ledger.unmap(&mut ranges, Range::Address(base), false),
+        Ok(())
     );
 }

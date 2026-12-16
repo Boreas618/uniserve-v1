@@ -1550,13 +1550,17 @@ mod tests {
         let dst_rw_addr = 0x6000_0000u64;
         let len = 16 * 1024usize;
 
-        // Register real `AddressSpace` regions (RO source + RO kernel VA + RW write alias).
+        // Register real `AddressSpace` regions (RO source + RO kernel VA + RW write alias) and
+        // trace their explicit mappings.
         let src_region =
             Region::map(DeviceId(0), src_addr, len, RegionAccess::ReadOnly).expect("map src RO");
+        crate::trace::map(crate::trace::Range::Address(src_addr));
         let dst_ro_region =
             Region::map(DeviceId(1), dst_ro_addr, len, RegionAccess::ReadOnly).expect("map dst RO");
+        crate::trace::map(crate::trace::Range::Address(dst_ro_addr));
         let dst_rw_region = Region::map(DeviceId(1), dst_rw_addr, len, RegionAccess::ReadWrite)
             .expect("map dst RW");
+        crate::trace::map(crate::trace::Range::Address(dst_rw_addr));
 
         let src_owner = Arc::new(());
         let dst_owner = Arc::new(());
@@ -1685,8 +1689,10 @@ mod tests {
         let seg_b_addr = seg_a_addr + seg_len as u64;
         let seg_a =
             Region::map(DeviceId(1), seg_a_addr, seg_len, RegionAccess::ReadWrite).expect("seg A");
+        crate::trace::map(crate::trace::Range::Address(seg_a_addr));
         let seg_b =
             Region::map(DeviceId(1), seg_b_addr, seg_len, RegionAccess::ReadOnly).expect("seg B");
+        crate::trace::map(crate::trace::Range::Address(seg_b_addr));
         let shared_owner = Arc::new(());
         // SAFETY: synthetic pure-CPU ranges mapped in `AddressSpace` above; never dereferenced.
         let seg_a_lease = unsafe {
@@ -1809,6 +1815,11 @@ mod tests {
         drop(seg_a_lease);
         drop(dst_rw_base);
         drop(src_base);
+        for addr in [seg_b_addr, seg_a_addr, dst_rw_addr, dst_ro_addr, src_addr] {
+            let range = crate::trace::Range::Address(addr);
+            crate::trace::release(range);
+            crate::trace::unmap(range);
+        }
         seg_b.retire_and_unmap().expect("unmap seg B");
         seg_a.retire_and_unmap().expect("unmap seg A");
         dst_rw_region.retire_and_unmap().expect("unmap dst RW");

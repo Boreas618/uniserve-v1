@@ -487,14 +487,15 @@ mod tests {
     /// A batch that carries a page move and nothing else, as a batch with no rows does: its
     /// report needs a point behind the move that the host observed.
     const MOVE: &str = "\
-issue t=1 s=0x10 rank=0.0 batch=1 range=page:1:0 w=0 fill=0 move=1 lease=-
-issue t=2 s=0x10 rank=0.0 batch=1 range=page:1:4096 w=1 fill=1 move=1 lease=-
+issue t=1 s=0x10 rank=- batch=0 range=page:1:0 w=1 fill=1 move=0 lease=-
+issue t=2 s=0x10 rank=0.0 batch=1 range=page:1:0 w=0 fill=0 move=1 lease=-
+issue t=3 s=0x10 rank=0.0 batch=1 range=page:1:4096 w=1 fill=1 move=1 lease=-
 ";
 
     #[test]
     fn a_batch_reported_before_its_move_was_observed_is_refused() {
         let (ledger, _) = check(
-            &records(&format!("{MOVE}report t=3 rank=0.0 batch=1\n")),
+            &records(&format!("{MOVE}report t=4 rank=0.0 batch=1\n")),
             None,
         )
         .unwrap();
@@ -506,7 +507,7 @@ issue t=2 s=0x10 rank=0.0 batch=1 range=page:1:4096 w=1 fill=1 move=1 lease=-
     #[test]
     fn a_batch_reported_once_a_point_behind_its_move_was_observed_is_taken() {
         let text =
-            format!("{MOVE}record t=3 s=0x10 p=7\nobserve t=4 p=7\nreport t=5 rank=0.0 batch=1\n");
+            format!("{MOVE}record t=4 s=0x10 p=7\nobserve t=5 p=7\nreport t=6 rank=0.0 batch=1\n");
         let (ledger, _) = check(&records(&text), None).unwrap();
         assert_eq!(ledger.refusals(), 0, "{}", describe(&ledger, 3));
     }
@@ -561,11 +562,12 @@ issue t=5 s=0x10 rank=0.0 batch=1 range=page:1:0 w=0 fill=0 move=0 lease=-
         let text = "\
 map t=1 range=addr:0x1000
 grant t=2 l=3 range=addr:0x1000
-entry t=3 s=0x10 e=0.1.0 unit=addr:0x8000
-issue t=4 s=0x10 rank=- batch=0 range=addr:0x1000 w=1 fill=0 move=0 tables=1 lease=3
-entry t=5 s=0x10 e=0.1.0 unit=-
-release t=6 range=addr:0x8000
-unmap t=7 range=addr:0x8000
+map t=3 range=addr:0x8000
+entry t=4 s=0x10 e=0.1.0 unit=addr:0x8000
+issue t=5 s=0x10 rank=- batch=0 range=addr:0x1000 w=1 fill=0 move=0 tables=1 lease=3
+entry t=6 s=0x10 e=0.1.0 unit=-
+release t=7 range=addr:0x8000
+unmap t=8 range=addr:0x8000
 ";
         let (ledger, _) = check(&records(text), None).unwrap();
         assert_eq!(ledger.refusals(), 1, "{}", describe(&ledger, 3));
@@ -574,8 +576,8 @@ unmap t=7 range=addr:0x8000
 
         // Once the step's point was observed, the give-back is in order.
         let observed = text.replace(
-            "release t=6",
-            "record t=5 s=0x10 p=9\nobserve t=5 p=9\nrelease t=6",
+            "release t=7",
+            "record t=6 s=0x10 p=9\nobserve t=6 p=9\nrelease t=7",
         );
         let (ledger, _) = check(&records(&observed), None).unwrap();
         assert_eq!(ledger.refusals(), 0, "{}", describe(&ledger, 3));
@@ -642,13 +644,17 @@ observe t=12 p=1
 observe t=13 p=2
 entry t=14 s=0x10 arena=addr:0x5000 e=0.0.0 unit=-
 entry t=15 s=0x20 arena=addr:0x6000 e=0.0.0 unit=-
-release t=16 range=addr:0x8000
-unmap t=17 range=addr:0x8000
-map t=18 range=addr:0x8000
-entry t=19 s=0x20 arena=addr:0x6000 e=0.0.0 unit=addr:0x8000
-issue t=20 s=0x20 rank=- batch=0 range=addr:0x2000 w=1 fill=0 move=0 tables=1 lease=2
-record t=21 s=0x20 p=3
-observe t=22 p=3
+record t=16 s=0x10 p=3
+record t=17 s=0x20 p=4
+observe t=18 p=3
+observe t=19 p=4
+release t=20 range=addr:0x8000
+unmap t=21 range=addr:0x8000
+map t=22 range=addr:0x8000
+entry t=23 s=0x20 arena=addr:0x6000 e=0.0.0 unit=addr:0x8000
+issue t=24 s=0x20 rank=- batch=0 range=addr:0x2000 w=1 fill=0 move=0 tables=1 lease=2
+record t=25 s=0x20 p=5
+observe t=26 p=5
 ";
         let mut steps = Vec::new();
         let (ledger, _) = check(&records(text), Some(&mut steps)).unwrap();
@@ -838,21 +844,29 @@ unmap t=11 range=addr:0x1000
         assert!(!model.faulted());
     }
 
-    /// Virtual-address reuse between untracked allocations (implicit `follow`) and explicit
-    /// tracked mappings (`map`/`release`/`unmap`) succeeds when old leases have returned, while
-    /// still refusing double explicit `map` (`Rule::Address`) and mapping over a live lease
-    /// (`Rule::Leased`).
+    /// Granting a lease on an unmapped address must be refused (`Rule::Owner`), while explicit
+    /// tracked mappings enforce double-map (`Rule::Address`) and unmap-while-leased
+    /// (`Rule::Leased`) across VA reuse.
     #[test]
-    fn va_reuse_between_untracked_and_tracked_mappings_enforces_leases_and_double_map() {
-        let clean = "\
+    fn va_reuse_requires_explicit_mapping_and_enforces_leases_and_double_map() {
+        let unmapped = "\
 grant t=1 l=1 range=addr:0x6000
-return t=2 l=1
-map t=3 range=addr:0x6000
+";
+        let (ledger, _) = check(&records(unmapped), None).unwrap();
+        assert_eq!(ledger.refusals(), 1, "{}", describe(&ledger, 3));
+        assert_eq!(ledger.kept()[0].rule, "Owner");
+
+        let clean = "\
+map t=1 range=addr:0x6000
+grant t=2 l=1 range=addr:0x6000
+return t=3 l=1
 release t=4 range=addr:0x6000
 unmap t=5 range=addr:0x6000
-grant t=6 l=2 range=addr:0x6000
-return t=7 l=2
-map t=8 range=addr:0x6000
+map t=6 range=addr:0x6000
+grant t=7 l=2 range=addr:0x6000
+return t=8 l=2
+release t=9 range=addr:0x6000
+unmap t=10 range=addr:0x6000
 ";
         let (ledger, _) = check(&records(clean), None).unwrap();
         assert_eq!(ledger.refusals(), 0, "{}", describe(&ledger, 3));
@@ -866,8 +880,10 @@ map t=2 range=addr:0x6000
         assert_eq!(ledger.kept()[0].rule, "Address");
 
         let still_leased = "\
-grant t=1 l=1 range=addr:0x6000
-map t=2 range=addr:0x6000
+map t=1 range=addr:0x6000
+grant t=2 l=1 range=addr:0x6000
+release t=3 range=addr:0x6000
+unmap t=4 range=addr:0x6000
 ";
         let (ledger, _) = check(&records(still_leased), None).unwrap();
         assert_eq!(ledger.refusals(), 1, "{}", describe(&ledger, 3));

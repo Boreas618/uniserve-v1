@@ -10,13 +10,13 @@ pub(super) const UNSET_ENTRY: usize = usize::MAX;
 ///
 /// Invariants:
 /// - `unit_addrs.len() == unit_entries.len() == units_seen.len()`, indexed by `model_unit_id`;
-/// - `entry_keys.len() == entry_streams.len()`, indexed by `model_entry_id`.
+/// - `entry_keys` is indexed by `model_entry_id`.
 pub(super) struct TableRegistry {
     units: FastMap<u64, usize>,
     /// Reverse lookup `model_unit_id -> unit_address`.
     unit_addrs: Vec<u64>,
     /// Model table entries that currently name (or recently named) each unit, avoiding O(total
-    /// entries) scans during `pass_cleared_tables` and `unmap(dropped=true)`.
+    /// entries) scans during `unmap(dropped=true)`.
     unit_entries: Vec<FastSet<usize>>,
     /// Per-model-unit flag: whether the arena unit was already seen by an entry, map, or unmap
     /// (the startup `map` of an untouched held unit needs no `Grow`).
@@ -27,8 +27,6 @@ pub(super) struct TableRegistry {
     entries_by_slot: FastMap<(usize, u64, u8, u32), Vec<usize>>,
     /// Reverse lookup `model_entry_id -> (stream_handle, arena, class, slot, position)`.
     entry_keys: Vec<(usize, u64, u8, u32, u32)>,
-    /// Model stream index owning each model table entry, for `pass_cleared_tables`.
-    entry_streams: Vec<usize>,
 }
 
 impl TableRegistry {
@@ -40,7 +38,6 @@ impl TableRegistry {
             units_seen: Vec::new(),
             entries_by_slot: FastMap::default(),
             entry_keys: Vec::new(),
-            entry_streams: Vec::new(),
         }
     }
 
@@ -91,7 +88,6 @@ impl TableRegistry {
     pub(super) fn insert_entry(
         &mut self,
         stream_handle: usize,
-        stream: usize,
         arena: u64,
         (class, slot, position): (u8, u32, u32),
         id: usize,
@@ -101,7 +97,6 @@ impl TableRegistry {
             .entries_by_slot
             .entry((stream_handle, arena, class, slot))
             .or_default();
-        self.entry_streams.push(stream);
         self.entry_keys
             .push((stream_handle, arena, class, slot, position));
         if pos >= positions.len() {
@@ -132,17 +127,8 @@ impl TableRegistry {
         self.entries_by_slot.insert(key, positions);
     }
 
-    pub(super) fn push_entry_metadata(
-        &mut self,
-        stream_id: usize,
-        key: (usize, u64, u8, u32, u32),
-    ) {
-        self.entry_streams.push(stream_id);
+    pub(super) fn push_entry_metadata(&mut self, key: (usize, u64, u8, u32, u32)) {
         self.entry_keys.push(key);
-    }
-
-    pub(super) fn entry_stream(&self, entry: usize) -> usize {
-        self.entry_streams[entry]
     }
 
     pub(super) fn entry_key(&self, entry: usize) -> Option<(usize, u64, u8, u32, u32)> {

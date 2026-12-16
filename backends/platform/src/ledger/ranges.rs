@@ -12,10 +12,13 @@ use crate::trace::Range;
 pub(crate) const MAX_UNMAPPED_TOMBSTONES: usize = 4096;
 
 /// Bit flags per model range index (`range_flags[range_id]`).
-pub(super) const FLAG_FOLLOWED: u8 = 1 << 0;
-pub(super) const FLAG_IMPLICIT_FOLLOWED: u8 = 1 << 1;
-pub(super) const FLAG_WRITTEN: u8 = 1 << 2;
-pub(super) const FLAG_UNOBSERVED_WRITE: u8 = 1 << 3;
+///
+/// - `FLAG_MAPPED`: this range is currently mapped in `DeviceModel` (via an explicit `map` /
+///   `map_with`, or as a sub-slice derived from an already explicitly mapped `Owned` parent span).
+/// - `FLAG_SUBSLICE`: this range is a sub-slice address strictly inside an explicitly mapped
+///   parent region span `[base, end)`, released and unmapped when its parent region unmaps.
+pub(super) const FLAG_MAPPED: u8 = 1 << 0;
+pub(super) const FLAG_SUBSLICE: u8 = 1 << 1;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MapState {
@@ -38,8 +41,7 @@ pub struct RangeRegistry {
     page_ranges: FastMap<(u64, u32), FastMap<u64, usize>>,
     /// Reverse lookup `model_range_id -> Range`.
     range_keys: Vec<Range>,
-    /// Per-model-range bit flags (`FLAG_FOLLOWED`, `FLAG_IMPLICIT_FOLLOWED`, `FLAG_WRITTEN`,
-    /// `FLAG_UNOBSERVED_WRITE`).
+    /// Per-model-range bit flags (`FLAG_MAPPED`, `FLAG_SUBSLICE`).
     range_flags: Vec<u8>,
     /// Known non-overlapping region spans (`start -> (end, access)`) recorded from `map` /
     /// `remap` / guard declarations so sub-slices resolve to their containing region's access.

@@ -3,8 +3,8 @@
 
 use hlse_core::device::DeviceInput;
 
+use super::DeviceMonitor;
 use super::ranges::RangeRegistry;
-use super::{DeviceMonitor, UNTRACKED_STREAM};
 use crate::trace::Range;
 
 impl DeviceMonitor {
@@ -13,9 +13,6 @@ impl DeviceMonitor {
     /// ledger's reverse tables, while active points and leases resolve from their live maps.
     pub(super) fn describe(&self, ranges: &RangeRegistry, op: &str, input: &DeviceInput) -> String {
         let stream = |id: usize| -> String {
-            if id == UNTRACKED_STREAM {
-                return "untracked".to_owned();
-            }
             self.streams
                 .stream_handle(id)
                 .map_or_else(|| format!("#{id}"), |handle| format!("{handle:#x}"))

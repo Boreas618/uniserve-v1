@@ -132,11 +132,14 @@ impl Drop for LinearMemory {
         }
         // Every lease of the allocation shares its owner, so none is held once it drops. A
         // refused unmap leaks the allocation rather than free memory a use may still address.
-        if let Some(region) = self.region.take()
-            && let Err((region, _)) = region.retire_and_unmap()
-        {
-            region.leak();
-            return;
+        if let Some(region) = self.region.take() {
+            if let Err((region, _)) = region.retire_and_unmap() {
+                region.leak();
+                return;
+            }
+            let range = crate::trace::Range::Address(self.address);
+            crate::trace::release(range);
+            crate::trace::unmap(range);
         }
         let (context, address) = (self.context.clone(), self.address);
         reclaim::defer(move |background| {
@@ -189,6 +192,11 @@ impl DeviceAllocation {
             bytes,
             RegionAccess::ReadWrite,
         )?);
+        crate::trace::map_range(
+            crate::trace::Range::Address(address),
+            bytes as u64,
+            RegionAccess::ReadWrite,
+        );
 
         Ok(Self {
             device,
@@ -594,6 +602,17 @@ impl HostRegistration {
             )?;
         }
 
+        let access = if (flags & sys::CU_MEMHOSTREGISTER_READ_ONLY) != 0 {
+            RegionAccess::ReadOnly
+        } else {
+            RegionAccess::ReadWrite
+        };
+        crate::trace::map_range(
+            crate::trace::Range::Address(pointer.as_ptr() as u64),
+            bytes as u64,
+            access,
+        );
+
         Ok(Self {
             context,
             pointer,
@@ -623,6 +642,9 @@ impl Drop for HostRegistration {
         if reclaim::discarding() {
             return;
         }
+        let range = crate::trace::Range::Address(self.pointer.as_ptr() as u64);
+        crate::trace::release(range);
+        crate::trace::unmap(range);
         let (context, pointer) = (self.context.clone(), self.pointer.as_ptr() as usize);
         reclaim::defer_host(move |background| {
             let unregistered = in_context(context.raw(), |driver| {
@@ -652,9 +674,6 @@ impl Drop for HostRegistration {
 /// free and release to the reclaimer; [`Self::release`] does them at once. Either way the
 /// owner guarantees that no device work still reads or writes the mapping.
 pub struct PeerMapping {
-    device: DeviceId,
-    address: u64,
-    bytes: usize,
     /// The devices granted access, which a change of protection names
     /// again.
     access: Vec<DeviceId>,
@@ -736,9 +755,6 @@ impl PeerMapping {
         range.grant(background, &[device], Protection::ReadWrite)?;
 
         Ok(Self {
-            device,
-            address: range.address(),
-            bytes: total,
             access: vec![device],
             range,
         })
@@ -781,9 +797,6 @@ impl PeerMapping {
         range.grant(background, &devices, protection)?;
 
         Ok(Self {
-            device,
-            address: range.address(),
-            bytes,
             access: devices,
             range,
         })
@@ -798,7 +811,7 @@ impl PeerMapping {
         quiet: &Quiet,
         protection: Protection,
     ) -> Result<()> {
-        let context = PrimaryContext::retain(self.device)?;
+        let context = PrimaryContext::retain(self.device())?;
         let _guard = context.enter()?;
         self.range
             .rebind_access(background, quiet, &self.access, protection)
@@ -826,17 +839,17 @@ impl PeerMapping {
         protection: Protection,
         quiet: &Quiet,
     ) -> Result<()> {
-        if self.device != source.device || self.bytes != source.bytes {
+        if self.device() != source.device() || self.len() != source.len() {
             return Err(Error::invalid(
                 "alias replacement requires one device and byte extent",
             ));
         }
-        let context = PrimaryContext::retain(self.device)?;
+        let context = PrimaryContext::retain(self.device())?;
         let _guard = context.enter()?;
         self.range.remap_from(
             background,
             &source.range,
-            source.address,
+            source.address(),
             &self.access,
             protection,
             quiet,
@@ -902,16 +915,13 @@ impl PeerMapping {
         range.grant(background, &[device], Protection::ReadWrite)?;
 
         Ok(Self {
-            device,
-            address: range.address(),
-            bytes: total,
             access: vec![device],
             range,
         })
     }
 
     pub fn device(&self) -> DeviceId {
-        self.device
+        self.range.device()
     }
 
     /// Devices granted VMM access to this mapping (`cuMemSetAccess`).
@@ -920,11 +930,11 @@ impl PeerMapping {
     }
 
     pub fn address(&self) -> u64 {
-        self.address
+        self.range.address()
     }
 
     pub fn len(&self) -> usize {
-        self.bytes
+        self.range.reserved()
     }
 
     /// Whether the region holds no bytes.

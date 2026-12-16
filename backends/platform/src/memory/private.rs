@@ -1299,12 +1299,19 @@ struct PrivateAllocationInner {
     device_entry: Arc<DeviceEntry>,
     scope: Arc<ScopeEntry>,
     segment_id: usize,
+    address: u64,
     offset: usize,
     aligned_bytes: usize,
 }
 
 impl Drop for PrivateAllocationInner {
     fn drop(&mut self) {
+        // Unmap the traced block before returning its offset to the free list so no concurrent
+        // allocation can reuse the address before teardown is recorded.
+        let range = crate::trace::Range::Address(self.address);
+        crate::trace::release(range);
+        crate::trace::unmap(range);
+
         let empty_segment = {
             let mut region = lock(&self.scope.region);
             let mut take_empty = false;
@@ -1408,12 +1415,19 @@ pub fn allocate(
                 && let Some(offset) = seg.free_list.alloc(aligned)
             {
                 let address = seg.base + offset as u64;
+                drop(region);
+                crate::trace::map_range(
+                    crate::trace::Range::Address(address),
+                    bytes as u64,
+                    crate::regions::RegionAccess::ReadWrite,
+                );
                 return Ok(PrivateAllocation {
                     inner: Arc::new(PrivateAllocationInner {
                         device,
                         device_entry,
                         scope: Arc::clone(&scope),
                         segment_id: seg_id,
+                        address,
                         offset,
                         aligned_bytes: aligned,
                     }),
@@ -1457,7 +1471,7 @@ pub fn allocate(
         let handle = range.create(background, seg_bytes, &prop)?;
         // Physical pages now exist in the driver; count them against NVML immediately.
         reservation.mark_nvml_live();
-        range.reserve(background, seg_bytes, granularity)?;
+        range.reserve_segment(background, seg_bytes, granularity)?;
         range.map(background, 0, seg_bytes, handle)?;
         range.grant(background, &[device], Protection::ReadWrite)?;
         let base = range.address();
@@ -1487,16 +1501,24 @@ pub fn allocate(
         }
     };
 
+    let address = base + offset as u64;
+    crate::trace::map_range(
+        crate::trace::Range::Address(address),
+        bytes as u64,
+        crate::regions::RegionAccess::ReadWrite,
+    );
+
     Ok(PrivateAllocation {
         inner: Arc::new(PrivateAllocationInner {
             device,
             device_entry,
             scope,
             segment_id: seg_id,
+            address,
             offset,
             aligned_bytes: aligned,
         }),
-        address: base + offset as u64,
+        address,
         bytes,
     })
 }

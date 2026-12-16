@@ -1019,15 +1019,14 @@ pub(crate) fn on_region_rebind(start: u64, bytes: u64, access: RegionAccess) {
     }
     let write_remap = file_active && file_wants("remap");
     let mut trace = lock(&process.state);
-    // Implicitly-followed regions (such as `DeviceAllocation::protect` or
-    // `ImportedAllocation::protect`) do not emit a separate `trace::remap` call: emit one here
-    // only when an interior address is already tracked and not explicitly mapped.
-    let emit_implicit_remap = write_remap
-        && trace.ranges.mapping_state(start).is_none()
+    // Regions whose protection changed via `Region::rebind_many` (such as
+    // `DeviceAllocation::protect` or `PeerMapping::protect`) do not emit a separate `trace::remap`
+    // call: emit one here when the region span has tracked addresses.
+    let emit_rebind_remap = write_remap
         && trace
             .ranges
             .has_direct_in(start, start.saturating_add(bytes));
-    if emit_implicit_remap {
+    if emit_rebind_remap {
         write_record(process, &mut trace, "remap", |line| {
             let _ = write!(
                 line,
@@ -1071,10 +1070,25 @@ pub(crate) fn on_region_unmap(start: u64, bytes: u64, access: RegionAccess) {
     }
 }
 
-/// States that `range` was mapped for a new holder. A range a pool gave out before and took back
-/// without unmapping it (a freed block given out again) is stated unmapped first, so the model
-/// checks that no lease of its previous holder lives.
+/// States that `range` was mapped for a new holder, resolving its span and access permission from
+/// the live region permission map (`crate::regions`) when present.
 pub fn map(range: Range) {
+    let Range::Address(address) = range else {
+        return;
+    };
+    let (bytes, access) = match crate::regions::lookup(address) {
+        Some((start, span_bytes, access)) => {
+            (if start == address { span_bytes } else { 0 }, access)
+        }
+        None => (0, RegionAccess::ReadWrite),
+    };
+    map_range(range, bytes, access);
+}
+
+/// States that `range` spanning `bytes` with `access` was mapped for a new holder (used by
+/// allocation owners such as `PinnedBuffer`, `HostRegistration`, `PrivateAllocation`, and
+/// `VirtualRange` that know their exact span and access permission directly).
+pub(crate) fn map_range(range: Range, bytes: u64, access: RegionAccess) {
     let Range::Address(address) = range else {
         return;
     };
@@ -1083,12 +1097,6 @@ pub fn map(range: Range) {
     if !file_active && !run_ledger {
         return;
     }
-    let (bytes, access) = match crate::regions::lookup(address) {
-        Some((start, span_bytes, access)) => {
-            (if start == address { span_bytes } else { 0 }, access)
-        }
-        None => (0, RegionAccess::ReadWrite),
-    };
     let write_unmap = file_active && file_wants("unmap");
     let write_map = file_active && file_wants("map");
     let mut trace = lock(&process.state);

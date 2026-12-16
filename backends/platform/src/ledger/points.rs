@@ -8,11 +8,10 @@ use super::{FastMap, FastSet};
 /// together with live traced points, observed point ids, and per-stream queues of overwritten
 /// points waiting to be swept by a later observation.
 ///
-/// Invariant: `stream_handles.len() == retiring_by_stream.len()`, with index `0` reserved for
-/// [`super::UNTRACKED_STREAM`].
+/// Invariant: `stream_handles.len() == retiring_by_stream.len()`.
 pub(super) struct StreamPoints {
     streams: FastMap<usize, usize>,
-    /// Reverse lookup `model_stream_id -> stream_handle` (`[0]` reserved for `UNTRACKED_STREAM`).
+    /// Reverse lookup `model_stream_id -> stream_handle`.
     stream_handles: Vec<usize>,
     /// Live process point id -> `(model_point_id, model_stream_id)`.
     points: FastMap<u64, (usize, usize)>,
@@ -28,10 +27,10 @@ impl StreamPoints {
     pub(super) fn new() -> Self {
         Self {
             streams: FastMap::default(),
-            stream_handles: vec![0],
+            stream_handles: Vec::new(),
             points: FastMap::default(),
             observed_points: FastSet::default(),
-            retiring_by_stream: vec![VecDeque::new()],
+            retiring_by_stream: Vec::new(),
         }
     }
 
