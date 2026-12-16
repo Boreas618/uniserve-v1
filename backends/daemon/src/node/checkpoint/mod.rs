@@ -804,9 +804,13 @@ pub(crate) async fn exec(
     // accepted compute request is registered before pausing active streams.
     let _accepting = connections.stop_accepting().await;
     // Pause in-flight compute streams at clean event boundaries while engines and sockets are
-    // still live, then flush any outbound socket writes before freezing `Connections`.
-    let streams = active_streams.pause_all().await;
-    let resume_streams = streams.clone();
+    // still live, wrapped in an RAII guard so any early failure or cancellation resumes them
+    // automatically unless disarmed once the successor takes over.
+    let mut pause_guard = Some(active_streams.pause_guard().await);
+    let streams = pause_guard
+        .as_ref()
+        .map(|guard| guard.snapshots().to_vec())
+        .unwrap_or_default();
     let outcome = async {
         connections.flush_outbound().await;
         // Then the drivers of the running jobs, whose records go over with their streams, and
@@ -950,7 +954,7 @@ pub(crate) async fn exec(
         // its backlog until the successor accepts it.
         let request_address = control.request_address();
         for (_, client) in &controlled {
-            client.attach(request_address);
+            client.attach_to_async(request_address, None).await;
         }
         let t_encode = std::time::Instant::now();
         let mut checkpoint_bytes = 0usize;
@@ -988,6 +992,9 @@ pub(crate) async fn exec(
                 if let Err(error) = successor.pass() {
                     warn!("the successor serves, not as the shell's serving process: {error:#}");
                 }
+                if let Some(guard) = pause_guard.take() {
+                    let _ = guard.disarm();
+                }
                 succession::end(0)
             }
             Err(CheckpointError { error, storage }) => {
@@ -1000,7 +1007,7 @@ pub(crate) async fn exec(
         }
     }
     .await;
-    active_streams.resume_paused(resume_streams);
+    drop(pause_guard);
     outcome
 }
 
@@ -1273,7 +1280,7 @@ pub(crate) fn exec_member(
     let proposal = CheckpointOffer::Member(MemberProposal {
         format: FORMATS.newest(),
         versions: proto::ENGINE_INTERFACE,
-        storage: local.claims.version(),
+        storage: local.storage_version(),
         config: config_printed,
         host: node.clone(),
     });
@@ -1288,7 +1295,7 @@ pub(crate) fn exec_member(
 
     // The storage server passes itself on while the independent renewal thread holds the member's
     // lease continuously.
-    let told = successor.switch_storage(|channel| local.claims.switch_storage(channel));
+    let told = successor.switch_storage(|channel| local.switch_storage(channel));
     let switched = match told {
         Ok(Some(told)) => successor.storage_switched(told.recv()),
         Ok(None) => Ok(()),
@@ -1301,7 +1308,7 @@ pub(crate) fn exec_member(
     // boundary left takes it back first.
     let abandon = |successor: Successor, local: &mut crate::supervision::Local| {
         if let Some(storage) = successor.abandon(&node) {
-            local.claims.take_storage_back(storage);
+            local.take_storage_back(storage);
         }
     };
 
@@ -1327,7 +1334,7 @@ pub(crate) fn exec_member(
             let storage = successor.abandon(&node);
             let state = failure.state.map(|mut state| {
                 if let Some(storage) = storage {
-                    state.local.claims.take_storage_back(storage);
+                    state.local.take_storage_back(storage);
                 }
                 *state
             });

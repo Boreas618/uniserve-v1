@@ -57,6 +57,10 @@ pub(crate) const ADMIN_LISTENER: ListenerId = 1;
 /// whose bytes stay unread for the image that goes on.
 const ACCEPT_GRACE: Duration = Duration::from_secs(2);
 
+/// Bounded per-connection outbound queue depth derived from [`crate::engine::client::EVENT_WINDOW`]
+/// so a stalled client socket applies async backpressure instead of growing memory unboundedly.
+const OUTBOUND_QUEUE_CAPACITY: usize = crate::engine::client::EVENT_WINDOW as usize;
+
 /// Log targets of the daemon's OS connection layer (`--log-level-connections`).
 pub const LOG_TARGETS: &[&str] = &["daemon::connections"];
 
@@ -250,14 +254,21 @@ struct LiveConnection {
     /// A duplicate of the socket's descriptor: what the handover passes on, and what this
     /// image's reader and writer start again from when an exec does not happen.
     fd: OwnedFd,
-    /// The writer's queue: each [`SocketWrite`] the machine handed, in order.
-    outbound: mpsc::UnboundedSender<Outbound>,
+    /// The writer's bounded queue: each [`SocketWrite`] the machine handed, in order.
+    outbound: mpsc::Sender<Outbound>,
+    /// Cancelled when [`Connections`] emits `Output::Close`, instructing the writer to flush
+    /// queued writes and shut down `SHUT_WR` and cancelling any in-flight `drive_accept` call.
+    closed: CancellationToken,
     /// Stops the connection's reader and writer between two system calls for a handover.
     halt: CancellationToken,
     /// The task that runs the reader and, once it ends, waits for the writer.
     io: Option<JoinHandle<Vec<SocketWrite>>>,
     /// The daemon's shutdown, which ends the reader without closing the connection.
     shutdown: CancellationToken,
+    /// Engine generation currently being driven by a `drive_accept` task for this connection,
+    /// preventing duplicate task spawns while keeping `serve_socket` decoupled from async handler
+    /// calls and allowing `restart_engine` to drive the new generation immediately.
+    driving: Option<Launch>,
     /// The unread bytes the last handler call said its frame needs at least
     /// ([`ByteDecision::NeedBytes`]); 0 when any new byte may complete it.
     awaited: usize,
@@ -280,7 +291,6 @@ struct LiveConnection {
 enum Outbound {
     Write(SocketWrite),
     Flush(tokio::sync::oneshot::Sender<()>),
-    Close,
 }
 
 /// Daemon-side connection manager backing [`Connections`] with OS sockets.
@@ -314,16 +324,31 @@ impl Drop for Take {
     }
 }
 
-/// The intake and accept-driving of a [`ConnectionManager`] stopped for a daemon `exec`
-/// ([`ConnectionManager::stop_accepting`]); dropped before the exec's handover, as when the exec
-/// does not happen, it resumes listener intake and wakes buffered connections.
+/// The intake and accept-driving of a [`ConnectionManager`] stopped for a daemon `exec` or
+/// leader switchover ([`ConnectionManager::stop_accepting`]); dropped without [`Self::disarm`],
+/// as when the transition does not happen, it resumes listener intake and wakes buffered
+/// connections.
 pub(crate) struct AcceptStop {
     manager: Arc<ConnectionManager>,
     accept_write: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
+    disarmed: bool,
+}
+
+impl AcceptStop {
+    /// Consumes this guard without resuming listener intake or driving buffered connections (used
+    /// when a planned leader switchover succeeded or entered an ambiguous/shutting-down state).
+    pub(crate) fn disarm(mut self) {
+        self.disarmed = true;
+        drop(self.accept_write.take());
+    }
 }
 
 impl Drop for AcceptStop {
     fn drop(&mut self) {
+        if self.disarmed {
+            drop(self.accept_write.take());
+            return;
+        }
         {
             let mut state = service::lock(&self.manager.state);
             if state.abandon.is_cancelled() {
@@ -388,32 +413,12 @@ impl ManagerState {
     fn step(&mut self, input: Input) -> Vec<Output> {
         self.machine.take(input);
         let mut kept = Vec::new();
-        while let Some(output) = self.machine.next() {
-            match output {
-                Output::Write(write) => {
-                    // A write for a connection whose writer is halted for a handover (before
-                    // `DaemonExecStart` snapshots the machine) is retained under `state` so a
-                    // rollback before `DaemonExecStart` replays it in order without loss.
-                    if let Some(conn) = self.live.get_mut(&write.connection()) {
-                        if conn.halt.is_cancelled() {
-                            conn.halted_writes.push(write);
-                        } else if let Err(mpsc::error::SendError(Outbound::Write(unsent))) =
-                            conn.outbound.send(Outbound::Write(write))
-                        {
-                            conn.halted_writes.push(unsent);
-                        }
-                    }
-                }
-                Output::Close(close) => {
-                    if let Some(conn) = self.live.remove(&close.connection()) {
-                        let _ = conn.outbound.send(Outbound::Close);
-                    }
-                }
-                Output::Fault(fault) => {
-                    debug!(%fault, "the connections machine refused an input");
-                    kept.push(Output::Fault(fault));
-                }
-                other => kept.push(other),
+        let mut overflowed = Vec::new();
+        self.drain_machine_outputs(&mut kept, &mut overflowed);
+        while !overflowed.is_empty() {
+            for fail in std::mem::take(&mut overflowed) {
+                self.machine.take(fail);
+                self.drain_machine_outputs(&mut kept, &mut overflowed);
             }
         }
 
@@ -437,6 +442,56 @@ impl ManagerState {
         kept
     }
 
+    fn drain_machine_outputs(&mut self, kept: &mut Vec<Output>, overflowed: &mut Vec<Input>) {
+        while let Some(output) = self.machine.next() {
+            match output {
+                Output::Write(write) => {
+                    // A write for a connection whose writer is halted for a handover (before
+                    // `DaemonExecStart` snapshots the machine) is retained under `state` so a
+                    // rollback before `DaemonExecStart` replays it in order without loss.
+                    if let Some(conn) = self.live.get_mut(&write.connection()) {
+                        if conn.halt.is_cancelled() {
+                            conn.halted_writes.push(write);
+                        } else {
+                            match conn.outbound.try_send(Outbound::Write(write)) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(Outbound::Write(write))) => {
+                                    warn!(
+                                        conn = write.connection(),
+                                        capacity = OUTBOUND_QUEUE_CAPACITY,
+                                        "outbound write queue full; closing slow connection"
+                                    );
+                                    overflowed.push(write.failed());
+                                }
+                                Err(mpsc::error::TrySendError::Closed(Outbound::Write(unsent))) => {
+                                    if conn.halt.is_cancelled() {
+                                        conn.halted_writes.push(unsent);
+                                    } else {
+                                        overflowed.push(unsent.failed());
+                                    }
+                                }
+                                Err(
+                                    mpsc::error::TrySendError::Full(Outbound::Flush(_))
+                                    | mpsc::error::TrySendError::Closed(Outbound::Flush(_)),
+                                ) => unreachable!("only Outbound::Write is sent here"),
+                            }
+                        }
+                    }
+                }
+                Output::Close(close) => {
+                    if let Some(conn) = self.live.remove(&close.connection()) {
+                        conn.closed.cancel();
+                    }
+                }
+                Output::Fault(fault) => {
+                    debug!(%fault, "the connections machine refused an input");
+                    kept.push(Output::Fault(fault));
+                }
+                other => kept.push(other),
+            }
+        }
+    }
+
     /// The engine generation the machine states alive.
     fn engine(&self) -> Option<Launch> {
         self.machine
@@ -457,6 +512,7 @@ impl ManagerState {
         // next generation's calls see every unread byte.
         for conn in self.live.values_mut() {
             conn.awaited = 0;
+            conn.driving = None;
             // The next generation's handler peeked nothing: its first call hands the whole frame.
             conn.peeked = Vec::new();
         }
@@ -889,6 +945,19 @@ impl ConnectionManager {
         }
     }
 
+    /// Suspends asynchronously until connection `id`'s bounded outbound write queue has capacity
+    /// for another frame, returning `false` if the connection is closed.
+    pub(crate) async fn wait_writable(&self, id: ConnId) -> bool {
+        let outbound = service::lock(&self.state)
+            .live
+            .get(&id)
+            .map(|conn| conn.outbound.clone());
+        let Some(outbound) = outbound else {
+            return false;
+        };
+        outbound.reserve().await.is_ok()
+    }
+
     /// Closes connection `id` through [`Connections`] and shuts down its write half after any
     /// already-queued writes flush.
     pub(crate) fn close_connection(&self, id: ConnId) {
@@ -898,17 +967,20 @@ impl ConnectionManager {
     /// Waits for already-queued outbound bytes on every live socket to flush before `exec` or
     /// shutdown.
     pub(crate) async fn flush_outbound(&self) {
-        let waiters: Vec<tokio::sync::oneshot::Receiver<()>> = {
+        let senders: Vec<mpsc::Sender<Outbound>> = {
             let state = service::lock(&self.state);
             state
                 .live
                 .values()
-                .filter_map(|conn| {
-                    let (tx, rx) = tokio::sync::oneshot::channel();
-                    conn.outbound.send(Outbound::Flush(tx)).ok().map(|()| rx)
-                })
+                .map(|conn| conn.outbound.clone())
                 .collect()
         };
+        let waiters = senders.into_iter().map(|outbound| async move {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            if outbound.send(Outbound::Flush(tx)).await.is_ok() {
+                let _ = rx.await;
+            }
+        });
         let _ = tokio::time::timeout(
             Duration::from_millis(50),
             futures::future::join_all(waiters),
@@ -926,6 +998,7 @@ impl ConnectionManager {
         let mut stop = AcceptStop {
             manager: Arc::clone(self),
             accept_write: None,
+            disarmed: false,
         };
         let _ = intake.wait_for(|(_, outstanding)| *outstanding == 0).await;
         let write_fut = Arc::clone(&self.accept_gate).write_owned();
@@ -1090,10 +1163,17 @@ impl ConnectionManager {
                 }
             }
             None => {
+                let mut overflowed = Vec::new();
                 for (id, writes) in unwritten {
                     if let Some(conn) = state.live.get(&id) {
                         for write in writes {
-                            let _ = conn.outbound.send(Outbound::Write(write));
+                            if let Err(
+                                mpsc::error::TrySendError::Full(Outbound::Write(unsent))
+                                | mpsc::error::TrySendError::Closed(Outbound::Write(unsent)),
+                            ) = conn.outbound.try_send(Outbound::Write(write))
+                            {
+                                overflowed.push(unsent.failed());
+                            }
                         }
                     }
                 }
@@ -1102,8 +1182,17 @@ impl ConnectionManager {
                 // unwritten queue.
                 for conn in state.live.values_mut() {
                     for write in std::mem::take(&mut conn.halted_writes) {
-                        let _ = conn.outbound.send(Outbound::Write(write));
+                        if let Err(
+                            mpsc::error::TrySendError::Full(Outbound::Write(unsent))
+                            | mpsc::error::TrySendError::Closed(Outbound::Write(unsent)),
+                        ) = conn.outbound.try_send(Outbound::Write(write))
+                        {
+                            overflowed.push(unsent.failed());
+                        }
                     }
+                }
+                for fail in overflowed {
+                    let _ = state.step(fail);
                 }
             }
         }
@@ -1113,20 +1202,29 @@ impl ConnectionManager {
     /// without starting another generation (used when another engine joins those that handle the
     /// live one).
     pub(crate) fn drive_pending(self: &Arc<Self>) {
-        let pending_ids: Vec<ConnId> = {
-            let state = service::lock(&self.state);
-            state
+        let pending_ids: Vec<(ConnId, Launch)> = {
+            let mut state = service::lock(&self.state);
+            let Some(generation) = state.engine() else {
+                return;
+            };
+            let ids: Vec<ConnId> = state
                 .live
                 .iter()
-                .filter(|(_, conn)| conn.dialed.is_none())
+                .filter(|(_, conn)| conn.dialed.is_none() && conn.driving != Some(generation))
                 .map(|(&id, _)| id)
                 .filter(|&id| !state.machine.unread(id).is_empty())
-                .collect()
+                .collect();
+            for &id in &ids {
+                if let Some(conn) = state.live.get_mut(&id) {
+                    conn.driving = Some(generation);
+                }
+            }
+            ids.into_iter().map(|id| (id, generation)).collect()
         };
-        for id in pending_ids {
+        for (id, generation) in pending_ids {
             let mgr = Arc::clone(self);
             tokio::spawn(async move {
-                mgr.drive_accept(id).await;
+                mgr.drive_accept(id, generation).await;
             });
         }
     }
@@ -1134,18 +1232,27 @@ impl ConnectionManager {
     /// Resumes accepting pipelined bytes already buffered on `id` after an async streamed
     /// response completes on a keep-alive connection.
     pub(crate) fn drive_if_pending(self: &Arc<Self>, id: ConnId) {
-        let has_unread = {
-            let state = service::lock(&self.state);
-            state
-                .live
-                .get(&id)
-                .is_some_and(|conn| conn.dialed.is_none())
-                && !state.machine.unread(id).is_empty()
+        let spawn_gen = {
+            let mut state = service::lock(&self.state);
+            let Some(generation) = state.engine() else {
+                return;
+            };
+            let ready = !state.machine.unread(id).is_empty()
+                && state
+                    .live
+                    .get(&id)
+                    .is_some_and(|conn| conn.dialed.is_none() && conn.driving != Some(generation));
+            if ready && let Some(conn) = state.live.get_mut(&id) {
+                conn.driving = Some(generation);
+                Some(generation)
+            } else {
+                None
+            }
         };
-        if has_unread {
+        if let Some(generation) = spawn_gen {
             let mgr = Arc::clone(self);
             tokio::spawn(async move {
-                mgr.drive_accept(id).await;
+                mgr.drive_accept(id, generation).await;
             });
         }
     }
@@ -1214,12 +1321,14 @@ impl ConnectionManager {
         shutdown: CancellationToken,
     ) {
         let halt = CancellationToken::new();
-        let (outbound, queue) = mpsc::unbounded_channel::<Outbound>();
+        let closed = CancellationToken::new();
+        let (outbound, queue) = mpsc::channel::<Outbound>(OUTBOUND_QUEUE_CAPACITY);
         let io = tokio::spawn(Arc::clone(self).serve_socket(
             id,
             Socket::of(stream),
             queue,
             halt.clone(),
+            closed.clone(),
             shutdown.clone(),
         ));
         state.live.insert(
@@ -1231,9 +1340,11 @@ impl ConnectionManager {
                 unix,
                 fd,
                 outbound,
+                closed,
                 halt,
                 io: Some(io),
                 shutdown,
+                driving: None,
                 awaited: 0,
                 peeked: Vec::new(),
                 halted_writes: Vec::new(),
@@ -1249,34 +1360,43 @@ impl ConnectionManager {
         };
         let stream = stream_from_fd(conn.fd.try_clone()?, conn.unix)?;
         let halt = CancellationToken::new();
-        let (outbound, queue) = mpsc::unbounded_channel::<Outbound>();
+        let closed = conn.closed.clone();
+        let (outbound, queue) = mpsc::channel::<Outbound>(OUTBOUND_QUEUE_CAPACITY);
         let io = tokio::spawn(Arc::clone(self).serve_socket(
             id,
             Socket::of(stream),
             queue,
             halt.clone(),
+            closed,
             conn.shutdown.clone(),
         ));
         conn.outbound = outbound;
         conn.halt = halt;
         conn.io = Some(io);
+        conn.driving = None;
         Ok(())
     }
 
-    /// Reads connection `id`'s socket into the machine and drives its handler calls, beside a
-    /// writer that writes what the machine hands it, until the peer closes (the connection
-    /// closes), the daemon shuts down, or a handover halts both. Returns the writes a halted
-    /// writer had not written.
+    /// Reads connection `id`'s socket into the machine and schedules its handler calls off the
+    /// read loop, beside a writer that writes what the machine hands it, until the peer closes
+    /// (the connection closes immediately even if an async handler call is in flight), the daemon
+    /// shuts down, or a handover halts both. Returns the writes a halted writer had not written.
     async fn serve_socket(
         self: Arc<Self>,
         id: ConnId,
         socket: Socket,
-        queue: mpsc::UnboundedReceiver<Outbound>,
+        queue: mpsc::Receiver<Outbound>,
         halt: CancellationToken,
+        closed: CancellationToken,
         shutdown: CancellationToken,
     ) -> Vec<SocketWrite> {
-        let writer =
-            tokio::spawn(Arc::clone(&self).write_socket(id, socket.clone(), queue, halt.clone()));
+        let writer = tokio::spawn(Arc::clone(&self).write_socket(
+            id,
+            socket.clone(),
+            queue,
+            halt.clone(),
+            closed,
+        ));
         let mut buf = [0_u8; 8192];
         let ended = loop {
             let readable = tokio::select! {
@@ -1291,8 +1411,9 @@ impl ConnectionManager {
             match socket.try_read(&mut buf) {
                 Ok(0) => break Ended::Closed,
                 // The bytes reach the machine before the reader waits again, so a halt never
-                // finds bytes read and not reported.
-                Ok(n) => self.on_socket_read(id, &buf[..n]).await,
+                // finds bytes read and not reported, and async handler calls run on their own
+                // task so peer FIN/RST is observed immediately instead of being masked.
+                Ok(n) => self.on_socket_read(id, &buf[..n]),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(_) => break Ended::Closed,
             }
@@ -1317,6 +1438,48 @@ impl ConnectionManager {
         }
     }
 
+    /// Writes `write` completely to `socket`, reporting progress after each syscall.
+    /// Returns `Ok(())` once all bytes are written, `Err(Some(rem))` when `halt` cancels
+    /// mid-write, or `Err(None)` on socket write failure/close.
+    async fn write_one(
+        &self,
+        id: ConnId,
+        socket: &Socket,
+        mut write: SocketWrite,
+        halt: &CancellationToken,
+    ) -> Result<(), Option<SocketWrite>> {
+        loop {
+            let ready = tokio::select! {
+                biased;
+                () = halt.cancelled() => return Err(Some(write)),
+                ready = socket.writable() => ready,
+            };
+            let wrote = match ready {
+                Ok(()) => socket.try_write(write.bytes()),
+                Err(error) => Err(error),
+            };
+            match wrote {
+                Ok(0) => {
+                    self.report(id, write.failed());
+                    return Err(None);
+                }
+                Ok(count) => {
+                    let (written, rest) = write.wrote(count);
+                    self.report(id, written);
+                    match rest {
+                        Some(rest) => write = rest,
+                        None => return Ok(()),
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => {
+                    self.report(id, write.failed());
+                    return Err(None);
+                }
+            }
+        }
+    }
+
     /// Writes each [`SocketWrite`] the machine hands connection `id`, reporting every system call's
     /// progress by consuming the write, until the connection closes or a handover halts it
     /// between two system calls. Returns the writes it had not written when halted: the one in
@@ -1325,53 +1488,48 @@ impl ConnectionManager {
         self: Arc<Self>,
         id: ConnId,
         socket: Socket,
-        mut queue: mpsc::UnboundedReceiver<Outbound>,
+        mut queue: mpsc::Receiver<Outbound>,
         halt: CancellationToken,
+        closed: CancellationToken,
     ) -> Vec<SocketWrite> {
         loop {
             let next = tokio::select! {
                 biased;
                 () = halt.cancelled() => return unwritten(None, queue),
-                next = queue.recv() => next,
-            };
-            match next {
-                None => return Vec::new(),
-                Some(Outbound::Flush(done)) => {
-                    let _ = done.send(());
-                }
-                Some(Outbound::Close) => {
+                next = queue.recv() => match next {
+                    Some(item) => item,
+                    None => {
+                        let _ = rustix::net::shutdown(socket.as_fd(), rustix::net::Shutdown::Write);
+                        return Vec::new();
+                    }
+                },
+                () = closed.cancelled() => {
+                    while let Ok(item) = queue.try_recv() {
+                        match item {
+                            Outbound::Flush(done) => {
+                                let _ = done.send(());
+                            }
+                            Outbound::Write(write) => {
+                                match self.write_one(id, &socket, write, &halt).await {
+                                    Ok(()) => {}
+                                    Err(Some(rem)) => return unwritten(Some(rem), queue),
+                                    Err(None) => return Vec::new(),
+                                }
+                            }
+                        }
+                    }
                     let _ = rustix::net::shutdown(socket.as_fd(), rustix::net::Shutdown::Write);
                     return Vec::new();
                 }
-                Some(Outbound::Write(mut write)) => loop {
-                    let ready = tokio::select! {
-                        biased;
-                        () = halt.cancelled() => return unwritten(Some(write), queue),
-                        ready = socket.writable() => ready,
-                    };
-                    let wrote = match ready {
-                        Ok(()) => socket.try_write(write.bytes()),
-                        Err(error) => Err(error),
-                    };
-                    match wrote {
-                        Ok(0) => {
-                            self.report(id, write.failed());
-                            return Vec::new();
-                        }
-                        Ok(count) => {
-                            let (written, rest) = write.wrote(count);
-                            self.report(id, written);
-                            match rest {
-                                Some(rest) => write = rest,
-                                None => break,
-                            }
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                        Err(_) => {
-                            self.report(id, write.failed());
-                            return Vec::new();
-                        }
-                    }
+            };
+            match next {
+                Outbound::Flush(done) => {
+                    let _ = done.send(());
+                }
+                Outbound::Write(write) => match self.write_one(id, &socket, write, &halt).await {
+                    Ok(()) => {}
+                    Err(Some(rem)) => return unwritten(Some(rem), queue),
+                    Err(None) => return Vec::new(),
                 },
             }
         }
@@ -1385,9 +1543,9 @@ impl ConnectionManager {
         }
     }
 
-    async fn on_socket_read(self: &Arc<Self>, id: ConnId, bytes: &[u8]) {
+    fn on_socket_read(self: &Arc<Self>, id: ConnId, bytes: &[u8]) {
         let max_buf = self.max_buffer_bytes.load(Ordering::Relaxed);
-        let oversized = {
+        let should_drive = {
             let mut state = service::lock(&self.state);
             let Some(conn) = state.live.get(&id) else {
                 return;
@@ -1428,7 +1586,7 @@ impl ConnectionManager {
                     });
                 }
                 let _ = state.step(Input::Close { connection: id });
-                true
+                None
             } else {
                 let outputs = state.step(Input::Read {
                     connection: id,
@@ -1437,11 +1595,29 @@ impl ConnectionManager {
                 if let Some(fault) = refusal(&outputs) {
                     warn!(conn = id, %fault, "the connections machine refused received bytes");
                 }
-                false
+                let len = state.machine.unread(id).len();
+                let peek_off = state.machine.peek_off(id);
+                let has_consumer = state.consumer.is_some();
+                let generation = state.engine();
+                if has_consumer
+                    && let Some(generation) = generation
+                    && let Some(conn) = state.live.get_mut(&id)
+                    && conn.driving != Some(generation)
+                    && len >= conn.awaited
+                    && len > peek_off
+                {
+                    conn.driving = Some(generation);
+                    Some(generation)
+                } else {
+                    None
+                }
             }
         };
-        if !oversized {
-            self.drive_accept(id).await;
+        if let Some(generation) = should_drive {
+            let mgr = Arc::clone(self);
+            tokio::spawn(async move {
+                mgr.drive_accept(id, generation).await;
+            });
         }
     }
 
@@ -1450,19 +1626,50 @@ impl ConnectionManager {
     /// the response and the close each take effect once it accepted them, and a decision it
     /// refused (an engine generation it no longer serves) leaves the bytes unread for the next
     /// call.
-    async fn drive_accept(self: &Arc<Self>, id: ConnId) {
+    async fn drive_accept(self: &Arc<Self>, id: ConnId, driving_generation: Launch) {
+        struct DriveGuard<'a> {
+            manager: &'a ConnectionManager,
+            id: ConnId,
+            generation: Launch,
+            armed: bool,
+        }
+        impl Drop for DriveGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed
+                    && let Some(conn) = service::lock(&self.manager.state).live.get_mut(&self.id)
+                    && conn.driving == Some(self.generation)
+                {
+                    conn.driving = None;
+                }
+            }
+        }
+        let mut drive_guard = DriveGuard {
+            manager: self,
+            id,
+            generation: driving_generation,
+            armed: true,
+        };
         loop {
             let Ok(_flight) = Arc::clone(&self.accept_gate).try_read_owned() else {
                 return;
             };
-            let (call, frame, consumer, abandon) = {
+            let (call, frame, consumer, abandon, conn_closed) = {
                 let mut state = service::lock(&self.state);
+                let clear_driving = |state: &mut ManagerState| {
+                    if let Some(conn) = state.live.get_mut(&id)
+                        && conn.driving == Some(driving_generation)
+                    {
+                        conn.driving = None;
+                    }
+                };
                 // A dialed connection's bytes are the package's to read, never a handler's.
                 if !state
                     .live
                     .get(&id)
                     .is_some_and(|conn| conn.dialed.is_none())
                 {
+                    clear_driving(&mut state);
+                    drive_guard.armed = false;
                     return;
                 }
                 let len = state.machine.unread(id).len();
@@ -1470,11 +1677,15 @@ impl ConnectionManager {
                 // as does one whose handler peeked every unread byte: a call would hand it none.
                 let awaited = state.live.get(&id).map_or(0, |conn| conn.awaited);
                 if len == 0 || len < awaited || len <= state.machine.peek_off(id) {
+                    clear_driving(&mut state);
+                    drive_guard.armed = false;
                     return;
                 }
                 // The consumer of the call's own generation: a consumer set later starts the
                 // next generation, which refuses this call's decision.
                 let Some(consumer) = state.consumer.clone() else {
+                    clear_driving(&mut state);
+                    drive_guard.armed = false;
                     return;
                 };
                 let outputs = state.step(Input::AcceptStart {
@@ -1485,39 +1696,53 @@ impl ConnectionManager {
                     Output::Call(call) => Some(call),
                     _ => None,
                 }) else {
+                    clear_driving(&mut state);
+                    drive_guard.armed = false;
                     return;
                 };
                 // The call's frame: what the handler peeked, as far as the call states it kept,
                 // and the call's segment. It leaves the connection while the call is in flight
                 // and returns only when the call answers that it needs more bytes.
-                let mut frame = state
+                let (mut frame, conn_closed) = state
                     .live
                     .get_mut(&id)
-                    .map(|conn| std::mem::take(&mut conn.peeked))
-                    .unwrap_or_default();
+                    .map(|conn| (std::mem::take(&mut conn.peeked), conn.closed.clone()))
+                    .unwrap_or_else(|| (Vec::new(), CancellationToken::new()));
                 frame.truncate(call.peek_off());
                 frame.extend_from_slice(call.bytes());
                 let abandon = state.abandon.clone();
-                (call, frame, consumer, abandon)
+                (call, frame, consumer, abandon, conn_closed)
             };
             let generation = call.generation();
 
-            let decided = tokio::select! {
+            enum CallWait {
+                Abandoned,
+                Closed,
+                Decided(ByteDecision),
+            }
+            let waited = tokio::select! {
                 biased;
-                () = abandon.cancelled() => None,
+                () = abandon.cancelled() => CallWait::Abandoned,
+                () = conn_closed.cancelled() => CallWait::Closed,
                 decision = async {
                     match &consumer {
                         Consumer::Sync(f) => f(id, generation, &frame),
                         Consumer::Async(f) => f(id, generation, frame.clone()).await,
                     }
-                } => Some(decision),
+                } => CallWait::Decided(decision),
             };
-            // An exec abandoned the call: it consumed nothing, and its bytes stay unread without
-            // advancing `peek_off`, so dropping `AcceptStop` before `DaemonExecStart` immediately
-            // re-drives the frame.
-            let Some(decision) = decided else {
-                self.abandon_call(call, frame);
-                return;
+            let decision = match waited {
+                // An exec abandoned the call: it consumed nothing, and its bytes stay unread
+                // without advancing `peek_off`, so dropping `AcceptStop` before `DaemonExecStart`
+                // immediately re-drives the frame.
+                CallWait::Abandoned => {
+                    self.abandon_call(call, frame);
+                    return;
+                }
+                // The connection already closed (`Output::Close` removed it from `live` and
+                // cleared its accept flight in `Connections`); stop immediately.
+                CallWait::Closed => return,
+                CallWait::Decided(decision) => decision,
             };
 
             // What the call decided replaces what the previous one awaited, applied strictly under
@@ -1564,8 +1789,18 @@ impl ConnectionManager {
                         return;
                     }
                     let has_more = {
-                        let state = service::lock(&self.state);
-                        state.live.contains_key(&id) && !state.machine.unread(id).is_empty()
+                        let mut state = service::lock(&self.state);
+                        let more =
+                            state.live.contains_key(&id) && !state.machine.unread(id).is_empty();
+                        if !more {
+                            if let Some(conn) = state.live.get_mut(&id)
+                                && conn.driving == Some(driving_generation)
+                            {
+                                conn.driving = None;
+                            }
+                            drive_guard.armed = false;
+                        }
+                        more
                     };
                     if !has_more {
                         return;
@@ -1700,7 +1935,7 @@ enum Ended {
 /// The writes a halted writer had not written: `current`, then every write still queued.
 fn unwritten(
     current: Option<SocketWrite>,
-    mut queue: mpsc::UnboundedReceiver<Outbound>,
+    mut queue: mpsc::Receiver<Outbound>,
 ) -> Vec<SocketWrite> {
     let mut writes: Vec<SocketWrite> = current.into_iter().collect();
     while let Ok(next) = queue.try_recv() {

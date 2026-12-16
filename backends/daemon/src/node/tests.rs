@@ -1523,3 +1523,119 @@ async fn serving_reannouncement_propagates_updated_host_responses_without_reques
     shutdown.cancel();
     client.detach();
 }
+
+/// When `Connections` refuses a `reply_elsewhere` commit (because `restart_engine` superseded the
+/// call's generation before commit), `Bridge::reply_elsewhere` performs zero outbound dials and
+/// zero compute submissions for the refused call, then dials and delivers strictly once when the
+/// replacement generation commits.
+#[tokio::test(flavor = "multi_thread")]
+async fn reply_elsewhere_defers_dial_and_execution_until_connections_commits() {
+    use tokio::net::TcpListener;
+
+    let home = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let home_address = home.local_addr().unwrap().to_string();
+    let (client, _engine) = scripted_client(1, |_| {
+        vec![proto::request::Event::Finished {
+            reason: proto::request::FinishReason::Stop,
+            stop_reason: None,
+            prompt_tokens: 4,
+            completion_tokens: 1,
+        }]
+    });
+    let mut config = Config::default();
+    config.checkpoint.model = Some(SERVED_MODEL.to_owned());
+    config.service.server.egress = vec![home_address.clone()];
+    let leader = Arc::new(crate::test_support::leader_serving(
+        config,
+        crate::config::ModelKind::Chat,
+        vec![Arc::new(client)],
+    ));
+    let conns = crate::connections::ConnectionManager::new(64 * 1024);
+    let streams = Arc::new(super::responses::ActiveStreams::default());
+    let shutdown = CancellationToken::new();
+    let media =
+        Arc::new(crate::media::Connector::new(&crate::config::MediaConfig::default()).unwrap());
+    let recorder = crate::test_support::recorder();
+    let bridge = super::bridge::Bridge::new(
+        Arc::clone(&leader),
+        recorder,
+        &conns,
+        streams,
+        shutdown.clone(),
+        media,
+    );
+
+    // Wrap the bridge consumer so the first generation's `reply_elsewhere` decision returns only
+    // after `restart_engine()` has invalidated that generation in `Connections`.
+    let inner = bridge.consumer();
+    let conns_for_cb = Arc::clone(&conns);
+    let restarted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    conns.set_consumer(crate::connections::Consumer::Async(Arc::new(
+        move |conn_id, generation, bytes| {
+            let inner = inner.clone();
+            let conns_for_cb = Arc::clone(&conns_for_cb);
+            let restarted = Arc::clone(&restarted);
+            let calls_cb = Arc::clone(&calls_cb);
+            Box::pin(async move {
+                let decision = match inner {
+                    crate::connections::Consumer::Async(f) => f(conn_id, generation, bytes).await,
+                    crate::connections::Consumer::Sync(f) => f(conn_id, generation, &bytes),
+                };
+                calls_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if !restarted.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    // Supersede the call's generation before `Connections` commits it.
+                    conns_for_cb.restart_engine();
+                }
+                decision
+            })
+        },
+    )));
+
+    let (srv, mut req_conn) = tokio::net::UnixStream::pair().unwrap();
+    conns
+        .accept_stream_on(
+            crate::connections::CLIENT_LISTENER,
+            tokio_util::either::Either::Right(srv),
+            shutdown.clone(),
+        )
+        .unwrap();
+    req_conn
+        .write_all(format!("REPLY {home_address}\n").as_bytes())
+        .await
+        .unwrap();
+
+    // Exactly one acknowledgement arrives on the request connection.
+    let mut ack = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(5), req_conn.read_exact(&mut ack))
+        .await
+        .expect("committed generation acknowledges request")
+        .unwrap();
+    assert_eq!(&ack, b"ACK\n");
+
+    // Exactly one outbound dial delivers the response to `home`.
+    let (mut delivered, _) = tokio::time::timeout(Duration::from_secs(5), home.accept())
+        .await
+        .expect("committed generation dials home once")
+        .unwrap();
+    let mut body = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), delivered.read_to_end(&mut body))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&body), "PREAMBLE\nEVENT\nDONE\n");
+
+    // Both generations ran `HandleBytes`, yet no second dial ever arrives at `home`.
+    assert!(
+        calls.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "expected both stale and replacement generations to run HandleBytes"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), home.accept())
+            .await
+            .is_err(),
+        "refused generation must never dial reply_to.address"
+    );
+    shutdown.cancel();
+}

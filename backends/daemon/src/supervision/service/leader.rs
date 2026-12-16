@@ -33,7 +33,7 @@ pub(crate) fn serve_leader(start: LeaderStart, stop: &mut Stop) -> anyhow::Resul
             .address
             .map(|address| address.to_string())
             .unwrap_or_default(),
-        storage_tcp: local.claims.current_endpoint().unwrap_or_default(),
+        storage_tcp: local.current_storage_endpoint().unwrap_or_default(),
     }];
     nodes.extend(members.iter().map(Membership::node));
     nodes.sort_by_key(|node| node.node_rank);
@@ -813,7 +813,7 @@ impl LeaderService {
                     let result = match self.members.iter().find(|member| member.host == target) {
                         Some(member) => Ok(SwitchoverTarget {
                             address: member.address.clone(),
-                            peer_secret: self.local.claims.current_peer_secret().map(|s| s.0),
+                            peer_secret: self.local.current_peer_secret().map(|s| s.0),
                         }),
                         None => Err(anyhow::anyhow!(
                             "target node {target} is not currently joined to this leader"
@@ -927,13 +927,13 @@ impl LeaderService {
                     self.switchover = None;
                 }
                 SwitchoverOp::SwitchStorage { channel, reply } => {
-                    let _ = reply.send(self.local.claims.switch_storage(channel));
+                    let _ = reply.send(self.local.switch_storage(channel));
                 }
                 SwitchoverOp::TakeStorageBack(storage) => {
-                    self.local.claims.take_storage_back(*storage);
+                    self.local.take_storage_back(*storage);
                 }
                 SwitchoverOp::BeginStopping => {
-                    self.local.claims.begin_stopping();
+                    self.local.begin_stopping();
                 }
                 SwitchoverOp::MemberExec {
                     image,
@@ -1055,7 +1055,7 @@ impl LeaderService {
                     // one again: the node's Storage Server writes its newest image format, and
                     // the node's claim speaks the newest version this image and its Storage
                     // Server share, from now on.
-                    self.local.claims.commit();
+                    self.local.commit_storage();
                     for member in &mut self.members {
                         if !member.supports_exec {
                             continue;
@@ -1309,11 +1309,11 @@ impl LeaderService {
                 let mut claim = claim.clone();
                 let _ = claim
                     .storage
-                    .get_or_insert_with(|| self.local.claims.default_storage_settings());
+                    .get_or_insert_with(|| self.local.default_storage_settings());
                 // Every node's server admits the deployment's other hosts by the one secret the
                 // leader issues for the deployment.
                 if claim.peer_secret.is_empty() {
-                    match self.local.claims.peer_secret() {
+                    match self.local.peer_secret() {
                         Ok(secret) => claim.peer_secret = secret.0.to_vec(),
                         Err(error) => return Err(failed(request, format!("{error:#}"))),
                     }

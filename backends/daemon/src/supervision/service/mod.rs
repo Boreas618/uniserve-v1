@@ -45,10 +45,9 @@ use proto::process::refusal::Reason;
 use proto::process::{
     self, Downstream, Event, Exited, Forwarded, FromMember, HandoverDone, HandoverPart,
     HandoverReply, HandoverStatus, Heartbeat, Hello, Interface, LeaderExec, MemberExec,
-    MemberExecCommit, MemberExecReply, MemberExecRollback, Node, NodeSpans, NodesKnown,
-    PendingExpired, Redirect, Refusal, Released, Renewal, Replied, Reply, Request, SourceCopied,
-    Spawned, Stopped, StorageConfigured, ToMember, TransfersThrottled, Unnumbered, Unserved,
-    Upstream, UsageReport, Welcome, downstream, event, from_member, hello, reply, request,
+    MemberExecCommit, MemberExecReply, MemberExecRollback, Node, NodeSpans, NodesKnown, Redirect,
+    Refusal, Released, Renewal, Replied, Reply, Request, SourceCopied, Spawned, Stopped, ToMember,
+    Unnumbered, Unserved, Upstream, Welcome, downstream, event, from_member, hello, reply, request,
     to_member, upstream,
 };
 use service::{Checkpointable as _, Connection, FdTable, Listener, ListenerSnapshot, Waker};
@@ -67,6 +66,9 @@ mod checkpoint;
 mod collective;
 mod leader;
 mod renewal;
+mod storage_ops;
+
+use storage_ops::{QueuedStorage, StorageOutcome, StorageQueue};
 
 pub(crate) use checkpoint::{
     Ended, LocalSnapshot, Refused, ServiceSnapshot, StoppedService, restore,
@@ -99,7 +101,7 @@ impl Stop {
 /// of this node.
 pub(crate) struct Local {
     pub(crate) supervisor: Supervisor,
-    pub(crate) claims: StorageNode,
+    storage: StorageQueue,
     /// This node's address other nodes reach; `None` on a single node.
     pub(crate) address: Option<IpAddr>,
     /// Cached end-sorted span snapshots so multi-page `Spans` queries read the daemon and
@@ -113,6 +115,9 @@ pub(crate) struct Local {
     /// serves, or refused with why it did not start ([`Local::settled`]). Empty but while the
     /// server starts, which no handover to the daemon's successor passes ([`StorageNode::handoff`]).
     awaiting: Vec<(storage::Claimant, Requester, u64, process::Claim)>,
+    /// Replies produced synchronously when queuing a storage op failed (e.g. `admit` error),
+    /// drained on the next [`Local::settled`] pass.
+    storage_replies: Vec<(Requester, Reply)>,
     /// Path to the node GPU registration lock file (`gpus::node()` in production; isolated per
     /// daemon in tests).
     gpus_path: std::path::PathBuf,
@@ -128,12 +133,105 @@ impl Local {
     ) -> Self {
         Self {
             supervisor,
-            claims,
+            storage: StorageQueue::new(claims),
             address,
             span_pager: service::span::SpanCursor::new(),
             descriptions: crate::supervision::describe::Descriptions::default(),
             awaiting: Vec::new(),
+            storage_replies: Vec::new(),
             gpus_path: super::gpus::node(),
+        }
+    }
+
+    /// Whether this node's local state can checkpoint now: no supervised spawns or off-thread
+    /// storage operations are in flight or queued.
+    pub(crate) fn can_checkpoint(&self) -> bool {
+        self.supervisor.can_checkpoint() && self.storage.is_idle()
+    }
+
+    /// The deployment this node serves.
+    pub(crate) fn deployment(&self) -> &str {
+        &self.storage.meta().deployment
+    }
+
+    /// Negotiated Storage Server protocol version, if a claim has been established.
+    pub(crate) fn storage_version(&self) -> Option<u32> {
+        self.storage.meta().version
+    }
+
+    /// Current TCP endpoint of this node's Storage Server, when already serving peers.
+    pub(super) fn current_storage_endpoint(&self) -> Option<String> {
+        self.storage.meta().current_endpoint.clone()
+    }
+
+    /// Deployment peer secret if already issued or received.
+    pub(super) fn current_peer_secret(&self) -> Option<storage::protocol::PeerSecret> {
+        self.storage.meta().peer_secret
+    }
+
+    /// Default Storage Server settings in wire form.
+    pub(super) fn default_storage_settings(&self) -> proto::process::StorageSettings {
+        self.storage.meta().default_settings.clone()
+    }
+
+    /// Deployment peer secret, issuing a fresh 32-byte random secret if not yet set.
+    pub(super) fn peer_secret(&mut self) -> anyhow::Result<storage::protocol::PeerSecret> {
+        self.storage.peer_secret()
+    }
+
+    /// Suppresses Storage Server child restarts during shutdown without blocking the service loop.
+    pub(super) fn begin_stopping(&mut self) {
+        self.storage.begin_stopping();
+    }
+
+    /// Commits this node's Storage Server and claim connection to the running image.
+    pub(super) fn commit_storage(&mut self) {
+        self.storage.enqueue(QueuedStorage::Commit);
+        let immediate = self
+            .storage
+            .pump(&mut self.awaiting, self.supervisor.has_idle_retained_gpus());
+        self.storage_replies.extend(immediate);
+    }
+
+    /// Switches the node's Storage Server over to a successor process; refuses while a storage
+    /// operation is running off-thread.
+    pub(crate) fn switch_storage(
+        &mut self,
+        channel: std::os::unix::net::UnixStream,
+    ) -> anyhow::Result<Option<Receiver<Result<(), String>>>> {
+        let claims = self.storage.claims_mut().context(
+            "a storage operation is in flight: the daemon switches storage once it finishes",
+        )?;
+        claims.switch_storage(channel)
+    }
+
+    /// Takes back the Storage Server returned by a successor that did not proceed.
+    pub(crate) fn take_storage_back(&mut self, storage: storage_server::Storage) {
+        if let Some(claims) = self.storage.claims_mut() {
+            claims.take_storage_back(storage);
+            self.storage.refresh_meta();
+        } else {
+            // Unreachable in practice because `switch_storage` requires idle storage; if ever
+            // called while busy, finish the worker before reclaiming storage.
+            let _ = self.storage.finish_blocking();
+            if let Some(claims) = self.storage.claims_mut() {
+                claims.take_storage_back(storage);
+                self.storage.refresh_meta();
+            }
+        }
+    }
+
+    /// Adopts leader storage settings and peer secret when a member promotes to leader.
+    pub(crate) fn promote_storage_to_leader(
+        &mut self,
+        peer_secret: Option<[u8; 32]>,
+        settings: storage::Settings,
+        remote_pages: bool,
+        address: Option<IpAddr>,
+    ) {
+        if let Some(claims) = self.storage.claims_mut() {
+            claims.promote_to_leader(peer_secret, settings, remote_pages, address);
+            self.storage.refresh_meta();
         }
     }
 
@@ -148,17 +246,29 @@ impl Local {
     ///
     /// # Errors
     ///
-    /// Fails when a descriptor cannot be made. The supervisor then keeps every process, and the
-    /// claims are restored from their snapshot so the service goes on serving them.
+    /// Fails when a descriptor cannot be made or a storage operation is still in flight. The
+    /// supervisor then keeps every process, and the claims are restored from their snapshot so the
+    /// service goes on serving them.
     fn checkpoint_in_place(&mut self, fds: &mut FdTable) -> anyhow::Result<LocalSnapshot> {
-        let claims = self.claims.checkpoint_in_place(fds)?;
+        anyhow::ensure!(
+            self.storage.is_idle(),
+            "a storage operation is in flight: the daemon checkpoints once it finishes"
+        );
+        let claims_node = self
+            .storage
+            .claims_mut()
+            .context("storage slot not idle at checkpoint")?;
+        let claims = claims_node.checkpoint_in_place(fds)?;
         let processes = match self.supervisor.checkpoint_in_place(fds) {
             Ok(snap) => snap,
             Err(error) => {
                 let node = self.supervisor.host().to_owned();
-                let storage = self.claims.take_switched_storage();
+                let storage = claims_node.take_switched_storage();
                 match StorageNode::restore_with_storage(claims, fds, node, self.address, storage) {
-                    Ok(claims) => self.claims = claims,
+                    Ok(restored) => {
+                        *claims_node = restored;
+                        self.storage.refresh_meta();
+                    }
                     Err(again) => {
                         return Err(anyhow::Error::new(error).context(format!(
                             "checkpointing the processes; the claims could not be restored: \
@@ -181,7 +291,10 @@ impl Local {
     /// hosts are bound there, and its Storage Server is reached there.
     fn reach(&mut self, address: IpAddr) {
         self.address = Some(address);
-        self.claims.reach(address);
+        if let Some(claims) = self.storage.claims_mut() {
+            claims.reach(address);
+            self.storage.refresh_meta();
+        }
     }
 
     /// Restores [`Local`] from [`LocalSnapshot`] and `fds`, with `storage`, the storage server
@@ -200,24 +313,30 @@ impl Local {
         let claims =
             StorageNode::restore_with_storage(snap.claims, fds, host, snap.address, storage)?;
         let mut local = Self::new(supervisor, claims, snap.address);
-        local.reconcile_retention();
+        local.reconcile_retention_sync();
         Ok(local)
     }
 
-    /// Reconciles local GPU retention entries against this node's Storage Server so epochs or
-    /// scopes the server no longer retains do not keep GPUs pinned.
-    pub(super) fn reconcile_retention(&mut self) {
-        if let Some(retained) = self.claims.retained_storage() {
+    /// Synchronous retention reconciliation used once during startup restoration (before entering
+    /// the live heartbeat service loop).
+    fn reconcile_retention_sync(&mut self) {
+        if let Some(claims) = self.storage.claims_mut()
+            && let Some(retained) = claims.retained_storage()
+        {
             self.supervisor.reconcile_retention(&retained);
         }
     }
 
-    /// Polls supervised exits and reconciles GPU retention against the Storage Server whenever an
-    /// exit leaves GPUs pinned solely by retention.
+    /// Polls supervised exits and schedules off-thread GPU retention reconciliation against the
+    /// Storage Server whenever an exit leaves GPUs pinned solely by retention.
     pub(super) fn exits(&mut self) -> Vec<(ExitTargets, Termination)> {
         let exits = self.supervisor.exits();
         if !exits.is_empty() && self.supervisor.has_idle_retained_gpus() {
-            self.reconcile_retention();
+            self.storage.request_reconcile();
+            let immediate = self
+                .storage
+                .pump(&mut self.awaiting, self.supervisor.has_idle_retained_gpus());
+            self.storage_replies.extend(immediate);
         }
         exits
     }
@@ -267,92 +386,66 @@ impl Local {
                     Err(error) => reply.error = error,
                 }
             }
-            Some(request::Kind::Claim(claim)) => match self.claims.admit(claim) {
-                Ok(true) => self.claim(owner, claim, &mut reply),
-                // The server's start runs off this thread, which serves on meanwhile.
-                Ok(false) => {
-                    self.awaiting
-                        .push((owner, asker, request.id, claim.clone()));
-                    return None;
-                }
-                Err(error) => reply.error = format!("{error:#}"),
-            },
+            Some(request::Kind::Claim(claim)) => {
+                self.enqueue_storage(QueuedStorage::Claim {
+                    owner,
+                    asker,
+                    id: request.id,
+                    claim: claim.clone(),
+                    admitted: false,
+                });
+                return None;
+            }
             Some(request::Kind::PublishEpochs(publish)) => {
-                match self
-                    .claims
-                    .publish_epochs(&publish.deployment, &publish.epochs)
-                {
-                    Ok(()) => {
-                        reply.kind = Some(reply::Kind::EpochsPublished(
-                            proto::process::EpochsPublished {},
-                        ))
-                    }
-                    Err(error) => reply.error = format!("{error:#}"),
-                }
+                self.enqueue_storage(QueuedStorage::PublishEpochs {
+                    asker,
+                    id: request.id,
+                    publish: publish.clone(),
+                });
+                return None;
             }
             Some(request::Kind::GiveUpEpochs(give_up)) => {
-                match self
-                    .claims
-                    .give_up_epochs(&give_up.deployment, &give_up.epochs)
-                {
-                    Ok(given_up) => {
-                        reply.kind =
-                            Some(reply::Kind::EpochsGivenUp(proto::process::EpochsGivenUp {
-                                given_up,
-                            }))
-                    }
-                    Err(error) => reply.error = format!("{error:#}"),
-                }
+                self.enqueue_storage(QueuedStorage::GiveUpEpochs {
+                    asker,
+                    id: request.id,
+                    give_up: give_up.clone(),
+                });
+                return None;
             }
             Some(request::Kind::KeepWeights(keep)) => {
-                match self.claims.keep_weights(
-                    &keep.deployment,
-                    &keep.epochs,
-                    keep.to_host,
-                    &keep.cache_keys,
-                ) {
-                    Ok(kept) => reply.kind = Some(reply::Kind::WeightsKept(kept)),
-                    Err(error) => reply.error = format!("{error:#}"),
-                }
+                self.enqueue_storage(QueuedStorage::KeepWeights {
+                    asker,
+                    id: request.id,
+                    keep: keep.clone(),
+                });
+                return None;
             }
-            Some(request::Kind::Usage(query)) => match self.claims.usage(&query.deployment) {
-                Ok(usage) => {
-                    // The GPUs' memory is read after the quotas, so what it shows free outside
-                    // them is no older than they are.
-                    let devices = if query.devices {
-                        gpu_memory(&usage.quotas)
-                    } else {
-                        Vec::new()
-                    };
-                    match storage::protocol::encode(&usage) {
-                        Ok(usage) => {
-                            reply.kind = Some(reply::Kind::Usage(UsageReport { usage, devices }));
-                        }
-                        Err(error) => reply.error = format!("{error:#}"),
-                    }
-                }
-                Err(error) => reply.error = format!("{error:#}"),
-            },
+            Some(request::Kind::Usage(query)) => {
+                self.enqueue_storage(QueuedStorage::Usage {
+                    asker,
+                    id: request.id,
+                    query: query.clone(),
+                });
+                return None;
+            }
             Some(request::Kind::ThrottleTransfers(throttle)) => {
-                match self.claims.throttle(&throttle.deployment, throttle.halve) {
-                    Ok(()) => {
-                        reply.kind = Some(reply::Kind::TransfersThrottled(TransfersThrottled {}));
-                    }
-                    Err(error) => reply.error = format!("{error:#}"),
-                }
+                self.enqueue_storage(QueuedStorage::ThrottleTransfers {
+                    asker,
+                    id: request.id,
+                    throttle: throttle.clone(),
+                });
+                return None;
             }
             Some(request::Kind::ExpirePending(expire)) => {
-                match self.claims.expire_pending(&expire.deployment, expire.epoch) {
-                    Ok(expired) => {
-                        reply.kind = Some(reply::Kind::PendingExpired(PendingExpired { expired }));
-                    }
-                    Err(error) => reply.error = format!("{error:#}"),
-                }
+                self.enqueue_storage(QueuedStorage::ExpirePending {
+                    asker,
+                    id: request.id,
+                    expire: expire.clone(),
+                });
+                return None;
             }
             Some(request::Kind::ConfigureStorage(configure)) => {
-                // The service waits while the server takes the settings, which the engines'
-                // requests reach meanwhile on their own connections.
-                let configured = configure
+                let settings = configure
                     .storage
                     .as_ref()
                     .context("the request states no settings")
@@ -360,11 +453,16 @@ impl Local {
                         storage::Settings::try_from(stated)
                             .map_err(anyhow::Error::msg)
                             .context("reading the Storage Server settings")
-                    })
-                    .and_then(|settings| self.claims.configure(&configure.deployment, settings));
-                match configured {
-                    Ok(()) => {
-                        reply.kind = Some(reply::Kind::StorageConfigured(StorageConfigured {}));
+                    });
+                match settings {
+                    Ok(settings) => {
+                        self.enqueue_storage(QueuedStorage::ConfigureStorage {
+                            asker,
+                            id: request.id,
+                            deployment: configure.deployment.clone(),
+                            settings,
+                        });
+                        return None;
                     }
                     Err(error) => reply.error = format!("{error:#}"),
                 }
@@ -375,39 +473,30 @@ impl Local {
             Some(request::Kind::Spans(query)) => {
                 const STREAM_SPAN_PAGE_BYTES: usize = 1 << 20;
                 let page_bytes = STREAM_SPAN_PAGE_BYTES.min(proto::SPAN_PAGE_BYTES);
-                let paged = if query.deployment != self.claims.deployment() {
-                    Err(anyhow::anyhow!(
+                if query.deployment != self.deployment() {
+                    reply.error = format!(
                         "this node's daemon serves deployment {}, not {}",
-                        self.claims.deployment(),
+                        self.deployment(),
                         query.deployment
-                    ))
+                    );
                 } else if let Some(cached) = self.span_pager.take_page(query.since, page_bytes) {
-                    cached
-                        .map(|(spans, next)| NodeSpans { spans, next })
-                        .map_err(anyhow::Error::from)
+                    match cached {
+                        Ok((spans, next)) => {
+                            reply.kind = Some(reply::Kind::Spans(NodeSpans { spans, next }));
+                        }
+                        Err(error) => reply.error = format!("{error:#}"),
+                    }
                 } else {
                     let cutoff = service::span::now();
-                    self.claims
-                        .spans(&query.deployment, query.since)
-                        .and_then(|mut spans| {
-                            let mut daemon = service::span::spans_in(
-                                &service::span::records(),
-                                query.since,
-                                Some(cutoff),
-                            );
-                            spans.append(&mut daemon);
-                            let (spans, next) = self.span_pager.start_snapshot(
-                                spans,
-                                query.since,
-                                cutoff,
-                                page_bytes,
-                            )?;
-                            Ok(NodeSpans { spans, next })
-                        })
-                };
-                match paged {
-                    Ok(spans) => reply.kind = Some(reply::Kind::Spans(spans)),
-                    Err(error) => reply.error = format!("{error:#}"),
+                    self.enqueue_storage(QueuedStorage::Spans {
+                        asker,
+                        id: request.id,
+                        deployment: query.deployment.clone(),
+                        since: query.since,
+                        cutoff,
+                        page_bytes,
+                    });
+                    return None;
                 }
             }
             // A request for the leader's own node carries no files: its copy is the one it keeps
@@ -453,8 +542,16 @@ impl Local {
     ) -> Result<(), String> {
         let launch: proto::config::EngineArgs = serde_json::from_slice(&describe.launch)
             .map_err(|error| format!("reading the target's launch: {error}"))?;
-        let socket = if self.claims.serving() {
-            let socket = self.claims.socket().map_err(|error| format!("{error:#}"))?;
+        let socket = if self.storage.meta().serving {
+            let socket = match self.storage.claims_mut() {
+                Some(claims) => claims.socket().map_err(|error| format!("{error:#}"))?,
+                None => self
+                    .storage
+                    .meta()
+                    .socket
+                    .clone()
+                    .ok_or_else(|| "storage socket path unavailable".to_owned())?,
+            };
             Some(socket.to_string_lossy().into_owned())
         } else {
             None
@@ -469,56 +566,151 @@ impl Local {
         self.descriptions.ended()
     }
 
-    /// Makes `claim`, which [`StorageNode::admit`] admitted, for `owner` at this node's serving
-    /// Storage Server, stating the outcome in `reply`.
-    fn claim(&mut self, owner: storage::Claimant, claim: &process::Claim, reply: &mut Reply) {
-        let opening_claim = !self.claims.has_claim();
-        match self.claims.claim(owner, claim) {
-            Ok(claimed) => {
-                self.supervisor.storage_claimed(owner, claim);
-                if opening_claim || self.supervisor.has_idle_retained_gpus() {
-                    self.reconcile_retention();
-                }
-                reply.kind = Some(reply::Kind::Claimed(claimed));
-            }
-            Err(error) => {
-                // Reconcile against the server after a failed claim in case an earlier step
-                // mutated or retired epochs before the failure.
-                self.reconcile_retention();
-                reply.error = format!("{error:#}");
-            }
-        }
+    /// Queues one storage RPC and starts it immediately off-thread when the storage worker is idle.
+    fn enqueue_storage(&mut self, op: QueuedStorage) {
+        self.storage.enqueue(op);
+        let immediate = self
+            .storage
+            .pump(&mut self.awaiting, self.supervisor.has_idle_retained_gpus());
+        self.storage_replies.extend(immediate);
     }
 
-    /// The replies to the claims that awaited this node's Storage Server, once its start ended:
-    /// each claim is made now that the server serves, in arrival order, or refused with why it
-    /// did not start. None while the start runs or none ran.
-    fn settled(&mut self) -> Vec<(Requester, Reply)> {
-        let Some(started) = self.claims.settle() else {
-            return Vec::new();
-        };
-        let awaiting = std::mem::take(&mut self.awaiting);
-        awaiting
-            .into_iter()
-            .map(|(owner, asker, id, claim)| {
+    /// Applies one completed off-thread [`StorageOutcome`] on the service thread, updating
+    /// supervisor retention and returning any protocol [`Reply`] to deliver.
+    fn apply_storage_outcome(&mut self, outcome: StorageOutcome) -> Option<(Requester, Reply)> {
+        match outcome {
+            StorageOutcome::Claimed {
+                owner,
+                asker,
+                claim,
+                reply,
+                succeeded,
+                retention,
+            } => {
+                if succeeded {
+                    self.supervisor.storage_claimed(owner, &claim);
+                }
+                if let Some(retained) = retention {
+                    self.supervisor.reconcile_retention(&retained);
+                }
+                Some((asker, reply))
+            }
+            StorageOutcome::Replied { asker, reply } => Some((asker, reply)),
+            StorageOutcome::Spans {
+                asker,
+                id,
+                since,
+                cutoff,
+                page_bytes,
+                result,
+            } => {
                 let mut reply = Reply {
                     id,
                     ..Reply::default()
                 };
-                match &started {
-                    Ok(()) => self.claim(owner, &claim, &mut reply),
-                    Err(error) => reply.error.clone_from(error),
+                let paged = result.and_then(|mut spans| {
+                    let mut daemon =
+                        service::span::spans_in(&service::span::records(), since, Some(cutoff));
+                    spans.append(&mut daemon);
+                    let (spans, next) = self
+                        .span_pager
+                        .start_snapshot(spans, since, cutoff, page_bytes)?;
+                    Ok(NodeSpans { spans, next })
+                });
+                match paged {
+                    Ok(spans) => reply.kind = Some(reply::Kind::Spans(spans)),
+                    Err(error) => reply.error = format!("{error:#}"),
                 }
-                (asker, reply)
-            })
-            .collect()
+                Some((asker, reply))
+            }
+            StorageOutcome::Reconciled(retention) => {
+                if let Some(retained) = retention {
+                    self.supervisor.reconcile_retention(&retained);
+                }
+                None
+            }
+            StorageOutcome::Committed => None,
+        }
+    }
+
+    /// Collects replies from completed off-thread storage operations and settles `"storage-start"`
+    /// when finished, launching the next queued storage RPC off-thread without blocking the
+    /// service loop.
+    fn settled(&mut self) -> Vec<(Requester, Reply)> {
+        let mut replies = std::mem::take(&mut self.storage_replies);
+        if let Some(outcome) = self.storage.take_completed()
+            && let Some(replied) = self.apply_storage_outcome(outcome)
+        {
+            replies.push(replied);
+        }
+        if let Some(claims) = self.storage.claims_mut()
+            && let Some(started) = claims.settle()
+        {
+            self.storage.refresh_meta();
+            let awaiting = std::mem::take(&mut self.awaiting);
+            match started {
+                Ok(()) => {
+                    // Preserve original arrival order ahead of any later queued ops.
+                    for (owner, asker, id, claim) in awaiting.into_iter().rev() {
+                        self.storage.enqueue_front(QueuedStorage::Claim {
+                            owner,
+                            asker,
+                            id,
+                            claim,
+                            admitted: true,
+                        });
+                    }
+                }
+                Err(error) => {
+                    for (_, asker, id, _) in awaiting {
+                        replies.push((
+                            asker,
+                            Reply {
+                                id,
+                                error: error.clone(),
+                                ..Reply::default()
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        replies.extend(
+            self.storage
+                .pump(&mut self.awaiting, self.supervisor.has_idle_retained_gpus()),
+        );
+        replies
+    }
+
+    /// Drains any in-flight or queued off-thread storage work on a member daemon while keeping
+    /// the member's lease renewed via [`renewal::beating`] so `Local` is idle before returning
+    /// from `serve_member` (e.g. for leader switchover or exec commit).
+    fn finish_storage_while_beating(
+        &mut self,
+        leader: &mut Connection,
+        lease: &mut Lease,
+    ) -> Vec<(Requester, Reply)> {
+        let mut replies = self.settled();
+        while !self.storage.is_idle() {
+            if self.storage.is_worker_busy() {
+                let outcome = renewal::beating(leader, lease, || self.storage.finish_blocking());
+                if let Some(outcome) = outcome
+                    && let Some(replied) = self.apply_storage_outcome(outcome)
+                {
+                    replies.push(replied);
+                }
+            }
+            replies.extend(self.settled());
+        }
+        replies
     }
 
     /// The poll descriptors whose readiness this node's part acts on: supervised host pidfds and
-    /// `--host-control` channels, the Storage Server's start, and the descriptions' wake.
+    /// `--host-control` channels, the Storage Server's start or off-thread storage worker wake,
+    /// and the descriptions' wake.
     fn poll_fds(&self) -> Vec<libc::pollfd> {
         let mut fds = self.supervisor.poll_fds();
-        if let Some(fd) = self.claims.descriptor() {
+        if let Some(fd) = self.storage.descriptor() {
             fds.push(::service::readable_fd(fd));
         }
         if let Some(fd) = self.descriptions.descriptor() {
@@ -1198,7 +1390,7 @@ impl MemberState {
         mut self,
         fds: &mut FdTable,
     ) -> Result<ServiceSnapshot, MemberCheckpointError> {
-        if !self.leader.can_checkpoint() || !self.local.supervisor.can_checkpoint() {
+        if !self.leader.can_checkpoint() || !self.local.can_checkpoint() {
             return Err(MemberCheckpointError {
                 state: Some(Box::new(self)),
                 error: anyhow::anyhow!(
@@ -1386,7 +1578,7 @@ pub(crate) fn run_leader(mut service: LeaderService, stop: &mut Stop) -> anyhow:
                 .chain(service.members.iter().map(|member| member.version))
                 .filter(|version| *version != 0)
                 .collect(),
-            storage: service.local.claims.version(),
+            storage: service.local.storage_version(),
         };
         // The service checkpoints between two rounds at which every connection can checkpoint:
         // a round writes what a connection still had to write.
@@ -1440,7 +1632,7 @@ pub(crate) fn serve_member(
     let mut pending_exec: Option<to_member::Kind> = None;
     loop {
         if leader.can_checkpoint()
-            && local.supervisor.can_checkpoint()
+            && local.can_checkpoint()
             && let Some(pending) = pending_exec.take()
         {
             let state = Box::new(MemberState {
@@ -1460,7 +1652,7 @@ pub(crate) fn serve_member(
         }
         // The service checkpoints between two rounds at which the leader's connection can
         // checkpoint: a round writes what it still had to write.
-        if stop.checkpoint() && leader.can_checkpoint() && local.supervisor.can_checkpoint() {
+        if stop.checkpoint() && leader.can_checkpoint() && local.can_checkpoint() {
             let mut fds = FdTable::new();
             let local = match local.checkpoint_in_place(&mut fds) {
                 Ok(snap) => snap,
@@ -1597,6 +1789,15 @@ pub(crate) fn serve_member(
                         let Some((revision, _, state)) = incoming_switchover.take() else {
                             unreachable!("incoming_switchover was just populated");
                         };
+                        let drained = local.finish_storage_while_beating(&mut leader, &mut lease);
+                        for (asker, reply) in drained {
+                            let _ = leader.deliver(&FromMember {
+                                kind: Some(from_member::Kind::Replied(Replied {
+                                    connection: asker.wire(),
+                                    reply: Some(reply),
+                                })),
+                            });
+                        }
                         tracing::info!(
                             revision,
                             bytes = state.len(),
@@ -1631,7 +1832,7 @@ pub(crate) fn serve_member(
                     match super::join_endpoint(
                         &endpoint,
                         super::JoinPeer {
-                            deployment: local.claims.deployment(),
+                            deployment: local.deployment(),
                             node_rank: redirect.node_rank,
                             host: local.supervisor.host(),
                             reached_at: address,
@@ -1666,7 +1867,7 @@ pub(crate) fn serve_member(
                 Ok(Some(ToMember {
                     kind: Some(to_member::Kind::MemberExec(request)),
                 })) => {
-                    if leader.can_checkpoint() && local.supervisor.can_checkpoint() {
+                    if leader.can_checkpoint() && local.can_checkpoint() {
                         return Ok(Ended::MemberExec {
                             request,
                             state: Box::new(MemberState {
@@ -1686,7 +1887,16 @@ pub(crate) fn serve_member(
                     // The member is committed to this image, as the leader is: its Storage Server
                     // writes its newest image format, and its claim speaks the newest version
                     // this image and its Storage Server share.
-                    local.claims.commit();
+                    local.commit_storage();
+                    let drained = local.finish_storage_while_beating(&mut leader, &mut lease);
+                    for (asker, reply) in drained {
+                        let _ = leader.deliver(&FromMember {
+                            kind: Some(from_member::Kind::Replied(Replied {
+                                connection: asker.wire(),
+                                reply: Some(reply),
+                            })),
+                        });
+                    }
                     return Ok(Ended::MemberExecCommit(Box::new(MemberState {
                         local,
                         leader,
@@ -1697,7 +1907,7 @@ pub(crate) fn serve_member(
                 Ok(Some(ToMember {
                     kind: Some(to_member::Kind::MemberExecRollback(rollback)),
                 })) => {
-                    if leader.can_checkpoint() && local.supervisor.can_checkpoint() {
+                    if leader.can_checkpoint() && local.can_checkpoint() {
                         return Ok(Ended::MemberExecRollback {
                             id: rollback.id,
                             state: Box::new(MemberState {

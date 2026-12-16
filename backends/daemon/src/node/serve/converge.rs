@@ -286,21 +286,41 @@ impl Node {
             restore_live: Option<Arc<LiveDeployment>>,
             leader: Arc<Leader>,
             resume_admissions: bool,
-            paused_streams: Option<Vec<StreamSnapshot>>,
+            accept_stop: Option<crate::connections::AcceptStop>,
+            paused_streams: Option<crate::node::responses::ActiveStreamsPauseGuard>,
             jobs_paused: Option<checkpoint::JobsPaused>,
+        }
+        impl FreezeGuards<'_> {
+            /// Disarms every rollback guard so this old leader never resumes serving, accepting,
+            /// streaming, or running jobs (used on `Taken`, ambiguous post-freeze failure, or
+            /// shutdown after `switching.toml` is persisted).
+            fn disarm(&mut self) -> Vec<StreamSnapshot> {
+                self.restore_live = None;
+                if let Some(accept_stop) = self.accept_stop.take() {
+                    accept_stop.disarm();
+                }
+                let paused = self
+                    .paused_streams
+                    .take()
+                    .map(crate::node::responses::ActiveStreamsPauseGuard::disarm)
+                    .unwrap_or_default();
+                if let Some(mut jobs_paused) = self.jobs_paused.take() {
+                    jobs_paused.disarm();
+                }
+                paused
+            }
         }
         impl Drop for FreezeGuards<'_> {
             fn drop(&mut self) {
                 drop(self.jobs_paused.take());
-                if let Some(streams) = self.paused_streams.take() {
-                    self.node.active_streams.resume_paused(streams);
-                }
+                drop(self.paused_streams.take());
                 if let Some(live) = self.restore_live.take() {
                     self.node.set(Serving::Deployment(live));
                     if self.resume_admissions {
                         self.leader.resume_all();
                     }
                 }
+                drop(self.accept_stop.take());
             }
         }
         let restore_live = self.live();
@@ -314,21 +334,26 @@ impl Node {
         if !was_paused {
             leader.pause_all();
         }
-        let paused_streams = self.active_streams.pause_all().await;
-        self.connections.flush_outbound().await;
-        let kept_jobs = leader.jobs().save().await;
-        // The responses and job drivers cancelled what they did not hand over; their
-        // cancellations reach the engines before this process hands the deployment on.
-        let flushing = Arc::clone(leader);
-        let _ = tokio::task::spawn_blocking(move || flushing.flush_engines()).await;
         let mut guards = FreezeGuards {
             node: self,
             restore_live,
             leader: Arc::clone(leader),
             resume_admissions: !was_paused,
-            paused_streams: Some(paused_streams),
-            jobs_paused: Some(checkpoint::JobsPaused::new(Arc::clone(leader))),
+            accept_stop: None,
+            paused_streams: None,
+            jobs_paused: None,
         };
+        // Stop listener intake and wait for in-flight `HandleBytes` calls before pausing active
+        // streams so no new compute request slips past the pause boundary.
+        guards.accept_stop = Some(self.connections.stop_accepting().await);
+        guards.paused_streams = Some(self.active_streams.pause_guard().await);
+        self.connections.flush_outbound().await;
+        let kept_jobs = leader.jobs().save().await;
+        guards.jobs_paused = Some(checkpoint::JobsPaused::new(Arc::clone(leader)));
+        // The responses and job drivers cancelled what they did not hand over; their
+        // cancellations reach the engines before this process hands the deployment on.
+        let flushing = Arc::clone(leader);
+        let _ = tokio::task::spawn_blocking(move || flushing.flush_engines()).await;
 
         let engines = match leader.engine_snapshot() {
             Ok(engines) => engines,
@@ -433,10 +458,13 @@ impl Node {
             result = &mut send_task => match result {
                 Ok(Ok(outcome)) => outcome,
                 Ok(Err(error)) => {
-                    // Never clear `switching.toml` on an ambiguous service failure (`ResumeUnasked`).
+                    // Never clear `switching.toml` or resume serving/streams on an ambiguous
+                    // post-freeze failure (`Leadership.tla::ResumeUnasked`).
+                    let _ = guards.disarm();
                     return Err(ChangeError::new(format!("{error:#}")));
                 }
                 Err(error) => {
+                    let _ = guards.disarm();
                     return Err(ChangeError::new(format!(
                         "leader switchover wait did not complete: {error}"
                     )));
@@ -446,6 +474,8 @@ impl Node {
                 if let Some(daemon) = service::lock(&live.daemon).as_ref() {
                     daemon.switchover_cancel();
                 }
+                // Never resurrect paused streams or jobs while the old leader is shutting down.
+                let _ = guards.disarm();
                 return Err(ChangeError::new(
                     "the leader stopped while switching leadership over; switching state kept on disk",
                 ));
@@ -466,14 +496,36 @@ impl Node {
                 join,
             } => {
                 // `Leadership.tla::Handed`, `Handover.tla::OldStop` -> `OldEnd`.
-                // Disarm freeze restoration guards so this node never resumes leading.
-                guards.restore_live = None;
-                guards.paused_streams = None;
-                if let Some(mut jobs_paused) = guards.jobs_paused.take() {
-                    jobs_paused.disarm();
-                }
+                // Disarm freeze restoration guards so this node never resumes leading, and cleanly
+                // finish local client connections + cancel detached engine requests before handing
+                // the live engines over to the new leader.
+                let paused_streams = guards.disarm();
                 self.set(Serving::Stopping);
                 live.status_stop.cancel();
+                if !paused_streams.is_empty() {
+                    for stream in paused_streams {
+                        for choice in stream.choices {
+                            if !choice.ended
+                                && choice.engine_request != 0
+                                && let Some(Some(client)) = clients.get(choice.replica)
+                            {
+                                drop(client.take_over(
+                                    proto::request::RequestId(choice.engine_request),
+                                    choice.consumed,
+                                ));
+                            }
+                        }
+                        super::super::responses::end_unfinished(
+                            &self.connections,
+                            stream.conn_id,
+                            stream.streamed,
+                        );
+                        self.recorder.requests().ended(true);
+                    }
+                    self.connections.flush_outbound().await;
+                    let flushing = Arc::clone(leader);
+                    let _ = tokio::task::spawn_blocking(move || flushing.flush_engines()).await;
+                }
 
                 // Read the revision record before removing our state directory so the CLI receives
                 // the converged record.
@@ -486,9 +538,9 @@ impl Node {
                 record.hlse = crate::package::hlse_version();
 
                 // Direct every serving engine to attach its process & request links to the new
-                // leader while our links are still open.
+                // leader while our links are still open (async so Tokio workers never block).
                 for client in clients.iter().flatten() {
-                    client.attach_to(&requests, Some(&process));
+                    client.attach_to_async(&requests, Some(&process)).await;
                 }
 
                 // Redirect any remaining members, await `HandoverDone` from target, reap every
@@ -511,8 +563,10 @@ impl Node {
                     warn!("old leader handover finish reported an error: {error:#}");
                 }
 
-                // Detach engine clients without sending `Shutdown` and join the stopped daemon.
-                leader.detach_all();
+                // Detach engine clients without sending `Shutdown` (off Tokio workers) and join
+                // the stopped daemon.
+                let detaching = Arc::clone(leader);
+                let _ = tokio::task::spawn_blocking(move || detaching.detach_all()).await;
                 let stopped = service::lock(&live.daemon).take();
                 let _ = stop_daemon(stopped).await;
 

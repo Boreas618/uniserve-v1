@@ -124,7 +124,7 @@ impl LeaderService {
     /// Whether every connection of the service can checkpoint now: none has frames left to write
     /// or descriptors left to take.
     pub(super) fn can_checkpoint(&self) -> bool {
-        self.local.supervisor.can_checkpoint()
+        self.local.can_checkpoint()
             && self
                 .peers
                 .values()
@@ -387,7 +387,7 @@ pub(crate) fn restore(
             }
             let mut local =
                 Local::restore_from(host.clone(), *local, &mut fds, storage, previous, window)?;
-            let deployment = local.claims.deployment().to_owned();
+            let deployment = local.deployment().to_owned();
             if let Some(joins) = &mut joins {
                 joins.deployment = Some(deployment.clone());
             }
@@ -435,7 +435,7 @@ pub(crate) fn restore(
                 previous_host
             };
             // The leader is node rank 0, named and reached as this image's configuration states.
-            let leader_storage_tcp = local.claims.current_endpoint();
+            let leader_storage_tcp = local.current_storage_endpoint();
             for node in nodes.iter_mut().filter(|node| node.node_rank == 0) {
                 node.host.clone_from(&host);
                 node.address = local

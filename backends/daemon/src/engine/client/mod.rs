@@ -66,8 +66,9 @@ impl StateSeeds {
 /// A request in flight, as the reader files its frames.
 struct Pending {
     /// The request's events, each item the events of one engine frame: one unit, which its
-    /// consumer takes together ([`EventStream::same_step`]).
-    events: mpsc::UnboundedSender<Vec<Event>>,
+    /// consumer takes together ([`EventStream::same_step`]). Bounded by [`EVENT_CHANNEL_CAPACITY`]
+    /// so a peer that ignores [`EVENT_WINDOW`] flow control cannot exhaust daemon memory.
+    events: mpsc::Sender<Vec<Event>>,
     /// Sent the request's admission once the engine accepts it, or `None`
     /// when the request ends first.
     accepted: Option<oneshot::Sender<Option<Admission>>>,
@@ -133,6 +134,21 @@ impl WriteReply {
     }
 }
 
+/// Bounded outbound capacity for async priority-lane frames (4× [`EVENT_WINDOW`]) so a stalled
+/// engine socket applies async backpressure instead of growing the write queue unboundedly.
+const PRIORITY_WRITE_CAPACITY: usize = EVENT_WINDOW as usize * 4;
+
+/// Bounded outbound capacity for bulk payloads (media conditions, SQL fetch chunks, program
+/// bundles) so large frames apply async backpressure on Tokio callers.
+const BULK_WRITE_CAPACITY: usize = 64;
+
+/// Bounded capacity of the periodic statistics channel between `engine-reader` and `engine-stats`.
+const STATS_QUEUE_CAPACITY: usize = 128;
+
+/// Bounded per-request event channel capacity derived from [`EVENT_WINDOW`] plus headroom for a
+/// terminal or link-loss migration event.
+const EVENT_CHANNEL_CAPACITY: usize = EVENT_WINDOW as usize + 4;
+
 /// One outbound engine frame queued for the dedicated `engine-writer` thread; with no frame, a
 /// barrier whose reply says that every frame queued before it on its lane was written
 /// ([`EngineClient::flush`]).
@@ -140,6 +156,9 @@ struct Outbound {
     frame: Option<wire::ToEngine>,
     media: Vec<Arc<MappedMedia>>,
     reply: Option<WriteReply>,
+    /// Async backpressure permit released automatically once the writer finishes or aborts this
+    /// frame; `None` for non-blocking control commands (`Cancel`, `Consumed`, `Shutdown`).
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 /// Two-lane outbound queue feeding the dedicated `engine-writer` thread so control commands,
@@ -157,10 +176,34 @@ struct PendingWrites {
     aborted: bool,
 }
 
-/// Shared handle to the engine connection's dedicated OS writer thread.
+/// Shared handle to the engine connection's dedicated OS writer thread with bounded async
+/// backpressure on both priority and bulk lanes.
 struct WriteQueue {
     state: Mutex<PendingWrites>,
     wake: Condvar,
+    priority_permits: Arc<tokio::sync::Semaphore>,
+    bulk_permits: Arc<tokio::sync::Semaphore>,
+}
+
+/// Returns whether a frame of `kind` carrying `media` belongs on the bulk lane.
+fn is_bulk_kind(kind: &to_engine::Kind, media: &[Arc<MappedMedia>]) -> bool {
+    if !media.is_empty() {
+        return true;
+    }
+    matches!(
+        kind,
+        to_engine::Kind::Engine(wire::EngineCommand {
+            kind: Some(
+                wire::engine_command::Kind::FetchResponse(_)
+                    | wire::engine_command::Kind::MediaFetched(_)
+                    | wire::engine_command::Kind::Series(_)
+                    | wire::engine_command::Kind::Notify(_)
+                    | wire::engine_command::Kind::TuneControllers(_)
+                    | wire::engine_command::Kind::ApplyProgram(_)
+                    | wire::engine_command::Kind::HoldSanitizer(_)
+            ),
+        })
+    )
 }
 
 /// Returns whether `outbound` carries bulk payloads (media conditions, SQL fetch chunks,
@@ -171,23 +214,11 @@ fn is_bulk_outbound(outbound: &Outbound) -> bool {
     if !outbound.media.is_empty() {
         return true;
     }
-    matches!(
-        outbound
-            .frame
-            .as_ref()
-            .and_then(|frame| frame.kind.as_ref()),
-        Some(to_engine::Kind::Engine(wire::EngineCommand {
-            kind: Some(
-                wire::engine_command::Kind::FetchResponse(_)
-                    | wire::engine_command::Kind::MediaFetched(_)
-                    | wire::engine_command::Kind::Series(_)
-                    | wire::engine_command::Kind::Notify(_)
-                    | wire::engine_command::Kind::TuneControllers(_)
-                    | wire::engine_command::Kind::ApplyProgram(_)
-                    | wire::engine_command::Kind::HoldSanitizer(_)
-            ),
-        }))
-    )
+    outbound
+        .frame
+        .as_ref()
+        .and_then(|frame| frame.kind.as_ref())
+        .is_some_and(|kind| is_bulk_kind(kind, &[]))
 }
 
 impl WriteQueue {
@@ -195,7 +226,28 @@ impl WriteQueue {
         Self {
             state: Mutex::new(PendingWrites::default()),
             wake: Condvar::new(),
+            priority_permits: Arc::new(tokio::sync::Semaphore::new(PRIORITY_WRITE_CAPACITY)),
+            bulk_permits: Arc::new(tokio::sync::Semaphore::new(BULK_WRITE_CAPACITY)),
         }
+    }
+
+    /// Acquires one bounded backpressure permit asynchronously without blocking any Tokio worker
+    /// thread; fails with `BrokenPipe` immediately once the write queue closes or aborts.
+    async fn acquire_async(
+        &self,
+        bulk: bool,
+    ) -> std::io::Result<tokio::sync::OwnedSemaphorePermit> {
+        let sem = if bulk {
+            Arc::clone(&self.bulk_permits)
+        } else {
+            Arc::clone(&self.priority_permits)
+        };
+        sem.acquire_owned().await.map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "the engine's write queue closed",
+            )
+        })
     }
 
     fn enqueue(&self, outbound: Outbound) -> bool {
@@ -219,6 +271,8 @@ impl WriteQueue {
         let mut state = lock(&self.state);
         state.closing = true;
         drop(state);
+        self.priority_permits.close();
+        self.bulk_permits.close();
         self.wake.notify_all();
     }
 
@@ -231,6 +285,8 @@ impl WriteQueue {
         dropped.extend(state.priority.drain(..));
         dropped.extend(state.bulk.drain(..));
         drop(state);
+        self.priority_permits.close();
+        self.bulk_permits.close();
         self.wake.notify_all();
         for outbound in dropped {
             if let Some(reply) = outbound.reply {
@@ -400,6 +456,7 @@ impl Shared {
             frame: Some(wire::ToEngine { kind: Some(kind) }),
             media: Vec::new(),
             reply: Some(WriteReply::Sync(tx)),
+            _permit: None,
         };
         if !self.writer.enqueue(outbound) {
             return Err(std::io::Error::new(
@@ -428,11 +485,16 @@ impl Shared {
         kind: to_engine::Kind,
         media: &[Arc<MappedMedia>],
     ) -> std::io::Result<()> {
+        let permit = self
+            .writer
+            .acquire_async(is_bulk_kind(&kind, media))
+            .await?;
         let (tx, rx) = oneshot::channel();
         let outbound = Outbound {
             frame: Some(wire::ToEngine { kind: Some(kind) }),
             media: media.to_vec(),
             reply: Some(WriteReply::Async(tx)),
+            _permit: Some(permit),
         };
         if !self.writer.enqueue(outbound) {
             return Err(std::io::Error::new(
@@ -456,6 +518,7 @@ impl Shared {
             frame: None,
             media: Vec::new(),
             reply: Some(WriteReply::Sync(tx)),
+            _permit: None,
         };
         // A closed queue or an ended writer writes nothing more: the connection is gone, and with
         // it every request the engine streamed on it.
@@ -471,6 +534,7 @@ impl Shared {
             frame: Some(wire::ToEngine { kind: Some(kind) }),
             media: Vec::new(),
             reply: None,
+            _permit: None,
         };
         if !self.writer.enqueue(outbound) {
             tracing::debug!("the engine's write queue closed before sending a frame");
@@ -692,19 +756,30 @@ impl EngineClient {
         let writer_thread = std::thread::Builder::new()
             .name("engine-writer".into())
             .spawn(move || write_frames(writer, write_queue))?;
-        let (reports, reported) = std::sync::mpsc::channel();
+        let (reports, reported) = std::sync::mpsc::sync_channel::<Report>(STATS_QUEUE_CAPACITY);
+        let live_pages_queue: Arc<Mutex<VecDeque<Vec<Arc<service::AtomicPage>>>>> =
+            Arc::new(Mutex::new(VecDeque::new()));
         if !live_pages.is_empty() {
-            let _ = reports.send(Report::LivePages(live_pages));
+            lock(&live_pages_queue).push_back(live_pages);
+            let _ = reports.try_send(Report::LivePagesWake);
         }
+        let recorder_pages = Arc::clone(&live_pages_queue);
         let recorder = std::thread::Builder::new()
             .name("engine-stats".into())
-            .spawn(move || record_reports(&reported, &stats, epoch))?;
+            .spawn(move || record_reports(&reported, &recorder_pages, &stats, epoch))?;
         let thread = {
             let shared = Arc::clone(&shared);
             std::thread::Builder::new()
                 .name("engine-reader".into())
                 .spawn(move || {
-                    read_frames(reader, &shared, &reports, &processes, engine);
+                    read_frames(
+                        reader,
+                        &shared,
+                        &reports,
+                        &live_pages_queue,
+                        &processes,
+                        engine,
+                    );
                     // The link's last report is filed: the statistics thread records what it
                     // holds, then the link's end, and the reader ends after it, so joining the
                     // reader joins both.
@@ -993,7 +1068,7 @@ impl EngineClient {
     ) -> Result<(EventStream, Option<u32>), SubmitError> {
         let id = RequestId(self.shared.next_id.fetch_add(1, Ordering::Relaxed));
         request.set_request_id(id);
-        let (events, receiver) = mpsc::unbounded_channel();
+        let (events, receiver) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let (accepted, acceptance) = oneshot::channel();
         self.register(
             id,
@@ -1024,14 +1099,16 @@ impl EngineClient {
             // The connection refused the frame whole and goes on: the engine never receives the
             // request, so nothing would ever accept or end it. It ends here, at its submission,
             // with the refusal, which also answers its acceptance with none.
-            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => file(
-                &self.shared,
-                id,
-                vec![Event::Rejected {
-                    kind: RejectionKind::Invalid,
-                    message: format!("the engine's connection refused the request: {error}"),
-                }],
-            ),
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+                file(
+                    &self.shared,
+                    id,
+                    vec![Event::Rejected {
+                        kind: RejectionKind::Invalid,
+                        message: format!("the engine's connection refused the request: {error}"),
+                    }],
+                );
+            }
             // A failed connection is its reader's to report: it ends every request in flight,
             // this one included, as the link's end decides (`end_link`).
             Err(error) => {
@@ -1134,7 +1211,7 @@ impl EngineClient {
     /// Fails when the engine serves no requests.
     pub fn take_over(&self, engine: RequestId, consumed: u64) -> Result<EventStream, SubmitError> {
         let request = RequestId(self.shared.next_id.fetch_add(1, Ordering::Relaxed));
-        let (events, receiver) = mpsc::unbounded_channel();
+        let (events, receiver) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         self.register(
             request,
             Pending {
@@ -1421,6 +1498,36 @@ impl EngineClient {
         }
         for peer in &self.peers {
             peer.attach_to(requests, process);
+        }
+    }
+
+    /// Async counterpart to [`Self::attach_to`] for Tokio callers so sending `Attach` frames to
+    /// the engine and its peers never blocks a Tokio worker thread.
+    pub async fn attach_to_async(&self, requests: &str, process: Option<&str>) {
+        let command = to_engine::Kind::Engine(wire::EngineCommand {
+            kind: Some(wire::engine_command::Kind::Attach(wire::Attach {
+                requests: requests.to_owned(),
+                process: process.unwrap_or_default().to_owned(),
+            })),
+        });
+        match self.shared.write_with(command, &[]).await {
+            Ok(()) => tracing::info!(
+                engine = self.engine,
+                daemon = requests,
+                process = process.unwrap_or(""),
+                "asked the engine to dial the attaching daemon"
+            ),
+            Err(error) => tracing::warn!(
+                engine = self.engine,
+                daemon = requests,
+                %error,
+                "the engine was not asked to dial the attaching daemon: the request \
+                 connection refused the command, so the successor waits for a front that will \
+                 not come"
+            ),
+        }
+        for peer in &self.peers {
+            Box::pin(peer.attach_to_async(requests, process)).await;
         }
     }
 
@@ -1755,8 +1862,8 @@ pub(super) fn unexpected(command: &str, reports: Response) -> String {
 enum Report {
     /// One scheduler's statistics of the last interval.
     Scheduler(Box<wire::Stats>),
-    /// Shared-memory lock-free counter pages attached by a local engine's `State` frame.
-    LivePages(Vec<Arc<service::AtomicPage>>),
+    /// Wake notification for lossless shared-memory live-page batches queued alongside `reports`.
+    LivePagesWake,
     /// The main process's allocators, weights, refused routing answers and device-interface
     /// conformance.
     Process(wire::Metrics),
@@ -1765,11 +1872,24 @@ enum Report {
 /// Records the engine's reports through `stats` in the order the reader filed them, until the
 /// reader ends (`reports` closes), then the link's end ([`Stats::Ended`]), the last report the
 /// sink receives. `epoch` is the epoch the engine serves.
-fn record_reports(reports: &std::sync::mpsc::Receiver<Report>, stats: &StatsSink, epoch: u64) {
+fn record_reports(
+    reports: &std::sync::mpsc::Receiver<Report>,
+    live_pages: &Mutex<VecDeque<Vec<Arc<service::AtomicPage>>>>,
+    stats: &StatsSink,
+    epoch: u64,
+) {
+    let drain_pages = || {
+        let mut drained = VecDeque::new();
+        std::mem::swap(&mut drained, &mut *lock(live_pages));
+        for pages in drained {
+            stats(Stats::LivePages { epoch, pages });
+        }
+    };
     for report in reports {
+        drain_pages();
         match report {
             Report::Scheduler(report) => forward_scheduler_stats(epoch, stats, *report),
-            Report::LivePages(pages) => stats(Stats::LivePages { epoch, pages }),
+            Report::LivePagesWake => {}
             Report::Process(metrics) => {
                 stats(Stats::Memory {
                     epoch,
@@ -1797,6 +1917,7 @@ fn record_reports(reports: &std::sync::mpsc::Receiver<Report>, stats: &StatsSink
             }
         }
     }
+    drain_pages();
     stats(Stats::Ended { epoch });
 }
 
@@ -1809,7 +1930,8 @@ fn record_reports(reports: &std::sync::mpsc::Receiver<Report>, stats: &StatsSink
 fn read_frames(
     mut reader: Connection,
     shared: &Shared,
-    reports: &std::sync::mpsc::Sender<Report>,
+    reports: &std::sync::mpsc::SyncSender<Report>,
+    live_pages: &Mutex<VecDeque<Vec<Arc<service::AtomicPage>>>>,
     processes: &ProcessSocket,
     engine: u64,
 ) {
@@ -1831,6 +1953,7 @@ fn read_frames(
             &mut response_parts,
             shared,
             reports,
+            live_pages,
         ) {
             break format!("the engine broke the request interface: {refused}");
         }
@@ -1854,7 +1977,8 @@ fn handle_frame(
     artifact_transfer: &mut Option<MediaReceiver>,
     response_parts: &mut HashMap<u64, Vec<u8>>,
     shared: &Shared,
-    reports: &std::sync::mpsc::Sender<Report>,
+    reports: &std::sync::mpsc::SyncSender<Report>,
+    live_pages: &Mutex<VecDeque<Vec<Arc<service::AtomicPage>>>>,
 ) -> Result<(), String> {
     match kind {
         Some(from_engine::Kind::ResponsePart(part)) => {
@@ -1903,21 +2027,30 @@ fn handle_frame(
             }
             Ok(())
         }
-        // The statistics thread runs until the reader ends, so a send fails only when it
-        // panicked, and the report then goes unrecorded.
+        // The statistics thread drains a bounded channel; periodic snapshots drop on backpressure
+        // rather than stalling `engine-reader` or growing daemon memory unboundedly.
         Some(from_engine::Kind::Metrics(metrics)) => {
-            let _ = reports.send(Report::Process(metrics));
+            if let Err(std::sync::mpsc::TrySendError::Full(_)) =
+                reports.try_send(Report::Process(metrics))
+            {
+                tracing::debug!("dropped periodic process metrics snapshot: stats queue full");
+            }
             Ok(())
         }
         Some(from_engine::Kind::Stats(report)) => {
-            let _ = reports.send(Report::Scheduler(Box::new(report)));
+            if let Err(std::sync::mpsc::TrySendError::Full(_)) =
+                reports.try_send(Report::Scheduler(Box::new(report)))
+            {
+                tracing::debug!("dropped periodic scheduler stats snapshot: stats queue full");
+            }
             Ok(())
         }
         Some(from_engine::Kind::State(state)) => {
-            let live_pages = open_live_pages(&state, &descriptors);
+            let pages = open_live_pages(&state, &descriptors);
             apply_announced_state(shared, state)?;
-            if !live_pages.is_empty() {
-                let _ = reports.send(Report::LivePages(live_pages));
+            if !pages.is_empty() {
+                lock(live_pages).push_back(pages);
+                let _ = reports.try_send(Report::LivePagesWake);
             }
             Ok(())
         }
@@ -2296,7 +2429,7 @@ fn end_link(shared: &Shared, ended: &str, processes: &ProcessSocket, engine: u64
                 ),
             },
         };
-        let _ = request.events.send(vec![event]);
+        let _ = request.events.try_send(vec![event]);
     }
     shared.ended.send_replace(Some(gone));
 }
@@ -2336,38 +2469,76 @@ fn stop_process(processes: &ProcessSocket, engine: u64, ended: &str) -> Result<(
     }
 }
 
+/// Removes a finished request from `requests.pending`, recording any standing lend and waking
+/// drained/completion observers.
+fn finish_pending(
+    shared: &Shared,
+    requests: &mut Requests,
+    id: RequestId,
+    migrates: bool,
+    consumed: bool,
+) {
+    if migrates && consumed {
+        requests.left.insert(id);
+    }
+    requests.pending.remove(&id);
+    shared
+        .completions
+        .send_modify(|count| *count = count.wrapping_add(1));
+    if requests.pending.is_empty() {
+        shared.drained.notify_waiters();
+    }
+}
+
 /// Hands `events`, one unit of the request's events, to its request's stream
 /// as one item; a terminal event ends the request.
+///
+/// The channel is bounded by [`EVENT_CHANNEL_CAPACITY`]. Compliant engines stay within
+/// [`EVENT_WINDOW`] and always take the non-blocking `try_send` fast path; if a peer bursts past
+/// the bound without waiting for `Consumed`, the lock is released and `engine-reader` applies
+/// backpressure via `blocking_send` until the consumer drains or drops the stream.
 fn file(shared: &Shared, id: RequestId, events: Vec<Event>) {
     let terminal = events.iter().any(Event::is_terminal);
-    let mut requests = lock(&shared.requests);
-    let Some(pending) = requests.pending.get_mut(&id) else {
-        return;
-    };
-    // The engine accepts a request before any of its scheduler's events; an
-    // event before the acceptance ended the request at submission.
-    if let Some(responder) = pending.accepted.take() {
-        let _ = responder.send(None);
-    }
-    // A request that leaves with a lend of its positions stays the engine's concern until its
-    // continuation lands where it continues ([`Landing`]): that engine reads the lent positions
-    // from this one. One that leaves without a lend needs nothing more of this engine, and one
-    // whose consumer is gone has no continuation. The send and the record happen under one lock
-    // with the stream's own release ([`Shared::landed`]).
     let migrates = events
         .last()
         .is_some_and(|event| matches!(event, Event::Migratable { lend: Some(_), .. }));
-    let consumed = pending.events.send(events).is_ok();
-    if terminal {
-        if migrates && consumed {
-            requests.left.insert(id);
+    let backpressure = {
+        let mut requests = lock(&shared.requests);
+        let Some(pending) = requests.pending.get_mut(&id) else {
+            return;
+        };
+        // The engine accepts a request before any of its scheduler's events; an
+        // event before the acceptance ended the request at submission.
+        if let Some(responder) = pending.accepted.take() {
+            let _ = responder.send(None);
         }
-        requests.pending.remove(&id);
-        shared
-            .completions
-            .send_modify(|count| *count = count.wrapping_add(1));
-        if requests.pending.is_empty() {
-            shared.drained.notify_waiters();
+        // A request that leaves with a lend of its positions stays the engine's concern until its
+        // continuation lands where it continues ([`Landing`]): that engine reads the lent
+        // positions from this one. One that leaves without a lend needs nothing more of this
+        // engine, and one whose consumer is gone has no continuation. The send and the record
+        // happen under one lock with the stream's own release ([`Shared::landed`]).
+        match pending.events.try_send(events) {
+            Ok(()) => {
+                if terminal {
+                    finish_pending(shared, &mut requests, id, migrates, true);
+                }
+                return;
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                if terminal {
+                    finish_pending(shared, &mut requests, id, migrates, false);
+                }
+                return;
+            }
+            Err(mpsc::error::TrySendError::Full(events)) => (pending.events.clone(), events),
+        }
+    };
+    let (tx, events) = backpressure;
+    let consumed = tx.blocking_send(events).is_ok();
+    if terminal {
+        let mut requests = lock(&shared.requests);
+        if requests.pending.contains_key(&id) {
+            finish_pending(shared, &mut requests, id, migrates, consumed);
         }
     }
 }
@@ -2405,7 +2576,7 @@ pub struct EventStream {
     /// its private cache pages are kept under; `None` for a request the
     /// engine did not admit.
     engine: Option<RequestId>,
-    events: mpsc::UnboundedReceiver<Vec<Event>>,
+    events: mpsc::Receiver<Vec<Event>>,
     /// The events of the unit the last received event came with that the consumer has not taken
     /// yet.
     step: std::collections::VecDeque<Event>,

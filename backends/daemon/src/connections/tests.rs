@@ -1235,6 +1235,7 @@ async fn abandoned_call_preserves_previously_peeked_prefix_and_redrives_on_rollb
         AcceptStop {
             manager: Arc::clone(&manager),
             accept_write: Some(guard),
+            disarmed: false,
         }
     };
     // `peek_off` must remain at `chunk1.len()`, NOT advance to `chunk1.len() + chunk2.len()`.
@@ -1257,5 +1258,97 @@ async fn abandoned_call_preserves_previously_peeked_prefix_and_redrives_on_rollb
     assert_eq!(frames[0], chunk1);
     assert_eq!(frames[1], expected_full);
     assert_eq!(frames[2], expected_full);
+    shutdown.cancel();
+}
+
+/// Decoupling `serve_socket` from async `drive_accept` ensures a peer disconnect (FIN/RST) is
+/// observed immediately while an async handler call is parked, closing the connection and
+/// cancelling the parked handler future instead of masking the disconnect until RPC completion.
+#[tokio::test]
+async fn client_disconnect_cancels_in_flight_async_handler_immediately() {
+    let shutdown = CancellationToken::new();
+    let manager = ConnectionManager::new(64 * 1024);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let dropped = Arc::new(tokio::sync::Notify::new());
+    let entered_cb = Arc::clone(&entered);
+    let dropped_cb = Arc::clone(&dropped);
+
+    struct DropNotify(Arc<tokio::sync::Notify>);
+    impl Drop for DropNotify {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    manager.set_consumer(Consumer::Async(Arc::new(move |_id, _gen, _bytes| {
+        let entered_cb = Arc::clone(&entered_cb);
+        let dropped_cb = Arc::clone(&dropped_cb);
+        Box::pin(async move {
+            let _on_drop = DropNotify(dropped_cb);
+            entered_cb.notify_one();
+            std::future::pending::<ByteDecision>().await
+        })
+    })));
+
+    let (srv, mut cli) = UnixStream::pair().unwrap();
+    let id = manager
+        .accept_stream_on(CLIENT_LISTENER, Either::Right(srv), shutdown.clone())
+        .unwrap();
+    cli.write_all(b"GET /slow HTTP/1.1\r\n\r\n").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("async handler call started");
+
+    // Client disconnects while the async handler is parked forever.
+    drop(cli);
+    tokio::time::timeout(Duration::from_secs(2), dropped.notified())
+        .await
+        .expect("peer disconnect must cancel the parked async handler immediately");
+    tokio::time::timeout(Duration::from_secs(2), manager.closed(id))
+        .await
+        .expect("connection writer closes immediately after peer disconnect");
+    assert_eq!(manager.open_count(), 0);
+    shutdown.cancel();
+}
+
+/// Disarming an [`AcceptStop`] leaves listener intake stopped and does not re-drive buffered
+/// connections on drop.
+#[tokio::test]
+async fn accept_stop_disarm_keeps_intake_stopped_on_drop() {
+    let manager = ConnectionManager::new(64 * 1024);
+    let stop = manager.stop_accepting().await;
+    assert!(manager.take(CLIENT_LISTENER).is_none());
+    stop.disarm();
+    assert!(
+        manager.take(CLIENT_LISTENER).is_none(),
+        "disarmed AcceptStop must leave intake stopped"
+    );
+}
+
+/// Filling a stalled connection's bounded outbound queue applies async backpressure via
+/// `wait_writable()` and closes the connection cleanly on synchronous overflow instead of
+/// growing memory unboundedly.
+#[tokio::test]
+async fn outbound_queue_backpressure_and_overflow_closes_slow_connection() {
+    let (srv, _cli) = narrow_pair();
+    let shutdown = CancellationToken::new();
+    let manager = ConnectionManager::new(64 * 1024);
+    let id = manager
+        .accept_stream_on(CLIENT_LISTENER, Either::Right(srv), shutdown.clone())
+        .unwrap();
+    let generation = manager.serving_generation().await;
+
+    // Push 32 KiB chunks without reading on `_cli` until the kernel buffer fills and the bounded
+    // outbound queue overflows, triggering C2-safe close.
+    let chunk = vec![b'x'; 32 * 1024];
+    for _ in 0..(OUTBOUND_QUEUE_CAPACITY + 32) {
+        if manager.respond(id, generation, chunk.clone()).is_err() || !manager.is_live(id) {
+            break;
+        }
+    }
+    assert!(
+        !manager.is_live(id),
+        "overflowing bounded outbound queue on a stalled peer must close the connection"
+    );
     shutdown.cancel();
 }

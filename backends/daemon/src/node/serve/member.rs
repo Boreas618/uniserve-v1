@@ -623,7 +623,7 @@ async fn commit_and_promote(
             Some((replica.engine, pid))
         })
         .collect();
-    incoming.local.claims.promote_to_leader(
+    incoming.local.promote_storage_to_leader(
         payload.peer_secret,
         crate::supervision::storage_settings(&config),
         multi_node,

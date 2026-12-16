@@ -410,12 +410,9 @@ impl Bridge {
                     && let Some(reply_to) = task.reply_to.clone()
                     && let Some(task) = compute
                 {
-                    return self
-                        .reply_elsewhere(
-                            &call, &server, conns, slots, consumed, response, task, reply_to,
-                            arrived,
-                        )
-                        .await;
+                    return self.reply_elsewhere(
+                        &call, &server, conns, slots, consumed, response, task, reply_to, arrived,
+                    );
                 }
                 let handled = Handled {
                     consumed,
@@ -674,22 +671,24 @@ impl Bridge {
     }
 
     /// The decision on a compute request whose response the handler delivers elsewhere
-    /// (`ComputeTask::reply_to`). The daemon dials `reply_to.address`, admitted by the live
-    /// `server_config.egress`, and writes `reply_to.preamble` there; then it commits the
-    /// request's `consumed` bytes with `ack` (the handler's first response) and leaves the
-    /// request's connection free for its next request, while the response is computed and
-    /// written to the dialed connection, which closes once it finished (`response_ended`).
+    /// (`ComputeTask::reply_to`). Returns [`ByteDecision::Stream`] so no outbound dial, preamble
+    /// write, or compute submission occurs until `hlse_core::connections::Connections` commits the
+    /// request's `consumed` bytes and issues its [`hlse_core::connections::Delivered`] permit.
     ///
-    /// A dial that fails closes the request's connection with nothing written: the client learns
-    /// at once that the request was not taken, where an acknowledgement would leave it waiting
-    /// for a response that never comes. Beyond `server_config.max_concurrent_requests` the
-    /// response is the handler's refusal (`Rejected` of kind `Overloaded`), written where it is
-    /// delivered.
+    /// Once committed, the spawned task dials `reply_to.address` (admitted by the live
+    /// `server_config.egress`), writes `reply_to.preamble` there, writes `ack` on the request's
+    /// connection, resumes any pipelined requests buffered on it, and streams the compute response
+    /// to the dialed connection (which closes once finished).
+    ///
+    /// A dial or preamble write that fails closes the request's connection with nothing written so
+    /// the client learns at once that the request was not taken. Beyond
+    /// `server_config.max_concurrent_requests` the response is the handler's refusal (`Rejected`
+    /// of kind `Overloaded`), written to the dialed connection.
     #[expect(
         clippy::too_many_arguments,
         reason = "a request's call, its decision's inputs and where its response goes"
     )]
-    async fn reply_elsewhere(
+    fn reply_elsewhere(
         &self,
         call: &Call,
         server: &ServerConfig,
@@ -704,55 +703,81 @@ impl Bridge {
         let Some(conns) = conns else {
             return ByteDecision::NeedMore;
         };
-        let dialed = match conns
-            .dial(
-                &reply_to.address,
-                &server.egress,
-                crate::connections::egress::DIAL_TIMEOUT,
-                self.dialed.clone(),
-            )
-            .await
-        {
-            Ok(dialed) => dialed,
-            Err(error) => {
-                warn!(
-                    conn_id = call.conn_id,
-                    address = reply_to.address,
-                    %error,
-                    "a response delivered elsewhere could not be dialed; the request is not taken"
-                );
-                self.unanswered(call);
-                return ByteDecision::Close {
-                    response: Vec::new(),
-                };
-            }
-        };
-        if let Err(error) = conns.send(dialed, reply_to.preamble) {
-            warn!(conn_id = call.conn_id, %error, "a response's preamble was not written");
-            conns.close_connection(dialed);
-            self.unanswered(call);
-            return ByteDecision::Close {
-                response: Vec::new(),
-            };
-        }
-
+        let request_conn_id = call.conn_id;
+        let admin = call.admin;
         let max_in_flight = max_in_flight_limit(server);
-        let permit = self.streams.try_admit(max_in_flight);
-        let overloaded = permit.is_none();
-        let routes = compute_routes(&task, &slots);
-        let (leader, recorder) = (Arc::clone(&self.leader), self.recorder.clone());
-        let response_conns = Arc::clone(&conns);
+        let egress = server.egress.clone();
         let request_timeout = server.request_timeout;
-        let started = self.streams.spawn(permit, |pause, permit| {
-            let response = Response {
-                conn_id: dialed,
-                leader,
-                recorder,
-                conns: response_conns,
-                pause,
-                permit,
-            };
-            async move {
+        let routes = compute_routes(&task, &slots);
+        let streams = Arc::clone(&self.streams);
+        let leader = Arc::clone(&self.leader);
+        let recorder = self.recorder.clone();
+        let dialed_token = self.dialed.clone();
+
+        // All side effects (egress dial, preamble, ack, compute submission) execute strictly after
+        // `Connections` commits the request bytes and hands over its `Delivered` permit.
+        let start: StreamStart = Box::new(move |_delivered| {
+            let permit = streams.try_admit(max_in_flight);
+            let overloaded = permit.is_none();
+            let spawn_conns = Arc::clone(&conns);
+            let spawn_recorder = recorder.clone();
+            let started = streams.spawn(permit, move |mut pause, permit| async move {
+                let dial_outcome = tokio::select! {
+                    biased;
+                    Ok(reply) = &mut pause => {
+                        let _ = reply.send(None);
+                        spawn_conns.close_connection(request_conn_id);
+                        if !admin {
+                            spawn_recorder.requests().ended(true);
+                        }
+                        return;
+                    }
+                    result = spawn_conns.dial(
+                        &reply_to.address,
+                        &egress,
+                        crate::connections::egress::DIAL_TIMEOUT,
+                        dialed_token,
+                    ) => result,
+                };
+                let dialed = match dial_outcome {
+                    Ok(dialed) => dialed,
+                    Err(error) => {
+                        warn!(
+                            conn_id = request_conn_id,
+                            address = reply_to.address,
+                            %error,
+                            "a response delivered elsewhere could not be dialed; the request is not taken"
+                        );
+                        spawn_conns.close_connection(request_conn_id);
+                        if !admin {
+                            spawn_recorder.requests().ended(true);
+                        }
+                        return;
+                    }
+                };
+                if let Err(error) = spawn_conns.send(dialed, reply_to.preamble) {
+                    warn!(conn_id = request_conn_id, %error, "a response's preamble was not written");
+                    spawn_conns.close_connection(dialed);
+                    spawn_conns.close_connection(request_conn_id);
+                    if !admin {
+                        spawn_recorder.requests().ended(true);
+                    }
+                    return;
+                }
+                if !ack.is_empty() {
+                    spawn_conns.respond_current(request_conn_id, ack);
+                }
+                // Release the request connection for any pipelined requests immediately.
+                spawn_conns.drive_if_pending(request_conn_id);
+
+                let response = Response {
+                    conn_id: dialed,
+                    leader,
+                    recorder: spawn_recorder,
+                    conns: spawn_conns,
+                    pause,
+                    permit,
+                };
                 if !overloaded {
                     drive_compute_request(response, task, routes, request_timeout, arrived).await;
                 } else {
@@ -774,20 +799,19 @@ impl Bridge {
                     )
                     .await;
                 }
+            });
+            if !started {
+                // An exec's pause keeps the response from starting: end without sending `ack`.
+                conns.close_connection(request_conn_id);
+                if !admin {
+                    recorder.requests().ended(true);
+                }
             }
         });
-        if !started {
-            // An exec's pause keeps the response from starting: it ends at once.
-            conns.close_connection(dialed);
-            self.unanswered(call);
-            return ByteDecision::Close {
-                response: Vec::new(),
-            };
-        }
-        ByteDecision::Commit {
+        ByteDecision::Stream {
             consumed,
-            response: ack,
-            close_after: false,
+            initial: Vec::new(),
+            start,
         }
     }
 

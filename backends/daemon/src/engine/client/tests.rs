@@ -1744,3 +1744,70 @@ async fn abandoned_lent_stream_cancels_on_drop_while_handed_and_detached_streams
         "handed or detached lent streams must never send spurious Cancel: {commands:?}"
     );
 }
+
+/// `WriteQueue` bounds async callers via `bulk_permits` and wakes waiting async writers with
+/// `BrokenPipe` immediately on `abort()` instead of growing memory unboundedly or hanging.
+#[tokio::test]
+async fn bounded_write_queue_applies_async_backpressure_and_wakes_on_abort() {
+    let queue = Arc::new(WriteQueue::new());
+    let mut held = Vec::with_capacity(BULK_WRITE_CAPACITY);
+    for _ in 0..BULK_WRITE_CAPACITY {
+        held.push(queue.acquire_async(true).await.unwrap());
+    }
+
+    let waiter_queue = Arc::clone(&queue);
+    let mut waiter = tokio::spawn(async move { waiter_queue.acquire_async(true).await });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(
+        !waiter.is_finished(),
+        "writer past BULK_WRITE_CAPACITY must suspend asynchronously"
+    );
+
+    queue.abort();
+    let res = tokio::time::timeout(std::time::Duration::from_secs(2), &mut waiter)
+        .await
+        .expect("abort must wake backpressured async writer immediately")
+        .unwrap();
+    assert_eq!(
+        res.unwrap_err().kind(),
+        std::io::ErrorKind::BrokenPipe,
+        "aborted write queue must return BrokenPipe"
+    );
+    drop(held);
+}
+
+/// A burst larger than `EVENT_CHANNEL_CAPACITY` applies bounded backpressure on `engine-reader`
+/// without dropping frames or deadlocking when the consumer drains the stream.
+#[tokio::test]
+async fn bounded_event_channel_applies_backpressure_and_delivers_burst_in_order() {
+    let burst = EVENT_CHANNEL_CAPACITY + 64;
+    let (client, _engine) = scripted_client(1, move |_| {
+        let mut events: Vec<Event> = (0..burst)
+            .map(|i| Event::TextToken {
+                id: i as u32,
+                logprob: None,
+            })
+            .collect();
+        events.push(Event::Finished {
+            reason: FinishReason::Stop,
+            stop_reason: None,
+            prompt_tokens: 4,
+            completion_tokens: burst,
+        });
+        events
+    });
+    let (mut stream, scheduler) = client.submit(request(burst), None).await.unwrap();
+    assert_eq!(scheduler, Some(0));
+
+    let received = tokio::time::timeout(std::time::Duration::from_secs(5), until_end(&mut stream))
+        .await
+        .expect("backpressured burst must deliver every event without hanging");
+    assert_eq!(received.len(), burst + 1);
+    for (idx, event) in received.iter().take(burst).enumerate() {
+        assert!(
+            matches!(event, Event::TextToken { id, .. } if *id == idx as u32),
+            "event {idx} out of order: {event:?}"
+        );
+    }
+    assert!(matches!(received.last(), Some(Event::Finished { .. })));
+}

@@ -91,6 +91,36 @@ impl Drop for StreamPermit {
     }
 }
 
+/// RAII guard returned by [`ActiveStreams::pause_guard`]: keeps [`ActiveStreams`] frozen across
+/// an in-place exec or planned leader switchover and resumes the checkpointed streams on drop
+/// unless explicitly disarmed via [`Self::disarm`].
+pub(crate) struct ActiveStreamsPauseGuard {
+    streams: Arc<ActiveStreams>,
+    paused: Option<Vec<StreamSnapshot>>,
+}
+
+impl ActiveStreamsPauseGuard {
+    /// Snapshot slice of the paused compute streams held by this guard.
+    pub(crate) fn snapshots(&self) -> &[StreamSnapshot] {
+        self.paused.as_deref().unwrap_or(&[])
+    }
+
+    /// Disarms the guard without re-opening [`ActiveStreams`] or resuming the paused streams,
+    /// returning the captured [`StreamSnapshot`]s so a handing-over leader can close local client
+    /// sockets and cancel detached engine requests cleanly before exiting.
+    pub(crate) fn disarm(mut self) -> Vec<StreamSnapshot> {
+        self.paused.take().unwrap_or_default()
+    }
+}
+
+impl Drop for ActiveStreamsPauseGuard {
+    fn drop(&mut self) {
+        if let Some(snapshots) = self.paused.take() {
+            self.streams.resume_paused(snapshots);
+        }
+    }
+}
+
 impl ActiveStreams {
     /// Current number of admitted in-flight compute responses.
     pub(crate) fn count(&self) -> usize {
@@ -240,6 +270,17 @@ impl ActiveStreams {
             .collect()
     }
 
+    /// Freezes [`ActiveStreams`], pauses every active compute stream at its next clean event
+    /// boundary, and wraps the paused snapshots in an [`ActiveStreamsPauseGuard`] that resumes
+    /// them automatically on drop unless disarmed via [`ActiveStreamsPauseGuard::disarm`].
+    pub(crate) async fn pause_guard(self: &Arc<Self>) -> ActiveStreamsPauseGuard {
+        let paused = self.pause_all().await;
+        ActiveStreamsPauseGuard {
+            streams: Arc::clone(self),
+            paused: Some(paused),
+        }
+    }
+
     /// Re-opens the registry after a failed exec or refused switchover and resumes every
     /// checkpointed response in this image.
     pub(crate) fn resume_paused(self: &Arc<Self>, snapshots: Vec<StreamSnapshot>) {
@@ -366,6 +407,8 @@ async fn send_format_with(
                 let wrote = !response.is_empty();
                 let live = if response.is_empty() {
                     conns.is_live(conn_id)
+                } else if !conns.wait_writable(conn_id).await {
+                    false
                 } else {
                     let _send = service::span::request(service::span::Stage::Send, trace);
                     match conns.respond(conn_id, generation, response) {
@@ -1866,6 +1909,56 @@ mod tests {
         streams.resume_paused(handed);
         assert_eq!(*service::lock(&resumed), vec![id]);
         assert!(streams.spawn(None, |_pause, _permit| async {}));
+        shutdown.cancel();
+    }
+
+    /// Dropping an armed [`ActiveStreamsPauseGuard`] re-opens the registry and resumes every
+    /// paused stream, whereas calling [`ActiveStreamsPauseGuard::disarm`] keeps the registry
+    /// frozen and never invokes the resume callback (preventing death-rattle stream restarts on a
+    /// handing-over or shutting-down leader).
+    #[tokio::test]
+    async fn active_streams_pause_guard_resumes_on_drop_and_stays_frozen_when_disarmed() {
+        let shutdown = CancellationToken::new();
+        let conns = ConnectionManager::new(64 * 1024);
+        let streams = Arc::new(ActiveStreams::default());
+        let (id1, _client1) = connection(&conns, &shutdown);
+        let resumed = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&resumed);
+        streams.set_resume(Some(Arc::new(
+            move |_streams: &Arc<ActiveStreams>, stream: StreamSnapshot| {
+                service::lock(&seen).push(stream.conn_id);
+            },
+        )));
+
+        // 1. Armed drop resumes paused streams and re-opens the registry.
+        assert!(streams.spawn(None, move |pause, permit| {
+            checkpointing(id1, pause, permit)
+        }));
+        let guard = streams.pause_guard().await;
+        assert_eq!(guard.snapshots().len(), 1);
+        assert!(!streams.spawn(None, |_pause, _permit| async {}));
+        drop(guard);
+        assert_eq!(*service::lock(&resumed), vec![id1]);
+        assert!(streams.spawn(None, |_pause, _permit| async {}));
+
+        // 2. Disarmed guard returns snapshots, never invokes resume, and keeps registry frozen.
+        let (id2, _client2) = connection(&conns, &shutdown);
+        service::lock(&resumed).clear();
+        assert!(streams.spawn(None, move |pause, permit| {
+            checkpointing(id2, pause, permit)
+        }));
+        let guard = streams.pause_guard().await;
+        let disarmed_snapshots = guard.disarm();
+        assert_eq!(disarmed_snapshots.len(), 1);
+        assert_eq!(disarmed_snapshots[0].conn_id, id2);
+        assert!(
+            service::lock(&resumed).is_empty(),
+            "disarmed guard must never resume streams"
+        );
+        assert!(
+            !streams.spawn(None, |_pause, _permit| async {}),
+            "disarmed guard must keep ActiveStreams frozen"
+        );
         shutdown.cancel();
     }
 
