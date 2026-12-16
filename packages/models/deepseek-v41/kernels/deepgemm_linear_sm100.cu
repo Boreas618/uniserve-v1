@@ -92,9 +92,11 @@ static constexpr uint32_t kNumMulticast = 2u;
 static constexpr bool kIsMulticastOnA = true;
 static constexpr bool kSwapAB = true;
 
-// 5 Normal swap-AB BM tiers (0..4: 32,64,128,192,256) + 1 Normal non-swap 2SM 128x256 (5) +
-// 4 Batched-8g Quant swap-AB BM tiers (6..9: 64,128,192,256) + 2 Batched-8g non-swap 2SM (10: 128x256, 11: 128x128).
-static constexpr int kNumKernelSlots = 12;
+// 10 Normal swap-AB BM tiers (0..9: 16,32,48,64,96,128,144,192,240,256) +
+// 1 Normal non-swap 2SM 128x256 (10) +
+// 8 Batched-8g Quant swap-AB BM tiers (11..18: 32,48,64,96,128,144,192,256) +
+// 1 Batched-8g non-swap 2SM 128x256 (19).
+static constexpr int kNumKernelSlots = 20;
 
 struct LinearDeviceState {
   std::mutex init_mu;
@@ -418,42 +420,6 @@ constexpr auto kBatched8QuantNonSwapKernel = &sm100_fp8_fp4_gemm_1d1d_impl<
     epilogue::transform::EpilogueDynamicScaledFP8,
     true>;
 
-// Non-swapped 2SM 128x128 8-group Batched FP8+SFD kernel for even-128M mid batches (`M = 129..256`,
-// e.g. `wo_a` -> 128 CTAs = 1 wave): coalesced 32-bit `store_whole_sf_word` SFD stores, single
-// 128x128 FP8 TMA store per tile, 7 pipeline stages, and zero TMEM overlap.
-constexpr auto kBatched8QuantNonSwap128Kernel = &sm100_fp8_fp4_gemm_1d1d_impl<
-    cute::UMMA::Major::K,
-    cute::UMMA::Major::K,
-    32u,
-    32u,
-    128u,
-    0u,
-    0u,
-    0u,
-    128u,
-    128u,
-    kBlockK,
-    8u,
-    128u,
-    128u,
-    128u,
-    7u,
-    2u,
-    128u,
-    128u,
-    kNumMulticast,
-    false,
-    kNumSMs,
-    false,
-    true,
-    GemmType::Batched,
-    false,
-    cutlass::float_e4m3_t,
-    cutlass::float_e4m3_t,
-    cutlass::float_e4m3_t,
-    epilogue::transform::EpilogueDynamicScaledFP8,
-    true>;
-
 template <typename KernelFn>
 cudaError_t ensure_smem(LinearDeviceState& state, int kid, KernelFn kernel, size_t smem) {
   if (state.smem_ready[kid].load(std::memory_order_acquire)) {
@@ -478,63 +444,103 @@ cudaError_t ensure_all_smem(LinearDeviceState& state) {
       ensure_smem(
           state,
           0,
-          kNormalGemmKernel<32u, 8u>,
-          gemm_smem_bytes<32u, kBlockN, 8u, true, true, cutlass::bfloat16_t>()),
+          kNormalGemmKernel<16u, 12u>,
+          gemm_smem_bytes<16u, kBlockN, 12u, true, true, cutlass::bfloat16_t>()),
       ensure_smem(
           state,
           1,
-          kNormalGemmKernel<64u, 8u>,
-          gemm_smem_bytes<64u, kBlockN, 8u, true, true, cutlass::bfloat16_t>()),
+          kNormalGemmKernel<32u, 11u>,
+          gemm_smem_bytes<32u, kBlockN, 11u, true, true, cutlass::bfloat16_t>()),
       ensure_smem(
           state,
           2,
-          kNormalGemmKernel<128u, 7u>,
-          gemm_smem_bytes<128u, kBlockN, 7u, true, true, cutlass::bfloat16_t>()),
+          kNormalGemmKernel<48u, 10u>,
+          gemm_smem_bytes<48u, kBlockN, 10u, true, true, cutlass::bfloat16_t>()),
       ensure_smem(
           state,
           3,
-          kNormalGemmKernel<192u, 6u>,
-          gemm_smem_bytes<192u, kBlockN, 6u, true, true, cutlass::bfloat16_t>()),
+          kNormalGemmKernel<64u, 10u>,
+          gemm_smem_bytes<64u, kBlockN, 10u, true, true, cutlass::bfloat16_t>()),
       ensure_smem(
           state,
           4,
-          kNormalGemmKernel<256u, 5u>,
-          gemm_smem_bytes<256u, kBlockN, 5u, true, true, cutlass::bfloat16_t>()),
+          kNormalGemmKernel<96u, 9u>,
+          gemm_smem_bytes<96u, kBlockN, 9u, true, true, cutlass::bfloat16_t>()),
       ensure_smem(
           state,
           5,
+          kNormalGemmKernel<128u, 8u>,
+          gemm_smem_bytes<128u, kBlockN, 8u, true, true, cutlass::bfloat16_t>()),
+      ensure_smem(
+          state,
+          6,
+          kNormalGemmKernel<144u, 8u>,
+          gemm_smem_bytes<144u, kBlockN, 8u, true, true, cutlass::bfloat16_t>()),
+      ensure_smem(
+          state,
+          7,
+          kNormalGemmKernel<192u, 7u>,
+          gemm_smem_bytes<192u, kBlockN, 7u, true, true, cutlass::bfloat16_t>()),
+      ensure_smem(
+          state,
+          8,
+          kNormalGemmKernel<240u, 6u>,
+          gemm_smem_bytes<240u, kBlockN, 6u, true, true, cutlass::bfloat16_t>()),
+      ensure_smem(
+          state,
+          9,
+          kNormalGemmKernel<256u, 6u>,
+          gemm_smem_bytes<256u, kBlockN, 6u, true, true, cutlass::bfloat16_t>()),
+      ensure_smem(
+          state,
+          10,
           kNormalNonSwapKernel,
           gemm_smem_bytes<128u, 256u, 5u, false, false, cutlass::bfloat16_t>()),
       ensure_smem(
           state,
-          6,
-          kBatched8QuantKernel<64u, 8u>,
-          gemm_smem_bytes<64u, kBlockN, 8u, true, true, cutlass::float_e4m3_t>()),
+          11,
+          kBatched8QuantKernel<32u, 11u>,
+          gemm_smem_bytes<32u, kBlockN, 11u, true, true, cutlass::float_e4m3_t>()),
       ensure_smem(
           state,
-          7,
-          kBatched8QuantKernel<128u, 7u>,
-          gemm_smem_bytes<128u, kBlockN, 7u, true, true, cutlass::float_e4m3_t>()),
+          12,
+          kBatched8QuantKernel<48u, 11u>,
+          gemm_smem_bytes<48u, kBlockN, 11u, true, true, cutlass::float_e4m3_t>()),
       ensure_smem(
           state,
-          8,
-          kBatched8QuantKernel<192u, 6u>,
-          gemm_smem_bytes<192u, kBlockN, 6u, true, true, cutlass::float_e4m3_t>()),
+          13,
+          kBatched8QuantKernel<64u, 10u>,
+          gemm_smem_bytes<64u, kBlockN, 10u, true, true, cutlass::float_e4m3_t>()),
       ensure_smem(
           state,
-          9,
-          kBatched8QuantKernel<256u, 5u>,
-          gemm_smem_bytes<256u, kBlockN, 5u, true, true, cutlass::float_e4m3_t>()),
+          14,
+          kBatched8QuantKernel<96u, 9u>,
+          gemm_smem_bytes<96u, kBlockN, 9u, true, true, cutlass::float_e4m3_t>()),
       ensure_smem(
           state,
-          10,
+          15,
+          kBatched8QuantKernel<128u, 8u>,
+          gemm_smem_bytes<128u, kBlockN, 8u, true, true, cutlass::float_e4m3_t>()),
+      ensure_smem(
+          state,
+          16,
+          kBatched8QuantKernel<144u, 8u>,
+          gemm_smem_bytes<144u, kBlockN, 8u, true, true, cutlass::float_e4m3_t>()),
+      ensure_smem(
+          state,
+          17,
+          kBatched8QuantKernel<192u, 7u>,
+          gemm_smem_bytes<192u, kBlockN, 7u, true, true, cutlass::float_e4m3_t>()),
+      ensure_smem(
+          state,
+          18,
+          kBatched8QuantKernel<256u, 6u>,
+          gemm_smem_bytes<256u, kBlockN, 6u, true, true, cutlass::float_e4m3_t>()),
+      ensure_smem(
+          state,
+          19,
           kBatched8QuantNonSwapKernel,
           gemm_smem_bytes<128u, 256u, 5u, false, false, cutlass::float_e4m3_t>()),
-      ensure_smem(
-          state,
-          11,
-          kBatched8QuantNonSwap128Kernel,
-          gemm_smem_bytes<128u, 128u, 7u, false, false, cutlass::float_e4m3_t>()),
   };
   for (int i = 0; i < kNumKernelSlots; ++i) {
     if (errs[i] != cudaSuccess) {
@@ -664,30 +670,33 @@ int32_t fail(hlse_deepgemm_linear_call* call, const char* msg) {
 
 enum class Use { kPlan, kLaunch };
 
-// Selects `BLOCK_M` from Blackwell roofline wave + HBM-reuse physics using only `kNumSMs` and
-// `kBlockN = 128`:
-// - Compute per SM (in M-row equivalents): `waves * max(bm, 64)` (`UMMA_N = 32` issues at the
-//   same minimum width as 64 on Blackwell 2SM `tcgen05`).
-// - Weight HBM traffic per SM (at the 256 FLOP/B = `kBlockN` rows/read MXFP8 ridge point):
-//   `ceil(total_blocks * kBlockN / kNumSMs)`.
-// Ties break by fewest weight reads (`m_blocks`), then smallest `bm` (more SMEM pipeline stages,
-// less M-tile waste, zero TMEM overlap).
-uint32_t select_block_m(uint32_t m, uint32_t n_blocks_total, bool allow_32) {
-  constexpr uint32_t kAll[5] = {32u, 64u, 128u, 192u, 256u};
-  const int start = allow_32 ? 0 : 1;
+// Selects `BLOCK_M` from Blackwell roofline wave + single-wave L2-reuse physics using only
+// `kNumSMs` and `kBlockN = 128`:
+// - Single-wave (`waves == 1`): all CTAs execute concurrently and share L2-resident weights, so
+//   minimizing `waves * bm` maximizes active SMs and pipeline stages (`wq_kv -> BM=32`,
+//   `wo_b -> BM=96`, `wo_a -> BM=144` at `M=288`).
+// - Multi-wave (`waves > 1`): balances compute (`waves * bm`) against HBM weight traffic at the
+//   256 FLOP/B = `kBlockN` MXFP8 ridge point (`ceil(total_blocks * kBlockN / kNumSMs)`), breaking
+//   ties by fewest weight reads (`m_blocks`), then smallest `bm` (`wq_b -> BM=144` at `M=288`,
+//   `BM=192` at `M=192`, `BM=96` at `M=96`; `lm_head -> BM=240` at `M=240`).
+uint32_t select_block_m(uint32_t m, uint32_t n_blocks_total, bool is_normal) {
+  static constexpr uint32_t kNormalBms[10] = {16u, 32u, 48u, 64u, 96u, 128u, 144u, 192u, 240u, 256u};
+  static constexpr uint32_t kBatchedBms[8] = {32u, 48u, 64u, 96u, 128u, 144u, 192u, 256u};
+  const uint32_t* bms = is_normal ? kNormalBms : kBatchedBms;
+  const int count = is_normal ? 10 : 8;
 
-  uint32_t best_bm = kAll[start];
+  uint32_t best_bm = bms[0];
   uint64_t best_cost = UINT64_MAX;
   uint32_t best_m_blocks = UINT32_MAX;
 
-  for (int i = start; i < 5; ++i) {
-    const uint32_t bm = kAll[i];
+  for (int i = 0; i < count; ++i) {
+    const uint32_t bm = bms[i];
     const uint32_t m_blocks = (m + bm - 1u) / bm;
     const uint64_t total_blocks = static_cast<uint64_t>(m_blocks) * n_blocks_total;
     const uint64_t waves = (total_blocks + kNumSMs - 1u) / kNumSMs;
-    const uint64_t eff_bm = (bm < 64u) ? 64u : bm;
-    const uint64_t comp = waves * eff_bm;
-    const uint64_t mem = (total_blocks * kBlockN + kNumSMs - 1u) / kNumSMs;
+    const uint64_t comp = waves * bm;
+    const uint64_t mem =
+        (waves > 1u) ? ((total_blocks * kBlockN + kNumSMs - 1u) / kNumSMs) : 0u;
     const uint64_t cost = (comp > mem) ? comp : mem;
     if (cost < best_cost || (cost == best_cost && m_blocks < best_m_blocks)) {
       best_bm = bm;
@@ -707,6 +716,7 @@ int32_t launch_normal_bm(
     cudaStream_t stream) {
   constexpr size_t kSmem =
       gemm_smem_bytes<BLOCK_M, kBlockN, kNumStages, true, true, cutlass::bfloat16_t>();
+  static_assert(kSmem <= 228u * 1024u, "2SM Normal swap-AB SMEM exceeds sm_100a limit");
   constexpr uint32_t kLoadBlockM = BLOCK_M / kNumMulticast;
   constexpr uint32_t kSFBlockM = (BLOCK_M + 127u) & ~127u;
   auto* kernel = kNormalGemmKernel<BLOCK_M, kNumStages>;
@@ -848,7 +858,7 @@ int32_t launch_normal_nonswap_128x256(
       gemm_smem_bytes<128u, 256u, 5u, false, false, cutlass::bfloat16_t>();
   auto* kernel = kNormalNonSwapKernel;
 
-  const cudaError_t attr_err = ensure_smem(state, 5, kernel, kSmem);
+  const cudaError_t attr_err = ensure_smem(state, 10, kernel, kSmem);
   if (attr_err != cudaSuccess) {
     return fail(call, cudaGetErrorString(attr_err));
   }
@@ -991,6 +1001,7 @@ int32_t launch_batched8_quant_bm(
   constexpr uint32_t kGroups = 8u;
   constexpr size_t kSmem =
       gemm_smem_bytes<BLOCK_M, kBlockN, kNumStages, true, true, cutlass::float_e4m3_t>();
+  static_assert(kSmem <= 228u * 1024u, "2SM Batched swap-AB SMEM exceeds sm_100a limit");
   constexpr uint32_t kLoadBlockM = BLOCK_M / kNumMulticast;
   constexpr uint32_t kSFBlockM = (BLOCK_M + 127u) & ~127u;
   auto* kernel = kBatched8QuantKernel<BLOCK_M, kNumStages>;
@@ -1164,7 +1175,7 @@ int32_t launch_batched8_quant_nonswap_128x256(
       gemm_smem_bytes<128u, 256u, 5u, false, false, cutlass::float_e4m3_t>();
   auto* kernel = kBatched8QuantNonSwapKernel;
 
-  const cudaError_t attr_err = ensure_smem(state, 10, kernel, kSmem);
+  const cudaError_t attr_err = ensure_smem(state, 19, kernel, kSmem);
   if (attr_err != cudaSuccess) {
     return fail(call, cudaGetErrorString(attr_err));
   }
@@ -1275,174 +1286,6 @@ int32_t launch_batched8_quant_nonswap_128x256(
   const uint32_t shape_m_sched = (m + 255u) & ~255u;
   const uint32_t num_m_blocks = shape_m_sched >> 7;
   const uint32_t num_n_blocks = n_g >> 8;
-  const uint32_t num_blocks = num_m_blocks * num_n_blocks * kGroups;
-  const uint32_t grid_x = (num_blocks < kNumSMs) ? num_blocks : kNumSMs;
-
-  cudaLaunchConfig_t config = {};
-  config.gridDim = dim3(grid_x, 1u, 1u);
-  config.blockDim = dim3(256u, 1u, 1u);
-  config.dynamicSmemBytes = kSmem;
-  config.stream = stream;
-
-  cudaLaunchAttribute attrs[2] = {};
-  attrs[0].id = cudaLaunchAttributeClusterDimension;
-  attrs[0].val.clusterDim.x = kNumMulticast;
-  attrs[0].val.clusterDim.y = 1u;
-  attrs[0].val.clusterDim.z = 1u;
-  attrs[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  attrs[1].val.programmaticStreamSerializationAllowed = 1;
-  config.attrs = attrs;
-  config.numAttrs = 2;
-
-  epilogue::transform::EpilogueDynamicScaledFP8 epilogue_op{};
-  epilogue_op.sfd = static_cast<uint32_t*>(call->out_scales_ptr);
-  epilogue_op.sfd_stride = aligned_m;
-  epilogue_op.shape_m = m;
-  epilogue_op.shape_n = n_g;
-  epilogue_op.alpha = 1.0f;
-
-  int* grouped_layout = nullptr;
-  const cudaError_t err = cudaLaunchKernelEx(
-      &config,
-      kernel,
-      grouped_layout,
-      shape_m_sched,
-      n_g,
-      k_g,
-      epilogue_op,
-      tma_a,
-      tma_b,
-      tma_sfa,
-      tma_sfb,
-      tma_cd);
-  if (err != cudaSuccess) {
-    return fail(call, cudaGetErrorString(err));
-  }
-  return 0;
-}
-
-int32_t launch_batched8_quant_nonswap_128x128(
-    LinearDeviceState& state,
-    hlse_deepgemm_linear_call* call,
-    uint32_t aligned_m,
-    cudaStream_t stream) {
-  constexpr uint32_t kGroups = 8u;
-  constexpr size_t kSmem =
-      gemm_smem_bytes<128u, 128u, 7u, false, false, cutlass::float_e4m3_t>();
-  static_assert(kSmem <= 228u * 1024u, "2SM 128x128 batched SMEM exceeds sm_100a limit");
-  auto* kernel = kBatched8QuantNonSwap128Kernel;
-
-  const cudaError_t attr_err = ensure_smem(state, 11, kernel, kSmem);
-  if (attr_err != cudaSuccess) {
-    return fail(call, cudaGetErrorString(attr_err));
-  }
-
-  const uint32_t m = static_cast<uint32_t>(call->m);
-  const uint32_t n_g = static_cast<uint32_t>(call->n);
-  const uint32_t k_g = static_cast<uint32_t>(call->k);
-  const uint32_t k_g_sf_u32 = k_g >> 7;
-  const uint32_t total_k_sf_u32 = kGroups * k_g_sf_u32;
-
-  const void* sfa_ptr = call->a_scales_ptr;
-  if (call->a_scale_layout != 2) {
-    const cudaError_t sfa_err = launch_repack_sfa(
-        call->a_scales_ptr,
-        call->sfa_scratch_ptr,
-        m,
-        aligned_m,
-        total_k_sf_u32,
-        call->a_scale_layout,
-        stream);
-    if (sfa_err != cudaSuccess) {
-      return fail(call, cudaGetErrorString(sfa_err));
-    }
-    sfa_ptr = call->sfa_scratch_ptr;
-  }
-
-  const void* sfb_ptr = call->b_scales_ptr;
-  if (call->aux_ptr != nullptr) {
-    const dim3 sfb_grid((n_g + 255u) / 256u, total_k_sf_u32, 1u);
-    const cudaError_t sfb_err = launch_pdl(
-        deepgemm_pack_batched_sfb_sm100,
-        sfb_grid,
-        256,
-        stream,
-        static_cast<const uint32_t*>(call->b_scales_ptr),
-        static_cast<uint32_t*>(call->aux_ptr),
-        n_g,
-        k_g_sf_u32,
-        kGroups);
-    if (sfb_err != cudaSuccess) {
-      return fail(call, cudaGetErrorString(sfb_err));
-    }
-    sfb_ptr = call->aux_ptr;
-  }
-
-  cute::TmaDescriptor tma_a{}, tma_b{}, tma_sfa{}, tma_sfb{}, tma_cd{};
-  const bool ok =
-      encode_tma_3d(
-          reinterpret_cast<CUtensorMap*>(&tma_a),
-          call->a_codes_ptr,
-          CU_TENSOR_MAP_DATA_TYPE_UINT8,
-          k_g,
-          m,
-          kGroups,
-          static_cast<uint64_t>(kGroups) * k_g,
-          k_g,
-          kBlockK,
-          128u,
-          CU_TENSOR_MAP_SWIZZLE_128B) &&
-      encode_tma_3d(
-          reinterpret_cast<CUtensorMap*>(&tma_b),
-          call->b_codes_ptr,
-          CU_TENSOR_MAP_DATA_TYPE_UINT8,
-          k_g,
-          n_g,
-          kGroups,
-          k_g,
-          static_cast<uint64_t>(n_g) * k_g,
-          kBlockK,
-          64u,
-          CU_TENSOR_MAP_SWIZZLE_128B) &&
-      encode_tma_2d(
-          reinterpret_cast<CUtensorMap*>(&tma_sfa),
-          sfa_ptr,
-          CU_TENSOR_MAP_DATA_TYPE_UINT32,
-          m,
-          total_k_sf_u32,
-          static_cast<uint64_t>(aligned_m) * 4u,
-          128u,
-          1u,
-          CU_TENSOR_MAP_SWIZZLE_NONE) &&
-      encode_tma_2d(
-          reinterpret_cast<CUtensorMap*>(&tma_sfb),
-          sfb_ptr,
-          CU_TENSOR_MAP_DATA_TYPE_UINT32,
-          n_g,
-          total_k_sf_u32,
-          static_cast<uint64_t>(n_g) * 4u,
-          128u,
-          1u,
-          CU_TENSOR_MAP_SWIZZLE_NONE) &&
-      encode_tma_3d(
-          reinterpret_cast<CUtensorMap*>(&tma_cd),
-          call->out_ptr,
-          CU_TENSOR_MAP_DATA_TYPE_UINT8,
-          n_g,
-          m,
-          kGroups,
-          static_cast<uint64_t>(kGroups) * n_g,
-          n_g,
-          128u,
-          128u,
-          CU_TENSOR_MAP_SWIZZLE_128B);
-  if (!ok) {
-    return fail(call, "deepgemm_linear_sm100 op=2 ns128: cuTensorMapEncodeTiled failed");
-  }
-
-  const uint32_t shape_m_sched = (m + 255u) & ~255u;
-  const uint32_t num_m_blocks = shape_m_sched >> 7;
-  const uint32_t num_n_blocks = n_g >> 7;
   const uint32_t num_blocks = num_m_blocks * num_n_blocks * kGroups;
   const uint32_t grid_x = (num_blocks < kNumSMs) ? num_blocks : kNumSMs;
 
@@ -1604,24 +1447,34 @@ int32_t use_deepgemm_linear(hlse_deepgemm_linear_call* call, void* raw_stream) {
     const uint64_t ns_blocks =
         static_cast<uint64_t>(m_blocks_2sm) * static_cast<uint64_t>(n >> 8);
     const uint64_t ns_waves = (ns_blocks + kNumSMs - 1u) / kNumSMs;
-    // Prefer 2SM non-swapped 128x256 (cta_group::2 B-multicast + non-transposed 128x64 TMA stores
-    // + early TMEM release) whenever it saturates SMs with no extra waves (even-128M), or strictly
-    // reduces SM waves on odd-128M when CTA 0 is more than half full (`m > 64`).
-    if (ns_blocks >= kNumSMs &&
-        ((even_128m && ns_waves <= swap_waves) || (!even_128m && m > 64u && ns_waves < swap_waves))) {
+    // Prefer 2SM non-swapped 128x256 (non-transposed 128x64 TMA stores + early TMEM release) on
+    // large even-128M batches (`m >= 256`) where it saturates SMs with no extra waves; decode
+    // batches (`m < 256` or odd-128M such as `M=288`) use exact-divisor high-stage swap-AB
+    // (`BM=32/11st`, `BM=96/9st`, `BM=144/8st`, `BM=192/7st`, `BM=240/6st`).
+    if (even_128m && m >= 256u && ns_blocks >= kNumSMs && ns_waves <= swap_waves) {
       return launch_normal_nonswap_128x256(state, call, aligned_m, stream);
     }
     switch (bm) {
+      case 16u:
+        return launch_normal_bm<16u, 12u>(state, 0, call, aligned_m, stream);
       case 32u:
-        return launch_normal_bm<32u, 8u>(state, 0, call, aligned_m, stream);
+        return launch_normal_bm<32u, 11u>(state, 1, call, aligned_m, stream);
+      case 48u:
+        return launch_normal_bm<48u, 10u>(state, 2, call, aligned_m, stream);
       case 64u:
-        return launch_normal_bm<64u, 8u>(state, 1, call, aligned_m, stream);
+        return launch_normal_bm<64u, 10u>(state, 3, call, aligned_m, stream);
+      case 96u:
+        return launch_normal_bm<96u, 9u>(state, 4, call, aligned_m, stream);
       case 128u:
-        return launch_normal_bm<128u, 7u>(state, 2, call, aligned_m, stream);
+        return launch_normal_bm<128u, 8u>(state, 5, call, aligned_m, stream);
+      case 144u:
+        return launch_normal_bm<144u, 8u>(state, 6, call, aligned_m, stream);
       case 192u:
-        return launch_normal_bm<192u, 6u>(state, 3, call, aligned_m, stream);
+        return launch_normal_bm<192u, 7u>(state, 7, call, aligned_m, stream);
+      case 240u:
+        return launch_normal_bm<240u, 6u>(state, 8, call, aligned_m, stream);
       default:
-        return launch_normal_bm<256u, 5u>(state, 4, call, aligned_m, stream);
+        return launch_normal_bm<256u, 6u>(state, 9, call, aligned_m, stream);
     }
   }
 
@@ -1632,27 +1485,26 @@ int32_t use_deepgemm_linear(hlse_deepgemm_linear_call* call, void* raw_stream) {
   const uint64_t ns256_blocks =
       static_cast<uint64_t>(m_blocks_2sm) * static_cast<uint64_t>((n >> 8) * 8u);
   const uint64_t ns256_waves = (ns256_blocks + kNumSMs - 1u) / kNumSMs;
-  if ((even_128m && ns256_blocks >= kNumSMs && ns256_waves <= swap_waves) ||
-      (!even_128m && m > 64u && ns256_waves < swap_waves)) {
+  if (even_128m && m >= 512u && ns256_blocks >= kNumSMs && ns256_waves <= swap_waves) {
     return launch_batched8_quant_nonswap_128x256(state, call, aligned_m, stream);
   }
-  if (even_128m) {
-    const uint64_t ns128_blocks =
-        static_cast<uint64_t>(m_blocks_2sm) * static_cast<uint64_t>((n >> 7) * 8u);
-    const uint64_t ns128_waves = (ns128_blocks + kNumSMs - 1u) / kNumSMs;
-    if (ns128_waves <= swap_waves && ns128_blocks >= (kNumSMs * 3u) / 4u) {
-      return launch_batched8_quant_nonswap_128x128(state, call, aligned_m, stream);
-    }
-  }
   switch (bm) {
+    case 32u:
+      return launch_batched8_quant_bm<32u, 11u>(state, 11, call, aligned_m, stream);
+    case 48u:
+      return launch_batched8_quant_bm<48u, 11u>(state, 12, call, aligned_m, stream);
     case 64u:
-      return launch_batched8_quant_bm<64u, 8u>(state, 6, call, aligned_m, stream);
+      return launch_batched8_quant_bm<64u, 10u>(state, 13, call, aligned_m, stream);
+    case 96u:
+      return launch_batched8_quant_bm<96u, 9u>(state, 14, call, aligned_m, stream);
     case 128u:
-      return launch_batched8_quant_bm<128u, 7u>(state, 7, call, aligned_m, stream);
+      return launch_batched8_quant_bm<128u, 8u>(state, 15, call, aligned_m, stream);
+    case 144u:
+      return launch_batched8_quant_bm<144u, 8u>(state, 16, call, aligned_m, stream);
     case 192u:
-      return launch_batched8_quant_bm<192u, 6u>(state, 8, call, aligned_m, stream);
+      return launch_batched8_quant_bm<192u, 7u>(state, 17, call, aligned_m, stream);
     default:
-      return launch_batched8_quant_bm<256u, 5u>(state, 9, call, aligned_m, stream);
+      return launch_batched8_quant_bm<256u, 6u>(state, 18, call, aligned_m, stream);
   }
 }
 

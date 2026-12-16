@@ -46,7 +46,7 @@ pub(crate) fn deepgemm_linear_eligible(
     }
     let even_sms = sms & !1;
     let num_n_blocks = features / 128;
-    let min_m_blocks = rows.div_ceil(64);
+    let min_m_blocks = rows.div_ceil(32);
     min_m_blocks.saturating_mul(num_n_blocks) >= (even_sms * 3) / 4
 }
 
@@ -376,17 +376,18 @@ mod tests {
         assert!(deepgemm_linear_eligible(384, 32768, 1280, sms));
         assert!(deepgemm_linear_eligible(32, 25600, 6144, sms));
 
-        // wo_b (N=5120, K=2048): 40 N-blocks -> needs >= 3 M-blocks (rows >= 129) for >= 75% SMs.
-        assert!(!deepgemm_linear_eligible(96, 5120, 2048, sms));
-        assert!(!deepgemm_linear_eligible(128, 5120, 2048, sms));
-        assert!(deepgemm_linear_eligible(129, 5120, 2048, sms));
+        // wo_b (N=5120, K=2048): 40 N-blocks -> needs >= 3 BM=32 M-blocks (rows >= 65) for >= 75% SMs.
+        assert!(!deepgemm_linear_eligible(64, 5120, 2048, sms));
+        assert!(deepgemm_linear_eligible(65, 5120, 2048, sms));
+        assert!(deepgemm_linear_eligible(96, 5120, 2048, sms));
         assert!(deepgemm_linear_eligible(192, 5120, 2048, sms));
         assert!(deepgemm_linear_eligible(384, 5120, 2048, sms));
 
-        // wq_kv (N=1792, K=5120): 14 N-blocks -> stays on Split-K BlockLinear during decode,
-        // switches to 2SM DeepGEMM during prefill (rows >= 512).
+        // wq_kv (N=1792, K=5120): 14 N-blocks -> needs >= 8 BM=32 M-blocks (rows >= 225) for >= 75% SMs
+        // (`c=192` M=288 -> 9*14=126 CTAs = 1 wave in 2SM DeepGEMM BM=32/11st).
         assert!(!deepgemm_linear_eligible(192, 1792, 5120, sms));
-        assert!(!deepgemm_linear_eligible(384, 1792, 5120, sms));
+        assert!(deepgemm_linear_eligible(225, 1792, 5120, sms));
+        assert!(deepgemm_linear_eligible(288, 1792, 5120, sms));
         assert!(deepgemm_linear_eligible(512, 1792, 5120, sms));
 
         // Narrow projections (indexer.wk N=128) stay out.

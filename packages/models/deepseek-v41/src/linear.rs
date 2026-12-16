@@ -250,8 +250,8 @@ impl BlockScaled {
         groups: usize,
         mn_major_u32: bool,
     ) -> Result<bool> {
-        // Smallest Blackwell 2SM `DeepGemmBatchedQuant` MMA M-tile (`BLOCK_M = 64`).
-        const DEEPGEMM_BATCHED_MIN_BM: usize = 64;
+        // Smallest Blackwell 2SM `DeepGemmBatchedQuant` MMA M-tile (`BLOCK_M = 32`).
+        const DEEPGEMM_BATCHED_MIN_BM: usize = 32;
         let Some(scale) = &self.scale else {
             return Ok(false);
         };
