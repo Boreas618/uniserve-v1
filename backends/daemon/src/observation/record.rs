@@ -713,6 +713,7 @@ impl Recorder {
         if !worker.expert_tokens.is_empty() {
             let mut batch: Vec<(Labels, f64)> = Vec::new();
             for (layer, tokens) in &worker.expert_tokens {
+                self.store().note_expert_layer_width(layer, tokens.len());
                 let at = with(labels, "layer", layer);
                 for (expert, &count) in tokens.iter().enumerate() {
                     if count == 0 {

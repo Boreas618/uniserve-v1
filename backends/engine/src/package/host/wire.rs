@@ -678,9 +678,24 @@ impl ObjectWire {
                     top,
                     hidden,
                 };
+                let resolved = |order: &ops::family::ExpertOrder, redundant: u32| -> Vec<u32> {
+                    if let Some(stated) = order.get(block) {
+                        return stated.clone();
+                    }
+                    if redundant == 0 || experts == 0 {
+                        return Vec::new();
+                    }
+                    let mut initial = Vec::with_capacity(experts as usize + redundant as usize);
+                    initial.extend(0..experts);
+                    for r in 0..redundant {
+                        initial.push(r % experts);
+                    }
+                    initial
+                };
                 match &self.target {
                     Target::Runtime(r) => {
-                        ok_reply(&lock(r).order.get(block).cloned().unwrap_or_default())
+                        let runtime = lock(r);
+                        ok_reply(&resolved(&runtime.order, runtime.redundant_experts))
                     }
                     Target::Meta(m) => {
                         let mut meta = lock(m);
@@ -688,7 +703,7 @@ impl ObjectWire {
                             meta.routed_blocks.insert(block.to_owned(), shape.experts);
                         }
                         meta.routed = Some(shape);
-                        ok_reply(&meta.order.get(block).cloned().unwrap_or_default())
+                        ok_reply(&resolved(&meta.order, meta.redundant_experts))
                     }
                 }
             }

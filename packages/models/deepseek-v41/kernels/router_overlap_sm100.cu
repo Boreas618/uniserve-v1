@@ -70,15 +70,17 @@ typedef struct hlse_router_overlap_call {
   const uint32_t* live_ptr;   // *u32 optional [1] live token count (phase=9)
   int64_t topk_idx_bytes;     // i64  byte offset into sym_unicast for i64 topk_idx (phase=9)
   int64_t topk_weights_bytes; // i64  byte offset into sym_unicast for f32 topk_weights (phase=9)
+  const uint32_t* slots_ptr;  // *u32 optional [experts] logical -> physical slot map (phase=8,9)
+  int64_t* load_ptr;          // *i64 optional [experts] live logical expert load counters
   float scale;                // fp32
   char error[512];
 } hlse_router_overlap_call;
 
-static_assert(offsetof(hlse_router_overlap_call, scale) == 176,
+static_assert(offsetof(hlse_router_overlap_call, scale) == 192,
               "scale offset must match router_overlap_build.py");
-static_assert(offsetof(hlse_router_overlap_call, error) == 180,
+static_assert(offsetof(hlse_router_overlap_call, error) == 196,
               "error offset must match router_overlap_build.py");
-static_assert(sizeof(hlse_router_overlap_call) == 696,
+static_assert(sizeof(hlse_router_overlap_call) == 712,
               "call struct size must match router_overlap_build.py");
 
 namespace {
@@ -3254,6 +3256,33 @@ __device__ __forceinline__ float4 router_reduce_splits_f4(
   return sum;
 }
 
+__device__ __forceinline__ bool router_is_live_tok(
+    const uint32_t* __restrict__ live_ptr, int32_t tok, int32_t tokens) {
+  if (live_ptr == nullptr) return tok < tokens;
+  uint32_t raw_live = 0u;
+  asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(raw_live) : "l"(live_ptr) : "memory");
+  const uint32_t eff_live =
+      (raw_live < static_cast<uint32_t>(tokens)) ? raw_live : static_cast<uint32_t>(tokens);
+  return static_cast<uint32_t>(tok) < eff_live;
+}
+
+// Increments optional logical expert load counter for live tokens (`ForwardStats::expert_tokens`
+// contract: indexed by logical checkpoint expert id) and maps logical expert id through optional
+// fixed-VA read-only `slots_ptr` (`[experts] U32`) so in-epoch `CommitExperts` weight/slot rebinds
+// take effect without CUDA graph recapture.
+__device__ __forceinline__ int32_t router_map_slot_and_count(
+    const uint32_t* __restrict__ slots_ptr,
+    int64_t* __restrict__ load_ptr,
+    int32_t logical_expert,
+    bool is_live) {
+  if (is_live && load_ptr != nullptr) {
+    atomicAdd(reinterpret_cast<unsigned long long*>(load_ptr + logical_expert), 1ull);
+  }
+  return (slots_ptr != nullptr)
+             ? static_cast<int32_t>(__ldg(slots_ptr + logical_expert))
+             : logical_expert;
+}
+
 // Single-CTA 512-thread `redux.sync.max.u32` split-K `route_align` for `tokens <= 8, E > 128`:
 // zero `atomicAdd`, zero global `routes` re-read, bias + `s_mask=0` preloaded before PDL wait.
 template <int kTop, bool kE384>
@@ -3403,7 +3432,10 @@ __device__ __forceinline__ void router_route_align_redux_4w_coop_impl(
     int32_t held,
     int32_t capacity,
     int32_t block_count,
-    float scale) {
+    float scale,
+    const uint32_t* __restrict__ live_ptr,
+    const uint32_t* __restrict__ slots_ptr,
+    int64_t* __restrict__ load_ptr) {
   constexpr int kThreads = kTokPerCta * 128;
   constexpr int kCand = (kE384 ? 3 : 4) * kTop;
 
@@ -3520,7 +3552,9 @@ __device__ __forceinline__ void router_route_align_redux_4w_coop_impl(
     if (lane < kTop) {
       const float inv_scale = scale / (wsum + 1e-20f);
       if (block_count < 0) {
-        st_relaxed_gpu_i32(routes_ptr + static_cast<int64_t>(tok) * kTop + lane, my_chosen);
+        const bool is_live = router_is_live_tok(live_ptr, tok, tokens);
+        const int32_t phys = router_map_slot_and_count(slots_ptr, load_ptr, my_chosen, is_live);
+        st_relaxed_gpu_i32(routes_ptr + static_cast<int64_t>(tok) * kTop + lane, phys);
         st_relaxed_gpu_i32(aligned_ptr + static_cast<int64_t>(tok) * kTop + lane,
                            __float_as_int(my_sc * inv_scale));
       } else {
@@ -3626,7 +3660,10 @@ __device__ __forceinline__ void router_route_align_redux_1w_e128_coop_impl(
     int32_t held,
     int32_t capacity,
     int32_t block_count,
-    float scale) {
+    float scale,
+    const uint32_t* __restrict__ live_ptr,
+    const uint32_t* __restrict__ slots_ptr,
+    int64_t* __restrict__ load_ptr) {
   constexpr int kThreads = kTokPerCta * 32;
   struct AlignBuf {
     uint32_t mask[kMaxWords][512];
@@ -3714,7 +3751,9 @@ __device__ __forceinline__ void router_route_align_redux_1w_e128_coop_impl(
     if (lane < kTop) {
       const float inv_scale = scale / (wsum + 1e-20f);
       if (block_count < 0) {
-        st_relaxed_gpu_i32(routes_ptr + static_cast<int64_t>(tok) * kTop + lane, my_chosen);
+        const bool is_live = router_is_live_tok(live_ptr, tok, tokens);
+        const int32_t phys = router_map_slot_and_count(slots_ptr, load_ptr, my_chosen, is_live);
+        st_relaxed_gpu_i32(routes_ptr + static_cast<int64_t>(tok) * kTop + lane, phys);
         st_relaxed_gpu_i32(aligned_ptr + static_cast<int64_t>(tok) * kTop + lane,
                            __float_as_int(my_sc * inv_scale));
       } else {
@@ -4179,7 +4218,10 @@ DEFINE_ROUTE_ALIGN_MULTI_SK_16W_1W(router_route_align_sk_16w_t3_e128_mw10, 3)
       int32_t held,                                                                               \
       int32_t capacity,                                                                           \
       int32_t block_count,                                                                        \
-      float scale) {                                                                              \
+      float scale,                                                                                \
+      const uint32_t* __restrict__ /*live_ptr*/,                                                  \
+      const uint32_t* __restrict__ /*slots_ptr*/,                                                 \
+      int64_t* __restrict__ /*load_ptr*/) {                                                       \
     HLSE_PDL_CONSTANT(bias_ptr);                                                              \
     router_route_align_redux_1cta_m8_impl<KTOP, KE384>(                                           \
         data_ptr, bias_ptr, done_cnt, routes_ptr, aligned_ptr, tokens, experts, stride_n, splits, \
@@ -4207,11 +4249,15 @@ DEFINE_ROUTE_ALIGN_REDUX_1CTA_M8(router_route_align_sk_redux_1cta_t3_e512, 3, fa
       int32_t held,                                                                               \
       int32_t capacity,                                                                           \
       int32_t block_count,                                                                        \
-      float scale) {                                                                              \
+      float scale,                                                                                \
+      const uint32_t* __restrict__ live_ptr,                                                      \
+      const uint32_t* __restrict__ slots_ptr,                                                     \
+      int64_t* __restrict__ load_ptr) {                                                           \
     HLSE_PDL_CONSTANT(bias_ptr);                                                              \
+    HLSE_PDL_CONSTANT(slots_ptr);                                                             \
     router_route_align_redux_4w_coop_impl<KTOP, KTPC, KMW, KE384>(                                \
         data_ptr, bias_ptr, done_cnt, routes_ptr, aligned_ptr, tokens, experts, stride_n, splits, \
-        first, held, capacity, block_count, scale);                                               \
+        first, held, capacity, block_count, scale, live_ptr, slots_ptr, load_ptr);                \
   }
 
 DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_1t_t6_e384_mw2, 6, 1, 2, true)
@@ -4243,11 +4289,15 @@ DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_4t_t3_e512_mw10,
       int32_t held,                                                                               \
       int32_t capacity,                                                                           \
       int32_t block_count,                                                                        \
-      float scale) {                                                                              \
+      float scale,                                                                                \
+      const uint32_t* __restrict__ live_ptr,                                                      \
+      const uint32_t* __restrict__ slots_ptr,                                                     \
+      int64_t* __restrict__ load_ptr) {                                                           \
     HLSE_PDL_CONSTANT(bias_ptr);                                                              \
+    HLSE_PDL_CONSTANT(slots_ptr);                                                             \
     router_route_align_redux_1w_e128_coop_impl<KTOP, KTPC, KMW>(                                  \
         data_ptr, bias_ptr, done_cnt, routes_ptr, aligned_ptr, tokens, experts, stride_n, splits, \
-        first, held, capacity, block_count, scale);                                               \
+        first, held, capacity, block_count, scale, live_ptr, slots_ptr, load_ptr);                \
   }
 
 DEFINE_ROUTE_ALIGN_REDUX_1W_E128(router_route_align_sk_redux_1w_e128_4t_t6_mw2, 6, 4, 2)
@@ -4262,21 +4312,13 @@ DEFINE_ROUTE_ALIGN_REDUX_1W_E128(router_route_align_sk_redux_1w_e128_16t_t3_mw10
 // DeepGEMM MegaMoE's `input_topk_idx_buffer` (i64) and `input_topk_weights_buffer` (f32) with
 // `live_ptr` padding-row masking (`-1, 0.0f`), supporting arbitrary `tokens` up to
 // `kMaxPartialFloats / n_pad` (eliminating the `320`-token cliff and `mega_moe_stage_inputs`).
-__device__ __forceinline__ bool router_is_live_tok(
-    const uint32_t* __restrict__ live_ptr, int32_t tok, int32_t tokens) {
-  if (live_ptr == nullptr) return tok < tokens;
-  uint32_t raw_live = 0u;
-  asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(raw_live) : "l"(live_ptr) : "memory");
-  const uint32_t eff_live =
-      (raw_live < static_cast<uint32_t>(tokens)) ? raw_live : static_cast<uint32_t>(tokens);
-  return static_cast<uint32_t>(tok) < eff_live;
-}
-
 template <int kTop, int kTokPerCta, bool kE384>
 __device__ __forceinline__ void router_route_mega_sk_4w_impl(
     const float* __restrict__ data_ptr,
     const float* __restrict__ bias_ptr,
     const uint32_t* __restrict__ live_ptr,
+    const uint32_t* __restrict__ slots_ptr,
+    int64_t* __restrict__ load_ptr,
     int64_t* __restrict__ dst_idx_ptr,
     float* __restrict__ dst_weights_ptr,
     int32_t tokens,
@@ -4366,9 +4408,10 @@ __device__ __forceinline__ void router_route_mega_sk_4w_impl(
     }
     if (lane < kTop) {
       const bool is_live = router_is_live_tok(live_ptr, tok_base + tok, total_tokens);
+      const int32_t phys = router_map_slot_and_count(slots_ptr, load_ptr, my_chosen, is_live);
       const float inv_scale = scale / (wsum + 1e-20f);
       const int64_t off = static_cast<int64_t>(tok) * kTop + lane;
-      dst_idx_ptr[off] = is_live ? static_cast<int64_t>(my_chosen) : -1ll;
+      dst_idx_ptr[off] = is_live ? static_cast<int64_t>(phys) : -1ll;
       dst_weights_ptr[off] = is_live ? (my_sc * inv_scale) : 0.0f;
     }
   }
@@ -4382,6 +4425,8 @@ __device__ __forceinline__ void router_route_mega_sk_1w_e128_impl(
     const float* __restrict__ data_ptr,
     const float* __restrict__ bias_ptr,
     const uint32_t* __restrict__ live_ptr,
+    const uint32_t* __restrict__ slots_ptr,
+    int64_t* __restrict__ load_ptr,
     int64_t* __restrict__ dst_idx_ptr,
     float* __restrict__ dst_weights_ptr,
     int32_t tokens,
@@ -4446,9 +4491,10 @@ __device__ __forceinline__ void router_route_mega_sk_1w_e128_impl(
     }
     if (lane < kTop) {
       const bool is_live = router_is_live_tok(live_ptr, tok_base + tok, total_tokens);
+      const int32_t phys = router_map_slot_and_count(slots_ptr, load_ptr, my_chosen, is_live);
       const float inv_scale = scale / (wsum + 1e-20f);
       const int64_t off = static_cast<int64_t>(tok) * kTop + lane;
-      dst_idx_ptr[off] = is_live ? static_cast<int64_t>(my_chosen) : -1ll;
+      dst_idx_ptr[off] = is_live ? static_cast<int64_t>(phys) : -1ll;
       dst_weights_ptr[off] = is_live ? (my_sc * inv_scale) : 0.0f;
     }
   }
@@ -4457,24 +4503,27 @@ __device__ __forceinline__ void router_route_mega_sk_1w_e128_impl(
   ROUTER_PDL_RELEASE();
 }
 
-#define DEFINE_ROUTE_MEGA_4W(NAME, KTOP, KTPC, KE384)                                          \
-  extern "C" __global__ void __launch_bounds__((KTPC) * 128, ((KTPC) == 1 ? 4 : 1)) NAME(      \
-      const float* __restrict__ data_ptr,                                                      \
-      const float* __restrict__ bias_ptr,                                                      \
-      const uint32_t* __restrict__ live_ptr,                                                   \
-      int64_t* __restrict__ dst_idx_ptr,                                                       \
-      float* __restrict__ dst_weights_ptr,                                                     \
-      int32_t tokens,                                                                          \
-      int32_t experts,                                                                         \
-      int32_t stride_n,                                                                        \
-      int32_t splits,                                                                          \
-      int32_t tok_base,                                                                        \
-      int32_t total_tokens,                                                                    \
-      float scale) {                                                                           \
-    HLSE_PDL_CONSTANT(bias_ptr);                                                               \
-    router_route_mega_sk_4w_impl<KTOP, KTPC, KE384>(                                           \
-        data_ptr, bias_ptr, live_ptr, dst_idx_ptr, dst_weights_ptr, tokens, experts, stride_n, \
-        splits, tok_base, total_tokens, scale);                                                \
+#define DEFINE_ROUTE_MEGA_4W(NAME, KTOP, KTPC, KE384)                                            \
+  extern "C" __global__ void __launch_bounds__((KTPC) * 128, ((KTPC) == 1 ? 4 : 1)) NAME(        \
+      const float* __restrict__ data_ptr,                                                        \
+      const float* __restrict__ bias_ptr,                                                        \
+      const uint32_t* __restrict__ live_ptr,                                                     \
+      const uint32_t* __restrict__ slots_ptr,                                                    \
+      int64_t* __restrict__ load_ptr,                                                            \
+      int64_t* __restrict__ dst_idx_ptr,                                                         \
+      float* __restrict__ dst_weights_ptr,                                                       \
+      int32_t tokens,                                                                            \
+      int32_t experts,                                                                           \
+      int32_t stride_n,                                                                          \
+      int32_t splits,                                                                            \
+      int32_t tok_base,                                                                          \
+      int32_t total_tokens,                                                                      \
+      float scale) {                                                                             \
+    HLSE_PDL_CONSTANT(bias_ptr);                                                                 \
+    HLSE_PDL_CONSTANT(slots_ptr);                                                                \
+    router_route_mega_sk_4w_impl<KTOP, KTPC, KE384>(                                             \
+        data_ptr, bias_ptr, live_ptr, slots_ptr, load_ptr, dst_idx_ptr, dst_weights_ptr, tokens, \
+        experts, stride_n, splits, tok_base, total_tokens, scale);                               \
   }
 
 DEFINE_ROUTE_MEGA_4W(router_route_mega_sk_4w_1t_t6_e384, 6, 1, true)
@@ -4487,24 +4536,27 @@ DEFINE_ROUTE_MEGA_4W(router_route_mega_sk_4w_4t_t3_e384, 3, 4, true)
 DEFINE_ROUTE_MEGA_4W(router_route_mega_sk_4w_4t_t3_e512, 3, 4, false)
 #undef DEFINE_ROUTE_MEGA_4W
 
-#define DEFINE_ROUTE_MEGA_1W_E128(NAME, KTOP, KTPC)                                            \
-  extern "C" __global__ void __launch_bounds__((KTPC) * 32, 4) NAME(                           \
-      const float* __restrict__ data_ptr,                                                      \
-      const float* __restrict__ bias_ptr,                                                      \
-      const uint32_t* __restrict__ live_ptr,                                                   \
-      int64_t* __restrict__ dst_idx_ptr,                                                       \
-      float* __restrict__ dst_weights_ptr,                                                     \
-      int32_t tokens,                                                                          \
-      int32_t experts,                                                                         \
-      int32_t stride_n,                                                                        \
-      int32_t splits,                                                                          \
-      int32_t tok_base,                                                                        \
-      int32_t total_tokens,                                                                    \
-      float scale) {                                                                           \
-    HLSE_PDL_CONSTANT(bias_ptr);                                                               \
-    router_route_mega_sk_1w_e128_impl<KTOP, KTPC>(                                             \
-        data_ptr, bias_ptr, live_ptr, dst_idx_ptr, dst_weights_ptr, tokens, experts, stride_n, \
-        splits, tok_base, total_tokens, scale);                                                \
+#define DEFINE_ROUTE_MEGA_1W_E128(NAME, KTOP, KTPC)                                              \
+  extern "C" __global__ void __launch_bounds__((KTPC) * 32, 4) NAME(                             \
+      const float* __restrict__ data_ptr,                                                        \
+      const float* __restrict__ bias_ptr,                                                        \
+      const uint32_t* __restrict__ live_ptr,                                                     \
+      const uint32_t* __restrict__ slots_ptr,                                                    \
+      int64_t* __restrict__ load_ptr,                                                            \
+      int64_t* __restrict__ dst_idx_ptr,                                                         \
+      float* __restrict__ dst_weights_ptr,                                                       \
+      int32_t tokens,                                                                            \
+      int32_t experts,                                                                           \
+      int32_t stride_n,                                                                          \
+      int32_t splits,                                                                            \
+      int32_t tok_base,                                                                          \
+      int32_t total_tokens,                                                                      \
+      float scale) {                                                                             \
+    HLSE_PDL_CONSTANT(bias_ptr);                                                                 \
+    HLSE_PDL_CONSTANT(slots_ptr);                                                                \
+    router_route_mega_sk_1w_e128_impl<KTOP, KTPC>(                                               \
+        data_ptr, bias_ptr, live_ptr, slots_ptr, load_ptr, dst_idx_ptr, dst_weights_ptr, tokens, \
+        experts, stride_n, splits, tok_base, total_tokens, scale);                               \
   }
 
 DEFINE_ROUTE_MEGA_1W_E128(router_route_mega_sk_1w_e128_4t_t6, 6, 4)
@@ -4847,6 +4899,8 @@ __device__ __forceinline__ void router_gate_route_cluster_impl(
     const float* __restrict__ logits,
     const float* __restrict__ bias,
     const uint32_t* __restrict__ live_ptr,
+    const uint32_t* __restrict__ slots_ptr,
+    int64_t* __restrict__ load_ptr,
     int32_t* __restrict__ routes,
     int32_t* __restrict__ aligned,
     int32_t tokens,
@@ -4980,12 +5034,14 @@ __device__ __forceinline__ void router_gate_route_cluster_impl(
       const float inv_scale = scale / (wsum + 1e-20f);
       if (block_count == -2) {
         const bool is_live = router_is_live_tok(live_ptr, row, tokens);
+        const int32_t phys = router_map_slot_and_count(slots_ptr, load_ptr, my_chosen, is_live);
         const int64_t off = static_cast<int64_t>(row) * kTop + lane;
-        reinterpret_cast<int64_t*>(routes)[off] =
-            is_live ? static_cast<int64_t>(my_chosen) : -1ll;
+        reinterpret_cast<int64_t*>(routes)[off] = is_live ? static_cast<int64_t>(phys) : -1ll;
         reinterpret_cast<float*>(aligned)[off] = is_live ? (my_sc * inv_scale) : 0.0f;
       } else if (unpack_out) {
-        st_relaxed_gpu_i32(routes + static_cast<int64_t>(row) * kTop + lane, my_chosen);
+        const bool is_live = router_is_live_tok(live_ptr, row, tokens);
+        const int32_t phys = router_map_slot_and_count(slots_ptr, load_ptr, my_chosen, is_live);
+        st_relaxed_gpu_i32(routes + static_cast<int64_t>(row) * kTop + lane, phys);
         st_relaxed_gpu_i32(aligned + static_cast<int64_t>(row) * kTop + lane,
                            __float_as_int(my_sc * inv_scale));
       } else {
@@ -5133,6 +5189,8 @@ extern "C" __global__ void __launch_bounds__(128, 4) router_mma_cluster_e128_k51
       const float* __restrict__ logits,                                                  \
       const float* __restrict__ bias,                                                    \
       const uint32_t* __restrict__ live_ptr,                                             \
+      const uint32_t* __restrict__ slots_ptr,                                            \
+      int64_t* __restrict__ load_ptr,                                                    \
       int32_t* __restrict__ routes,                                                      \
       int32_t* __restrict__ aligned,                                                     \
       int32_t tokens,                                                                    \
@@ -5143,9 +5201,10 @@ extern "C" __global__ void __launch_bounds__(128, 4) router_mma_cluster_e128_k51
       float scale,                                                                       \
       int32_t record) {                                                                  \
     HLSE_PDL_CONSTANT(bias);                                                             \
+    HLSE_PDL_CONSTANT(slots_ptr);                                                        \
     router_gate_route_cluster_impl<KEXP, KTOP>(                                          \
-        logits, bias, live_ptr, routes, aligned, tokens, first, held, capacity,          \
-        block_count, scale, record);                                                     \
+        logits, bias, live_ptr, slots_ptr, load_ptr, routes, aligned, tokens, first,     \
+        held, capacity, block_count, scale, record);                                     \
   }
 
 DEFINE_GATE_ROUTE_CLUSTER(router_gate_route_cluster_e384_t6, 384, 6)
@@ -6034,11 +6093,16 @@ cudaError_t launch_route_align_multi_sk(const hlse_router_overlap_call* call,
   using MultiSkFn = void (*)(const float*, const float*, uint32_t*, int32_t*, int32_t*,
                              int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
                              int32_t, int32_t, float);
+  using ReduxMultiSkFn = void (*)(const float*, const float*, uint32_t*, int32_t*, int32_t*,
+                                  int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
+                                  int32_t, int32_t, float, const uint32_t*, const uint32_t*,
+                                  int64_t*);
   MultiSkFn fn = nullptr;
   dim3 grid(1, 1, 1);
   int threads = 128;
 
   if (aligned_f4) {
+    ReduxMultiSkFn rfn = nullptr;
     // Hardware `redux.sync.max.u32` + ILP-4 `float4` + register-preloaded bias + cooperative
     // `order_ptr = -1` on uniform `MaxShared` (`228 KiB`) carveout (zero SM carveout drain across
     // `SharedOverlapFork -> router_gate_tcgen05 -> route_align_sk -> ExpertUp`).
@@ -6047,50 +6111,50 @@ cudaError_t launch_route_align_multi_sk(const hlse_router_overlap_call* call,
       if (mw2) {
         threads = 128;
         grid = dim3(static_cast<unsigned>((tokens + 3) / 4), 1, 1);
-        fn = (top == 6) ? router_route_align_sk_redux_1w_e128_4t_t6_mw2
-                        : router_route_align_sk_redux_1w_e128_4t_t3_mw2;
+        rfn = (top == 6) ? router_route_align_sk_redux_1w_e128_4t_t6_mw2
+                         : router_route_align_sk_redux_1w_e128_4t_t3_mw2;
       } else if (tokens <= 128) {
         threads = 128;
         grid = dim3(static_cast<unsigned>((tokens + 3) / 4), 1, 1);
-        fn = (top == 6) ? router_route_align_sk_redux_1w_e128_4t_t6_mw10
-                        : router_route_align_sk_redux_1w_e128_4t_t3_mw10;
+        rfn = (top == 6) ? router_route_align_sk_redux_1w_e128_4t_t6_mw10
+                         : router_route_align_sk_redux_1w_e128_4t_t3_mw10;
       } else {
         // BS=64..80 DSpark (`tokens > 128`): 16 tokens/CTA (`12..20` CTAs, `512T`) avoids stealing
         // SMs from concurrent main-stream `SharedUpSwigluQuant` during `phase = 4`.
         threads = 512;
         grid = dim3(static_cast<unsigned>((tokens + 15) / 16), 1, 1);
-        fn = (top == 6) ? router_route_align_sk_redux_1w_e128_16t_t6_mw10
-                        : router_route_align_sk_redux_1w_e128_16t_t3_mw10;
+        rfn = (top == 6) ? router_route_align_sk_redux_1w_e128_16t_t6_mw10
+                         : router_route_align_sk_redux_1w_e128_16t_t3_mw10;
       }
     } else if (tokens <= 8) {
       threads = 512;
       grid = dim3(1, 1, 1);
       if (top == 6) {
-        fn = (experts <= 384) ? router_route_align_sk_redux_1cta_t6_e384
-                              : router_route_align_sk_redux_1cta_t6_e512;
+        rfn = (experts <= 384) ? router_route_align_sk_redux_1cta_t6_e384
+                               : router_route_align_sk_redux_1cta_t6_e512;
       } else {
-        fn = (experts <= 384) ? router_route_align_sk_redux_1cta_t3_e384
-                              : router_route_align_sk_redux_1cta_t3_e512;
+        rfn = (experts <= 384) ? router_route_align_sk_redux_1cta_t3_e384
+                               : router_route_align_sk_redux_1cta_t3_e512;
       }
     } else if (tokens <= 64) {
       threads = 128;
       grid = dim3(static_cast<unsigned>(tokens), 1, 1);
       if (top == 6) {
-        fn = (experts <= 384) ? router_route_align_sk_redux_4w_1t_t6_e384_mw2
-                              : router_route_align_sk_redux_4w_1t_t6_e512_mw2;
+        rfn = (experts <= 384) ? router_route_align_sk_redux_4w_1t_t6_e384_mw2
+                               : router_route_align_sk_redux_4w_1t_t6_e512_mw2;
       } else {
-        fn = (experts <= 384) ? router_route_align_sk_redux_4w_1t_t3_e384_mw2
-                              : router_route_align_sk_redux_4w_1t_t3_e512_mw2;
+        rfn = (experts <= 384) ? router_route_align_sk_redux_4w_1t_t3_e384_mw2
+                               : router_route_align_sk_redux_4w_1t_t3_e512_mw2;
       }
     } else if (tokens <= 128) {
       threads = 128;
       grid = dim3(static_cast<unsigned>(tokens), 1, 1);
       if (top == 6) {
-        fn = (experts <= 384) ? router_route_align_sk_redux_4w_1t_t6_e384_mw10
-                              : router_route_align_sk_redux_4w_1t_t6_e512_mw10;
+        rfn = (experts <= 384) ? router_route_align_sk_redux_4w_1t_t6_e384_mw10
+                               : router_route_align_sk_redux_4w_1t_t6_e512_mw10;
       } else {
-        fn = (experts <= 384) ? router_route_align_sk_redux_4w_1t_t3_e384_mw10
-                              : router_route_align_sk_redux_4w_1t_t3_e512_mw10;
+        rfn = (experts <= 384) ? router_route_align_sk_redux_4w_1t_t3_e384_mw10
+                               : router_route_align_sk_redux_4w_1t_t3_e512_mw10;
       }
     } else {
       // BS=64..80 Target (`tokens > 128`): 4 tokens/CTA (`64..80` CTAs, `512T`) keeps `router_aux`
@@ -6098,11 +6162,11 @@ cudaError_t launch_route_align_multi_sk(const hlse_router_overlap_call* call,
       threads = 512;
       grid = dim3(static_cast<unsigned>((tokens + 3) / 4), 1, 1);
       if (top == 6) {
-        fn = (experts <= 384) ? router_route_align_sk_redux_4w_4t_t6_e384_mw10
-                              : router_route_align_sk_redux_4w_4t_t6_e512_mw10;
+        rfn = (experts <= 384) ? router_route_align_sk_redux_4w_4t_t6_e384_mw10
+                               : router_route_align_sk_redux_4w_4t_t6_e512_mw10;
       } else {
-        fn = (experts <= 384) ? router_route_align_sk_redux_4w_4t_t3_e384_mw10
-                              : router_route_align_sk_redux_4w_4t_t3_e512_mw10;
+        rfn = (experts <= 384) ? router_route_align_sk_redux_4w_4t_t3_e384_mw10
+                               : router_route_align_sk_redux_4w_4t_t3_e512_mw10;
       }
     }
     // Every `redux` kernel here but the 1-CTA `tokens <= 8` wide-expert one skips the layout
@@ -6114,9 +6178,10 @@ cudaError_t launch_route_align_multi_sk(const hlse_router_overlap_call* call,
       aligned = nullptr;
     }
     return launch_pdl(
-        fn, grid, threads, 0, stream,
+        rfn, grid, threads, 0, stream,
         data_ptr, bias, done_cnt, routes, aligned,
-        tokens, experts, stride_n, splits, first, held, capacity, eff_block_count, scale);
+        tokens, experts, stride_n, splits, first, held, capacity, eff_block_count, scale,
+        call->live_ptr, call->slots_ptr, call->load_ptr);
   }
 
   if (mw2) {
@@ -6341,8 +6406,9 @@ cudaError_t launch_route_mega_sk(const hlse_router_overlap_call* call,
 
   ensure_route_align_max_shared(device);
 
-  using MegaSkFn = void (*)(const float*, const float*, const uint32_t*, int64_t*, float*,
-                            int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, float);
+  using MegaSkFn = void (*)(const float*, const float*, const uint32_t*, const uint32_t*, int64_t*,
+                            int64_t*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
+                            float);
   MegaSkFn fn = nullptr;
   dim3 grid(1, 1, 1);
   int threads = 128;
@@ -6375,7 +6441,7 @@ cudaError_t launch_route_mega_sk(const hlse_router_overlap_call* call,
   }
   return launch_pdl(
       fn, grid, threads, 0, stream,
-      data_ptr, bias, call->live_ptr, dst_idx, dst_weights,
+      data_ptr, bias, call->live_ptr, call->slots_ptr, call->load_ptr, dst_idx, dst_weights,
       tokens, experts, stride_n, splits, tok_base, total_tokens, scale);
 }
 
@@ -6440,8 +6506,9 @@ cudaError_t launch_router_pipeline(const hlse_router_overlap_call* call,
         const int32_t eff_bc = mega_stage ? -2 : (unpack_out ? -1 : block_count);
         return launch_pdl_cluster(
             route_fn, dim3(static_cast<unsigned>(m), 1u, 1u), 384, m, stream,
-            static_cast<const float*>(logit_buf), bias, call->live_ptr, eff_routes, eff_aligned,
-            m, first, held, capacity, eff_bc, scale, record ? 1 : 0);
+            static_cast<const float*>(logit_buf), bias, call->live_ptr, call->slots_ptr,
+            call->load_ptr, eff_routes, eff_aligned, m, first, held, capacity, eff_bc, scale,
+            record ? 1 : 0);
       } else {
         err = launch_pdl_cluster(
             router_mma_cluster_e128_k5120_w4_c5,
@@ -6463,8 +6530,9 @@ cudaError_t launch_router_pipeline(const hlse_router_overlap_call* call,
         const int32_t eff_bc = mega_stage ? -2 : (unpack_out ? -1 : block_count);
         return launch_pdl_cluster(
             route_fn, dim3(static_cast<unsigned>(m), 1u, 1u), 128, m, stream,
-            static_cast<const float*>(logit_buf), bias, call->live_ptr, eff_routes, eff_aligned,
-            m, first, held, capacity, eff_bc, scale, record ? 1 : 0);
+            static_cast<const float*>(logit_buf), bias, call->live_ptr, call->slots_ptr,
+            call->load_ptr, eff_routes, eff_aligned, m, first, held, capacity, eff_bc, scale,
+            record ? 1 : 0);
       }
     }
   }
@@ -6657,7 +6725,8 @@ extern "C" int32_t hlse_launch(hlse_router_overlap_call* call, void* raw_stream)
       (call->phase == 9) ? 8192 : static_cast<int64_t>(kMaxAlignTokens);
   if (call->experts <= 0 || call->experts > 512 || call->tokens > max_tokens_for_phase ||
       (call->hidden % 32) != 0 || call->held > 512 ||
-      call->first < 0 || call->first + call->held > call->experts ||
+      call->first < 0 ||
+      (call->phase != 8 && call->phase != 9 && call->first + call->held > call->experts) ||
       (call->top != 3 && call->top != 6) || call->experts < call->top ||
       call->block_m != 16 ||
       (call->phase != 3 && (((reinterpret_cast<uintptr_t>(call->x) & 15u) != 0u) ||

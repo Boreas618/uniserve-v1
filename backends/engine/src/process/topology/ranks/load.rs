@@ -72,6 +72,13 @@ fn rank_profile_cache_key(
     hasher.update(format!("{:?}", model_runner.widest).as_bytes());
     hasher.update(format!("{layout:?}").as_bytes());
     hasher.update(format!("{experts:?}").as_bytes());
+    hasher.update(
+        model_runner
+            .engine_config()
+            .moe
+            .redundant_experts
+            .to_le_bytes(),
+    );
     hasher.update(format!("{:?}", meta.open_keys()).as_bytes());
     hasher.update([u8::from(has_symmetric), u8::from(has_content)]);
     hasher.update(inputs.to_le_bytes());

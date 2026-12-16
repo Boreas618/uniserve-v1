@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -191,6 +191,28 @@ impl Default for DeviceConfig {
     }
 }
 
+/// Automatic expert load balancing (`moe_config.eplb`), driven by the daemon leader from live
+/// `ForwardReport.expert_tokens` observations through zero-downtime
+/// `PrepareExperts` / `CommitExperts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EplbConfig {
+    /// Minimum seconds between successive live expert rebalances.
+    pub rebalance_interval_secs: NonZeroU64,
+    /// Sliding observation window length in seconds over `hlse_expert_tokens_total`.
+    pub window_secs: NonZeroU64,
+    /// Minimum rank-load imbalance ratio (`max_rank_load / mean_rank_load`, strictly `> 1.0`)
+    /// required before triggering a rebalance.
+    pub min_imbalance_ratio: f64,
+    /// Minimum total routed token assignments observed in a layer over the window before
+    /// computing a new expert placement for that layer.
+    pub min_layer_tokens: NonZeroU64,
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
 /// Mixture-of-experts parallelism (`moe_config`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
 #[serde(default, deny_unknown_fields)]
@@ -208,14 +230,27 @@ pub struct MoeConfig {
     /// ([`DEFAULT_BESIDE_ROWS`] unless stated).
     #[reload(epoch)]
     pub beside_rows: NonZeroU32,
+    /// Extra redundant physical expert slots added per routed layer
+    /// (`experts + redundant_experts`, evenly sharded across the layer's expert ranks, e.g. `4`
+    /// on `DEP4` for `384 -> 388`, `97` held/rank). Fixed for the serving epoch so
+    /// `CommitExperts` remaps fixed-shape expert stacks and per-rank `slots` tables in place
+    /// without CUDA graph recapture.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[reload(epoch)]
+    pub redundant_experts: u32,
     /// The experts' order: for each routed expert layer, by its module path, the logical expert
     /// ids in the order of the physical slots that hold them, across the layer's expert ranks; a
-    /// layer it does not name keeps the checkpoint's order. A change is prepared on the copy
-    /// stream beside the batches and committed at one computation boundary: the epoch, the
-    /// graphs' addresses and the requests stay. An epoch starts with the order stated.
+    /// layer it does not name keeps the checkpoint's order (extended by `redundant_experts`
+    /// initial replicas when non-zero). A change is prepared on the copy stream beside the batches
+    /// and committed at one computation boundary: the epoch, the graphs' addresses and the
+    /// requests stay. An epoch starts with the order stated.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     #[reload(order)]
     pub expert_order: BTreeMap<String, Vec<u32>>,
+    /// Optional daemon-driven live expert load balancing (`moe_config.eplb`). Disabled when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[reload(daemon)]
+    pub eplb: Option<EplbConfig>,
 }
 
 impl Default for MoeConfig {
@@ -223,7 +258,9 @@ impl Default for MoeConfig {
         Self {
             expert_parallel: false,
             beside_rows: DEFAULT_BESIDE_ROWS,
+            redundant_experts: 0,
             expert_order: BTreeMap::new(),
+            eplb: None,
         }
     }
 }

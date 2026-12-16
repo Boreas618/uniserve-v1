@@ -760,7 +760,7 @@ impl ModelRunner {
                 (&opened, load),
                 mesh,
                 (&self.member.blocks, &unread),
-                experts,
+                (experts, self.engine_config().moe.redundant_experts),
             ),
             &loader,
             &crate::probes::Probing::module_functions_for(

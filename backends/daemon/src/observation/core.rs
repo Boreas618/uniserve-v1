@@ -719,6 +719,9 @@ pub(super) struct Core {
     appended: watch::Sender<u64>,
     /// What reads the deployment's spans for a query of `span` events ([`spans`]).
     spans: Mutex<Option<spans::Reader>>,
+    /// Exact logical expert count per routed layer (`layer -> num_experts`) observed from
+    /// `ForwardStats::expert_tokens` vectors, even when trailing experts had zero tokens.
+    expert_layer_widths: std::sync::RwLock<BTreeMap<String, usize>>,
 }
 
 impl fmt::Debug for Core {
@@ -761,7 +764,29 @@ impl Core {
             events: Mutex::new(events),
             appended,
             spans: Mutex::new(None),
+            expert_layer_widths: std::sync::RwLock::new(BTreeMap::new()),
         })
+    }
+
+    pub(super) fn note_expert_layer_width(&self, layer: &str, width: usize) {
+        if width == 0 {
+            return;
+        }
+        if let Ok(read) = self.expert_layer_widths.read()
+            && read.get(layer).copied() == Some(width)
+        {
+            return;
+        }
+        if let Ok(mut write) = self.expert_layer_widths.write() {
+            write.insert(layer.to_owned(), width);
+        }
+    }
+
+    pub(super) fn expert_layer_widths(&self) -> BTreeMap<String, usize> {
+        self.expert_layer_widths
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
 
     pub(super) fn appended(&self) -> watch::Receiver<u64> {

@@ -71,6 +71,7 @@ pub(crate) async fn reorder(
     client: &EngineClient,
     current: &BTreeMap<String, Vec<u32>>,
     target: &BTreeMap<String, Vec<u32>>,
+    redundant_experts: u32,
     before_commit: impl FnOnce(),
 ) -> Result<(), UpdateError> {
     let mut orders: BTreeMap<String, Vec<u32>> = target
@@ -78,12 +79,15 @@ pub(crate) async fn reorder(
         .filter(|(module, order)| current.get(*module) != Some(*order))
         .map(|(module, order)| (module.clone(), order.clone()))
         .collect();
-    // A layer the target no longer names takes the checkpoint's order back: its experts in
-    // their own order, as many as the layer's current order holds.
+    // A layer the target no longer names takes the canonical initial order back: its logical
+    // experts `0..logical` followed by `redundant_experts` initial replicas.
     for (module, order) in current {
         if !target.contains_key(module) {
-            let experts = u32::try_from(order.len()).unwrap_or(u32::MAX);
-            orders.insert(module.clone(), (0..experts).collect());
+            let logical = order.len().saturating_sub(redundant_experts as usize);
+            orders.insert(
+                module.clone(),
+                super::eplb::canonical_order(logical, redundant_experts as usize),
+            );
         }
     }
     if orders.is_empty() {

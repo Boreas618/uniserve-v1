@@ -145,6 +145,9 @@ pub(crate) struct Target {
     /// Each routed expert layer's logical expert ids in physical slot order, by module path. A
     /// layer this map does not name keeps the checkpoint's order.
     pub experts: BTreeMap<String, Vec<u32>>,
+    /// Extra redundant physical expert slots per routed layer (`moe_config.redundant_experts`),
+    /// fixed for the epoch so `PrepareExperts`/`CommitExperts` preserve fixed weight shapes.
+    pub redundant_experts: u32,
     /// The tokens a step drafts (`speculative_config.num_speculative_tokens`): the model loads its
     /// drafter for drafts above zero, and a model whose state holds a window per request sizes
     /// it by them.
@@ -178,6 +181,7 @@ impl Target {
             checkpoint: PathBuf::from(&config.model.model),
             base: config.model.base.as_ref().map(PathBuf::from),
             experts,
+            redundant_experts: config.moe.redundant_experts,
             drafts: config.speculative.num_speculative_tokens(),
             rejection_sampling: (
                 config.speculative.rejection_sample_method,

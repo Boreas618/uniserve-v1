@@ -631,12 +631,12 @@ pub(crate) fn serves(
 
 /// Where a model loads from and onto: its checkpoint with the format its weights are read in
 /// (`load.format`: `auto`, `safetensors`, `dummy`, ...), the mesh of its ranks, each block's mesh
-/// with the weights no block reads, and the order of its experts.
+/// with the weights no block reads, and the order + redundant slot count of its experts.
 pub(crate) type Placement<'a> = (
     (&'a Arc<weights::Checkpoint>, &'a proto::config::LoadConfig),
     DeviceMesh,
     (&'a BTreeMap<String, DeviceMesh>, &'a [String]),
-    &'a ExpertOrder,
+    (&'a ExpertOrder, u32),
 );
 
 /// How a model's verifications accept its drafts under `speculative` (`Checkpoint::acceptance`):
@@ -669,7 +669,7 @@ pub(crate) fn load_with_format(
     background: &Background,
     (builtins, module): (&Module, Option<&Module>),
     architecture: &str,
-    ((checkpoint, load), mesh, (blocks, unread), order): Placement<'_>,
+    ((checkpoint, load), mesh, (blocks, unread), (order, redundant_experts)): Placement<'_>,
     loader: &CheckpointLoader<'_>,
     bracketed: &[String],
     (drafts, acceptance): (u32, &hlse::progress::Acceptance),
@@ -686,7 +686,12 @@ pub(crate) fn load_with_format(
     } = shapes::cached_probe(
         (builtins, module),
         architecture,
-        ((checkpoint, load), mesh, (blocks, unread), order),
+        (
+            (checkpoint, load),
+            mesh,
+            (blocks, unread),
+            (order, redundant_experts),
+        ),
         (drafts, acceptance),
     )?;
     let Opened {
@@ -702,7 +707,12 @@ pub(crate) fn load_with_format(
         background,
         (builtins, module),
         architecture,
-        ((checkpoint, load), mesh, (blocks, unread), order),
+        (
+            (checkpoint, load),
+            mesh,
+            (blocks, unread),
+            (order, redundant_experts),
+        ),
         loader,
         bracketed,
         (drafts, acceptance),
@@ -814,7 +824,7 @@ pub(crate) fn open_with_format(
     background: &Background,
     (builtins, module): (&Module, Option<&Module>),
     architecture: &str,
-    ((checkpoint, load), mesh, (blocks, unread), order): Placement<'_>,
+    ((checkpoint, load), mesh, (blocks, unread), (order, redundant_experts)): Placement<'_>,
     loader: &CheckpointLoader<'_>,
     bracketed: &[String],
     (drafts, acceptance): (u32, &hlse::progress::Acceptance),
@@ -851,7 +861,8 @@ pub(crate) fn open_with_format(
         .with_drafts(drafts)
         .with_acceptance(acceptance.clone())
         .bracketing(bracketed.clone())
-        .placed(mesh, order.clone());
+        .placed(mesh, order.clone())
+        .with_redundant_experts(redundant_experts);
     let tensor_host = match blocks.is_empty() {
         true => tensor_host,
         false => tensor_host.placed_in(blocks.clone()),
@@ -2236,7 +2247,7 @@ mod tests {
                     (&checkpoint, &proto::config::LoadConfig::default()),
                     hlse::mesh::DeviceMesh::WHOLE,
                     (&blocks, &[]),
-                    &ops::family::ExpertOrder::new(),
+                    (&ops::family::ExpertOrder::new(), 0),
                 ),
                 &loader,
                 &[],

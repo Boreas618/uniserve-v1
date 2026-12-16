@@ -204,6 +204,10 @@ impl Store {
             .record_counters_batch_for(target_id, name, revision, entries)
     }
 
+    pub(super) fn note_expert_layer_width(&self, layer: &str, width: usize) {
+        self.core.note_expert_layer_width(layer, width);
+    }
+
     /// Records a batch of mixed-instrument observations lock-free with a single timestamp read.
     pub(crate) fn record_batch_for<'a>(
         &self,

@@ -1581,6 +1581,11 @@ impl Node {
             self.recorder.store().stats(),
             stop.clone(),
         ));
+        tokio::spawn(crate::leader::eplb::run(
+            Arc::clone(&leader),
+            self.recorder.store().stats(),
+            stop.clone(),
+        ));
         tokio::spawn(controllers::run(
             Arc::clone(&leader),
             self.recorder.store().clone(),

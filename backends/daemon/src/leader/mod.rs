@@ -7,6 +7,7 @@
 //! observation recording.
 
 pub(crate) mod cache_view;
+pub(crate) mod eplb;
 pub(crate) mod experts;
 pub(crate) mod failover;
 pub(crate) mod jobs;

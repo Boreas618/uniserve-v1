@@ -95,12 +95,17 @@ pub fn paired(
             )));
         }
 
-        // The same parts, in whatever order the target's stack holds them.
-        let mut left: Vec<&String> = from.tensors.iter().collect();
-        let mut right: Vec<&String> = to.tensors.iter().collect();
-        left.sort_unstable();
-        right.sort_unstable();
-        if left != right {
+        // Non-stacked weights keep the exact same tensor identity; multi-part expert stacks may
+        // swap or replicate checkpoint experts across EP ranks during an expert redistribution
+        // while keeping the exact same part count, shape, dtype, layout, and provenance kind.
+        if from.tensors.len() != to.tensors.len() {
+            return Err(Error::Invalid(format!(
+                "the weight the served model reads from {tensor} has {} parts and this one has {}",
+                from.tensors.len(),
+                to.tensors.len()
+            )));
+        }
+        if from.tensors.len() <= 1 && from.tensors != to.tensors {
             return Err(Error::Invalid(format!(
                 "the weight the served model reads from {tensor} is read from {:?}",
                 to.tensors.first()
@@ -461,5 +466,39 @@ mod tests {
         let (plain, _) = weight(directory.path(), "a", &["w"], Layout::ROW_MAJOR, 1);
 
         assert_eq!(slots_of(&plain, &plain), None);
+    }
+
+    #[test]
+    fn cross_rank_and_redundant_expert_stacks_pair_at_fixed_shape() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let serving = [weight(
+            root,
+            "a",
+            &["e0.up", "e0.gate", "e1.up", "e1.gate"],
+            UP_GATE_LAYOUT,
+            2,
+        )];
+        // Cross-rank swap: e0 moved to another rank, e2 arrived from another rank.
+        let cross_rank = [weight(
+            root,
+            "a",
+            &["e2.up", "e2.gate", "e1.up", "e1.gate"],
+            UP_GATE_LAYOUT,
+            2,
+        )];
+        assert_eq!(paired(&serving, &cross_rank).unwrap().len(), 1);
+        assert_eq!(slots_of(&serving[0].0, &cross_rank[0].0), None);
+
+        // Intra-rank redundant replication: slot 1 now replicates e0 from slot 0.
+        let replicated = [weight(
+            root,
+            "a",
+            &["e0.up", "e0.gate", "e0.up", "e0.gate"],
+            UP_GATE_LAYOUT,
+            2,
+        )];
+        assert_eq!(paired(&serving, &replicated).unwrap().len(), 1);
+        assert_eq!(slots_of(&serving[0].0, &replicated[0].0), Some(vec![0, 0]));
     }
 }

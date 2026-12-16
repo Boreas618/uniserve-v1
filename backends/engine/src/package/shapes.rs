@@ -53,7 +53,7 @@ pub(super) fn lend_checkpoint(
 pub(super) fn cached_probe(
     (builtins, module): (&Module, Option<&Module>),
     architecture: &str,
-    ((checkpoint, load), mesh, (blocks, unread), order): Placement<'_>,
+    ((checkpoint, load), mesh, (blocks, unread), (order, redundant_experts)): Placement<'_>,
     (drafts, acceptance): (u32, &hlse::progress::Acceptance),
 ) -> weights::Result<ProbedShapes> {
     let placement = service::msgpack::encode(&(mesh, blocks))
@@ -66,6 +66,7 @@ pub(super) fn cached_probe(
         placement,
         unread: unread.to_vec(),
         order: order.clone(),
+        redundant_experts,
         load_format: load.format.clone(),
         drafts,
         acceptance_rule: acceptance.rule.code(),
@@ -79,7 +80,12 @@ pub(super) fn cached_probe(
         probe_shapes(
             (builtins, module),
             architecture,
-            ((checkpoint, load), mesh, (blocks, unread), order),
+            (
+                (checkpoint, load),
+                mesh,
+                (blocks, unread),
+                (order, redundant_experts),
+            ),
             (drafts, acceptance),
         )
     })?;
@@ -95,6 +101,7 @@ struct ShapeCacheKey {
     placement: Vec<u8>,
     unread: Vec<String>,
     order: ExpertOrder,
+    redundant_experts: u32,
     load_format: String,
     drafts: u32,
     acceptance_rule: usize,
@@ -111,6 +118,7 @@ impl ShapeCacheKey {
             && self.placement == other.placement
             && self.unread == other.unread
             && self.order == other.order
+            && self.redundant_experts == other.redundant_experts
             && self.load_format == other.load_format
             && self.drafts == other.drafts
             && self.acceptance_rule == other.acceptance_rule
@@ -196,7 +204,7 @@ fn shape_registry() -> &'static ShapeRegistry {
 fn probe_shapes(
     (builtins, module): (&Module, Option<&Module>),
     architecture: &str,
-    ((checkpoint, load), mesh, (blocks, unread), order): Placement<'_>,
+    ((checkpoint, load), mesh, (blocks, unread), (order, redundant_experts)): Placement<'_>,
     (drafts, acceptance): (u32, &hlse::progress::Acceptance),
 ) -> weights::Result<ProbedShapes> {
     // The shapes are read over the checkpoint the caller opened, composed with the base it
@@ -206,7 +214,8 @@ fn probe_shapes(
         .with_format(&load.format)
         .with_drafts(drafts)
         .with_acceptance(acceptance.clone())
-        .ordered(order.clone());
+        .ordered(order.clone())
+        .with_redundant_experts(redundant_experts);
     let meta = match blocks.is_empty() {
         true => meta,
         false => meta.placed_in(blocks.clone(), unread.to_vec()),
@@ -832,6 +841,7 @@ mod tests {
             placement: vec![rank],
             unread: Vec::new(),
             order: BTreeMap::new(),
+            redundant_experts: 0,
             load_format: "auto".to_owned(),
             drafts: 0,
             acceptance_rule: 0,

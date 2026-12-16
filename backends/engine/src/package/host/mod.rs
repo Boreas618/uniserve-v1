@@ -821,6 +821,7 @@ pub(crate) struct Runtime {
     pub(super) module_handles: HashMap<String, Vec<Handle>>,
     pub(super) mesh: DeviceMesh,
     pub(super) order: ExpertOrder,
+    pub(super) redundant_experts: u32,
     pub(super) axes: Option<Vec<Axis>>,
 }
 
@@ -842,6 +843,7 @@ impl Runtime {
             module_handles: HashMap::new(),
             mesh: DeviceMesh::WHOLE,
             order: ExpertOrder::new(),
+            redundant_experts: 0,
             axes: None,
         }
     }
@@ -849,6 +851,11 @@ impl Runtime {
     pub(crate) fn placed(mut self, mesh: DeviceMesh, order: ExpertOrder) -> Self {
         self.mesh = mesh;
         self.order = order;
+        self
+    }
+
+    pub(crate) fn with_redundant_experts(mut self, redundant_experts: u32) -> Self {
+        self.redundant_experts = redundant_experts;
         self
     }
 
@@ -1235,7 +1242,8 @@ impl Runtime {
         let weights = std::mem::take(&mut self.weights);
         let mut runtime = Self::reopened(files, weights)
             .bracketing(bracketed)
-            .placed(mesh, order);
+            .placed(mesh, order)
+            .with_redundant_experts(self.redundant_experts);
         runtime.compare = Arc::new(Compare::with_replaced(replaced));
         runtime.blocks = blocks;
         runtime
@@ -1252,7 +1260,8 @@ impl Runtime {
         let blocks = self.blocks.clone();
         let mut runtime = Self::reopened(files, self.weights.clone())
             .bracketing(bracketed)
-            .placed(mesh, order);
+            .placed(mesh, order)
+            .with_redundant_experts(self.redundant_experts);
         runtime.compare = Arc::new(Compare::with_replaced(replaced));
         runtime.blocks = blocks;
         runtime

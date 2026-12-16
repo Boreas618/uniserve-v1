@@ -201,6 +201,7 @@ pub(crate) fn config_digest_of(config: &EngineConfig) -> [u8; 32] {
         kv_block_tokens: u32,
         moe_expert_parallel: bool,
         moe_beside_rows: u32,
+        moe_redundant_experts: u32,
         moe_expert_order: &'a std::collections::BTreeMap<String, Vec<u32>>,
         builder_read_only_roots: Vec<String>,
         builder_writable_root: Option<String>,
@@ -221,6 +222,7 @@ pub(crate) fn config_digest_of(config: &EngineConfig) -> [u8; 32] {
         kv_block_tokens: config.kv_cache.block_tokens(),
         moe_expert_parallel: config.moe.expert_parallel,
         moe_beside_rows: config.moe.beside_rows.get(),
+        moe_redundant_experts: config.moe.redundant_experts,
         moe_expert_order: &config.moe.expert_order,
         builder_read_only_roots: config
             .builder

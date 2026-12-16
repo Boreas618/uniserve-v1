@@ -87,6 +87,54 @@ impl Stats {
     pub(crate) fn fine_width_duration(&self) -> Duration {
         Duration::from_nanos(u64::try_from(self.core.fine_width()).unwrap_or(1_000_000_000))
     }
+
+    /// Exact logical expert counts per routed layer recorded from `ForwardStats::expert_tokens`.
+    pub(crate) fn expert_layer_widths(&self) -> BTreeMap<String, usize> {
+        self.core.expert_layer_widths()
+    }
+
+    /// Total routed expert token assignments recorded under `hlse_expert_tokens_total` for
+    /// `replica` over the last `span`, grouped as `layer -> (logical_expert_id -> tokens)`.
+    pub(crate) fn expert_tokens(
+        &self,
+        replica: usize,
+        span: Duration,
+    ) -> BTreeMap<String, BTreeMap<u32, u64>> {
+        let range = Range::last(&self.core, span);
+        let replica_label = replica.to_string();
+        let metric = "hlse_expert_tokens_total".to_owned();
+        let names = std::slice::from_ref(&metric);
+        self.core.read_stats(range.now, |table| {
+            let mut layers: BTreeMap<String, BTreeMap<u32, u64>> = BTreeMap::new();
+            table.rows(Some(names), range.now, |row| {
+                if row.bucket.start < range.start
+                    || range.end.is_some_and(|end| row.bucket.start >= end)
+                    || row.labels.get("replica") != Some(&replica_label)
+                {
+                    return;
+                }
+                let Some(layer) = row.labels.get("layer") else {
+                    return;
+                };
+                let Some(expert) = row
+                    .labels
+                    .get("expert")
+                    .and_then(|value| value.parse::<u32>().ok())
+                else {
+                    return;
+                };
+                let count = row.bucket.value.number();
+                if count > 0.0 {
+                    *layers
+                        .entry(layer.clone())
+                        .or_default()
+                        .entry(expert)
+                        .or_insert(0) += count.round() as u64;
+                }
+            });
+            layers
+        })
+    }
 }
 
 /// The buckets a reading admits, as of the time it reads the store.

@@ -46,6 +46,8 @@ def compile(request):
             "live_ptr": "*u32",
             "topk_idx_bytes": "i64",
             "topk_weights_bytes": "i64",
+            "slots_ptr": "*u32",
+            "load_ptr": "*i64",
             "scale": "fp32",
         },
         "error_bytes": 512,

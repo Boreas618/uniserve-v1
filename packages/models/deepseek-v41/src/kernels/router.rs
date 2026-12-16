@@ -98,6 +98,9 @@ pub struct RouterOverlapArgs<'a> {
     pub aligned: &'a mut Tensor,
     pub partials: &'a mut Tensor,
     pub counters: &'a mut Tensor,
+    pub live: Option<&'a Tensor>,
+    pub slots: Option<&'a Tensor>,
+    pub load: Option<&'a mut Tensor>,
     pub first: usize,
     pub held: usize,
     pub scale: f32,
@@ -109,6 +112,10 @@ impl Op for RouterOverlap {
     type Args<'a> = RouterOverlapArgs<'a>;
 
     fn arguments<'a>(arguments: &'a mut RouterOverlapArgs<'_>) -> Vec<Arg<'a>> {
+        let opt_read = |tensor: Option<&'a Tensor>| match tensor {
+            Some(t) => Arg::read_bound(t),
+            None => Arg::from(0usize),
+        };
         vec![
             Arg::Read(arguments.x),
             Arg::Read(arguments.weight),
@@ -118,6 +125,9 @@ impl Op for RouterOverlap {
             Arg::Write(arguments.aligned),
             Arg::Write(arguments.partials),
             Arg::Write(arguments.counters),
+            opt_read(arguments.live),
+            opt_read(arguments.slots),
+            Arg::write_bound(arguments.load.as_deref_mut()),
             Arg::from(arguments.first),
             Arg::from(arguments.held),
             Arg::from(arguments.scale),
@@ -135,11 +145,16 @@ impl Op for RouterOverlap {
             aligned,
             partials,
             counters,
+            live,
+            slots,
+            load,
             first,
             held,
             scale,
             phase,
         ] = listed(Self::NAME, arguments)?;
+        let live = live.bound()?;
+        let slots = slots.bound()?;
         Ok(RouterOverlapArgs {
             x: x.read()?,
             weight: weight.read()?,
@@ -149,6 +164,9 @@ impl Op for RouterOverlap {
             aligned: aligned.write()?,
             partials: partials.write()?,
             counters: counters.write()?,
+            live: live.is_bound().then_some(live),
+            slots: slots.is_bound().then_some(slots),
+            load: load.bound_mut()?,
             first: first.integer()?,
             held: held.integer()?,
             scale: scale.float()?,
@@ -176,6 +194,18 @@ fn router_call(a: RouterOverlapArgs<'_>, phase: RouterPhase) -> Option<Vec<Arg<'
     } else {
         grouping.tiles as i64
     };
+    let live_arg = match a.live {
+        Some(t) if t.is_bound() => Arg::Read(t),
+        _ => Arg::from(0usize),
+    };
+    let slots_arg = match a.slots {
+        Some(t) if t.is_bound() => Arg::Read(t),
+        _ => Arg::from(0usize),
+    };
+    let load_arg = match a.load {
+        Some(t) if t.is_bound() => Arg::Write(t),
+        _ => Arg::from(0usize),
+    };
     Some(vec![
         Arg::Read(a.x),
         Arg::Read(a.weight),
@@ -196,9 +226,11 @@ fn router_call(a: RouterOverlapArgs<'_>, phase: RouterPhase) -> Option<Vec<Arg<'
         Arg::from(grouping.tile),
         Arg::from(phase as usize),
         Arg::from(0usize),
+        live_arg,
         Arg::from(0usize),
         Arg::from(0usize),
-        Arg::from(0usize),
+        slots_arg,
+        load_arg,
         Arg::from(a.scale),
     ])
 }
@@ -334,6 +366,7 @@ pub(crate) fn router_mega_stage_fits(
     tokens: usize,
     hidden: usize,
     experts: usize,
+    physical_experts: usize,
     top: usize,
     first: usize,
     held: usize,
@@ -348,7 +381,7 @@ pub(crate) fn router_mega_stage_fits(
         || experts == 0
         || experts > 512
         || experts < top
-        || first + held > experts
+        || first + held > physical_experts
         || !matches!(top, 3 | 6)
     {
         return Ok(false);
@@ -363,7 +396,8 @@ pub(crate) fn router_mega_stage_fits(
 }
 
 /// Launches `RouterPhase::MegaStage` (`phase = 9`): fused SM100 PDL gate + top-k writing
-/// `(i64 topk_idx, f32 topk_weights)` directly into `sym.unicast` with `live` padding-row masking.
+/// `(i64 topk_idx, f32 topk_weights)` directly into `sym.unicast` with `live` padding-row masking,
+/// fixed-VA `slots` mapping, and optional logical `expert_load` accounting.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn launch_router_mega_stage(
     x: &Tensor,
@@ -371,6 +405,8 @@ pub(crate) fn launch_router_mega_stage(
     bias: &Tensor,
     sym: &mut collective::Symmetric,
     live: Option<&Tensor>,
+    slots: Option<&Tensor>,
+    load: Option<&mut Tensor>,
     offsets: MegaMoeInputOffsets,
     first: usize,
     held: usize,
@@ -385,8 +421,16 @@ pub(crate) fn launch_router_mega_stage(
     }
     let (mut partials, mut counters) = router_scratch();
     let live_arg = match live {
-        Some(t) => Arg::Read(t),
-        None => Arg::from(0usize),
+        Some(t) if t.is_bound() => Arg::Read(t),
+        _ => Arg::from(0usize),
+    };
+    let slots_arg = match slots {
+        Some(t) if t.is_bound() => Arg::Read(t),
+        _ => Arg::from(0usize),
+    };
+    let load_arg = match load {
+        Some(t) if t.is_bound() => Arg::Write(t),
+        _ => Arg::from(0usize),
     };
     let mut args = vec![
         Arg::Read(x),
@@ -411,6 +455,8 @@ pub(crate) fn launch_router_mega_stage(
         live_arg,
         Arg::from(offsets.input_topk_idx_bytes),
         Arg::from(offsets.input_topk_weights_bytes),
+        slots_arg,
+        load_arg,
         Arg::from(scale),
     ];
     let module = compute::module(ROUTER_OVERLAP_SM100, &[])?;

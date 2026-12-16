@@ -168,13 +168,22 @@ impl MoePlacement {
     }
 }
 
-/// Resolves an optional `moe_config.expert_order` permutation for `block` into the checkpoint
-/// expert ids held in `window`, the `expert -> physical slot` map (`slots`), and whether the
-/// mapping is identity (`0..experts`).
+/// Resolves an optional `moe_config.expert_order` (`phy2log`) for `block` into:
+/// - the checkpoint expert ids held in this rank's physical `window`,
+/// - this rank's deterministic `[experts]` U32 map (`logical -> physical slot`), and
+/// - whether the mapping is the identity bijection `0..experts`.
+///
+/// Supports both pure permutations (`order.len() == experts`) and redundant physical replicas
+/// (`order.len() > experts`, every logical expert `0..experts` appearing at least once). For a
+/// replicated logical expert `e`, each rank deterministically prefers its own local replica
+/// (zero NVLink hop) and otherwise splits non-holding ranks evenly across `e`'s replicas in
+/// ascending rank order, with zero runtime RNG.
 pub(crate) fn resolve_expert_order(
     block: &str,
     experts: usize,
     window: &Range<usize>,
+    rank: usize,
+    ep_ranks: usize,
     order: &[u32],
 ) -> Result<(Vec<usize>, Vec<u32>, bool)> {
     if order.is_empty() {
@@ -184,30 +193,82 @@ pub(crate) fn resolve_expert_order(
             true,
         ));
     }
-    if order.len() != experts {
+    if order.len() < experts {
         return Err(Error::new(format!(
             "the order of {block} names {} of its {experts} experts",
             order.len()
         )));
     }
-    let mut slots = vec![u32::MAX; experts];
-    let mut identity = true;
+    if window.end > order.len() {
+        return Err(Error::new(format!(
+            "the order of {block} has {} physical slots, shorter than window {:?}",
+            order.len(),
+            window
+        )));
+    }
+
+    let mut replicas: Vec<Vec<u32>> = vec![Vec::new(); experts];
+    let mut identity = order.len() == experts;
     for (slot, &expert) in order.iter().enumerate() {
-        let Some(entry) = slots.get_mut(expert as usize) else {
+        let Some(list) = replicas.get_mut(expert as usize) else {
             return Err(Error::new(format!(
                 "the order of {block} names expert {expert} out of {experts}"
             )));
         };
-        if *entry != u32::MAX {
-            return Err(Error::new(format!(
-                "the order of {block} repeats expert {expert}"
-            )));
-        }
-        *entry = slot as u32;
+        list.push(slot as u32);
         if expert as usize != slot {
             identity = false;
         }
     }
+    for (expert, list) in replicas.iter().enumerate() {
+        if list.is_empty() {
+            return Err(Error::new(format!(
+                "the order of {block} omits expert {expert}"
+            )));
+        }
+    }
+
+    let held = window.len();
+    let total_ranks = ep_ranks.max(1);
+    let my_rank = rank.min(total_ranks - 1);
+    let mut slots = vec![0u32; experts];
+    for (expert, reps) in replicas.iter().enumerate() {
+        if reps.len() == 1 || held == 0 || total_ranks == 1 {
+            slots[expert] = reps[0];
+            continue;
+        }
+        // Deterministically assign each rank `r in 0..total_ranks` to one replica of `expert`:
+        // 1) Any rank holding >= 1 local replica takes its least-loaded local replica first.
+        // 2) Remaining non-holding ranks pick the least-loaded replica (tie-break lowest slot).
+        let mut assigned_counts = vec![0usize; reps.len()];
+        let mut rank_choice = vec![None::<usize>; total_ranks];
+        for (r, choice) in rank_choice.iter_mut().enumerate() {
+            let best_local = reps
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| (**p as usize) / held == r)
+                .min_by_key(|(idx, p)| (assigned_counts[*idx], **p))
+                .map(|(idx, _)| idx);
+            if let Some(idx) = best_local {
+                assigned_counts[idx] += 1;
+                *choice = Some(idx);
+            }
+        }
+        for choice in &mut rank_choice {
+            if choice.is_none() {
+                let best = reps
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(idx, p)| (assigned_counts[*idx], **p))
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(0);
+                assigned_counts[best] += 1;
+                *choice = Some(best);
+            }
+        }
+        slots[expert] = reps[rank_choice[my_rank].unwrap_or(0)];
+    }
+
     let held_experts = order[window.clone()]
         .iter()
         .map(|&expert| expert as usize)
@@ -265,9 +326,13 @@ pub struct Experts {
     bias: Tensor,
     /// Routed + shared expert weights in either standard or DeepGEMM MegaMoE layout.
     weights: ExpertWeights,
-    /// `[experts]` U32 on the device: checkpoint expert id -> physical slot id.
+    /// Routed block module path (`layers.<l>.ffn`) for `compute::expert_load`; empty on drafter.
+    block: String,
+    /// Total physical expert slots across all EP ranks (`experts + redundant_experts`).
+    physical_experts: usize,
+    /// `[experts]` U32 on the device (published in `WeightStore`): logical expert -> physical slot.
     slots: Tensor,
-    /// Whether `slots` is identity (`0..experts`).
+    /// Whether `slots` was identity (`0..experts`) at open time (used only by non-MegaMoE TP path).
     identity_slots: bool,
     /// Physical slot window this rank holds (`first .. first + count`).
     held: Range<usize>,
@@ -421,14 +486,29 @@ impl Experts {
             )));
         }
 
-        let placement = MoePlacement::resolve(mesh, experts, intermediate, is_drafter)?;
+        let base_placement = MoePlacement::resolve(mesh, experts, intermediate, is_drafter)?;
         let order = if !is_drafter {
-            hlse::base::routed(block, experts, top, placement.inter_local, hidden)?
+            hlse::base::routed(block, experts, top, base_placement.inter_local, hidden)?
         } else {
             Vec::new()
         };
+        let physical_experts = if order.is_empty() {
+            experts
+        } else {
+            order.len()
+        };
+        let placement = if physical_experts == experts {
+            base_placement
+        } else {
+            MoePlacement::resolve(mesh, physical_experts, intermediate, is_drafter)?
+        };
+        let (ep_rank, ep_ranks) = if mesh.experts.parts > 1 {
+            (mesh.experts.index as usize, mesh.experts.parts as usize)
+        } else {
+            (mesh.tensor.index as usize, mesh.tensor.parts as usize)
+        };
         let (held_experts, slot_vec, identity_slots) =
-            resolve_expert_order(block, experts, &placement.held, &order)?;
+            resolve_expert_order(block, experts, &placement.held, ep_rank, ep_ranks, &order)?;
         let count = held_experts.len();
         let inter_local = placement.inter_local;
 
@@ -464,7 +544,7 @@ impl Experts {
         let use_mega = placement.exchanges
             && parts == 1
             && !placement.shared_reduces
-            && supports_deep_gemm_mega_moe(experts, count, hidden, inter_local, top)?;
+            && supports_deep_gemm_mega_moe(physical_experts, count, hidden, inter_local, top)?;
 
         let expert_weights = if use_mega {
             let whole: AxisRuns<'_> = &[];
@@ -758,6 +838,12 @@ impl Experts {
             gate: gate_weight,
             bias,
             weights: expert_weights,
+            block: if is_drafter {
+                String::new()
+            } else {
+                block.to_owned()
+            },
+            physical_experts,
             slots,
             identity_slots,
             held: placement.held,
@@ -795,12 +881,11 @@ impl Experts {
         let ExpertWeights::Mega(mega) = &self.weights else {
             return Ok(None);
         };
-        let experts = self.gate.len();
         let held = self.held.len();
         let intermediate = mega.l2_weights.width() * 2;
         let Some(sym) = mega_moe_buffer(
             Axis::Experts,
-            experts,
+            self.physical_experts,
             held,
             hidden,
             intermediate,
@@ -808,7 +893,8 @@ impl Experts {
             1,
         )?
         .filter(|s| {
-            s.ranks as usize * held == experts && s.rank as usize * held == self.held.start
+            s.ranks as usize * held == self.physical_experts
+                && s.rank as usize * held == self.held.start
         }) else {
             return Ok(None);
         };
@@ -824,12 +910,10 @@ impl Experts {
     }
 
     /// Computes local top-k routing and writes `(i64 topk_idx, f32 topk_weights)` directly into
-    /// DeepGEMM MegaMoE's `sym.unicast` buffer with `live` padding-row masking via
-    /// `RouterPhase::MegaStage` (`phase = 9`, unlocked up to
-    /// `ROUTER_PARTIALS / experts.next_multiple_of(128)` = `2730` tokens for 384 experts).
-    /// Returns `Ok(true)` when top-k metadata is fully staged so `forward_mega_staged` can set
-    /// `MEGA_MOE_STAGED_TOPK`, or `Ok(false)` to fall back to `route_ids_weights` +
-    /// `mega_moe_stage_topk_kernel`.
+    /// DeepGEMM MegaMoE's `sym.unicast` buffer with `live` padding-row masking, fixed-VA `slots`
+    /// mapping, and logical `expert_load` accounting via `RouterPhase::MegaStage` (`phase = 9`).
+    /// Always reads `self.slots` so in-epoch `CommitExperts` weight/slot rebinds take effect
+    /// without CUDA graph recapture.
     pub fn try_stage_mega_routes(
         &self,
         x: &Tensor,
@@ -837,9 +921,6 @@ impl Experts {
         offsets: MegaMoeInputOffsets,
         live: Option<&Tensor>,
     ) -> Result<bool> {
-        if !self.identity_slots {
-            return Ok(false);
-        }
         let tokens = x.len();
         let hidden = x.width();
         let experts = self.gate.len();
@@ -848,6 +929,7 @@ impl Experts {
             tokens,
             hidden,
             experts,
+            self.physical_experts,
             self.top,
             self.held.start,
             held,
@@ -857,12 +939,19 @@ impl Experts {
         )? {
             return Ok(false);
         }
+        let mut load = if !self.block.is_empty() {
+            hlse::compute::expert_load(&self.block)?
+        } else {
+            Tensor::unbound()
+        };
         launch_router_mega_stage(
             x,
             &self.gate,
             &self.bias,
             sym,
             live,
+            Some(&self.slots),
+            load.is_bound().then_some(&mut load),
             offsets,
             self.held.start,
             held,
@@ -946,12 +1035,13 @@ impl Experts {
     ) -> Result<(Tensor, Tensor)> {
         let mut ids = Tensor::temporary(&[tokens, top], DType::U32);
         let mut weights = Tensor::temporary(&[tokens, top], DType::F32);
+        let held_clamped = held.min(experts);
         let use_router_overlap = router_is_overlapped(
             tokens,
             hidden,
             experts,
             top,
-            self.held.clone(),
+            0..held_clamped,
             x,
             (&self.gate, &self.bias),
         )? || (x.dtype() == DType::Bf16
@@ -961,15 +1051,20 @@ impl Experts {
                 hidden,
                 experts,
                 top,
-                self.held.start,
-                held,
+                0,
+                held_clamped,
                 &self.bias,
             )?);
         let direct_ids_weights = use_router_overlap
-            && self.identity_slots
             && ((tokens <= 8 && hidden == 5120 && matches!(experts, 128 | 384))
                 || (tokens > 8 && hidden.is_multiple_of(64) && experts.is_multiple_of(8)));
         if direct_ids_weights {
+            let live = hlse::compute::live_rows()?;
+            let mut load = if !self.block.is_empty() {
+                hlse::compute::expert_load(&self.block)?
+            } else {
+                Tensor::unbound()
+            };
             let mut logits = Tensor::temporary(&[tokens, experts], DType::F32);
             let (mut partials, mut counters) = router_scratch();
             call::<RouterOverlap>(RouterOverlapArgs {
@@ -981,16 +1076,19 @@ impl Experts {
                 aligned: &mut weights,
                 partials: &mut partials,
                 counters: &mut counters,
+                live: live.is_bound().then_some(&live),
+                slots: Some(&self.slots),
+                load: load.is_bound().then_some(&mut load),
                 first: self.held.start,
                 held,
                 scale: self.scale,
                 phase: RouterPhase::IdsWeights,
             })?;
-            drop((logits, partials, counters));
+            drop((logits, partials, counters, live, load));
         } else {
             let mut routes = Tensor::temporary(&[tokens, 2 * top], DType::I32);
             if use_router_overlap {
-                let grouping = Grouping::new(tokens * top, held);
+                let grouping = Grouping::new(tokens * top, held_clamped);
                 let mut dummy_aligned = Tensor::temporary(&[grouping.elements()], DType::I32);
                 let mut logits = Tensor::temporary(&[tokens, experts], DType::F32);
                 let (mut partials, mut counters) = router_scratch();
@@ -1003,8 +1101,11 @@ impl Experts {
                     aligned: &mut dummy_aligned,
                     partials: &mut partials,
                     counters: &mut counters,
-                    first: self.held.start,
-                    held,
+                    live: None,
+                    slots: None,
+                    load: None,
+                    first: 0,
+                    held: held_clamped,
                     scale: self.scale,
                     phase: RouterPhase::RoutesOnly,
                 })?;
@@ -1020,12 +1121,7 @@ impl Experts {
                 })?;
                 drop(logits);
             }
-            launch_unpack_routes(
-                &routes,
-                (!self.identity_slots).then_some(&self.slots),
-                &mut ids,
-                &mut weights,
-            )?;
+            launch_unpack_routes(&routes, Some(&self.slots), &mut ids, &mut weights)?;
             drop(routes);
         }
         Ok((ids, weights))
@@ -1241,6 +1337,9 @@ impl Experts {
                             aligned,
                             partials: &mut partials,
                             counters: &mut counters,
+                            live: None,
+                            slots: None,
+                            load: None,
                             first: self.held.start,
                             held,
                             scale: self.scale,
@@ -1312,6 +1411,9 @@ impl Experts {
                 aligned: &mut aligned,
                 partials: &mut partials,
                 counters: &mut counters,
+                live: None,
+                slots: None,
+                load: None,
                 first: self.held.start,
                 held,
                 scale: self.scale,
@@ -1358,6 +1460,9 @@ impl Experts {
                     aligned: &mut aligned,
                     partials: &mut partials,
                     counters: &mut counters,
+                    live: None,
+                    slots: None,
+                    load: None,
                     first: self.held.start,
                     held,
                     scale: self.scale,
@@ -1375,6 +1480,9 @@ impl Experts {
                 aligned: &mut aligned,
                 partials: &mut partials,
                 counters: &mut counters,
+                live: None,
+                slots: None,
+                load: None,
                 first: self.held.start,
                 held,
                 scale: self.scale,
@@ -2265,21 +2373,45 @@ mod tests {
 
     #[test]
     fn expert_order_maps_checkpoint_ids_to_physical_slots_and_rejects_bad_orders() -> Result<()> {
-        let (held, slots, identity) = resolve_expert_order("layers.0.ffn", 4, &(2..4), &[])?;
+        let (held, slots, identity) = resolve_expert_order("layers.0.ffn", 4, &(2..4), 1, 2, &[])?;
         assert_eq!(held, vec![2, 3]);
         assert_eq!(slots, vec![0, 1, 2, 3]);
         assert!(identity);
 
         // Physical slot 0 holds expert 3, slot 1 holds 1, slot 2 holds 0, slot 3 holds 2.
         let (held, slots, identity) =
-            resolve_expert_order("layers.0.ffn", 4, &(2..4), &[3, 1, 0, 2])?;
+            resolve_expert_order("layers.0.ffn", 4, &(2..4), 1, 2, &[3, 1, 0, 2])?;
         assert_eq!(held, vec![0, 2]);
         assert_eq!(slots, vec![2, 1, 3, 0]);
         assert!(!identity);
 
-        assert!(resolve_expert_order("layers.0.ffn", 4, &(0..2), &[0, 1, 2]).is_err());
-        assert!(resolve_expert_order("layers.0.ffn", 4, &(0..2), &[0, 1, 1, 2]).is_err());
-        assert!(resolve_expert_order("layers.0.ffn", 4, &(0..2), &[0, 1, 2, 4]).is_err());
+        // Redundant experts: 4 logical -> 6 physical across 2 ranks (3/rank), experts 0 and 2
+        // replicated on both ranks (`[0, 1, 2 | 0, 2, 3]`). Each rank prefers its local replica.
+        let redundant = [0, 1, 2, 0, 2, 3];
+        let (held0, slots0, id0) =
+            resolve_expert_order("layers.0.ffn", 4, &(0..3), 0, 2, &redundant)?;
+        let (held1, slots1, id1) =
+            resolve_expert_order("layers.0.ffn", 4, &(3..6), 1, 2, &redundant)?;
+        assert_eq!(held0, vec![0, 1, 2]);
+        assert_eq!(held1, vec![0, 2, 3]);
+        assert_eq!(slots0, vec![0, 1, 2, 5]);
+        assert_eq!(slots1, vec![3, 1, 4, 5]);
+        assert!(!id0 && !id1);
+
+        // 4 ranks, 1 replicated expert on rank 0 (slot 0) and rank 2 (slot 4) -> ranks 0 & 2 use
+        // local replicas, ranks 1 & 3 split 1:1 across slots 0 & 4.
+        let ep4 = [0, 1, 2, 3, 0, 4, 5, 6];
+        let mut chosen_e0 = Vec::new();
+        for r in 0..4 {
+            let (_, slots, _) =
+                resolve_expert_order("layers.0.ffn", 7, &(r * 2..r * 2 + 2), r, 4, &ep4)?;
+            chosen_e0.push(slots[0]);
+        }
+        assert_eq!(chosen_e0, vec![0, 0, 4, 4]);
+
+        assert!(resolve_expert_order("layers.0.ffn", 4, &(0..2), 0, 2, &[0, 1, 2]).is_err());
+        assert!(resolve_expert_order("layers.0.ffn", 4, &(0..2), 0, 2, &[0, 1, 1, 2]).is_err());
+        assert!(resolve_expert_order("layers.0.ffn", 4, &(0..2), 0, 2, &[0, 1, 2, 4]).is_err());
         Ok(())
     }
 }

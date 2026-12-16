@@ -303,6 +303,7 @@ pub(crate) struct Meta {
     pub(super) history: Option<(usize, usize)>,
     pub(super) routed: Option<ExpertShape>,
     pub(super) order: ExpertOrder,
+    pub(super) redundant_experts: u32,
     contexts: Vec<(Koid, String, Vec<StateField>)>,
     pub(super) blocks: Option<BTreeMap<String, DeviceMesh>>,
 }
@@ -324,6 +325,7 @@ impl Meta {
             history: None,
             routed: None,
             order: ExpertOrder::new(),
+            redundant_experts: 0,
             contexts: Vec::new(),
             blocks: None,
         }
@@ -360,6 +362,11 @@ impl Meta {
 
     pub(crate) fn ordered(mut self, order: ExpertOrder) -> Self {
         self.order = order;
+        self
+    }
+
+    pub(crate) fn with_redundant_experts(mut self, redundant_experts: u32) -> Self {
+        self.redundant_experts = redundant_experts;
         self
     }
 

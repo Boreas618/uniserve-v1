@@ -292,19 +292,22 @@ impl WeightBinding {
                 .ok_or(Error::State("no rank is served"))?;
             rank.model.expert_layers()
         };
+        let redundant = self.target().redundant_experts;
         for (layer, order) in orders {
             let Some(count) = layers.get(layer) else {
                 return Err(Error::Invalid(format!(
                     "{layer:?} is not a routed expert layer"
                 )));
             };
+            let expected = (*count as usize).saturating_add(redundant as usize);
             let distinct: BTreeSet<u32> = order.iter().copied().collect();
-            if order.len() != *count as usize
-                || distinct.len() != order.len()
+            if order.len() != expected
+                || distinct.len() != *count as usize
                 || distinct.iter().any(|expert| expert >= count)
             {
                 return Err(Error::Invalid(format!(
-                    "the order of {layer} is not a permutation of its {count} experts"
+                    "the order of {layer} must cover all {count} experts in {expected} physical \
+                     slots"
                 )));
             }
         }
