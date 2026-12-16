@@ -43,7 +43,7 @@ pub(super) use dual_arena::{
 };
 
 pub(crate) use growth::{
-    MAX_GROW_ROUND, create_fitting, grow_round, settle_warm, state_growth, sync_mapped_tables,
+    create_fitting, grow_round, settle_warm, state_growth, sync_mapped_tables,
 };
 #[cfg(test)]
 pub(super) use growth::{grant_held, grant_held_with_blocked, grow_regions, is_unit_already_held};

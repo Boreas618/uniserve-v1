@@ -530,7 +530,7 @@ pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
                         predecessor_retired = true;
                     }
                     if consumed_retrigger_gen != 0 || retired_now {
-                        state.round = state.round.clamp(1, epoch::MAX_GROW_ROUND);
+                        state.round = state.round.max(1);
                         state.first_round = true;
                         return Ok(GrowStep {
                             predecessor_retired,
@@ -546,7 +546,7 @@ pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
                     })
                 }
                 Ok((_, _)) => {
-                    state.round = state.round.saturating_mul(2).min(epoch::MAX_GROW_ROUND);
+                    state.round = state.round.saturating_mul(2);
                     Ok(GrowStep {
                         predecessor_retired,
                         consumed_retrigger_gen: 0,

@@ -1140,7 +1140,7 @@ pub struct Cancel {
 }
 
 /// A waiter's end of a [`Cancel`], which any number of threads poll beside their own sources.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Cancellation {
     /// The end that reads its end of file once the owner's end cancelled.
     end: Arc<UnixStream>,

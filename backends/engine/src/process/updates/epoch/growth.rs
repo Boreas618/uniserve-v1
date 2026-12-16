@@ -21,18 +21,12 @@ use crate::storage::client::StorageClient;
 use crate::storage::pool::info::CacheTable;
 use platform::Background;
 
-/// Maximum segments per region created in one live grow round: [`SplitRestore::run`] creates
-/// segments off worker threads in `<= 8`-segment serialized slices with `4 * dt` closed-loop
-/// quiet windows, so 16-segment rounds (2 slices/rank) keep each `Lane::Serial` occupancy brief
-/// while regrowing tens of GiB cleanly at <= 20% GPU/RM duty cycle.
-pub(crate) const MAX_GROW_ROUND: u32 = 16;
-
 /// Executes one incremental grow round of at most `round` segments per secondary (`kv_ro`) region
-/// and up to [`MAX_GROW_ROUND`] segments per primary (`kv_rw`) region (bounded by live demand):
-/// pre-maps fitting step pages, then iterates each independent worker-group bucket under ONLY
-/// its per-group [`WeightBinding::restructuring_groups`] lock — growing and resizing `kv_rw`
-/// first and releasing the group lock before growing `kv_ro` so concurrent `ExpandArena` flights
-/// on any group never stall behind whole-epoch `kv_ro` creation. Returns `(created, reached)`.
+/// and demand-bounded primary (`kv_rw`) segments: pre-maps fitting step pages, then iterates each
+/// independent worker-group bucket under ONLY its per-group [`WeightBinding::restructuring_groups`]
+/// lock — growing and resizing `kv_rw` first and releasing the group lock before growing `kv_ro` so
+/// concurrent `ExpandArena` flights on any group never stall behind whole-epoch `kv_ro` creation.
+/// Returns `(created, reached)`.
 ///
 /// All region growth triggers (`Command::Grow`, `Promote { grow }`, `Event::LiftReclaim`, and
 /// `ResizeCache { Grow }`) are driven round-by-round through the single control-thread `Growth`
@@ -83,9 +77,9 @@ pub(crate) fn grow_round(
         // Phase A: restore any missing reserved leading segments (`[0, reserved)`, such as
         // `ImmutableArena` segment 0 at `VA_ARENA_BASE + 0`) BEFORE funding writable `kv_rw`
         // growth so `kv_rw` can never starve a region's padding-gather page, then grow primary
-        // (`kv_rw`) regions up to `MAX_GROW_ROUND` (capped by live `rw_demand_segments`), map
-        // newly parked handles, and enqueue this group's resizes under the lock before releasing
-        // `restructuring_groups` and awaiting scheduler replies.
+        // (`kv_rw`) regions up to live `rw_demand_segments`, map newly parked handles, and enqueue
+        // this group's resizes under the lock before releasing `restructuring_groups` and awaiting
+        // scheduler replies.
         let (rw_created, reserved_shortfall, rw_resizing) = {
             let _held = binding.restructuring_groups(&groups);
             let (reserved_created, reserved_shortfall) = restore_reserved_segments(
@@ -105,7 +99,7 @@ pub(crate) fn grow_round(
                     head,
                     binding,
                     None,
-                    Some(MAX_GROW_ROUND),
+                    Some(u32::MAX),
                     blocked_grants,
                     Some(&groups),
                     Some(true),

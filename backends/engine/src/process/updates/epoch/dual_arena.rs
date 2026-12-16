@@ -819,9 +819,8 @@ pub(crate) fn expand_arena_with_fence(
         };
         // Grow by the exact verified `want_segs` demand requested by `DualExpandPolicy` (bisected
         // cleanly by `try_grow_private_rw` if live GPU quota holds fewer) rather than inflating
-        // urgent on-demand `ExpandArena` flights to `MAX_GROW_ROUND`, which collides with
-        // predecessor drain unmaps and holds `binding.restructuring_groups` across 400ms+ VMM
-        // bursts while background `growth::grow_round` already expands GPU quota exponentially.
+        // urgent on-demand `ExpandArena` flights into multi-segment VMM bursts that collide with
+        // predecessor drain unmaps while background `growth::grow_round` expands GPU quota.
         let target_rw_owned = rw_owned.saturating_add(want_segs).min(max_rw_owned);
         if target_rw_owned > rw_owned {
             let grown = match try_grow_private_rw(
@@ -3048,7 +3047,7 @@ mod tests {
             scheduler_thread.join().unwrap();
 
             // Single-session `kv_rw` quota growth honors the exact verified `want_segs` demand (1
-            // segment) without inflating urgent `ExpandArena` flights to `MAX_GROW_ROUND`.
+            // segment) without inflating urgent `ExpandArena` flights.
             assert_eq!(*create_targets.lock().unwrap(), vec![Some(1)]);
             assert_eq!(rw_owned.load(Ordering::Acquire), 1);
             assert_eq!(rw_mapped.load(Ordering::Acquire), 1);

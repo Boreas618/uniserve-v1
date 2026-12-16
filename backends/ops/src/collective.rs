@@ -122,7 +122,7 @@ impl Group {
 /// that rank does. A group of one member is a split: its collectives are issued as for any
 /// group.
 pub fn split() -> Option<(u64, u64)> {
-    context::installed()?.state().split
+    context::installed()?.distributed().split
 }
 
 /// Runs `operation` with the forward's collectives and [`split`] along axis `axis` of the
@@ -139,20 +139,20 @@ pub fn split() -> Option<(u64, u64)> {
 pub fn along<T>(axis: usize, operation: impl FnOnce() -> T) -> Result<T> {
     let context = context::current("a collective")?;
     let previous = {
-        let mut state = context.state();
-        let (group, split, symmetric) = state.axes.get(axis).cloned().ok_or_else(|| {
+        let mut distributed = context.distributed();
+        let (group, split, symmetric) = distributed.axes.get(axis).cloned().ok_or_else(|| {
             misuse(
                 "along",
                 format!(
                     "axis {axis} of a forward partitioned along {} axes",
-                    state.axes.len()
+                    distributed.axes.len()
                 ),
             )
         })?;
         (
-            std::mem::replace(&mut state.group, group),
-            std::mem::replace(&mut state.split, split),
-            std::mem::replace(&mut state.symmetric, symmetric),
+            std::mem::replace(&mut distributed.group, group),
+            std::mem::replace(&mut distributed.split, split),
+            std::mem::replace(&mut distributed.symmetric, symmetric),
         )
     };
 
@@ -163,8 +163,8 @@ pub fn along<T>(axis: usize, operation: impl FnOnce() -> T) -> Result<T> {
     impl Drop for Restore<'_> {
         fn drop(&mut self) {
             if let Some(previous) = self.previous.take() {
-                let mut state = self.context.state();
-                (state.group, state.split, state.symmetric) = previous;
+                let mut distributed = self.context.distributed();
+                (distributed.group, distributed.split, distributed.symmetric) = previous;
             }
         }
     }
@@ -314,15 +314,15 @@ pub fn symmetric(name: &str, reservation: Reservation) -> Result<Option<Symmetri
     let Some(context) = context::installed() else {
         return Ok(None);
     };
-    let heap = context.state().symmetric.clone();
+    let heap = context.distributed().symmetric.clone();
     let Some(heap) = heap else {
         return Ok(None);
     };
 
     if context.stream().is_none() {
         let window = heap.meta_window(reservation)?;
-        let mut state = context.state();
-        state
+        let mut distributed = context.distributed();
+        distributed
             .deferred_symmetric
             .entry((name.to_owned(), reservation, heap.team_id()))
             .or_insert(heap);
@@ -344,7 +344,7 @@ pub fn symmetric(name: &str, reservation: Reservation) -> Result<Option<Symmetri
 /// no context is installed or its communicator has no heap, as [`symmetric`] answers.
 pub fn symmetric_ranks() -> Option<u64> {
     let context = context::installed()?;
-    let heap = context.state().symmetric.clone()?;
+    let heap = context.distributed().symmetric.clone()?;
     Some(heap.ranks() as u64)
 }
 
@@ -561,7 +561,7 @@ pub fn start_gather_rows(
 /// As [`all_reduce`], and [`Error::Collective`] when `root` is no rank of the group.
 pub fn broadcast(x: &Tensor, root: u64) -> Result<Tensor> {
     let (context, ranks) = member("broadcast")?;
-    let rank = context.state().split.map_or(0, |(rank, _)| rank);
+    let rank = context.distributed().split.map_or(0, |(rank, _)| rank);
     if root >= ranks {
         return Err(misuse(
             "broadcast",
@@ -635,8 +635,8 @@ pub fn expert_exchange(args: ExchangeArgs) -> Result<()> {
     let context = context::current("an expert exchange")?;
 
     let (transport, meeting) = {
-        let state = context.state();
-        (state.exchange, state.meet.clone())
+        let distributed = context.distributed();
+        (distributed.exchange, distributed.meet.clone())
     };
 
     // A captured launch holds no device, so a capturing rank meets no one, as a group's
@@ -684,7 +684,7 @@ fn meet(group: &Group, stream: &Stream) -> Result<()> {
 /// The thread's context and its group's member count, for the collective `name`.
 fn member(name: &'static str) -> Result<(Arc<Context>, u64)> {
     let context = context::current("a collective")?;
-    let split = context.state().split;
+    let split = context.distributed().split;
 
     match split {
         Some((_, ranks)) => Ok((context, ranks)),
@@ -702,7 +702,7 @@ fn nccl_rank(rank: u64) -> Result<i32> {
 
 /// The group a launching context issues the collective `name` through.
 fn group(context: &Context, name: &'static str) -> Result<Arc<Group>> {
-    let group = context.state().group.clone();
+    let group = context.distributed().group.clone();
 
     group.ok_or_else(|| {
         misuse(

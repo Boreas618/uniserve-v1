@@ -43,6 +43,15 @@ use derived::DerivedGraph;
 use platform::Background;
 use wire::ProbeStack;
 
+/// Stack-scoped RAII teardown guard for [`Runtime`] step/reference frames.
+struct RuntimeGuard<'a>(&'a Arc<Mutex<Runtime>>, fn(&mut Runtime));
+
+impl Drop for RuntimeGuard<'_> {
+    fn drop(&mut self) {
+        (self.1)(&mut lock(self.0));
+    }
+}
+
 /// A content-keyed context's lent fields: each `(field_name, tensor, access)` entry
 /// `Tensor::context_content` returns.
 pub(super) type ContentFields = Vec<(String, Tensor, Access)>;
@@ -942,13 +951,7 @@ impl Runtime {
         sampling: Option<&Sampling>,
         body: impl FnOnce() -> R,
     ) -> R {
-        struct Cleanup<'a>(&'a Arc<Mutex<Runtime>>);
-        impl Drop for Cleanup<'_> {
-            fn drop(&mut self) {
-                lock(self.0).clear_step();
-            }
-        }
-        // SAFETY: `Cleanup` lives on this stack frame and clears `self.step` before this
+        // SAFETY: `RuntimeGuard` lives on this stack frame and clears `self.step` before this
         // function returns or unwinds, so every borrowed reference outlives `Step`.
         let step = unsafe { Step::new(batch, (pages, exchange), (state, overwritten), sampling) };
         {
@@ -956,7 +959,7 @@ impl Runtime {
             guard.launched = 0;
             guard.step = Some(step);
         }
-        let _cleanup = Cleanup(runtime);
+        let _cleanup = RuntimeGuard(runtime, Runtime::clear_step);
         body()
     }
 
@@ -969,16 +972,16 @@ impl Runtime {
         registry: &mut registry::Registry,
         body: impl FnOnce(&mut registry::Registry) -> R,
     ) -> R {
-        struct Cleanup<'a> {
+        struct LendingGuard<'a> {
             runtime: &'a Arc<Mutex<Runtime>>,
             registry: &'a mut registry::Registry,
         }
-        impl Drop for Cleanup<'_> {
+        impl Drop for LendingGuard<'_> {
             fn drop(&mut self) {
                 lock(self.runtime).end_lending(self.registry.objects_mut().handles_mut());
             }
         }
-        let cleanup = Cleanup { runtime, registry };
+        let cleanup = LendingGuard { runtime, registry };
         body(cleanup.registry)
     }
 
@@ -1004,17 +1007,14 @@ impl Runtime {
         renamed: &[(Koid, Koid)],
         body: impl FnOnce() -> R,
     ) -> R {
-        struct Cleanup<'a>(&'a Arc<Mutex<Runtime>>);
-        impl Drop for Cleanup<'_> {
-            fn drop(&mut self) {
-                let mut guard = lock(self.0);
-                guard.step = None;
-                guard.content.clear();
-            }
-        }
         lock(runtime).step = Some(step.renamed(renamed));
-        let _cleanup = Cleanup(runtime);
+        let _cleanup = RuntimeGuard(runtime, Runtime::clear_reference);
         body()
+    }
+
+    fn clear_reference(&mut self) {
+        self.step = None;
+        self.content.clear();
     }
 
     pub(crate) fn finalize_open(&mut self, background: &Background) -> Result<(), String> {

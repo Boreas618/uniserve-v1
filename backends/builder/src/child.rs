@@ -157,15 +157,6 @@ impl Finished {
     }
 }
 
-/// Wrapper adding `Debug` around [`service::Cancellation`] for [`Child`].
-struct CancelSignal(service::Cancellation);
-
-impl std::fmt::Debug for CancelSignal {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("Cancellation(..)")
-    }
-}
-
 /// A toolchain child: a program, what it may write, and its limits.
 #[derive(Debug)]
 pub struct Child {
@@ -185,7 +176,7 @@ pub struct Child {
     /// stdout or stderr progress bytes (used for long-running pin downloads).
     reset_timeout_on_output: bool,
     memory: u64,
-    cancel_signal: Option<CancelSignal>,
+    cancel_signal: Option<service::Cancellation>,
 }
 
 impl Child {
@@ -223,7 +214,7 @@ impl Child {
     /// periodic polling (`poll(2)` watches the cancellation descriptor directly).
     #[must_use]
     pub fn cancel_with(mut self, cancel: Cancellation) -> Self {
-        self.cancel_signal = Some(CancelSignal(cancel));
+        self.cancel_signal = Some(cancel);
         self
     }
 
@@ -322,7 +313,7 @@ impl Child {
         if self
             .cancel_signal
             .as_ref()
-            .is_some_and(|signal| signal.0.is_cancelled())
+            .is_some_and(service::Cancellation::is_cancelled)
         {
             return Ok(Finished {
                 outcome: ChildExit::Cancelled,
@@ -503,7 +494,7 @@ impl Child {
                 if self
                     .cancel_signal
                     .as_ref()
-                    .is_some_and(|signal| signal.0.is_cancelled())
+                    .is_some_and(service::Cancellation::is_cancelled)
                 {
                     limited = Some(ChildExit::Cancelled);
                 } else if now >= deadline {
@@ -542,7 +533,7 @@ impl Child {
             watch.push(reaper_pidfd.as_raw_fd());
             if limited.is_none() {
                 if let Some(cancel_signal) = &self.cancel_signal {
-                    watch.push(cancel_signal.0.as_fd().as_raw_fd());
+                    watch.push(cancel_signal.as_fd().as_raw_fd());
                 }
                 if self.memory > 0 && !executed {
                     watch.push(exec_read.as_raw_fd());

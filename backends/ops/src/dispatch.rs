@@ -252,13 +252,13 @@ fn reached(
     pin: KernelHandle,
     name: String,
 ) -> Result<Module> {
-    let mut state = context.state();
-    if let Some(reached) = state.reached.last_mut() {
+    let mut recorder = context.recorder();
+    if let Some(reached) = recorder.reached.last_mut() {
         reached.push((key.clone(), pin.clone()));
-    } else if state.launches.is_some() {
-        let range = crate::base::path(&state.paths);
+    } else if recorder.launches.is_some() {
+        let range = crate::base::path(&recorder.paths);
         let entry = crate::LaunchKey::direct_module(key.clone());
-        if let Some(launches) = state.launches.as_mut() {
+        if let Some(launches) = recorder.launches.as_mut() {
             // The launch of the module that follows folds into this entry's fingerprint.
             launches.push(crate::LaunchRecord::recorded(
                 Cow::Borrowed("launch"),
@@ -270,7 +270,7 @@ fn reached(
             ));
         }
     }
-    drop(state);
+    drop(recorder);
 
     // A planning context hands native calls to their modules' plan entries, so it takes the
     // images a launching context takes.
@@ -642,14 +642,9 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
     };
 
     let context = context::current("a call")?;
-    let (generation, recording, profiler) = {
-        let state = context.state();
-        (
-            state.kernels.clone(),
-            state.launches.is_some(),
-            state.profiler.clone(),
-        )
-    };
+    let generation = context.state().kernels.clone();
+    let recording = context.recorder().launches.is_some();
+    let profiler = context.profiling().profiler.clone();
     let _generation = generation.ok_or_else(|| {
         refused(Error::Unsupported {
             operation: "a call",
@@ -706,7 +701,7 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
     // and an empty path.
     let probe = match (&profiler, context.stream()) {
         (Some(profiler), Some(stream)) => {
-            let range = crate::base::path(&context.state().paths);
+            let range = crate::base::path(&context.recorder().paths);
             profiler
                 .launch(O::NAME, &key, &range, stream)
                 .map_err(|source| refused(Error::Probe(source)))?
@@ -716,9 +711,9 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
     };
 
     if recording {
-        let mut state = context.state();
-        state.reached.push(Vec::new());
-        state.folding.push(crate::fingerprint::SEED);
+        let mut recorder = context.recorder();
+        recorder.reached.push(Vec::new());
+        recorder.folding.push(crate::fingerprint::SEED);
     }
     let launched = match arguments.list() {
         Some(listed) => packages
@@ -740,9 +735,9 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
                 shadow.unwrap_or((0, 0)),
             );
         } else {
-            let mut state = context.state();
-            let _ = state.reached.pop();
-            let _ = state.folding.pop();
+            let mut recorder = context.recorder();
+            let _ = recorder.reached.pop();
+            let _ = recorder.folding.pop();
         }
     }
     launched?;
@@ -770,10 +765,8 @@ pub fn begin_call(key: &str) -> Result<()> {
     let Some(context) = context::installed() else {
         return Ok(());
     };
-    let (profiler, range) = {
-        let state = context.state();
-        (state.profiler.clone(), crate::base::path(&state.paths))
-    };
+    let profiler = context.profiling().profiler.clone();
+    let range = crate::base::path(&context.recorder().paths);
 
     // Launch the probe BEFORE mutating `reached`/`folding`/`sites` so a probe failure never leaves
     // unmatched stack entries when the caller skips `end_call`.
@@ -790,19 +783,21 @@ pub fn begin_call(key: &str) -> Result<()> {
         _ => None,
     };
 
-    let mut state = context.state();
-    if state.launches.is_some() {
-        state.reached.push(Vec::new());
-        state.folding.push(crate::fingerprint::SEED);
+    {
+        let mut recorder = context.recorder();
+        if recorder.launches.is_some() {
+            recorder.reached.push(Vec::new());
+            recorder.folding.push(crate::fingerprint::SEED);
+        }
     }
-    state.sites.push(site);
+    context.profiling().sites.push(site);
     Ok(())
 }
 
 /// Whether the context installed on this thread records a launch table: the calls made now
 /// state what their comparison's shadow outputs take ([`end_call`]).
 pub fn recording() -> bool {
-    context::installed().is_some_and(|context| context.state().launches.is_some())
+    context::installed().is_some_and(|context| context.recorder().launches.is_some())
 }
 
 /// Ends the call [`begin_call`] began, which resolved to the kernel `identity` registered at
@@ -826,7 +821,7 @@ pub fn end_call(path: &str, identity: &str, (shadow, read): (u64, u64)) -> Resul
         return Ok(());
     };
     let operator = path.split('/').next().unwrap_or(path);
-    if context.state().launches.is_some() {
+    if context.recorder().launches.is_some() {
         let comparison = match shadow {
             0 => 0,
             _ => crate::comparison::readback_bytes(read),
@@ -839,7 +834,7 @@ pub fn end_call(path: &str, identity: &str, (shadow, read): (u64, u64)) -> Resul
         );
     }
 
-    let site = context.state().sites.pop().flatten();
+    let site = context.profiling().sites.pop().flatten();
     if let Some((profiler, stream, site)) = site {
         profiler
             .launched(site, &stream)
@@ -862,10 +857,10 @@ fn record(
     (path, identity): (&str, &str),
     (shadow, comparison): (u64, u64),
 ) {
-    let mut state = context.state();
-    let reached = state.reached.pop().unwrap_or_default();
-    let print = state.folding.pop().unwrap_or(crate::fingerprint::SEED);
-    let range = crate::base::path(&state.paths);
+    let mut recorder = context.recorder();
+    let reached = recorder.reached.pop().unwrap_or_default();
+    let print = recorder.folding.pop().unwrap_or(crate::fingerprint::SEED);
+    let range = crate::base::path(&recorder.paths);
 
     let mut module_keys = Vec::with_capacity(reached.len());
     let mut pins = Vec::with_capacity(reached.len());
@@ -876,11 +871,11 @@ fn record(
     let entry = crate::LaunchKey::registered(path, identity, module_keys);
     // The call's fingerprint is its own and its nested calls': an inner call folds into its
     // enclosing call's too, so the outer entry states every launch it caused.
-    let nested = state.folding.last().copied();
-    if let (Some(outer), Some(top)) = (nested, state.folding.last_mut()) {
+    let nested = recorder.folding.last().copied();
+    if let (Some(outer), Some(top)) = (nested, recorder.folding.last_mut()) {
         *top = crate::fingerprint::fold(outer, print);
     }
-    if let Some(launches) = state.launches.as_mut() {
+    if let Some(launches) = recorder.launches.as_mut() {
         launches.push(crate::LaunchRecord::recorded(
             operator,
             entry,
@@ -1262,7 +1257,7 @@ pub fn enter(function: &str) -> crate::Result<Option<Range>> {
     let Some(context) = context::installed() else {
         return Ok(None);
     };
-    let profiler = context.state().profiler.clone();
+    let profiler = context.profiling().profiler.clone();
     let (Some(profiler), Some(stream)) = (profiler, context.stream().cloned()) else {
         return Ok(None);
     };

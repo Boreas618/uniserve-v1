@@ -1,43 +1,38 @@
-//! Execution context, input buffer, and CUDA graph capture.
+//! Execution context, input buffer, launch recording, and CUDA graph capture.
+
+mod capture;
+mod launch;
 
 pub use crate::base::{BRANCH_STREAMS, Group};
 pub use crate::sources::{Generation, ScopeGuard, SourceScope, current_scope};
+pub(crate) use capture::{CudaRecording, MetaRecording};
+pub use capture::{capture, clone_templates, instantiate, retarget};
+pub use launch::{LaunchKey, LaunchRecord};
+pub(crate) use launch::{LaunchRecorder, fold_installed, note_written};
 
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use platform::nccl::{Reservation, SymmetricHeap};
-use platform::{
-    Capture, CaptureMode, CaptureStatus, Event, Function, Graph, GraphExec, GraphNodeKind, Lease,
-    Point, Recording as EventRecording, Retarget, Stream,
-};
+use platform::{CaptureStatus, Event, Lease, Recording as EventRecording, Stream};
 use tensor::Tensor;
-use tensor::backend::Recording;
 
 use crate::base::{
-    ALIGNMENT, Allocation, Allocator, Branch, CaptureSession, ExchangeTransport, ExpertLoad,
-    Meeting, Profiler,
+    ALIGNMENT, Allocation, Allocator, Branch, ExchangeTransport, ExpertLoad, Meeting, Profiler,
 };
 use crate::comparison::Comparison;
-use crate::kernel::Image;
 use crate::microbatch::Order;
 use crate::offload::Streaming;
 use crate::plan::Planner;
-use crate::{Error, Result};
-
-// ---------------------------------------------------------------------------
-// Execution context
-// ---------------------------------------------------------------------------
-
 use crate::tls_stack::{self, ThreadStack};
+use crate::{Error, Result};
 
 thread_local! {
     /// Stack of contexts installed on this thread (innermost last), keyed by unique guard token.
-    static INSTALLED: RefCell<ThreadStack<Arc<Context>>> = const { RefCell::new(ThreadStack::new()) };
+    pub(super) static INSTALLED: RefCell<ThreadStack<Arc<Context>>> = const { RefCell::new(ThreadStack::new()) };
 }
 
 /// Host-to-device input staging state owned independently of [`State`] so copies and
@@ -59,53 +54,21 @@ struct InputStaging {
     copies: Vec<InputCopy>,
 }
 
-/// The execution resources of one runner's forwards.
-#[derive(Clone)]
-pub struct Context {
-    /// The GPU ordinal and the stream of a context that launches; a meta context has neither.
-    device: Option<(usize, Stream)>,
-    /// Where a forward's tensors take their memory. Shared, because a storage keeps its
-    /// allocator to return its block when the tensor drops, on whatever thread that is.
-    allocator: Arc<Allocator>,
-    /// What changes between and during forwards. Shared with the handle a thread holds while the
-    /// context is installed on it ([`Context::enter`]).
-    state: Arc<Mutex<State>>,
-    /// Host-to-device input buffer staging (isolated from `state` so copy/sync calls never hold
-    /// `state`).
-    input: Arc<Mutex<InputStaging>>,
-    /// Active microbatch cut-step ordering (isolated from `state` so capture fence/resume calls
-    /// never hold `state`).
-    order: Arc<Mutex<Option<Order>>>,
-    /// Offloaded layer streaming states (isolated from `state` so copy-stream event/copy calls
-    /// never hold `state`).
-    offload: Arc<Mutex<Vec<Streaming>>>,
-    /// The device side of a planning context ([`Context::planning`]): a meta context that hands
-    /// each native call to its module's plan entry. `None` for every other context.
-    planner: Option<Arc<Planner>>,
-    /// Whether a launch table is being recorded ([`Context::record_launches`]): read outside the
-    /// state's lock by what folds into a call's fingerprint ([`fold_installed`]), which runs for
-    /// every kernel operand.
-    recording: Arc<AtomicBool>,
-    /// The branch its started launches run on, made at the first one ([`Context::branch`]):
-    /// shared with a context over another region ([`Context::over`]), whose forwards issue on
-    /// the same stream in turn with this one's, and no other.
-    branch: Arc<Mutex<Option<Arc<Branch>>>>,
-}
+/// A probe placed before a call's launches: the profiler that placed it, the stream it is on and
+/// the site its stamp behind the launches takes (`Profiler::launch`, `launched`).
+pub(crate) type Site = (Arc<dyn Profiler>, platform::Stream, u32);
 
-/// The part of a context that changes: what execution sets between forwards, and what a forward
-/// leaves behind for execution to take.
-pub(crate) struct State {
-    /// The generation whose loaded modules a launching context's calls reach. A meta context
-    /// holds an empty one until a profile run sets the generation it profiles.
-    pub(crate) kernels: Option<Arc<Generation>>,
-    /// Stack of `(key, pin)` module references reached by each active nested call being recorded,
-    /// matching the nesting of [`crate::call`] and [`crate::dispatch::begin_call`]/`end_call` so
-    /// an inner call (e.g. a copy inside a package kernel) never discards modules reached by its
-    /// enclosing call and keeps their catalog entries pinned until the launch record is built.
-    pub(crate) reached: Vec<Vec<(builder::Key, crate::sources::KernelHandle)>>,
-    /// The comparison of an update's two sides a diagnostic forward computes under
-    /// ([`crate::comparison`]).
-    pub(crate) comparison: Option<Arc<Mutex<Comparison>>>,
+/// One axis of a forward's partition: the group its collectives go through and this rank's place
+/// in it, `None` on an axis the forward is not partitioned along.
+pub(crate) type Axis = (
+    Option<Arc<Group>>,
+    Option<(u64, u64)>,
+    Option<SymmetricHeap>,
+);
+
+/// Distributed collective and expert-exchange state owned independently of [`State`].
+#[derive(Default)]
+pub(crate) struct Distributed {
     /// The communicator collectives are issued through: the group of the axis the forward
     /// addresses ([`crate::collective::along`]), the first axis outside any.
     pub(crate) group: Option<Arc<Group>>,
@@ -127,284 +90,87 @@ pub(crate) struct State {
     /// Where an eager forward meets the expert group's other ranks in this process before each
     /// exchange launch ([`Context::set_exchange`]).
     pub(crate) meet: Option<Arc<Meeting>>,
-    /// What launches the range markers of the modules a forward enters.
-    pub(crate) profiler: Option<Arc<dyn Profiler>>,
     /// The counters the forwards' routed layers add their routes into ([`ExpertLoad`]),
     /// borrowed from execution, which keeps their memory for as long as they are set.
     pub(crate) load: Option<ExpertLoad>,
-    /// The device state the native calls of the forwards keep from one launch to the next
-    /// ([`crate::compute::state`], `crate::plan`): a zeroed block the runner computing under the
-    /// context holds for as long as it lives, set by its owner ([`Context::set_call_state`]).
-    /// The forwards' launches are ordered on the context's stream, so their calls take it in
-    /// turn. `None` for a context whose runner holds none, and for every meta context.
-    pub(crate) call_state: Option<Lease>,
+}
 
-    /// The launch table being recorded, as `(operator, key, module path, bytes, fingerprint)` in
-    /// launch order, or `None` while none is ([`Context::record_launches`]).
-    pub(crate) launches: Option<Vec<LaunchRecord>>,
-    /// Distinct `(dtype, merged_rank)` shapes of tensors allocated or written during a meta
-    /// profile run, so startup compiles and loads the exact `difference` + `fill` kernels shadow
-    /// comparisons invoke on those outputs.
-    pub(crate) written_layouts: std::collections::HashSet<(tensor::DType, usize)>,
-    /// The fingerprint of each active nested call being recorded, matching `reached`: what its
-    /// operands and launches put on the device so far ([`crate::fingerprint`]).
-    pub(crate) folding: Vec<u64>,
-    /// The paths of the profiler ranges the forward is inside, outermost first. A range adds its
-    /// path only while a launch table is being recorded, the table being its one reader.
-    pub(crate) paths: Vec<String>,
+/// Profiler range and probe state owned independently of [`State`].
+#[derive(Default)]
+pub(crate) struct Profiling {
+    /// What launches the range markers of the modules a forward enters.
+    pub(crate) profiler: Option<Arc<dyn Profiler>>,
     /// The probes placed around the calls of a module's kernels in progress, innermost last
     /// ([`crate::begin_call`]): the profiler, the stream and the site each one's exit stamp
     /// takes, `None` for a call that carries no probe.
     pub(crate) sites: Vec<Option<Site>>,
 }
 
-/// Structured launch descriptor naming the registered kernel path, its kernel identity (when
-/// registered), and the compiled module build keys reached during the launch.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct LaunchKey {
-    /// Registered kernel path (or `"launch"` for a direct compiled module launch).
-    pub kernel_path: String,
-    /// Kernel identity (e.g. [`crate::PACKAGE`] or `"module"`), or `None` when unregistered.
-    pub kernel_id: Option<String>,
-    /// Compiled module build keys reached by the launch, in launch order.
-    pub module_keys: Vec<builder::Key>,
+/// Core execution state of a context: active kernel generation, diagnostic comparison handle, and
+/// persistent native call state.
+pub(crate) struct State {
+    /// The generation whose loaded modules a launching context's calls reach. A meta context
+    /// holds an empty one until a profile run sets the generation it profiles.
+    pub(crate) kernels: Option<Arc<Generation>>,
+    /// The comparison of an update's two sides a diagnostic forward computes under
+    /// ([`crate::comparison`]).
+    pub(crate) comparison: Option<Arc<Mutex<Comparison>>>,
+    /// The device state the native calls of the forwards keep from one launch to the next
+    /// ([`crate::compute::state`], `crate::plan`): a zeroed block the runner computing under the
+    /// context holds for as long as it lives, set by its owner ([`Context::set_call_state`]).
+    /// The forwards' launches are ordered on the context's stream, so their calls take it in
+    /// turn. `None` for a context whose runner holds none, and for every meta context.
+    pub(crate) call_state: Option<Lease>,
 }
 
-impl LaunchKey {
-    /// Constructs a descriptor for a registered kernel launch.
-    #[must_use]
-    pub fn registered(
-        kernel_path: impl Into<String>,
-        kernel_id: impl Into<String>,
-        module_keys: Vec<builder::Key>,
-    ) -> Self {
+impl State {
+    /// The state of a new context serving from `kernels`.
+    fn new(kernels: Option<Arc<Generation>>) -> Self {
         Self {
-            kernel_path: kernel_path.into(),
-            kernel_id: Some(kernel_id.into()),
-            module_keys,
+            kernels,
+            comparison: None,
+            call_state: None,
         }
-    }
-
-    /// Constructs a descriptor for a direct compiled module launch outside an operator call.
-    #[must_use]
-    pub fn direct_module(key: builder::Key) -> Self {
-        Self {
-            kernel_path: "launch".to_owned(),
-            kernel_id: Some("module".to_owned()),
-            module_keys: vec![key],
-        }
-    }
-
-    /// Constructs a descriptor for an unregistered kernel path (carrying no identity or modules).
-    #[must_use]
-    pub fn unregistered(kernel_path: impl Into<String>) -> Self {
-        Self {
-            kernel_path: kernel_path.into(),
-            kernel_id: None,
-            module_keys: Vec::new(),
-        }
-    }
-
-    /// Whether this launch descriptor resolves to a package kernel or direct compiled module
-    /// launch served by a [`Generation`].
-    #[must_use]
-    pub fn resolves_in_generation(&self) -> bool {
-        matches!(self.kernel_id.as_deref(), Some(crate::PACKAGE | "module"))
-    }
-
-    /// Returns a copy with any module key present in `replaced` mapped to its replacement key.
-    #[must_use]
-    pub fn retargeted(
-        &self,
-        replaced: &std::collections::BTreeMap<builder::Key, builder::Key>,
-    ) -> Self {
-        let module_keys = self
-            .module_keys
-            .iter()
-            .map(|key| replaced.get(key).unwrap_or(key).clone())
-            .collect();
-        Self {
-            kernel_path: self.kernel_path.clone(),
-            kernel_id: self.kernel_id.clone(),
-            module_keys,
-        }
-    }
-
-    /// Whether the descriptor has no kernel path, identity, or module keys.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.kernel_path.is_empty() && self.kernel_id.is_none() && self.module_keys.is_empty()
     }
 }
 
-impl std::fmt::Display for LaunchKey {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.kernel_path)?;
-        if let Some(id) = &self.kernel_id {
-            formatter.write_str(" ")?;
-            formatter.write_str(id)?;
-            for key in &self.module_keys {
-                formatter.write_str(" ")?;
-                formatter.write_str(key.as_str())?;
-            }
-        }
-        Ok(())
-    }
-}
-
-/// One entry in a recorded launch table ([`Context::record_launches`], [`Context::take_launches`]).
+/// The execution resources of one runner's forwards.
 #[derive(Clone)]
-pub struct LaunchRecord {
-    /// Operator name (for example `"rms_norm"` or `"launch"`).
-    pub operator: Cow<'static, str>,
-    /// Structured launch descriptor naming kernel path, kernel identity, and module build keys.
-    pub key: LaunchKey,
-    /// Module path where the launch was issued.
-    pub path: String,
-    /// Bytes a compared shadow call of this launch carves from a shadow region (`ops::call`).
-    pub shadow_bytes: u64,
-    /// The most page-locked bytes the comparison of this call holds at once from the staging
-    /// reserved for its diagnostic forward ([`crate::comparison::readback_bytes`]); zero for a
-    /// call no comparison compares. A measurement of the call's comparison rather than of its
-    /// launch: launch tables compare, order and hash without it.
-    pub comparison_bytes: u64,
-    /// Operand/attribute fingerprint ([`crate::fingerprint`]).
-    pub fingerprint: u64,
-    /// Catalog pins keeping every module key named by `key` alive in the process catalog while
-    /// this launch record is retained.
-    pins: Vec<crate::sources::KernelHandle>,
+pub struct Context {
+    /// The GPU ordinal and the stream of a context that launches; a meta context has neither.
+    device: Option<(usize, Stream)>,
+    /// Where a forward's tensors take their memory. Shared, because a storage keeps its
+    /// allocator to return its block when the tensor drops, on whatever thread that is.
+    allocator: Arc<Allocator>,
+    /// Core execution state (`kernels`, `comparison`, `call_state`).
+    state: Arc<Mutex<State>>,
+    /// Distributed collective and expert-exchange state (isolated from `state` and `recorder`).
+    distributed: Arc<Mutex<Distributed>>,
+    /// Launch-table recording and operand-fingerprinting state (isolated from `state`).
+    recorder: Arc<Mutex<LaunchRecorder>>,
+    /// Profiler and active probe stack (isolated from `state`).
+    profiling: Arc<Mutex<Profiling>>,
+    /// Host-to-device input buffer staging (isolated from `state` so copy/sync calls never hold
+    /// `state`).
+    input: Arc<Mutex<InputStaging>>,
+    /// Active microbatch cut-step ordering (isolated from `state` so capture fence/resume calls
+    /// never hold `state`).
+    order: Arc<Mutex<Option<Order>>>,
+    /// Offloaded layer streaming states (isolated from `state` so copy-stream event/copy calls
+    /// never hold `state`).
+    offload: Arc<Mutex<Vec<Streaming>>>,
+    /// The device side of a planning context ([`Context::planning`]): a meta context that hands
+    /// each native call to its module's plan entry. `None` for every other context.
+    planner: Option<Arc<Planner>>,
+    /// Whether a launch table is being recorded ([`Context::record_launches`]): read outside the
+    /// recorder's lock by what folds into a call's fingerprint ([`fold_installed`]), which runs
+    /// for every kernel operand.
+    pub(super) recording: Arc<AtomicBool>,
+    /// The branch its started launches run on, made at the first one ([`Context::branch`]):
+    /// shared with a context over another region ([`Context::over`]), whose forwards issue on
+    /// the same stream in turn with this one's, and no other.
+    branch: Arc<Mutex<Option<Arc<Branch>>>>,
 }
-
-impl std::fmt::Debug for LaunchRecord {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("LaunchRecord")
-            .field("operator", &self.operator)
-            .field("key", &self.key)
-            .field("path", &self.path)
-            .field("shadow_bytes", &self.shadow_bytes)
-            .field("comparison_bytes", &self.comparison_bytes)
-            .field("fingerprint", &self.fingerprint)
-            .finish()
-    }
-}
-
-impl PartialEq for LaunchRecord {
-    fn eq(&self, other: &Self) -> bool {
-        self.operator == other.operator
-            && self.key == other.key
-            && self.path == other.path
-            && self.shadow_bytes == other.shadow_bytes
-            && self.fingerprint == other.fingerprint
-    }
-}
-
-impl Eq for LaunchRecord {}
-
-impl PartialOrd for LaunchRecord {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for LaunchRecord {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (
-            self.operator.as_ref(),
-            &self.key,
-            &self.path,
-            self.shadow_bytes,
-            self.fingerprint,
-        )
-            .cmp(&(
-                other.operator.as_ref(),
-                &other.key,
-                &other.path,
-                other.shadow_bytes,
-                other.fingerprint,
-            ))
-    }
-}
-
-impl std::hash::Hash for LaunchRecord {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.operator.as_ref().hash(state);
-        self.key.hash(state);
-        self.path.hash(state);
-        self.shadow_bytes.hash(state);
-        self.fingerprint.hash(state);
-    }
-}
-
-impl LaunchRecord {
-    /// Constructs a launch record with explicit operator, structured key, and module path (zero
-    /// shadow bytes and fingerprint), pinning any module keys named in `key` that exist in the
-    /// catalog.
-    #[must_use]
-    pub fn new(
-        operator: impl Into<Cow<'static, str>>,
-        key: LaunchKey,
-        path: impl Into<String>,
-    ) -> Self {
-        let pins = crate::sources::pin_launch_keys(&key.module_keys);
-        Self {
-            operator: operator.into(),
-            key,
-            path: path.into(),
-            shadow_bytes: 0,
-            comparison_bytes: 0,
-            fingerprint: 0,
-            pins,
-        }
-    }
-
-    /// Internal constructor used by launch recording when catalog pins are already held.
-    pub(crate) fn recorded(
-        operator: Cow<'static, str>,
-        key: LaunchKey,
-        path: String,
-        (shadow_bytes, comparison_bytes): (u64, u64),
-        fingerprint: u64,
-        pins: Vec<crate::sources::KernelHandle>,
-    ) -> Self {
-        Self {
-            operator,
-            key,
-            path,
-            shadow_bytes,
-            comparison_bytes,
-            fingerprint,
-            pins,
-        }
-    }
-
-    /// Returns a normalized copy carrying only `(operator, key)` for deduplicated key sets,
-    /// preserving the catalog pins for its module keys.
-    #[must_use]
-    pub fn key_only(&self) -> Self {
-        Self {
-            operator: self.operator.clone(),
-            key: self.key.clone(),
-            path: String::new(),
-            shadow_bytes: 0,
-            comparison_bytes: 0,
-            fingerprint: 0,
-            pins: self.pins.clone(),
-        }
-    }
-}
-
-/// A probe placed before a call's launches: the profiler that placed it, the stream it is on and
-/// the site its stamp behind the launches takes (`Profiler::launch`, `launched`).
-pub(crate) type Site = (Arc<dyn Profiler>, platform::Stream, u32);
-
-/// One axis of a forward's partition: the group its collectives go through and this rank's place
-/// in it, `None` on an axis the forward is not partitioned along.
-pub(crate) type Axis = (
-    Option<Arc<Group>>,
-    Option<(u64, u64)>,
-    Option<SymmetricHeap>,
-);
 
 /// This rank's place on one axis of a forward's partition, as [`Context::set_axes`] takes it:
 /// the group the axis's collectives go through (none under a context that issues none), the
@@ -466,6 +232,9 @@ impl Context {
             device: Some((ordinal, stream)),
             allocator: Arc::new(Allocator::leased(region)),
             state: Arc::new(Mutex::new(State::new(Some(kernels)))),
+            distributed: Arc::default(),
+            recorder: Arc::default(),
+            profiling: Arc::default(),
             input: Arc::default(),
             order: Arc::default(),
             offload: Arc::default(),
@@ -476,10 +245,11 @@ impl Context {
     }
 
     /// A launching context beside this one, for a capture on another thread: the same GPU,
-    /// kernels, axes, expert exchange, expert load and call state, each group's collectives issued through a
-    /// group beside it ([`Group::beside`]), on `stream`, and an allocator of its own over this
-    /// context's region, which hands out the addresses this one's does for the same forward. It
-    /// holds no profiler, meeting or input buffer: whoever captures under it sets those it needs.
+    /// kernels, axes, expert exchange, expert load and call state, each group's collectives issued
+    /// through a group beside it ([`Group::beside`]), on `stream`, and an allocator of its own
+    /// over this context's region, which hands out the addresses this one's does for the same
+    /// forward. It holds no profiler, meeting or input buffer: whoever captures under it sets
+    /// those it needs.
     ///
     /// Nothing is shared with this context but the kernels, the communicators and the region's
     /// addresses, so the two may run forwards on two threads at once. A forward captured under
@@ -501,18 +271,16 @@ impl Context {
             }
         };
 
-        // Snapshot axis handles briefly under `self.state()`, then drop the lock BEFORE calling
+        // Snapshot handles briefly under independent locks, then release BEFORE calling
         // `group.beside()` (which locks `group.communicator()` and creates a CUDA stream) so we
-        // never hold `state` across communicator locks or driver calls.
-        let (kernels, axes, exchange, load, call_state) = {
+        // never hold context locks across communicator locks or driver calls.
+        let (kernels, call_state) = {
             let held = self.state();
-            (
-                held.kernels.clone(),
-                held.axes.clone(),
-                held.exchange,
-                held.load.clone(),
-                held.call_state.clone(),
-            )
+            (held.kernels.clone(), held.call_state.clone())
+        };
+        let (axes, exchange, load) = {
+            let held = self.distributed();
+            (held.axes.clone(), held.exchange, held.load.clone())
         };
 
         let mut beside = Vec::with_capacity(axes.len());
@@ -525,20 +293,29 @@ impl Context {
         }
 
         let mut state = State::new(kernels);
-        // The first axis is the one a forward's collectives go along outside any other.
-        (state.group, state.split, state.symmetric) =
-            beside.first().cloned().unwrap_or((None, None, None));
-        state.axes = beside;
-        state.exchange = exchange;
-        state.load = load;
         // A forward captured beside this context replays on this one's stream, so it names the
         // call state this context's forwards take.
         state.call_state = call_state;
+
+        let (group, split, symmetric) = beside.first().cloned().unwrap_or((None, None, None));
+        let distributed = Distributed {
+            group,
+            split,
+            symmetric,
+            deferred_symmetric: BTreeMap::new(),
+            axes: beside,
+            exchange,
+            meet: None,
+            load,
+        };
 
         Ok(Self {
             device: Some((ordinal, stream)),
             allocator: Arc::new(self.allocator.alike()),
             state: Arc::new(Mutex::new(state)),
+            distributed: Arc::new(Mutex::new(distributed)),
+            recorder: Arc::default(),
+            profiling: Arc::default(),
             input: Arc::default(),
             order: Arc::default(),
             offload: Arc::default(),
@@ -574,23 +351,28 @@ impl Context {
             }
         };
 
-        let state = {
-            let held = self.state();
-            let mut state = State::new(held.kernels.clone());
-            state.group = held.group.clone();
-            state.split = held.split;
-            state.symmetric = held.symmetric.clone();
-            state.axes = held.axes.clone();
-            state.exchange = held.exchange;
-            state.meet = held.meet.clone();
-            state.load = held.load.clone();
-            state
+        let state = State::new(self.state().kernels.clone());
+        let distributed = {
+            let held = self.distributed();
+            Distributed {
+                group: held.group.clone(),
+                split: held.split,
+                symmetric: held.symmetric.clone(),
+                deferred_symmetric: BTreeMap::new(),
+                axes: held.axes.clone(),
+                exchange: held.exchange,
+                meet: held.meet.clone(),
+                load: held.load.clone(),
+            }
         };
 
         Ok(Self {
             device: Some(device),
             allocator: Arc::new(Allocator::leased(region)),
             state: Arc::new(Mutex::new(state)),
+            distributed: Arc::new(Mutex::new(distributed)),
+            recorder: Arc::default(),
+            profiling: Arc::default(),
             input: Arc::default(),
             order: Arc::default(),
             offload: Arc::default(),
@@ -626,20 +408,22 @@ impl Context {
             });
         }
 
-        let state = {
-            let held = self.state();
-            let mut state = State::new(held.kernels.clone());
-            state.axes = held
+        let state = State::new(self.state().kernels.clone());
+        let distributed = {
+            let held = self.distributed();
+            let axes: Vec<Axis> = held
                 .axes
                 .iter()
                 .map(|(_, split, symmetric)| (None, *split, symmetric.clone()))
                 .collect();
-            state.split = state.axes.first().and_then(|(_, split, _)| *split);
-            state.symmetric = state
-                .axes
-                .first()
-                .and_then(|(_, _, symmetric)| symmetric.clone());
-            state
+            let split = axes.first().and_then(|(_, split, _)| *split);
+            let symmetric = axes.first().and_then(|(_, _, symmetric)| symmetric.clone());
+            Distributed {
+                split,
+                symmetric,
+                axes,
+                ..Distributed::default()
+            }
         };
 
         // The walk's addresses are values no entry reads (`crate::plan`), so they run on past any
@@ -652,6 +436,9 @@ impl Context {
             device: None,
             allocator,
             state: Arc::new(Mutex::new(state)),
+            distributed: Arc::new(Mutex::new(distributed)),
+            recorder: Arc::default(),
+            profiling: Arc::default(),
             input: Arc::default(),
             order: Arc::default(),
             offload: Arc::default(),
@@ -672,6 +459,9 @@ impl Context {
             device: None,
             allocator: Arc::new(Allocator::new(ALIGNMENT, u64::MAX / 4)),
             state: Arc::new(Mutex::new(State::new(Some(Arc::new(Generation::new(0)))))),
+            distributed: Arc::default(),
+            recorder: Arc::default(),
+            profiling: Arc::default(),
             input: Arc::default(),
             order: Arc::default(),
             offload: Arc::default(),
@@ -693,6 +483,9 @@ impl Context {
             device: None,
             allocator: Arc::new(region.map_or_else(Allocator::counting, addresses)),
             state: Arc::new(Mutex::new(State::new(Some(Arc::new(Generation::new(0)))))),
+            distributed: Arc::default(),
+            recorder: Arc::default(),
+            profiling: Arc::default(),
             input: Arc::default(),
             order: Arc::default(),
             offload: Arc::default(),
@@ -707,17 +500,7 @@ impl Context {
         // The thread holds its own handle on the context's resources instead of a pointer to the
         // caller's value, so a guard that is never dropped cannot leave the thread with a context
         // that no longer exists.
-        let installed = Arc::new(Self {
-            device: self.device.clone(),
-            allocator: Arc::clone(&self.allocator),
-            state: Arc::clone(&self.state),
-            input: Arc::clone(&self.input),
-            order: Arc::clone(&self.order),
-            offload: Arc::clone(&self.offload),
-            planner: self.planner.clone(),
-            recording: Arc::clone(&self.recording),
-            branch: Arc::clone(&self.branch),
-        });
+        let installed = Arc::new(self.clone());
         let token = tls_stack::push(&INSTALLED, Arc::clone(&installed));
 
         ContextGuard {
@@ -733,7 +516,7 @@ impl Context {
     /// the input copies an earlier forward recorded and nobody took are dropped with it.
     pub fn reset(&self) {
         self.allocator.reset();
-        self.state().reached.clear();
+        self.recorder().reached.clear();
         {
             let mut input = self.input();
             input.cursor = 0;
@@ -847,34 +630,34 @@ impl Context {
     /// launches put on the device, so two tables of the same entries and fingerprints are one
     /// capture's.
     pub fn record_launches(&self) {
-        let mut state = self.state();
-        state.launches = Some(Vec::new());
-        state.written_layouts.clear();
-        state.reached.clear();
-        state.folding.clear();
+        let mut recorder = self.recorder();
+        recorder.launches = Some(Vec::new());
+        recorder.written_layouts.clear();
+        recorder.reached.clear();
+        recorder.folding.clear();
         self.recording.store(true, Ordering::Release);
     }
 
     /// Ends the recording and returns the launch table; empty when none was being recorded.
     pub fn take_launches(&self) -> Vec<LaunchRecord> {
         self.recording.store(false, Ordering::Release);
-        let mut state = self.state();
-        state.reached.clear();
-        state.folding.clear();
-        state.launches.take().unwrap_or_default()
+        let mut recorder = self.recorder();
+        recorder.reached.clear();
+        recorder.folding.clear();
+        recorder.launches.take().unwrap_or_default()
     }
 
     /// Returns and clears the distinct `(dtype, merged_rank)` shapes written during recording on
     /// this meta context.
     pub fn take_written_layouts(&self) -> std::collections::HashSet<(tensor::DType, usize)> {
-        std::mem::take(&mut self.state().written_layouts)
+        std::mem::take(&mut self.recorder().written_layouts)
     }
 
     /// Drains and returns the symmetric buffer reservations the forwards of this meta context
     /// recorded ([`crate::collective::symmetric`]), in canonical `(name, reservation)` order, for
     /// [`crate::collective::commit_symmetric`] to make.
     pub fn take_deferred_symmetric(&self) -> Vec<crate::collective::DeferredSymmetric> {
-        std::mem::take(&mut self.state().deferred_symmetric)
+        std::mem::take(&mut self.distributed().deferred_symmetric)
             .into_iter()
             .map(|((name, reservation, _), heap)| {
                 crate::collective::DeferredSymmetric::new(heap, name, reservation)
@@ -921,12 +704,12 @@ impl Context {
             checked.push(self.axis(member)?);
         }
 
-        let mut state = self.state();
+        let mut distributed = self.distributed();
         let (group, split, symmetric) = checked.first().cloned().unwrap_or((None, None, None));
-        state.group = group;
-        state.split = split;
-        state.symmetric = symmetric;
-        state.axes = checked;
+        distributed.group = group;
+        distributed.split = split;
+        distributed.symmetric = symmetric;
+        distributed.axes = checked;
         Ok(())
     }
 
@@ -985,7 +768,7 @@ impl Context {
     /// the order the forward addresses them by, as `(rank, ranks)`; `(0, 0)` on an axis the
     /// forward is not partitioned along.
     pub fn splits(&self) -> Vec<(u64, u64)> {
-        self.state()
+        self.distributed()
             .axes
             .iter()
             .map(|(_, split, _)| split.unwrap_or((0, 0)))
@@ -996,7 +779,7 @@ impl Context {
     /// forward addresses them by: what a context beside this one that issues no collective
     /// takes.
     pub fn members(&self) -> Vec<Member> {
-        self.state()
+        self.distributed()
             .axes
             .iter()
             .map(|(_, split, symmetric)| {
@@ -1014,7 +797,7 @@ impl Context {
     /// The groups the forward's collectives go through, one per axis that has one
     /// ([`Context::set_axes`]), in the order the forward addresses them by.
     pub fn groups(&self) -> Vec<Arc<Group>> {
-        self.state()
+        self.distributed()
             .axes
             .iter()
             .filter_map(|(group, _, _)| group.clone())
@@ -1038,9 +821,9 @@ impl Context {
         transport: Option<ExchangeTransport>,
         meeting: Option<Arc<Meeting>>,
     ) {
-        let mut state = self.state();
-        state.exchange = transport;
-        state.meet = meeting;
+        let mut distributed = self.distributed();
+        distributed.exchange = transport;
+        distributed.meet = meeting;
     }
 
     /// Every meeting an eager forward of this context waits in: that of each axis's group
@@ -1049,17 +832,43 @@ impl Context {
     /// Execution ends them ([`Meeting::end`]) when this context's rank stops, so the other ranks
     /// do not wait for it.
     pub fn meetings(&self) -> Vec<Arc<Meeting>> {
-        let state = self.state();
-        let groups = state
+        let distributed = self.distributed();
+        let groups = distributed
             .axes
             .iter()
             .filter_map(|(group, _, _)| group.as_ref()?.meeting().cloned());
-        groups.chain(state.meet.clone()).collect()
+        groups.chain(distributed.meet.clone()).collect()
     }
 
     /// What launches the range markers of the modules a forward enters, or `None`.
     pub fn set_profiler(&self, profiler: Option<Arc<dyn Profiler>>) {
-        self.state().profiler = profiler;
+        self.profiling().profiler = profiler;
+    }
+
+    /// The expert load this context lends its forwards' routed layers, or `None` to count
+    /// nothing. A context beside this one, made afterwards, lends the same counters
+    /// ([`Context::beside`]): a forward captured there replays here.
+    pub fn set_expert_load(&self, load: Option<ExpertLoad>) {
+        self.distributed().load = load;
+    }
+
+    /// The expert load this context lends, as [`Context::set_expert_load`] set it.
+    pub fn expert_load(&self) -> Option<ExpertLoad> {
+        self.distributed().load.clone()
+    }
+
+    /// The device state the native calls of this context's forwards keep from one launch to the
+    /// next ([`crate::compute::state`]): `state`, a block of the runner computing under the
+    /// context, zeroed before any launch reads it and held for as long as the runner lives; or
+    /// `None` for a runner that holds none. A context beside this one, made afterwards, lends the
+    /// same block ([`Context::beside`]): a forward captured there replays here.
+    pub fn set_call_state(&self, state: Option<Lease>) {
+        self.state().call_state = state;
+    }
+
+    /// The call state this context lends, as [`Context::set_call_state`] set it.
+    pub fn call_state(&self) -> Option<Lease> {
+        self.state().call_state.clone()
     }
 
     /// Where the context's forwards take their memory.
@@ -1145,14 +954,30 @@ impl Context {
         Allocation::take_unused(Arc::clone(&self.allocator), bytes)
     }
 
-    /// The changing part of the context, for one short section.
+    /// Core execution state (`kernels`, `comparison`, `call_state`), for one short section.
     ///
-    /// The lock is never held across a call that leaves this crate (a profiler, a
-    /// kernel launch, the CUDA boundary): such a call may come back to the context. A panic
-    /// while it was held leaves fields that the next forward's reset and setters overwrite, so a
-    /// poisoned lock gives the state as it stands.
+    /// Never held across a call that leaves this crate or while locking another context mutex.
     pub(crate) fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Distributed collective and expert-exchange state lock (independent of `state`).
+    pub(crate) fn distributed(&self) -> MutexGuard<'_, Distributed> {
+        self.distributed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Launch-table recording and operand-fingerprinting lock (independent of `state`).
+    pub(crate) fn recorder(&self) -> MutexGuard<'_, LaunchRecorder> {
+        self.recorder.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Profiler and probe-stack lock (independent of `state`).
+    pub(crate) fn profiling(&self) -> MutexGuard<'_, Profiling> {
+        self.profiling
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Host-to-device input staging lock (independent of `state`).
@@ -1168,32 +993,6 @@ impl Context {
     /// Offloaded layer streaming states lock (independent of `state`).
     pub(crate) fn offload(&self) -> MutexGuard<'_, Vec<Streaming>> {
         self.offload.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-impl State {
-    /// The state of a new context serving from `kernels`.
-    fn new(kernels: Option<Arc<Generation>>) -> Self {
-        Self {
-            kernels,
-            reached: Vec::new(),
-            comparison: None,
-            group: None,
-            split: None,
-            symmetric: None,
-            deferred_symmetric: BTreeMap::new(),
-            axes: Vec::new(),
-            exchange: None,
-            meet: None,
-            profiler: None,
-            load: None,
-            call_state: None,
-            launches: None,
-            written_layouts: std::collections::HashSet::new(),
-            folding: Vec::new(),
-            paths: Vec::new(),
-            sites: Vec::new(),
-        }
     }
 }
 
@@ -1215,45 +1014,6 @@ impl Drop for ContextGuard<'_> {
     }
 }
 
-/// Records the `(dtype, merged_rank)` of a tensor allocated or written during a meta profile run
-/// so the serving generation compiles and loads the exact `difference` kernels needed for shadow
-/// comparison. Zero-cost outside meta launch recording.
-pub(crate) fn note_written(dtype: tensor::DType, dims: &[usize], strides: &[usize]) {
-    tls_stack::with_top(&INSTALLED, |context| {
-        if context.device.is_some() || !context.recording.load(Ordering::Relaxed) {
-            return;
-        }
-        let rank = merged_rank(dims, strides);
-        context.state().written_layouts.insert((dtype, rank));
-    });
-}
-
-/// Computes the rank after merging adjacent contiguous axes (matching `difference`'s traversal
-/// layout): 1 for contiguous or scalar tensors, up to 6 for strided views.
-fn merged_rank(dims: &[usize], strides: &[usize]) -> usize {
-    let mut axes: Vec<(usize, usize)> = dims
-        .iter()
-        .copied()
-        .zip(strides.iter().copied())
-        .filter(|&(d, _)| d > 1)
-        .collect();
-    if axes.len() <= 1 {
-        return 1;
-    }
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(axes.len());
-    for (dim, stride) in axes.drain(..) {
-        if let Some((prev_dim, prev_stride)) = merged.last_mut()
-            && *prev_stride == stride.saturating_mul(dim)
-        {
-            *prev_dim = prev_dim.saturating_mul(dim);
-            *prev_stride = stride;
-            continue;
-        }
-        merged.push((dim, stride));
-    }
-    merged.len().clamp(1, 6)
-}
-
 /// The context installed on this thread, when one is.
 pub(crate) fn installed() -> Option<Arc<Context>> {
     tls_stack::with_top(&INSTALLED, Arc::clone)
@@ -1265,182 +1025,6 @@ pub fn current_stream() -> Option<Stream> {
     installed().and_then(|context| context.stream().cloned())
 }
 
-/// Domain tags separating argument kinds folded into launch-table fingerprints.
-#[repr(u64)]
-#[derive(Clone, Copy)]
-enum FoldTag {
-    ReadOperand = 1,
-    WriteOperand = 2,
-    Pointer = 3,
-    I32 = 4,
-    U32 = 5,
-    I64 = 6,
-    U64 = 7,
-    F32 = 8,
-    F64 = 9,
-    NativeCall = 10,
-    MaterializedOperand = 11,
-}
-
-/// What a call folds into its fingerprint ([`fold_installed`]).
-pub(crate) struct Folder<'a> {
-    state: &'a mut State,
-    print: u64,
-}
-
-impl Folder<'_> {
-    /// Folds `word`.
-    pub(crate) fn word(&mut self, word: u64) {
-        self.print = crate::fingerprint::fold(self.print, word);
-    }
-
-    /// Folds `text`.
-    pub(crate) fn text(&mut self, text: &str) {
-        self.print = crate::fingerprint::fold_text(self.print, text);
-    }
-
-    /// Folds the module of `key` as the call being recorded reached it: one more than its place
-    /// among the modules the innermost call reached, in the order it reached them, and zero for
-    /// a launch outside any call, whose entry names the module itself. The entry names the key,
-    /// so the fingerprint holds which of the call's modules each launch launched, and not which
-    /// source each was compiled from.
-    pub(crate) fn module(&mut self, key: &builder::Key) {
-        let place = self
-            .state
-            .reached
-            .last()
-            .and_then(|reached| reached.iter().position(|(reached, _)| reached == key))
-            .map_or(0, |place| place as u64 + 1);
-        self.word(place);
-    }
-
-    /// Folds the device address `address` as it folds across equal ranges
-    /// ([`crate::fingerprint::canonical`]).
-    pub(crate) fn address(&mut self, address: u64) {
-        self.word(crate::fingerprint::canonical(address));
-    }
-
-    /// Folds an operand view materialized from device storage.
-    pub(crate) fn materialized_operand(
-        &mut self,
-        address: u64,
-        dtype: tensor::DType,
-        dims: &[usize],
-        strides: &[usize],
-    ) {
-        self.fold_tagged_operand(FoldTag::MaterializedOperand, address, dtype, dims, strides);
-    }
-
-    /// Folds a single launch argument with a distinct domain tag per kind.
-    pub(crate) fn launch_arg(&mut self, argument: &crate::kernel::Arg<'_>) {
-        use crate::kernel::Arg;
-        match argument {
-            Arg::Read(operand) => self.fold_tagged_operand(
-                FoldTag::ReadOperand,
-                operand.address(),
-                operand.dtype,
-                operand.dims(),
-                operand.strides(),
-            ),
-            Arg::Write(operand) => self.fold_tagged_operand(
-                FoldTag::WriteOperand,
-                operand.address(),
-                operand.dtype,
-                operand.dims(),
-                operand.strides(),
-            ),
-            Arg::Pointer(pointer) => {
-                self.word(FoldTag::Pointer as u64);
-                self.address(pointer.address());
-            }
-            Arg::I32(value) => {
-                self.word(FoldTag::I32 as u64);
-                self.word(u64::from(*value as u32));
-            }
-            Arg::U32(value) => {
-                self.word(FoldTag::U32 as u64);
-                self.word(u64::from(*value));
-            }
-            Arg::I64(value) => {
-                self.word(FoldTag::I64 as u64);
-                self.word(*value as u64);
-            }
-            Arg::U64(value) => {
-                self.word(FoldTag::U64 as u64);
-                self.word(*value);
-            }
-            Arg::F32(value) => {
-                self.word(FoldTag::F32 as u64);
-                self.word(u64::from(value.to_bits()));
-            }
-            Arg::F64(value) => {
-                self.word(FoldTag::F64 as u64);
-                self.word(value.to_bits());
-            }
-            Arg::Native(call) => {
-                self.word(FoldTag::NativeCall as u64);
-                call.fold(&mut |word| match word {
-                    crate::abi::Word::Value(value) => self.word(value),
-                    crate::abi::Word::Address(address) => self.address(address),
-                });
-            }
-        }
-    }
-
-    fn fold_tagged_operand(
-        &mut self,
-        tag: FoldTag,
-        address: u64,
-        dtype: tensor::DType,
-        dims: &[usize],
-        strides: &[usize],
-    ) {
-        self.word(tag as u64);
-        self.address(address);
-        self.text(crate::abi::name(dtype));
-        for (&dim, &stride) in dims.iter().zip(strides) {
-            self.word(dim as u64);
-            self.word(stride as u64);
-        }
-    }
-}
-
-/// Folds what `fold` states into the fingerprint of the innermost call the installed context
-/// records, or into the last entry of its table when no call is active (a module launched outside
-/// any operator); nothing when no context is installed or none records a launch table.
-pub(crate) fn fold_installed(fold: impl FnOnce(&mut Folder<'_>)) {
-    tls_stack::with_top(&INSTALLED, |context| {
-        if !context.recording.load(Ordering::Acquire) {
-            return;
-        }
-
-        let mut state = context.state();
-        let print = match state.folding.last() {
-            Some(print) => *print,
-            None => match state.launches.as_ref().and_then(|launches| launches.last()) {
-                Some(entry) => entry.fingerprint,
-                None => return,
-            },
-        };
-        let mut folder = Folder {
-            state: &mut state,
-            print,
-        };
-        fold(&mut folder);
-        let print = folder.print;
-
-        if let Some(top) = state.folding.last_mut() {
-            *top = print;
-        } else if let Some(entry) = state
-            .launches
-            .as_mut()
-            .and_then(|launches| launches.last_mut())
-        {
-            entry.fingerprint = print;
-        }
-    });
-}
-
 /// The context installed on this thread, which `operation` needs.
 ///
 /// # Errors
@@ -1448,6 +1032,15 @@ pub(crate) fn fold_installed(fold: impl FnOnce(&mut Folder<'_>)) {
 /// [`Error::NoContext`], naming `operation`, when none is installed.
 pub(crate) fn current(operation: &'static str) -> Result<Arc<Context>> {
     installed().ok_or(Error::NoContext { operation })
+}
+
+/// The counters of the routed layer at module path `module` that the context installed on this
+/// thread lends; `None` with no context installed, or one that lends no load for the layer.
+pub fn layer_load(module: &str) -> Option<Tensor> {
+    let context = installed()?;
+    let distributed = context.distributed();
+
+    distributed.load.as_ref()?.layer(module).cloned()
 }
 
 /// The allocator of a meta forward over the addresses of `region`, which no memory backs.
@@ -1464,190 +1057,6 @@ fn addresses(region: std::ops::Range<u64>) -> Allocator {
         .saturating_sub(base - address);
 
     Allocator::new(base, capacity)
-}
-
-#[cfg(test)]
-mod context_tests {
-    use super::Context;
-    use crate::allocator::ALIGNMENT;
-    use crate::collective::{along, finish, split};
-    use crate::{Error, Result};
-
-    /// Whether `result` is the refusal of an operation that found no context installed.
-    fn uninstalled(result: Result<()>) -> bool {
-        matches!(result, Err(Error::NoContext { .. }))
-    }
-
-    /// A context's split tells it from another's, so `split()` shows which one an operation
-    /// finds installed.
-    #[test]
-    fn guards_nest_and_return_the_previous_context() {
-        let outer = Context::meta(None);
-        let inner = Context::meta(None);
-        outer.set_group(None, 0, 2).unwrap();
-        inner.set_group(None, 1, 4).unwrap();
-
-        assert!(uninstalled(finish(0)));
-        {
-            let _outer = outer.enter();
-            assert_eq!(split(), Some((0, 2)));
-            {
-                let _inner = inner.enter();
-                assert_eq!(split(), Some((1, 4)));
-            }
-            assert_eq!(split(), Some((0, 2)));
-        }
-        assert!(uninstalled(finish(0)));
-    }
-
-    #[test]
-    fn an_installed_context_sees_what_is_set_after_it_was_entered() {
-        let context = Context::meta(None);
-        let _guard = context.enter();
-        assert_eq!(split(), None);
-
-        context.set_group(None, 1, 4).unwrap();
-        assert_eq!(split(), Some((1, 4)));
-    }
-
-    /// A forward partitioned along several axes reads each axis's place while it addresses it,
-    /// and the first axis's outside, an operation that fails included; an axis the context does
-    /// not state is refused.
-    #[test]
-    fn a_forward_addresses_each_axis_and_returns_to_the_one_before() {
-        let context = Context::meta(None);
-        context
-            .set_axes(vec![
-                super::Member::new(None, 1, 2),
-                super::Member::new(None, 0, 0),
-                super::Member::new(None, 3, 4),
-            ])
-            .unwrap();
-        let _guard = context.enter();
-        assert_eq!(split(), Some((1, 2)));
-
-        let nested = along(2, || {
-            assert_eq!(split(), Some((3, 4)));
-            along(1, split).unwrap()
-        });
-        assert_eq!(nested.unwrap(), None);
-        assert_eq!(split(), Some((1, 2)));
-
-        let failed: Result<Result<()>> = along(2, || Err(Error::NoContext { operation: "x" }));
-        assert!(failed.unwrap().is_err());
-        assert_eq!(split(), Some((1, 2)));
-
-        assert!(along(3, split).is_err());
-    }
-
-    #[test]
-    fn a_context_moves_to_the_thread_of_its_device() {
-        fn shared<T: Send + Sync>() {}
-        shared::<Context>();
-    }
-
-    #[test]
-    fn a_skewed_region_is_aligned_before_anything_is_allocated() {
-        let context = Context::meta(Some(0x1_0008..0x1_0008 + 4096));
-
-        let first = context.allocate(8).unwrap();
-        assert_eq!(first.address(), 0x1_0100);
-
-        // The bytes below the aligned base are not the allocator's: 4096 - 0xF8 are left, which
-        // hold fourteen whole blocks after the first and not one more.
-        let rest = context.allocate(14 * ALIGNMENT).unwrap();
-        assert!(context.allocate(1).is_err());
-        drop((first, rest));
-    }
-
-    #[test]
-    fn a_group_is_refused_when_the_rank_is_not_a_member() {
-        let context = Context::meta(None);
-        let refused = context.set_group(None, 2, 2).unwrap_err();
-        assert!(matches!(
-            refused,
-            Error::Collective {
-                collective: "set_group",
-                ..
-            }
-        ));
-
-        // No members: the forward is unpartitioned again.
-        context.set_group(None, 0, 2).unwrap();
-        context.set_group(None, 0, 0).unwrap();
-        let _guard = context.enter();
-        assert_eq!(split(), None);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Expert load attachment
-// ---------------------------------------------------------------------------
-
-impl Context {
-    /// The expert load this context lends its forwards' routed layers, or `None` to count
-    /// nothing. A context beside this one, made afterwards, lends the same counters
-    /// ([`Context::beside`]): a forward captured there replays here.
-    pub fn set_expert_load(&self, load: Option<ExpertLoad>) {
-        self.state().load = load;
-    }
-
-    /// The expert load this context lends, as [`Context::set_expert_load`] set it.
-    pub fn expert_load(&self) -> Option<ExpertLoad> {
-        self.state().load.clone()
-    }
-
-    /// The device state the native calls of this context's forwards keep from one launch to the
-    /// next ([`crate::compute::state`]): `state`, a block of the runner computing under the
-    /// context, zeroed before any launch reads it and held for as long as the runner lives; or
-    /// `None` for a runner that holds none. A context beside this one, made afterwards, lends the
-    /// same block ([`Context::beside`]): a forward captured there replays here.
-    pub fn set_call_state(&self, state: Option<Lease>) {
-        self.state().call_state = state;
-    }
-
-    /// The call state this context lends, as [`Context::set_call_state`] set it.
-    pub fn call_state(&self) -> Option<Lease> {
-        self.state().call_state.clone()
-    }
-}
-
-/// The counters of the routed layer at module path `module` that the context installed on this
-/// thread lends; `None` with no context installed, or one that lends no load for the layer.
-pub fn layer_load(module: &str) -> Option<Tensor> {
-    let context = installed()?;
-    let state = context.state();
-
-    state.load.as_ref()?.layer(module).cloned()
-}
-
-#[cfg(test)]
-mod expert_load_tests {
-    use std::collections::BTreeMap;
-
-    use tensor::DType;
-
-    use super::{ExpertLoad, layer_load};
-    use crate::Context;
-
-    #[test]
-    fn a_layer_reads_the_counters_the_installed_context_lends_it() {
-        let counters = crate::meta_tensor(8, DType::I64).unwrap();
-        let context = Context::meta(None);
-        context.set_expert_load(Some(ExpertLoad::new(BTreeMap::from([(
-            "layers.1.mlp.experts".to_owned(),
-            counters,
-        )]))));
-
-        assert!(layer_load("layers.1.mlp.experts").is_none());
-        let _guard = context.enter();
-        let lent = layer_load("layers.1.mlp.experts").unwrap();
-        assert_eq!((lent.dims(), lent.dtype()), (&[8][..], DType::I64));
-        assert!(layer_load("layers.0.mlp.experts").is_none());
-
-        context.set_expert_load(None);
-        assert!(layer_load("layers.1.mlp.experts").is_none());
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1938,6 +1347,149 @@ fn reserve(input: &mut InputStaging, bytes: u64) -> Result<u64> {
 }
 
 #[cfg(test)]
+mod context_tests {
+    use super::Context;
+    use crate::allocator::ALIGNMENT;
+    use crate::collective::{along, finish, split};
+    use crate::{Error, Result};
+
+    /// Whether `result` is the refusal of an operation that found no context installed.
+    fn uninstalled(result: Result<()>) -> bool {
+        matches!(result, Err(Error::NoContext { .. }))
+    }
+
+    /// A context's split tells it from another's, so `split()` shows which one an operation
+    /// finds installed.
+    #[test]
+    fn guards_nest_and_return_the_previous_context() {
+        let outer = Context::meta(None);
+        let inner = Context::meta(None);
+        outer.set_group(None, 0, 2).unwrap();
+        inner.set_group(None, 1, 4).unwrap();
+
+        assert!(uninstalled(finish(0)));
+        {
+            let _outer = outer.enter();
+            assert_eq!(split(), Some((0, 2)));
+            {
+                let _inner = inner.enter();
+                assert_eq!(split(), Some((1, 4)));
+            }
+            assert_eq!(split(), Some((0, 2)));
+        }
+        assert!(uninstalled(finish(0)));
+    }
+
+    #[test]
+    fn an_installed_context_sees_what_is_set_after_it_was_entered() {
+        let context = Context::meta(None);
+        let _guard = context.enter();
+        assert_eq!(split(), None);
+
+        context.set_group(None, 1, 4).unwrap();
+        assert_eq!(split(), Some((1, 4)));
+    }
+
+    /// A forward partitioned along several axes reads each axis's place while it addresses it,
+    /// and the first axis's outside, an operation that fails included; an axis the context does
+    /// not state is refused.
+    #[test]
+    fn a_forward_addresses_each_axis_and_returns_to_the_one_before() {
+        let context = Context::meta(None);
+        context
+            .set_axes(vec![
+                super::Member::new(None, 1, 2),
+                super::Member::new(None, 0, 0),
+                super::Member::new(None, 3, 4),
+            ])
+            .unwrap();
+        let _guard = context.enter();
+        assert_eq!(split(), Some((1, 2)));
+
+        let nested = along(2, || {
+            assert_eq!(split(), Some((3, 4)));
+            along(1, split).unwrap()
+        });
+        assert_eq!(nested.unwrap(), None);
+        assert_eq!(split(), Some((1, 2)));
+
+        let failed: Result<Result<()>> = along(2, || Err(Error::NoContext { operation: "x" }));
+        assert!(failed.unwrap().is_err());
+        assert_eq!(split(), Some((1, 2)));
+
+        assert!(along(3, split).is_err());
+    }
+
+    #[test]
+    fn a_context_moves_to_the_thread_of_its_device() {
+        fn shared<T: Send + Sync>() {}
+        shared::<Context>();
+    }
+
+    #[test]
+    fn a_skewed_region_is_aligned_before_anything_is_allocated() {
+        let context = Context::meta(Some(0x1_0008..0x1_0008 + 4096));
+
+        let first = context.allocate(8).unwrap();
+        assert_eq!(first.address(), 0x1_0100);
+
+        // The bytes below the aligned base are not the allocator's: 4096 - 0xF8 are left, which
+        // hold fourteen whole blocks after the first and not one more.
+        let rest = context.allocate(14 * ALIGNMENT).unwrap();
+        assert!(context.allocate(1).is_err());
+        drop((first, rest));
+    }
+
+    #[test]
+    fn a_group_is_refused_when_the_rank_is_not_a_member() {
+        let context = Context::meta(None);
+        let refused = context.set_group(None, 2, 2).unwrap_err();
+        assert!(matches!(
+            refused,
+            Error::Collective {
+                collective: "set_group",
+                ..
+            }
+        ));
+
+        // No members: the forward is unpartitioned again.
+        context.set_group(None, 0, 2).unwrap();
+        context.set_group(None, 0, 0).unwrap();
+        let _guard = context.enter();
+        assert_eq!(split(), None);
+    }
+}
+
+#[cfg(test)]
+mod expert_load_tests {
+    use std::collections::BTreeMap;
+
+    use tensor::DType;
+
+    use super::{ExpertLoad, layer_load};
+    use crate::Context;
+
+    #[test]
+    fn a_layer_reads_the_counters_the_installed_context_lends_it() {
+        let counters = crate::meta_tensor(8, DType::I64).unwrap();
+        let context = Context::meta(None);
+        context.set_expert_load(Some(ExpertLoad::new(BTreeMap::from([(
+            "layers.1.mlp.experts".to_owned(),
+            counters,
+        )]))));
+
+        assert!(layer_load("layers.1.mlp.experts").is_none());
+        let _guard = context.enter();
+        let lent = layer_load("layers.1.mlp.experts").unwrap();
+        assert_eq!((lent.dims(), lent.dtype()), (&[8][..], DType::I64));
+        assert!(layer_load("layers.0.mlp.experts").is_none());
+
+        context.set_expert_load(None);
+        assert!(layer_load("layers.1.mlp.experts").is_none());
+    }
+}
+
+#[cfg(test)]
 mod input_tests {
     use platform::Lease;
 
@@ -2141,429 +1693,5 @@ mod input_tests {
         assert_eq!(memory, vec![0_u8; 1024]);
         assert_eq!(context.input_peak(), 0);
         assert!(context.take_input_copies().is_empty());
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Graph capture and replay
-// ---------------------------------------------------------------------------
-
-/// One captured segment.
-///
-/// The fields are declared in the order they are released: the executable first, then the
-/// template it was instantiated from.
-struct Segment {
-    /// The executable a replay launches; `None` until the recording is instantiated.
-    exec: Option<GraphExec>,
-    /// The graph the executable is instantiated from.
-    template: Graph,
-}
-
-/// A forward captured on the CUDA device with the leases of every range of device memory its
-/// nodes address.
-///
-/// ## Leases
-///
-/// The capture held the lease of every operand its forward made or launched, and of the
-/// context's allocator region (`hold`): the recording keeps them, and so does every copy of its
-/// templates ([`clone_templates`], [`retarget`]), for as long as it can be replayed. Its drop
-/// returns them only after its last replay completed on the device: it records an event on each
-/// stream it was launched on, and the reclaimer waits for those events before it drops the
-/// leases (`platform::reclaim`). A recording never launched returns them at once. An owner whose
-/// release is the drop of its last share therefore releases nothing a replay may still read.
-pub(crate) struct CudaRecording {
-    segments: Vec<Segment>,
-    /// The kernel nodes of the templates: what one replay launches.
-    kernel_nodes: u64,
-    /// The leases of the memory the nodes address, one per owner.
-    leases: Vec<Lease>,
-    /// Lock-free fast-path cache of the first stream raw handle this recording launched on (`0`
-    /// while never launched), avoiding a mutex lock on every steady-state replay step.
-    first_stream: AtomicUsize,
-    /// The streams the recording was launched on, each once: what its drop orders the return of
-    /// its leases after.
-    launched: Mutex<Vec<Stream>>,
-}
-
-impl std::fmt::Debug for CudaRecording {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("CudaRecording")
-            .field("segments", &self.segments.len())
-            .field("kernel_nodes", &self.kernel_nodes)
-            .field("leases", &self.leases.len())
-            .finish_non_exhaustive()
-    }
-}
-
-impl Drop for CudaRecording {
-    fn drop(&mut self) {
-        // The executables and templates are queued for destruction first; the driver releases an
-        // executable still in flight once it completes.
-        drop(std::mem::take(&mut self.segments));
-
-        let leases = std::mem::take(&mut self.leases);
-        let launched = std::mem::take(
-            &mut *self
-                .launched
-                .get_mut()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
-        if leases.is_empty() || launched.is_empty() || platform::reclaim::discarding() {
-            return;
-        }
-
-        // One point per stream marks the recording's last replay there: everything queued on
-        // the stream so far, which every replay of the recording was. A stream on which no point
-        // can be recorded (a context that faulted) is waited for whole instead.
-        let mut marks = Vec::with_capacity(launched.len());
-        for stream in launched {
-            match Point::record(&stream) {
-                Ok(point) => marks.push(Mark::Point(point)),
-                Err(_) => marks.push(Mark::Stream(stream)),
-            }
-        }
-        platform::reclaim::defer(move |_background| {
-            let mut waited = Ok(());
-            for mark in marks {
-                let result = match mark {
-                    Mark::Point(point) => point.wait().map(drop),
-                    Mark::Stream(stream) => stream.synchronize(),
-                };
-                if waited.is_ok() {
-                    waited = result;
-                }
-            }
-            // The leases return only once every replay was observed ended; a failed wait leaves
-            // that unknowable, and they are quarantined for the process's life.
-            if waited.is_err() {
-                platform::reclaim::quarantine(leases);
-            }
-            waited
-        });
-    }
-}
-
-/// What a dropped recording's leases are returned after: a point recorded behind its last
-/// replay on a stream, or the stream itself when no point could be recorded there.
-enum Mark {
-    Point(Point),
-    Stream(Stream),
-}
-
-// SAFETY: the driver's graphs and executables may be used from any thread; host work is `Send`
-// and `Sync` by its type.
-unsafe impl Send for CudaRecording {}
-// SAFETY: as above; a recording is only read once made, but by `instantiate`.
-unsafe impl Sync for CudaRecording {}
-
-impl CudaRecording {
-    /// Captures `forward` on the stream of the context installed on this thread.
-    ///
-    /// # Errors
-    ///
-    /// When the thread has no context, its context launches nothing (a meta context), another
-    /// capture is in progress on the thread, `forward` fails, or the driver refuses the capture.
-    fn capture(
-        background: &platform::Background,
-        forward: &mut dyn FnMut() -> tensor::Result<()>,
-    ) -> Result<Self> {
-        let context = current("a capture")?;
-        let stream = context.stream().cloned().ok_or(Error::Break(
-            "a meta context records no device work to replay".into(),
-        ))?;
-
-        // The capture's first segment copies every offloaded layer it reads, and holds no copy
-        // issued before it ([`crate::offload`]).
-        context.end_offload_stretch()?;
-        let capture = Capture::begin(background, &stream, CaptureMode::Relaxed)?;
-        // The context's allocator region is every block a forward's tensors take, and the
-        // destination of the input copies a replay issues before the graph.
-        let began = CaptureSession::install(capture, context.allocator.region());
-        if !began {
-            return Err(Error::Break(
-                "a capture is already in progress on this thread".into(),
-            ));
-        }
-
-        let output = forward();
-
-        // The offloaded-layer copies are joined before capture ends, which refuses work left on a
-        // stream the capture forked.
-        let joined = match &output {
-            Ok(()) => context.end_offload_stretch(),
-            Err(_) => Ok(()),
-        };
-
-        // The session is taken back whatever the forward returned: dropping it ends the
-        // driver's capture, so a failed forward leaves the stream usable.
-        let Some(session) = CaptureSession::take() else {
-            context.discard_offload();
-            return Err(Error::Break(
-                "the capture's session was taken during its forward".into(),
-            ));
-        };
-        if let Err(error) = output {
-            context.discard_offload();
-            return Err(Error::Break(Box::new(error)));
-        }
-        if let Err(error) = joined {
-            context.discard_offload();
-            return Err(error);
-        }
-
-        let (template, leases) = session.finish()?;
-        let segments = vec![Segment {
-            exec: None,
-            template,
-        }];
-
-        let mut kernel_nodes = 0;
-        for segment in &segments {
-            for node in segment.template.nodes(background)? {
-                if node.kind(background)? == GraphNodeKind::Kernel {
-                    kernel_nodes += 1;
-                }
-            }
-        }
-        Ok(Self {
-            segments,
-            kernel_nodes,
-            leases,
-            first_stream: AtomicUsize::new(0),
-            launched: Mutex::default(),
-        })
-    }
-
-    /// A recording of the same forward whose kernel nodes launch other functions: each segment's
-    /// template copied with the node of every pair's first function launching its second
-    /// ([`platform::Graph::with_functions`]). The copy is not instantiated, and this recording
-    /// and its executables are left as they are. Returns the copy and the number of kernel nodes
-    /// whose function it replaced.
-    fn with_functions(
-        &self,
-        background: &platform::Background,
-        functions: &[(&Function, Retarget<'_>)],
-    ) -> Result<(Self, usize)> {
-        let mut segments = Vec::with_capacity(self.segments.len());
-        let mut replaced = 0;
-        for segment in &self.segments {
-            let (template, nodes) = segment.template.with_functions(background, functions)?;
-            replaced += nodes;
-            segments.push(Segment {
-                exec: None,
-                template,
-            });
-        }
-        Ok((
-            Self {
-                segments,
-                kernel_nodes: self.kernel_nodes,
-                leases: self.leases.clone(),
-                first_stream: AtomicUsize::new(0),
-                launched: Mutex::default(),
-            },
-            replaced,
-        ))
-    }
-
-    /// Launches every segment on `stream`, after the work already queued on it.
-    ///
-    /// # Errors
-    ///
-    /// A recording not instantiated or a launch the driver refuses.
-    pub(crate) fn launch(&self, stream: &Stream) -> Result<()> {
-        let raw = stream.raw();
-        if self.first_stream.load(Ordering::Acquire) != raw {
-            let mut launched = self.launched.lock().unwrap_or_else(PoisonError::into_inner);
-            if !launched.iter().any(|held| held.raw() == raw) {
-                launched.push(stream.clone());
-            }
-            let _ =
-                self.first_stream
-                    .compare_exchange(0, raw, Ordering::Release, Ordering::Relaxed);
-        }
-        for segment in &self.segments {
-            let exec = segment.exec.as_ref().ok_or(Error::Break(
-                "the recording is replayed before it is instantiated".into(),
-            ))?;
-            exec.launch(stream)?;
-        }
-        Ok(())
-    }
-}
-
-impl CudaRecording {
-    /// Makes every segment's executable from its template ([`instantiate`]).
-    fn instantiate(&mut self, background: &platform::Background) -> Result<()> {
-        // Every executable is made before any replaces the one it renews, so a refusal leaves
-        // the recording as it was. An executable still in flight is released by the driver when
-        // it completes.
-        let mut made = Vec::with_capacity(self.segments.len());
-        for segment in &self.segments {
-            made.push(segment.template.instantiate(background)?);
-        }
-        for (segment, exec) in self.segments.iter_mut().zip(made) {
-            segment.exec = Some(exec);
-        }
-        Ok(())
-    }
-}
-
-impl Recording for CudaRecording {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
-        self
-    }
-
-    fn launches(&self) -> u64 {
-        self.kernel_nodes
-    }
-
-    fn segments(&self) -> usize {
-        self.segments.len()
-    }
-}
-
-/// Records the device work `forward` issues on the calling thread instead of performing it, for
-/// [`tensor::backend::BackendDevice::replay`] to perform again once [`instantiate`] made it
-/// replayable: what a runner captures once per shape. Under a meta context, which launches
-/// nothing, `forward` runs and the recording holds nothing.
-///
-/// The work is recorded as the thread issues it; work other threads issue meanwhile is neither
-/// recorded nor disturbed. A capture ends in a graph whose instantiation holds the driver's
-/// resource lock, which only background work does ([`platform::Background`]).
-///
-/// # Errors
-///
-/// When the thread has no context, `forward` fails, the thread records already, or the driver
-/// refuses the capture; the thread then issues work as before.
-pub fn capture(
-    background: &platform::Background,
-    forward: &mut dyn FnMut() -> tensor::Result<()>,
-) -> Result<Box<dyn Recording>> {
-    let context = current("a capture")?;
-    if context.stream().is_none() {
-        forward().map_err(|error| Error::Break(Box::new(error)))?;
-        return Ok(Box::new(MetaRecording));
-    }
-    Ok(Box::new(CudaRecording::capture(background, forward)?))
-}
-
-/// Makes `recording` replayable: what a replay performs. Called once after the capture, and again
-/// when what the recorded work addresses was mapped anew or the way the device traces it changed,
-/// which a replay of the earlier preparation would not follow. A meta recording needs nothing.
-///
-/// # Errors
-///
-/// A recording of no device this backend captures, or the driver's refusal; the recording then
-/// stays as it was.
-pub fn instantiate(background: &platform::Background, recording: &mut dyn Recording) -> Result<()> {
-    if recording.as_any().is::<MetaRecording>() {
-        return Ok(());
-    }
-    recording
-        .as_any_mut()
-        .downcast_mut::<CudaRecording>()
-        .ok_or_else(|| Error::Break("a recording of no device this backend captures".into()))?
-        .instantiate(background)
-}
-
-/// The recording of the forward `recording` captured with each pair of `replaced` taking effect:
-/// every kernel node that launches the cubin of a pair's first module launches the second's, a
-/// module compiled from another source for the same calls, with that module's own block and
-/// dynamic shared memory over the node's grid and arguments ([`Image::replacement`] states when
-/// it may). The recording itself, and every executable of it, is left as it is, so the copy is
-/// instantiated beside it and the two serve their generations side by side. Returns the copy
-/// and the number of kernel nodes whose function it replaced; a meta forward's recording, which
-/// launches nothing, is copied as it is.
-///
-/// # Errors
-///
-/// [`Error::KernelForm`] for a pair of a native module, whose launches only a capture records;
-/// the driver's refusal of a copy.
-pub fn retarget(
-    background: &platform::Background,
-    recording: &dyn Recording,
-    replaced: &[(Arc<Image>, Arc<Image>)],
-) -> Result<(Box<dyn Recording>, usize)> {
-    if recording.as_any().is::<MetaRecording>() {
-        return Ok((Box::new(MetaRecording), 0));
-    }
-    let recording = recording
-        .as_any()
-        .downcast_ref::<CudaRecording>()
-        .ok_or_else(|| Error::Break("a recording of no device this backend captures".into()))?;
-
-    let mut functions = Vec::with_capacity(replaced.len());
-    for (kept, next) in replaced {
-        let native = |image: &Image| Error::KernelForm {
-            operator: "launch",
-            kernel: image.name().to_owned(),
-            expected: "cubin",
-            actual: "native",
-        };
-        let (function, _) = kept.retarget().ok_or_else(|| native(kept))?;
-        let (_, retarget) = next.retarget().ok_or_else(|| native(next))?;
-        functions.push((function, retarget));
-    }
-    let (copy, nodes) = recording.with_functions(background, &functions)?;
-    Ok((Box::new(copy), nodes))
-}
-
-/// Clones the uninstantiated graph templates and host breaks of `recording` without calling CUDA,
-/// so a background worker can retarget the templates concurrently while the serving executable
-/// stays untouched on the serving thread.
-///
-/// # Errors
-///
-/// When `recording` is neither a meta recording nor a CUDA recording.
-pub fn clone_templates(recording: &dyn Recording) -> Result<Box<dyn Recording>> {
-    if recording.as_any().is::<MetaRecording>() {
-        return Ok(Box::new(MetaRecording));
-    }
-    let recording = recording
-        .as_any()
-        .downcast_ref::<CudaRecording>()
-        .ok_or_else(|| Error::Break("a recording of no device this backend captures".into()))?;
-    let segments = recording
-        .segments
-        .iter()
-        .map(|segment| Segment {
-            exec: None,
-            template: segment.template.clone(),
-        })
-        .collect();
-    Ok(Box::new(CudaRecording {
-        segments,
-        kernel_nodes: recording.kernel_nodes,
-        leases: recording.leases.clone(),
-        first_stream: AtomicUsize::new(0),
-        launched: Mutex::default(),
-    }))
-}
-
-/// What a meta forward records: nothing, since it launches nothing. Its replay performs nothing.
-#[derive(Debug)]
-pub(crate) struct MetaRecording;
-
-impl Recording for MetaRecording {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
-        self
-    }
-
-    fn launches(&self) -> u64 {
-        0
-    }
-
-    fn segments(&self) -> usize {
-        1
     }
 }
