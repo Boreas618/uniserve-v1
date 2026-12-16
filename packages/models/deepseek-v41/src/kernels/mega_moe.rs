@@ -55,17 +55,21 @@ pub struct MegaMoeInputOffsets {
     pub sf_block_m: usize,
 }
 
-/// Selects the dynamic `BLOCK_M` tile height matching DeepGEMM / Evolving Infra `DECODE_TILES`
-/// without altering numerical precision (exact BF16 combine across every tier):
-/// - `tokens <= 400`: `128` (avoids thrashing hot experts under skewed DEP4 routing)
-/// - `401..=768`: `64` when `held >= 32` (EP4..EP8), else `192`
-/// - `769..=1536`: `128`
-/// - `> 1536`: `192` (higher arithmetic intensity on 2K/4K/8K prefill)
+/// Selects the dynamic `BLOCK_M` tile height without altering numerical precision (exact BF16
+/// combine across every tier):
+/// - `tokens <= 768`: `64` (`8` pipeline stages, halves wasted MMA padding at low-to-mid tokens per
+///   expert) when `held >= 32` (EP4..EP8), else `128` (`<= 400`) / `192` (`401..=768`)
+/// - `769..=1536`: `128` (`7` stages)
+/// - `> 1536`: `192` (`6` stages, higher arithmetic intensity on 2K/4K/8K prefill)
 pub const fn mega_moe_block_m(tokens: usize, held: usize) -> usize {
-    if tokens <= 400 {
-        128
-    } else if tokens <= 768 {
-        if held >= 32 { 64 } else { 192 }
+    if tokens <= 768 {
+        if held >= 32 {
+            64
+        } else if tokens <= 400 {
+            128
+        } else {
+            192
+        }
     } else if tokens <= 1536 {
         128
     } else {
@@ -524,11 +528,15 @@ mod tests {
         assert_eq!(off_dec.input_topk_weights_bytes, 80_216_960);
         assert_eq!(off_dec.shared_l1_sf_bytes, 80_413_568);
         assert_eq!(off_dec.shared_sf_tokens, 131_072);
-        assert_eq!(off_dec.block_m, 128);
+        assert_eq!(off_dec.block_m, 64);
         assert_eq!(off_dec.sf_block_m, 128);
 
-        assert_eq!(mega_moe_block_m(400, 96), 128);
+        assert_eq!(mega_moe_block_m(96, 96), 64);
+        assert_eq!(mega_moe_block_m(288, 96), 64);
+        assert_eq!(mega_moe_block_m(400, 96), 64);
         assert_eq!(mega_moe_block_m(512, 96), 64);
+        assert_eq!(mega_moe_block_m(400, 16), 128);
+        assert_eq!(mega_moe_block_m(512, 16), 192);
         assert_eq!(mega_moe_block_m(1024, 96), 128);
         assert_eq!(mega_moe_block_m(4096, 96), 192);
         assert_eq!(mega_moe_input_offsets(4, 96, 4096, 5120, 6).sf_block_m, 256);
