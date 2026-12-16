@@ -553,10 +553,14 @@ __device__ __forceinline__ void load_row_18b_coh(
 #endif  // HLSE_MOE_NATIVE
 
 #ifdef HLSE_KERNEL_ALIGN
+#ifndef HLSE_ALIGN_THREADS
+#define HLSE_ALIGN_THREADS 256
+#endif
+
 // `routes_ptr` holds the step's routing results and is read after `griddepcontrol.wait`; it is
 // not `__restrict__` so `nvcc` emits ordinary coherent loads for it, never a read-only `.nc`
 // load that may be served from a stale L1 line or hoisted above the wait.
-template <int TOP, int BLOCK_M>
+template <int TOP, int BLOCK_M, int THREADS>
 __device__ __forceinline__ void align_body(
     uint8_t* smem_scratch,
     const int32_t* routes_ptr,
@@ -576,12 +580,12 @@ __device__ __forceinline__ void align_body(
   const int warp = tid >> 5;
   const int lane = tid & 31;
 
-  for (int e = tid; e < held; e += 256) {
+  for (int e = tid; e < held; e += THREADS) {
     s_cnt[e] = 0;
   }
   __syncthreads();
 
-  for (int at = tid; at < routes; at += 256) {
+  for (int at = tid; at < routes; at += THREADS) {
     int tok = at / TOP;
     int r = at % TOP;
     int local = routes_ptr[static_cast<int64_t>(tok) * (2 * TOP) + r] - static_cast<int>(first);
@@ -592,7 +596,7 @@ __device__ __forceinline__ void align_body(
   __syncthreads();
 
   const int n_warps = static_cast<int>((held + 31) >> 5);
-  for (int base = 0; base < held; base += 256) {
+  for (int base = 0; base < held; base += THREADS) {
     int e = base + tid;
     int c = (e < held) ? s_cnt[e] : 0;
     if (e < held) {
@@ -633,7 +637,7 @@ __device__ __forceinline__ void align_body(
   }
   __syncthreads();
 
-  for (int e = tid; e < held; e += 256) {
+  for (int e = tid; e < held; e += THREADS) {
     int off = s_wsum[e >> 5];
     s_cur[e] += off;
     s_end[e] += off;
@@ -644,10 +648,22 @@ __device__ __forceinline__ void align_body(
   int32_t* blocks_ptr = out_ptr + held + capacity;
   const int live_blocks = (*s_total_padded) / BLOCK_M;
 
-  for (int i = tid; i < capacity; i += 256) {
-    order_ptr[i] = -1;
+  if ((reinterpret_cast<uintptr_t>(order_ptr) & 15u) == 0u) {
+    int4* order_v4 = reinterpret_cast<int4*>(order_ptr);
+    const int cap4 = static_cast<int>(capacity >> 2);
+    const int4 neg1 = make_int4(-1, -1, -1, -1);
+    for (int i = tid; i < cap4; i += THREADS) {
+      order_v4[i] = neg1;
+    }
+    for (int i = (cap4 << 2) + tid; i < capacity; i += THREADS) {
+      order_ptr[i] = -1;
+    }
+  } else {
+    for (int i = tid; i < capacity; i += THREADS) {
+      order_ptr[i] = -1;
+    }
   }
-  for (int b = tid; b < block_count; b += 256) {
+  for (int b = tid; b < block_count; b += THREADS) {
     if (b >= live_blocks) {
       blocks_ptr[b] = -1;
     } else {
@@ -664,7 +680,7 @@ __device__ __forceinline__ void align_body(
   }
   __syncthreads();
 
-  for (int at = tid; at < routes; at += 256) {
+  for (int at = tid; at < routes; at += THREADS) {
     int tok = at / TOP;
     int r = at % TOP;
     int local = routes_ptr[static_cast<int64_t>(tok) * (2 * TOP) + r] - static_cast<int>(first);
@@ -679,10 +695,10 @@ __device__ __forceinline__ void align_body(
 }  // namespace
 
 // ============================================================================
-// 1. Standalone warp-parallel 256-thread `align_sm100` (PDL cubin)
+// 1. Standalone warp-parallel `align_sm100` (PDL cubin: 256 thr for BM=16, 1024 thr for BM>=32)
 // ============================================================================
 #ifdef HLSE_KERNEL_ALIGN
-extern "C" __global__ void __launch_bounds__(256) align_sm100(
+extern "C" __global__ void __launch_bounds__(HLSE_ALIGN_THREADS) align_sm100(
     const int32_t* routes_ptr,
     int32_t* __restrict__ out_ptr,
     int64_t routes,
@@ -693,7 +709,7 @@ extern "C" __global__ void __launch_bounds__(256) align_sm100(
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   __shared__ __align__(128) uint8_t s_scratch[7168];
-  align_body<HLSE_TOP, HLSE_BLOCK_M>(
+  align_body<HLSE_TOP, HLSE_BLOCK_M, HLSE_ALIGN_THREADS>(
       s_scratch, routes_ptr, out_ptr, routes, capacity, block_count, first, held);
   // Every slot and tile map is committed, so the expert grids may begin.
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
@@ -758,8 +774,12 @@ __global__ void __launch_bounds__(256) gather_a_kernel(
   const int row_base = tid >> 4;
   const int lane16 = tid & 15;
   const int depth_vec = static_cast<int>(depth >> 4);
+  const int depth_vec32 = static_cast<int>(depth >> 5);
   const int depth_s = static_cast<int>(depth >> 5);
   const int depth_s_vec = static_cast<int>(depth >> 7);
+  const bool fast_32b =
+      ((depth & 31) == 0) &&
+      (((reinterpret_cast<uintptr_t>(x_codes) | reinterpret_cast<uintptr_t>(g_codes)) & 31u) == 0u);
 
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
@@ -771,22 +791,56 @@ __global__ void __launch_bounds__(256) gather_a_kernel(
   for (int half = 0; half < BLOCK_M / 16; ++half) {
     int slot = block * BLOCK_M + half * 16 + row_base;
     int route = ld_global_i32(aligned_ptr + held + slot);
-    uint4* dst_c = reinterpret_cast<uint4*>(g_codes + static_cast<int64_t>(slot) * depth);
+    uint8_t* dst_c_u8 = g_codes + static_cast<int64_t>(slot) * depth;
     uint32_t* dst_s = reinterpret_cast<uint32_t*>(g_scales + static_cast<int64_t>(slot) * depth_s);
     if (route >= 0) {
       int tok = route / TOP;
       const uint8_t* src_c = x_codes + static_cast<int64_t>(tok) * depth;
-      for (int v = lane16; v < depth_vec; v += 16) {
-        dst_c[v] = ld_global_u4(src_c + static_cast<int64_t>(v) * 16);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+      if (fast_32b) {
+        for (int v = lane16; v < depth_vec32; v += 16) {
+          uint64_t q0, q1, q2, q3;
+          asm volatile("ld.global.L2::256B.v4.u64 {%0,%1,%2,%3}, [%4];"
+                       : "=l"(q0), "=l"(q1), "=l"(q2), "=l"(q3)
+                       : "l"(src_c + static_cast<int64_t>(v) * 32)
+                       : "memory");
+          asm volatile("st.global.v4.u64 [%0], {%1,%2,%3,%4};"
+                       :
+                       : "l"(dst_c_u8 + static_cast<int64_t>(v) * 32), "l"(q0), "l"(q1), "l"(q2),
+                         "l"(q3)
+                       : "memory");
+        }
+      } else
+#endif
+      {
+        uint4* dst_c = reinterpret_cast<uint4*>(dst_c_u8);
+        for (int v = lane16; v < depth_vec; v += 16) {
+          dst_c[v] = ld_global_u4(src_c + static_cast<int64_t>(v) * 16);
+        }
       }
       const uint8_t* src_s = x_scales + static_cast<int64_t>(tok) * depth_s;
       for (int v = lane16; v < depth_s_vec; v += 16) {
         dst_s[v] = ld_global_u32(src_s + static_cast<int64_t>(v) * 4);
       }
     } else {
-      uint4 z = make_uint4(0u, 0u, 0u, 0u);
-      for (int v = lane16; v < depth_vec; v += 16) {
-        dst_c[v] = z;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+      if (fast_32b) {
+        const uint64_t z64 = 0ULL;
+        for (int v = lane16; v < depth_vec32; v += 16) {
+          asm volatile("st.global.cs.v4.u64 [%0], {%1,%2,%3,%4};"
+                       :
+                       : "l"(dst_c_u8 + static_cast<int64_t>(v) * 32), "l"(z64), "l"(z64), "l"(z64),
+                         "l"(z64)
+                       : "memory");
+        }
+      } else
+#endif
+      {
+        uint4* dst_c = reinterpret_cast<uint4*>(dst_c_u8);
+        uint4 z = make_uint4(0u, 0u, 0u, 0u);
+        for (int v = lane16; v < depth_vec; v += 16) {
+          dst_c[v] = z;
+        }
       }
       for (int v = lane16; v < depth_s_vec; v += 16) {
         dst_s[v] = 0x7F7F7F7Fu;
@@ -820,7 +874,7 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_up_kernel(
   HLSE_PDL_CONSTANT(depth);
   static constexpr int HALVES = BLOCK_M / 16;
 
-  static constexpr uint32_t N_BITS = (BLOCK_M == 32) ? 0x00080000u : 0x00040000u;
+  static constexpr uint32_t N_BITS = static_cast<uint32_t>(BLOCK_M / 8) << 17;
   static constexpr uint32_t IDESC[4] = {
       0x08800280u | N_BITS,
       0x28800290u | N_BITS,
@@ -836,7 +890,7 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_up_kernel(
   static constexpr uint32_t UP_COL_OFF = static_cast<uint32_t>(BLOCK_M);
   static constexpr uint32_t ACC_STRIDE = static_cast<uint32_t>(2 * BLOCK_M);
   static constexpr uint32_t TMEM_SF_BASE = static_cast<uint32_t>(4 * BLOCK_M);
-  static constexpr int TMEM_COLS = (BLOCK_M == 32) ? 256 : 128;
+  static constexpr int TMEM_COLS = (BLOCK_M == 64) ? 512 : ((BLOCK_M == 32) ? 256 : 128);
 
   static_assert(sizeof(UpSchedule) <= 48, "UpSchedule must fit in dynamic SMEM tail");
 
@@ -929,6 +983,8 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_up_kernel(
       int gate_row = expert * static_cast<int>(full_width) + pid_n * 128;
       int up_row = gate_row + static_cast<int>(inter);
       const uint8_t* gs_row = g_scales_ptr + static_cast<int64_t>(slot_base + lane) * depth_s;
+      const uint8_t* gs_row1 =
+          g_scales_ptr + static_cast<int64_t>(slot_base + 32 + lane) * depth_s;
 
       if constexpr (PACKED) {
         // Fused slab `2 * pid_n` (both the full tile's first slab and the tail tile's only one),
@@ -982,8 +1038,11 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_up_kernel(
           return fb;
         };
 
-        auto commit_sfb_only = [&](uint32_t fb, uint32_t sfb_v) {
-          if (lane < BLOCK_M) {
+        auto commit_sfb_only = [&](uint32_t fb, uint32_t sfb_v, uint32_t sfb_v1) {
+          if constexpr (BLOCK_M == 64) {
+            reinterpret_cast<uint4*>(s_sfb_base + stage * SFB_STAGE_BYTES)[lane] =
+                make_uint4(sfb_v, sfb_v1, 0x7F7F7F7Fu, 0x7F7F7F7Fu);
+          } else if (lane < BLOCK_M) {
             reinterpret_cast<uint32_t*>(s_sfb_base + stage * SFB_STAGE_BYTES)[lane * 4] = sfb_v;
           }
           asm volatile("fence.proxy.async.shared::cta;" : : : "memory");
@@ -1004,15 +1063,20 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_up_kernel(
             uint4 gsc = (lane < BLOCK_M)
                             ? ld_global_u4(gs_row + ks * 4)
                             : make_uint4(0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu);
-            commit_sfb_only(issue_tma_packed(ks + 0), gsc.x);
-            commit_sfb_only(issue_tma_packed(ks + 1), gsc.y);
-            commit_sfb_only(issue_tma_packed(ks + 2), gsc.z);
-            commit_sfb_only(issue_tma_packed(ks + 3), gsc.w);
+            uint4 gsc1 = make_uint4(0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu);
+            if constexpr (BLOCK_M == 64) {
+              gsc1 = ld_global_u4(gs_row1 + ks * 4);
+            }
+            commit_sfb_only(issue_tma_packed(ks + 0), gsc.x, gsc1.x);
+            commit_sfb_only(issue_tma_packed(ks + 1), gsc.y, gsc1.y);
+            commit_sfb_only(issue_tma_packed(ks + 2), gsc.z, gsc1.z);
+            commit_sfb_only(issue_tma_packed(ks + 3), gsc.w, gsc1.w);
           }
         }
         for (; ks < k_slabs; ++ks) {
           uint32_t gsc = (lane < BLOCK_M) ? ld_global_u32(gs_row + ks * 4) : 0x7F7F7F7Fu;
-          commit_sfb_only(issue_tma_packed(ks), gsc);
+          uint32_t gsc1 = (BLOCK_M == 64) ? ld_global_u32(gs_row1 + ks * 4) : 0x7F7F7F7Fu;
+          commit_sfb_only(issue_tma_packed(ks), gsc, gsc1);
         }
       } else {
         const uint8_t* sg_base = ws_ptr + static_cast<int64_t>(gate_row) * depth_s;
@@ -1057,8 +1121,12 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_up_kernel(
           return fb;
         };
 
-        auto commit_slab_up = [&](uint32_t fb, uint32_t sfb_v, uint4 sfa0, uint4 sfa1) {
-          if (lane < BLOCK_M) {
+        auto commit_slab_up =
+            [&](uint32_t fb, uint32_t sfb_v, uint32_t sfb_v1, uint4 sfa0, uint4 sfa1) {
+          if constexpr (BLOCK_M == 64) {
+            reinterpret_cast<uint4*>(s_sfb_base + stage * SFB_STAGE_BYTES)[lane] =
+                make_uint4(sfb_v, sfb_v1, 0x7F7F7F7Fu, 0x7F7F7F7Fu);
+          } else if (lane < BLOCK_M) {
             reinterpret_cast<uint32_t*>(s_sfb_base + stage * SFB_STAGE_BYTES)[lane * 4] = sfb_v;
           }
           uint4* sfa = reinterpret_cast<uint4*>(s_sfa_base + stage * SFA_STAGE_BYTES);
@@ -1091,6 +1159,10 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_up_kernel(
             uint4 gsc = (lane < BLOCK_M)
                             ? ld_global_u4(gs_row + ks * 4)
                             : make_uint4(0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu);
+            uint4 gsc1 = make_uint4(0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu);
+            if constexpr (BLOCK_M == 64) {
+              gsc1 = ld_global_u4(gs_row1 + ks * 4);
+            }
             const uint8_t* sg = sg_base + ks * 4;
             const uint8_t* su = su_base + ks * 4;
             uint4 wg0 = rd16(sg, lane);
@@ -1112,7 +1184,7 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_up_kernel(
               wu3 = wu0;
             }
             commit_slab_up(
-                fb0, gsc.x, make_uint4(wg0.x, wg1.x, wg2.x, wg3.x),
+                fb0, gsc.x, gsc1.x, make_uint4(wg0.x, wg1.x, wg2.x, wg3.x),
                 make_uint4(wu0.x, wu1.x, wu2.x, wu3.x));
 
             if (ks == 24 && depth_s > 128) {
@@ -1148,21 +1220,22 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_up_kernel(
 
             uint32_t fb1 = issue_tma_up(ks + 1);
             commit_slab_up(
-                fb1, gsc.y, make_uint4(wg0.y, wg1.y, wg2.y, wg3.y),
+                fb1, gsc.y, gsc1.y, make_uint4(wg0.y, wg1.y, wg2.y, wg3.y),
                 make_uint4(wu0.y, wu1.y, wu2.y, wu3.y));
             uint32_t fb2 = issue_tma_up(ks + 2);
             commit_slab_up(
-                fb2, gsc.z, make_uint4(wg0.z, wg1.z, wg2.z, wg3.z),
+                fb2, gsc.z, gsc1.z, make_uint4(wg0.z, wg1.z, wg2.z, wg3.z),
                 make_uint4(wu0.z, wu1.z, wu2.z, wu3.z));
             uint32_t fb3 = issue_tma_up(ks + 3);
             commit_slab_up(
-                fb3, gsc.w, make_uint4(wg0.w, wg1.w, wg2.w, wg3.w),
+                fb3, gsc.w, gsc1.w, make_uint4(wg0.w, wg1.w, wg2.w, wg3.w),
                 make_uint4(wu0.w, wu1.w, wu2.w, wu3.w));
           }
         }
         for (; ks < k_slabs; ++ks) {
           uint32_t fb = issue_tma_up(ks);
           uint32_t gsc = (lane < BLOCK_M) ? ld_global_u32(gs_row + ks * 4) : 0x7F7F7F7Fu;
+          uint32_t gsc1 = (BLOCK_M == 64) ? ld_global_u32(gs_row1 + ks * 4) : 0x7F7F7F7Fu;
           const uint8_t* sg = sg_base + ks * 4;
           const uint8_t* su = su_base + ks * 4;
           auto rd4 = [&](const uint8_t* base, int row) -> uint32_t {
@@ -1179,7 +1252,7 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_up_kernel(
             sfa0 = make_uint4(rd4(sg, lane), rd4(sg, 32 + lane), rd4(su, lane), rd4(su, 32 + lane));
             sfa1 = make_uint4(0u, 0u, 0u, 0u);
           }
-          commit_slab_up(fb, gsc, sfa0, sfa1);
+          commit_slab_up(fb, gsc, gsc1, sfa0, sfa1);
         }
       }
     }
@@ -1265,23 +1338,38 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_up_kernel(
 
       bool is_half = (has_half != 0) && (pid_n == full_n);
       int slot_base = block * BLOCK_M;
-      float route_w = 0.0f;
-      int rt_valid = 0;
+      float route_w0 = 0.0f;
+      int rt_valid0 = 0;
       if (lane < BLOCK_M) {
         int rt = ld_global_i32(order_ptr + slot_base + lane);
         if (rt >= 0) {
-          rt_valid = 1;
-          route_w = __int_as_float(ld_global_i32(
+          rt_valid0 = 1;
+          route_w0 = __int_as_float(ld_global_i32(
               routes_ptr + static_cast<int64_t>(rt / TOP) * (2 * TOP) + TOP + (rt % TOP)));
         }
       }
-      uint32_t valid_mask = __ballot_sync(0xFFFFFFFFu, rt_valid != 0);
+      uint32_t valid_mask0 = __ballot_sync(0xFFFFFFFFu, rt_valid0 != 0);
+      float route_w1 = 0.0f;
+      uint32_t valid_mask1 = 0u;
+      if constexpr (BLOCK_M == 64) {
+        int rt_valid1 = 0;
+        int rt1 = ld_global_i32(order_ptr + slot_base + 32 + lane);
+        if (rt1 >= 0) {
+          rt_valid1 = 1;
+          route_w1 = __int_as_float(ld_global_i32(
+              routes_ptr + static_cast<int64_t>(rt1 / TOP) * (2 * TOP) + TOP + (rt1 % TOP)));
+        }
+        valid_mask1 = __ballot_sync(0xFFFFFFFFu, rt_valid1 != 0);
+      }
       mbar_wait(mb_af + static_cast<uint32_t>(acc_buf) * 8u, acc_full_phase);
 
 #pragma unroll
       for (int half = 0; half < HALVES; ++half) {
         int hsb = slot_base + half * 16;
-        uint32_t half_mask = (valid_mask >> (half * 16)) & 0xFFFFu;
+        uint32_t half_mask = (half < 2) ? ((valid_mask0 >> (half * 16)) & 0xFFFFu)
+                                        : ((valid_mask1 >> ((half - 2) * 16)) & 0xFFFFu);
+        const float route_w_cur = (half < 2) ? route_w0 : route_w1;
+        const int half_in_32 = half & 1;
         uint32_t gate_addr =
             tmem_base + my_row_tmem + static_cast<uint32_t>(acc_buf) * ACC_STRIDE +
             static_cast<uint32_t>(half * 16);
@@ -1352,7 +1440,7 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_up_kernel(
                       ZERO_ROW_SCALE;
                 }
               } else {
-                float wm = __shfl_sync(0xFFFFFFFFu, route_w, half * 16 + m);
+                float wm = __shfl_sync(0xFFFFFFFFu, route_w_cur, half_in_32 * 16 + m);
                 float gate, up;
                 if (owns_gate) {
                   gate = __bfloat162float(__float2bfloat16(g[m]));
@@ -1393,7 +1481,7 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_up_kernel(
                 h_scales_ptr[static_cast<int64_t>(hsb + m) * inter_s + scale_col] = ZERO_ROW_SCALE;
               }
             } else {
-              float wm = __shfl_sync(0xFFFFFFFFu, route_w, half * 16 + m);
+              float wm = __shfl_sync(0xFFFFFFFFu, route_w_cur, half_in_32 * 16 + m);
               float gm = fminf(__bfloat162float(__float2bfloat16(g[m])), limit);
               float um = fmaxf(fminf(__bfloat162float(__float2bfloat16(u[m])), limit), -limit);
               float hv = __bfloat162float(__float2bfloat16(silu_fast(gm) * um * wm));
@@ -1441,7 +1529,7 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_up_kernel(
                       ZERO_ROW_SCALE;
                 }
               } else {
-                float wm = __shfl_sync(0xFFFFFFFFu, route_w, half * 16 + m);
+                float wm = __shfl_sync(0xFFFFFFFFu, route_w_cur, half_in_32 * 16 + m);
                 float gm = fminf(__bfloat162float(__float2bfloat16(g[m])), limit);
                 float um = fmaxf(fminf(__bfloat162float(s_up[m * 64 + c64]), limit), -limit);
                 float hv = __bfloat162float(__float2bfloat16(silu_fast(gm) * um * wm));
@@ -1508,7 +1596,7 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_up_direct_kernel(
   HLSE_PDL_CONSTANT(depth);
   static constexpr int HALVES = BLOCK_M / 16;
 
-  static constexpr uint32_t N_BITS = (BLOCK_M == 32) ? 0x00080000u : 0x00040000u;
+  static constexpr uint32_t N_BITS = static_cast<uint32_t>(BLOCK_M / 8) << 17;
   static constexpr uint32_t IDESC[4] = {
       0x08800280u | N_BITS,
       0x28800290u | N_BITS,
@@ -1524,7 +1612,7 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_up_direct_kernel(
   static constexpr uint32_t UP_COL_OFF = static_cast<uint32_t>(BLOCK_M);
   static constexpr uint32_t ACC_STRIDE = static_cast<uint32_t>(2 * BLOCK_M);
   static constexpr uint32_t TMEM_SF_BASE = static_cast<uint32_t>(4 * BLOCK_M);
-  static constexpr int TMEM_COLS = (BLOCK_M == 32) ? 256 : 128;
+  static constexpr int TMEM_COLS = (BLOCK_M == 64) ? 512 : ((BLOCK_M == 32) ? 256 : 128);
 
   static_assert(sizeof(UpSchedule) <= 48, "UpSchedule must fit in dynamic SMEM tail");
 
@@ -3425,8 +3513,8 @@ int32_t use_expert_up(hlse_expert_up_call* call, void* raw_stream) {
     if ((reinterpret_cast<uintptr_t>(call->scratch0_ptr) & 15u) != 0u) {
       return fail_up(call, "expert_up_native: g_codes pointer must be 16-byte aligned");
     }
-    if (call->block_m != 16 && call->block_m != 32) {
-      return fail_up(call, "expert_up_native: gather mode requires block_m in {16, 32}");
+    if (call->block_m != 16 && call->block_m != 32 && call->block_m != 64) {
+      return fail_up(call, "expert_up_native: gather mode requires block_m in {16, 32, 64}");
     }
     CUtensorMap a_tmap{};
     if (encoding && !encode_tmap_u8_2d(
@@ -3447,10 +3535,15 @@ int32_t use_expert_up(hlse_expert_up_call* call, void* raw_stream) {
       err = launch_gather_up_pair<U, 16, kStages, kMinCtas, packed>(
           device, packed ? 10 : 4, call, w128_tmap, w64_tmap, a_tmap, ws_ptr, gemm_grid_16, limit,
           stream);
-    } else {
+    } else if (call->block_m == 32) {
       const unsigned up_grid_32 = static_cast<unsigned>(call->grid_blocks);
       err = launch_gather_up_pair<U, 32, 4, 1, packed>(
           device, packed ? 11 : 5, call, w128_tmap, w64_tmap, a_tmap, ws_ptr, up_grid_32, limit,
+          stream);
+    } else {
+      const unsigned up_grid_64 = static_cast<unsigned>(call->grid_blocks);
+      err = launch_gather_up_pair<U, 64, 4, 1, packed>(
+          device, packed ? 21 : 20, call, w128_tmap, w64_tmap, a_tmap, ws_ptr, up_grid_64, limit,
           stream);
     }
   } else {
@@ -3603,7 +3696,7 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_dn_kernel(
   HLSE_PDL_CONSTANT(depth);
   static constexpr int HALVES = BLOCK_M / 16;
 
-  static constexpr uint32_t N_BITS = (BLOCK_M == 32) ? 0x00080000u : 0x00040000u;
+  static constexpr uint32_t N_BITS = static_cast<uint32_t>(BLOCK_M / 8) << 17;
   static constexpr uint32_t IDESC[4] = {
       0x08800280u | N_BITS,
       0x28800290u | N_BITS,
@@ -3624,7 +3717,7 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_dn_kernel(
   static constexpr uint32_t TMEM_SF_BASE = static_cast<uint32_t>(4 * BLOCK_M);
   static constexpr uint32_t TMEM_SFB_RES_BASE =
       TMEM_SF_BASE + static_cast<uint32_t>(STAGES * 8);
-  static constexpr int TMEM_COLS = (BLOCK_M == 32) ? 256 : 128;
+  static constexpr int TMEM_COLS = (BLOCK_M == 64) ? 512 : ((BLOCK_M == 32) ? 256 : 128);
 
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   uint8_t* s_w_base = smem_raw;
@@ -3684,7 +3777,8 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_dn_kernel(
     // runs `tcgen05.alloc`.
     int lb = find_live_blocks(aligned_ptr + held + capacity, static_cast<int>(num_tiles));
     int sg = pick_dn_strip_g(
-        lb, n_groups, static_cast<int>(gridDim.x), fast_576, (BLOCK_M == 32) ? 25 : 15);
+        lb, n_groups, static_cast<int>(gridDim.x), fast_576,
+        (BLOCK_M == 64) ? 40 : ((BLOCK_M == 32) ? 25 : 15));
     s_tmem_addr[1] = static_cast<uint32_t>(lb);
     s_tmem_addr[2] = static_cast<uint32_t>(sg);
   }
@@ -3705,6 +3799,7 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_dn_kernel(
   const uint32_t mb_last = smem_u32(&s_mbars[2 * STAGES + 4]);
 
   if (warp == 4) {
+    const uint64_t evict_norm = l2_evict_normal();
     int stage = 0;
     uint32_t empty_phase = 1;
     uint32_t last_phase = 0;
@@ -3714,6 +3809,10 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_dn_kernel(
       int block = strip / strips_per_block;
       int strip_n = strip % strips_per_block;
       int expert = ld_global_i32(blocks_ptr + block);
+      const bool is_shared_expert =
+          (block + 1 < live_blocks && ld_global_i32(blocks_ptr + block + 1) == expert) ||
+          (block > 0 && ld_global_i32(blocks_ptr + block - 1) == expert);
+      const uint64_t w_hint = is_shared_expert ? evict_norm : L2_EVICT_FIRST;
       int slot_base = block * BLOCK_M;
       int grp_base = strip_n * strip_g;
 
@@ -3752,8 +3851,8 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_dn_kernel(
             const CUtensorMap* wt = is_tail ? &w_tail_tmap : &w_tmap;
             int c0 = is_tail ? 0 : (ks * 128);
             mbar_expect_tx(tma_bar, static_cast<uint32_t>(load_a ? TX_BYTES : W_TX_BYTES));
-            tma_load_2d_hint(w_dst + 0, wt, c0, w_row0, tma_bar, L2_EVICT_FIRST);
-            tma_load_2d_hint(w_dst + 16384, wt, c0, w_row1, tma_bar, L2_EVICT_FIRST);
+            tma_load_2d_hint(w_dst + 0, wt, c0, w_row0, tma_bar, w_hint);
+            tma_load_2d_hint(w_dst + 16384, wt, c0, w_row1, tma_bar, w_hint);
             if (load_a) {
               uint32_t a_dst = smem_u32(s_a_base + a_slot * A_STAGE_BYTES);
               tma_load_2d_hint(a_dst, &a_tmap, ks * 128, slot_base, tma_bar, L2_EVICT_LAST);
@@ -3762,10 +3861,15 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_dn_kernel(
           return fb;
         };
 
-        auto finish_slab = [&](int ks, uint32_t fb, uint32_t sv, uint4 sfa0, uint4 sfa1,
-                               bool is_tail) {
-          if (load_a && lane < BLOCK_M) {
-            reinterpret_cast<uint32_t*>(s_sfb_base + stage * SFB_STAGE_BYTES)[lane * 4] = sv;
+        auto finish_slab = [&](int ks, uint32_t fb, uint32_t sv, uint32_t sv1, uint4 sfa0,
+                               uint4 sfa1, bool is_tail) {
+          if (load_a) {
+            if constexpr (BLOCK_M == 64) {
+              reinterpret_cast<uint4*>(s_sfb_base + stage * SFB_STAGE_BYTES)[lane] =
+                  make_uint4(sv, sv1, 0x7F7F7F7Fu, 0x7F7F7F7Fu);
+            } else if (lane < BLOCK_M) {
+              reinterpret_cast<uint32_t*>(s_sfb_base + stage * SFB_STAGE_BYTES)[lane * 4] = sv;
+            }
           }
           uint4* sfa = reinterpret_cast<uint4*>(s_sfa_base + stage * SFA_STAGE_BYTES);
           sfa[lane] = sfa0;
@@ -3820,10 +3924,17 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_dn_kernel(
           uint32_t fb0 = issue_tma(0, 0, false);
           uint32_t hs0 = 0x7F7F7F7Fu, hs1 = 0x7F7F7F7Fu, hs2 = 0x7F7F7F7Fu, hs3 = 0x7F7F7F7Fu,
                    hs4 = 0x7F7F7F7Fu;
+          uint32_t hs0_1 = 0x7F7F7F7Fu, hs1_1 = 0x7F7F7F7Fu, hs2_1 = 0x7F7F7F7Fu,
+                   hs3_1 = 0x7F7F7F7Fu, hs4_1 = 0x7F7F7F7Fu;
           if (load_a && lane < BLOCK_M) {
             load_row_18b_coh(
                 h_scales_ptr + static_cast<int64_t>(slot_base + lane) * 18,
                 hs0, hs1, hs2, hs3, hs4);
+            if constexpr (BLOCK_M == 64) {
+              load_row_18b_coh(
+                  h_scales_ptr + static_cast<int64_t>(slot_base + 32 + lane) * 18,
+                  hs0_1, hs1_1, hs2_1, hs3_1, hs4_1);
+            }
           }
           uint32_t w00_0, w00_1, w00_2, w00_3, w00_4;
           uint32_t w01_0, w01_1, w01_2, w01_3, w01_4;
@@ -3851,7 +3962,7 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_dn_kernel(
               ws1_base + static_cast<int64_t>(96 + lane) * 18, w13_0, w13_1, w13_2, w13_3, w13_4);
 
           finish_slab(
-              0, fb0, hs0, make_uint4(w00_0, w01_0, w02_0, w03_0),
+              0, fb0, hs0, hs0_1, make_uint4(w00_0, w01_0, w02_0, w03_0),
               make_uint4(w10_0, w11_0, w12_0, w13_0), false);
 
           const uint8_t* next_ws = (g + 1 < strip_g) ? (ws0_base + 256 * 18) : next_strip_ws;
@@ -3864,19 +3975,19 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_dn_kernel(
 
           uint32_t fb1 = issue_tma(1, 1, false);
           finish_slab(
-              1, fb1, hs1, make_uint4(w00_1, w01_1, w02_1, w03_1),
+              1, fb1, hs1, hs1_1, make_uint4(w00_1, w01_1, w02_1, w03_1),
               make_uint4(w10_1, w11_1, w12_1, w13_1), false);
           uint32_t fb2 = issue_tma(2, 2, false);
           finish_slab(
-              2, fb2, hs2, make_uint4(w00_2, w01_2, w02_2, w03_2),
+              2, fb2, hs2, hs2_1, make_uint4(w00_2, w01_2, w02_2, w03_2),
               make_uint4(w10_2, w11_2, w12_2, w13_2), false);
           uint32_t fb3 = issue_tma(3, 3, false);
           finish_slab(
-              3, fb3, hs3, make_uint4(w00_3, w01_3, w02_3, w03_3),
+              3, fb3, hs3, hs3_1, make_uint4(w00_3, w01_3, w02_3, w03_3),
               make_uint4(w10_3, w11_3, w12_3, w13_3), false);
           uint32_t fb4 = issue_tma(4, 4, true);
           finish_slab(
-              4, fb4, hs4, make_uint4(w00_4, w01_4, w02_4, w03_4),
+              4, fb4, hs4, hs4_1, make_uint4(w00_4, w01_4, w02_4, w03_4),
               make_uint4(w10_4, w11_4, w12_4, w13_4), true);
         } else if (!has_tail_k && ((depth_s & 7) == 0) && ((k_slabs & 1) == 0) &&
                    (((reinterpret_cast<uintptr_t>(ws_raw_ptr) |
@@ -3896,10 +4007,16 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_dn_kernel(
           for (int ks = 0; ks < k_slabs; ks += 2) {
             uint32_t fb0 = issue_tma(ks, stage, false);
             uint2 sv01 = make_uint2(0x7F7F7F7Fu, 0x7F7F7F7Fu);
+            uint2 sv01_1 = make_uint2(0x7F7F7F7Fu, 0x7F7F7F7Fu);
             if (lane < BLOCK_M) {
               const uint8_t* ap =
                   h_scales_ptr + static_cast<int64_t>(slot_base + lane) * depth_s + ks * 4;
               sv01 = ld_global_u2(ap);
+              if constexpr (BLOCK_M == 64) {
+                const uint8_t* ap1 =
+                    h_scales_ptr + static_cast<int64_t>(slot_base + 32 + lane) * depth_s + ks * 4;
+                sv01_1 = ld_global_u2(ap1);
+              }
             }
             const uint8_t* ws0 = ws0_base + ks * 4;
             const uint8_t* ws1 = ws1_base + ks * 4;
@@ -3916,7 +4033,7 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_dn_kernel(
             const uint2 b2 = rd8(ws1, 64 + lane);
             const uint2 b3 = rd8(ws1, 96 + lane);
             finish_slab(
-                ks, fb0, sv01.x, make_uint4(a0.x, a1.x, a2.x, a3.x),
+                ks, fb0, sv01.x, sv01_1.x, make_uint4(a0.x, a1.x, a2.x, a3.x),
                 make_uint4(b0.x, b1.x, b2.x, b3.x), false);
             if (ks == 0 && next_ws != nullptr) {
               for (int off = lane * 128; off < ws_tile_bytes; off += 32 * 128) {
@@ -3925,28 +4042,29 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_dn_kernel(
             }
             uint32_t fb1 = issue_tma(ks + 1, stage, false);
             finish_slab(
-                ks + 1, fb1, sv01.y, make_uint4(a0.y, a1.y, a2.y, a3.y),
+                ks + 1, fb1, sv01.y, sv01_1.y, make_uint4(a0.y, a1.y, a2.y, a3.y),
                 make_uint4(b0.y, b1.y, b2.y, b3.y), false);
           }
         } else {
+          auto read_h_scale = [&](int row, int ks, bool is_tail) -> uint32_t {
+            const uint8_t* ap = h_scales_ptr + static_cast<int64_t>(row) * depth_s + ks * 4;
+            if (!has_tail_k) {
+              return ld_global_u32(ap);
+            }
+            return (!is_tail)
+                       ? (uint32_t(ld_global_u8(ap + 0)) | (uint32_t(ld_global_u8(ap + 1)) << 8) |
+                          (uint32_t(ld_global_u8(ap + 2)) << 16) |
+                          (uint32_t(ld_global_u8(ap + 3)) << 24))
+                       : (uint32_t(ld_global_u8(ap + 0)) | (uint32_t(ld_global_u8(ap + 1)) << 8) |
+                          0x7F7F0000u);
+          };
           for (int ks = 0; ks < k_slabs; ++ks) {
             bool is_tail = (has_tail_k != 0) && (ks == full_k_slabs);
             uint32_t fb = issue_tma(ks, stage, is_tail);
-            uint32_t sv = 0x7F7F7F7Fu;
-            if (lane < BLOCK_M) {
-              const uint8_t* ap =
-                  h_scales_ptr + static_cast<int64_t>(slot_base + lane) * depth_s + ks * 4;
-              if (!has_tail_k) {
-                sv = ld_global_u32(ap);
-              } else {
-                sv = (!is_tail)
-                         ? (uint32_t(ld_global_u8(ap + 0)) | (uint32_t(ld_global_u8(ap + 1)) << 8) |
-                            (uint32_t(ld_global_u8(ap + 2)) << 16) |
-                            (uint32_t(ld_global_u8(ap + 3)) << 24))
-                         : (uint32_t(ld_global_u8(ap + 0)) | (uint32_t(ld_global_u8(ap + 1)) << 8) |
-                            0x7F7F0000u);
-              }
-            }
+            uint32_t sv = (lane < BLOCK_M) ? read_h_scale(slot_base + lane, ks, is_tail)
+                                           : 0x7F7F7F7Fu;
+            uint32_t sv1 = (BLOCK_M == 64) ? read_h_scale(slot_base + 32 + lane, ks, is_tail)
+                                           : 0x7F7F7F7Fu;
             const uint8_t* ws0 = ws0_base + ks * 4;
             const uint8_t* ws1 = ws1_base + ks * 4;
             auto rd4 = [&](const uint8_t* base, int row) -> uint32_t {
@@ -3964,7 +4082,7 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_dn_kernel(
                 rd4(ws0, lane), rd4(ws0, 32 + lane), rd4(ws0, 64 + lane), rd4(ws0, 96 + lane));
             uint4 sfa1 = make_uint4(
                 rd4(ws1, lane), rd4(ws1, 32 + lane), rd4(ws1, 64 + lane), rd4(ws1, 96 + lane));
-            finish_slab(ks, fb, sv, sfa0, sfa1, is_tail);
+            finish_slab(ks, fb, sv, sv1, sfa0, sfa1, is_tail);
           }
         }
       }
@@ -4052,8 +4170,10 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_dn_kernel(
       int slot_base = block * BLOCK_M;
       int grp_base = strip_n * strip_g;
       // Load route indices once per strip and reuse across all `G` consecutive `grp_n` tiles.
-      int rt_lane = (lane < BLOCK_M) ? ld_global_i32(order_ptr + slot_base + lane) : -1;
-      uint32_t valid_mask = __ballot_sync(0xFFFFFFFFu, rt_lane >= 0);
+      int rt_lane0 = (lane < BLOCK_M) ? ld_global_i32(order_ptr + slot_base + lane) : -1;
+      uint32_t valid_mask0 = __ballot_sync(0xFFFFFFFFu, rt_lane0 >= 0);
+      int rt_lane1 = (BLOCK_M == 64) ? ld_global_i32(order_ptr + slot_base + 32 + lane) : -1;
+      uint32_t valid_mask1 = (BLOCK_M == 64) ? __ballot_sync(0xFFFFFFFFu, rt_lane1 >= 0) : 0u;
 
       for (int g = 0; g < strip_g; ++g) {
         int grp_n = grp_base + g;
@@ -4065,7 +4185,10 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_dn_kernel(
           int col_base = (grp_n * 2 + nt) * 128;
 #pragma unroll
           for (int half = 0; half < HALVES; ++half) {
-            uint32_t half_mask = (valid_mask >> (half * 16)) & 0xFFFFu;
+            uint32_t half_mask = (half < 2) ? ((valid_mask0 >> (half * 16)) & 0xFFFFu)
+                                            : ((valid_mask1 >> ((half - 2) * 16)) & 0xFFFFu);
+            const int rt_src = (half < 2) ? rt_lane0 : rt_lane1;
+            const int half_in_32 = half & 1;
             uint32_t ta = td0 + my_row_tmem + static_cast<uint32_t>(nt) * NS_COL_OFF +
                           static_cast<uint32_t>(half * 16);
             float d[16];
@@ -4101,7 +4224,7 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_dn_kernel(
                     }
                   }
                   asm volatile("bar.sync 1, 128;");
-                  int rt = __shfl_sync(0xFFFFFFFFu, rt_lane, half * 16 + sub * 4 + row4);
+                  int rt = __shfl_sync(0xFFFFFFFFu, rt_src, half_in_32 * 16 + sub * 4 + row4);
                   if (rt >= 0) {
                     *reinterpret_cast<float4*>(
                         out_f32 + static_cast<int64_t>(rt) * width + col_base + col4) =
@@ -4121,7 +4244,7 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_dn_kernel(
                   }
                 }
                 asm volatile("bar.sync 1, 128;");
-                int rt = __shfl_sync(0xFFFFFFFFu, rt_lane, half * 16 + row_g);
+                int rt = __shfl_sync(0xFFFFFFFFu, rt_src, half_in_32 * 16 + row_g);
                 if (rt >= 0) {
                   *reinterpret_cast<uint4*>(
                       out_bf16 + static_cast<int64_t>(rt) * width + col_base + vec_c * 8) =
@@ -4138,7 +4261,7 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_dn_kernel(
                   }
                 }
                 asm volatile("bar.sync 1, 128;");
-                int rt = __shfl_sync(0xFFFFFFFFu, rt_lane, half * 16 + 8 + row_g);
+                int rt = __shfl_sync(0xFFFFFFFFu, rt_src, half_in_32 * 16 + 8 + row_g);
                 if (rt >= 0) {
                   *reinterpret_cast<uint4*>(
                       out_bf16 + static_cast<int64_t>(rt) * width + col_base + vec_c * 8) =
@@ -4738,7 +4861,8 @@ int32_t use_expert_dn(hlse_expert_dn_call* call, void* raw_stream) {
     return fail_dn(call, "expert_dn_native: operand pointer alignment violation");
   }
   if (call->held <= 0 || call->depth < 128 || (call->depth & 63) != 0 ||
-      (call->block_m != 16 && call->block_m != 32) || call->grid_blocks <= 0) {
+      (call->block_m != 16 && call->block_m != 32 && call->block_m != 64) ||
+      call->grid_blocks <= 0) {
     return fail_dn(call, "expert_dn_native: invalid shape or grid");
   }
   if (call->mode == 0 || call->mode == 3) {
@@ -4815,14 +4939,20 @@ int32_t use_expert_dn(hlse_expert_dn_call* call, void* raw_stream) {
     err = (call->block_m == 16)
               ? launch_dn_variant<U, 16, 3, 2, false>(
                     device, 0, call, w_tmap, w_tail_tmap, a_tmap, stream)
-              : launch_dn_variant<U, 32, 4, 1, false>(
-                    device, 1, call, w_tmap, w_tail_tmap, a_tmap, stream);
+              : ((call->block_m == 32)
+                     ? launch_dn_variant<U, 32, 4, 1, false>(
+                           device, 1, call, w_tmap, w_tail_tmap, a_tmap, stream)
+                     : launch_dn_variant<U, 64, 4, 1, false>(
+                           device, 6, call, w_tmap, w_tail_tmap, a_tmap, stream));
   } else if (call->mode == 3) {
     err = (call->block_m == 16)
               ? launch_dn_variant<U, 16, 3, 2, true>(
                     device, 4, call, w_tmap, w_tail_tmap, a_tmap, stream)
-              : launch_dn_variant<U, 32, 4, 1, true>(
-                    device, 5, call, w_tmap, w_tail_tmap, a_tmap, stream);
+              : ((call->block_m == 32)
+                     ? launch_dn_variant<U, 32, 4, 1, true>(
+                           device, 5, call, w_tmap, w_tail_tmap, a_tmap, stream)
+                     : launch_dn_variant<U, 64, 4, 1, true>(
+                           device, 7, call, w_tmap, w_tail_tmap, a_tmap, stream));
   } else {
     // The accumulating modes cast the FP32 sums back on a grid of 8 CTAs per multiprocessor.
     const int sms = hlse_device::sm_count(device);

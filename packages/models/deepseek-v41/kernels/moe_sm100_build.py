@@ -41,6 +41,7 @@ def compile(request):
     if kernel == "align_sm100":
         top = request.field("top")
         block_m = request.field("block_m")
+        warps = 32 if int(block_m) >= 32 else 8
         unit = cuda.Unit(
             source=source,
             standard="c++17",
@@ -48,6 +49,7 @@ def compile(request):
                 "HLSE_KERNEL_ALIGN": 1,
                 "HLSE_TOP": top,
                 "HLSE_BLOCK_M": block_m,
+                "HLSE_ALIGN_THREADS": warps * 32,
             },
         )
         signature = {
@@ -59,7 +61,9 @@ def compile(request):
             "first": "i64",
             "held": "i64",
         }
-        cuda.cubin(request, unit, cuda.Kernel(kernel, 8, signature, pdl=True))
+        cuda.cubin(
+            request, unit, cuda.Kernel(kernel, warps, signature, pdl=True)
+        )
         return
 
     if kernel == "expert_up_native":

@@ -92,7 +92,7 @@ pub fn supports_sm100_moe(held: usize, hidden: usize, intermediate: usize, tile:
         && hidden.is_multiple_of(256)
         && intermediate >= 128
         && intermediate.is_multiple_of(64)
-        && matches!(tile, 16 | 32)
+        && matches!(tile, SMALL_TILE | LARGE_TILE | XLARGE_TILE)
 }
 
 /// Fixed K-depth contract of `moe_dn_sm100.cu` (`512`-element main TMA box + `64`-element tail
@@ -162,6 +162,7 @@ impl Kernel<Route> for RouteKernel {
 /// exceeds 16 routes per expert (large prefills).
 const SMALL_TILE: usize = 16;
 const LARGE_TILE: usize = 32;
+const XLARGE_TILE: usize = 64;
 
 /// The routes of `routes` routes to `held` experts grouped by expert, each expert's run padded
 /// to whole tiles of `tile` slots: [`Align`]'s output, `held` I32 of scratch, the slots' routes
@@ -196,8 +197,10 @@ impl Grouping {
     pub fn new(routes: usize, held: usize) -> Self {
         let tile = if routes <= held.saturating_mul(SMALL_TILE) {
             SMALL_TILE
-        } else {
+        } else if routes <= held.saturating_mul(LARGE_TILE) {
             LARGE_TILE
+        } else {
+            XLARGE_TILE
         };
         Self::with_tile(routes, held, tile)
     }
@@ -210,8 +213,10 @@ impl Grouping {
         let expected_local = routes.div_ceil(shards.max(1));
         let tile = if expected_local <= held.saturating_mul(SMALL_TILE) {
             SMALL_TILE
-        } else {
+        } else if expected_local <= held.saturating_mul(LARGE_TILE) {
             LARGE_TILE
+        } else {
+            XLARGE_TILE
         };
         Self::with_tile(routes, held, tile)
     }
@@ -223,7 +228,11 @@ impl Grouping {
         if aligned_len == small.elements() {
             return small;
         }
-        Self::with_tile(routes, held, LARGE_TILE)
+        let large = Self::with_tile(routes, held, LARGE_TILE);
+        if aligned_len == large.elements() {
+            return large;
+        }
+        Self::with_tile(routes, held, XLARGE_TILE)
     }
 
     /// The I32 elements of [`Align`]'s output.
@@ -257,7 +266,7 @@ impl Kernel<Align> for AlignKernel {
         let grouping = Grouping::from_aligned(a.out.len(), routes, a.held);
         if supports_tcgen05_sm10x()?
             && a.held <= 512
-            && matches!(grouping.tile, SMALL_TILE | LARGE_TILE)
+            && matches!(grouping.tile, SMALL_TILE | LARGE_TILE | XLARGE_TILE)
         {
             return launch_moe_cuda(
                 &[
@@ -449,7 +458,7 @@ fn launch_sm100_expert_up(a: ExpertUpArgs<'_>, grouping: Grouping, top: usize) -
     };
     let wide_tiles = width.div_ceil(128);
     let sms = device_sms()?;
-    let max_ctas = if grouping.tile == LARGE_TILE {
+    let max_ctas = if grouping.tile >= LARGE_TILE {
         sms
     } else if tokens > SHARED_OVERLAP_TCGEN05_BM && tokens <= 4 * SHARED_OVERLAP_TCGEN05_BM {
         // Reserve `SHARED_OVERLAP_TCGEN05_CTA_BUDGET` Wave-1 CTA slots for concurrent `tcgen05`
@@ -607,9 +616,13 @@ pub(crate) const fn select_expert_up_split_k(
 }
 
 /// Co-resident CTA capacity of `launch_sm100_expert_down` on `sms` multiprocessors
-/// (`1 CTA/SM` for `tile == 32`, `2 CTAs/SM` for `tile == 16`).
+/// (`1 CTA/SM` for `tile >= 32`, `2 CTAs/SM` for `tile == 16`).
 pub(crate) const fn expert_down_max_ctas(grouping: Grouping, sms: usize) -> usize {
-    if grouping.tile == 32 { sms } else { 2 * sms }
+    if grouping.tile >= LARGE_TILE {
+        sms
+    } else {
+        2 * sms
+    }
 }
 
 /// Whether the auxiliary `ffn_spread` should join before `ExpertDown` rather than overlapping it:
@@ -1593,4 +1606,35 @@ pub(super) fn register() {
     register::kernel::<SharedUpSwigluQuant>("", SharedUpSwigluQuantKernel);
     register::kernel::<SharedDownCombine>("", SharedDownCombineKernel);
     register::kernel::<Combine>("", CombineKernel);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grouping_selects_small_large_and_xlarge_tiles_and_round_trips_aligned_len() {
+        let held = 384usize;
+        for (tokens, expected_tile) in [(64, 16), (512, 16), (2048, 32), (4096, 64), (8192, 64)] {
+            let routes = tokens * 6;
+            let g = Grouping::new(routes, held);
+            assert_eq!(g.tile, expected_tile, "tokens={tokens}");
+            let rt = Grouping::from_aligned(g.elements(), routes, held);
+            assert_eq!(rt.tile, g.tile);
+            assert_eq!(rt.tiles, g.tiles);
+            assert_eq!(rt.capacity, g.capacity);
+        }
+        // Sharded DEP4 decode/verify (c=80 -> 320 tokens/rank, 4 ranks -> 7680 routes over 96
+        // local experts, expected_local = 1920 > 1536 -> 32; c=64 -> 1536 <= 1536 -> 16).
+        assert_eq!(Grouping::for_sharded(4 * 256 * 6, 96, 4).tile, 16);
+        assert_eq!(expert_down_max_ctas(Grouping::new(512 * 6, held), 148), 296);
+        assert_eq!(
+            expert_down_max_ctas(Grouping::new(2048 * 6, held), 148),
+            148
+        );
+        assert_eq!(
+            expert_down_max_ctas(Grouping::new(4096 * 6, held), 148),
+            148
+        );
+    }
 }
