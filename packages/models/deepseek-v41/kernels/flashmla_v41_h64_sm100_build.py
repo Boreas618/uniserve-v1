@@ -30,6 +30,8 @@ def compile(request):
         "HLSE_FM_RATIO": int(request.field("RATIO")),
         "HLSE_FM_PAGE": int(request.field("PAGE")),
         "HLSE_FM_YARN": 1 if bool(request.field("YARN")) else 0,
+        "HLSE_FM_FP16": 1 if bool(request.field("FP16")) else 0,
+        "HLSE_FM_TMA_GATHER4": 1 if bool(request.field("TMA_GATHER4")) else 0,
     }
     unit = cuda.Unit(
         source=request.package / "flashmla_v41_h64_sm100.cu",
@@ -66,6 +68,7 @@ def compile(request):
             "width": "i64",
             "pitch": "i64",
             "page_stride": "i64",
+            "pages": "i64",
             "window_off": "i64",
             "entry_off": "i64",
             "scale": "fp32",

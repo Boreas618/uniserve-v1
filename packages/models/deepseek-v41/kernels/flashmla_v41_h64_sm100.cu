@@ -69,6 +69,12 @@
 #ifndef HLSE_FM_YARN
 #define HLSE_FM_YARN 1
 #endif
+#ifndef HLSE_FM_FP16
+#define HLSE_FM_FP16 1
+#endif
+#ifndef HLSE_FM_TMA_GATHER4
+#define HLSE_FM_TMA_GATHER4 1
+#endif
 
 typedef struct hlse_flashmla_v41_h64_call {
   const void* q_ptr;           // *bf16  [tokens, q_row_stride]
@@ -89,6 +95,7 @@ typedef struct hlse_flashmla_v41_h64_call {
   int64_t width;
   int64_t pitch;
   int64_t page_stride;
+  int64_t pages;
   int64_t window_off;
   int64_t entry_off;
   float scale;
@@ -99,9 +106,9 @@ typedef struct hlse_flashmla_v41_h64_call {
   char error[512];
 } hlse_flashmla_v41_h64_call;
 
-static_assert(offsetof(hlse_flashmla_v41_h64_call, error) == 184,
+static_assert(offsetof(hlse_flashmla_v41_h64_call, error) == 192,
               "hlse_flashmla_v41_h64_call::error offset must match build metadata");
-static_assert(sizeof(hlse_flashmla_v41_h64_call) == 696,
+static_assert(sizeof(hlse_flashmla_v41_h64_call) == 704,
               "hlse_flashmla_v41_h64_call size must match build metadata");
 
 namespace hlse_flashmla {
@@ -123,6 +130,8 @@ struct HlseKernelParams {
   const int32_t* list;
   const uint8_t* win_plane_u8;
   const uint8_t* src_plane_u8;
+  const uint8_t* win_base_u8;
+  const uint8_t* src_base_u8;
   const int32_t* tables;
   const int64_t* slots;
   const float* attn_sink;
@@ -140,12 +149,81 @@ struct HlseKernelParams {
   int64_t page_stride_bytes;
   int64_t window_off_bytes;
   int64_t entry_off_bytes;
+  int32_t row_stride_128;
+  int32_t page_stride_128;
   float sm_scale_div_log2;
   float factor;
   float low;
   float high;
   int32_t o_scale_mn_u32;
 };
+
+struct HlseTmaParams {
+#if HLSE_FM_TMA_GATHER4
+  CUtensorMap win_map;
+  CUtensorMap src_map;
+#else
+  int32_t unused;
+#endif
+};
+
+// Native 1-instruction SM100 FP16 dequant helpers (`F2FP.F16.{E2M1,E4M3}.UNPACK_B`) that avoid
+// CUDA 13.0's 5-instruction BF16 soft-conversion detour when `SM100_HAS_NATIVE_BF16X2_CVT == 0`.
+__device__ __forceinline__ void fp4x8_to_f16x2x4(uint32_t packed, __half2* out) {
+  uint32_t o0, o1, o2, o3;
+  asm("{\n"
+      ".reg .b8 b0, b1, b2, b3;\n"
+      "mov.b32 {b0, b1, b2, b3}, %4;\n"
+      "cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+      "cvt.rn.f16x2.e2m1x2 %1, b1;\n"
+      "cvt.rn.f16x2.e2m1x2 %2, b2;\n"
+      "cvt.rn.f16x2.e2m1x2 %3, b3;\n"
+      "}\n"
+      : "=r"(o0), "=r"(o1), "=r"(o2), "=r"(o3)
+      : "r"(packed));
+  out[0] = *reinterpret_cast<__half2*>(&o0);
+  out[1] = *reinterpret_cast<__half2*>(&o1);
+  out[2] = *reinterpret_cast<__half2*>(&o2);
+  out[3] = *reinterpret_cast<__half2*>(&o3);
+}
+
+__device__ __forceinline__ void fp8x4_to_f16x2x2(uint32_t packed, __half2* out) {
+  uint32_t o0, o1;
+  asm("{\n"
+      ".reg .b16 h0, h1;\n"
+      "mov.b32 {h0, h1}, %2;\n"
+      "cvt.rn.f16x2.e4m3x2 %0, h0;\n"
+      "cvt.rn.f16x2.e4m3x2 %1, h1;\n"
+      "}\n"
+      : "=r"(o0), "=r"(o1)
+      : "r"(packed));
+  out[0] = *reinterpret_cast<__half2*>(&o0);
+  out[1] = *reinterpret_cast<__half2*>(&o1);
+}
+
+__device__ __forceinline__ __half2 e8m0_to_f16x2(uint8_t eb) {
+  return __half2half2(__float2half_rn(__uint_as_float(static_cast<uint32_t>(eb) << 23)));
+}
+
+template <int NUM_ELEMS_PER_THREAD>
+__device__ __forceinline__ float get_s_from_p_f16(
+    __half2 s[NUM_ELEMS_PER_THREAD / 2],
+    float p[NUM_ELEMS_PER_THREAD],
+    float scale,
+    float new_max) {
+  float2 cur_sum = float2{0.0f, 0.0f};
+  float2 neg_new_max_float2 = float2{-new_max, -new_max};
+  float2 scale_float2 = float2{scale, scale};
+  CUTE_UNROLL
+  for (int i = 0; i < NUM_ELEMS_PER_THREAD / 2; ++i) {
+    float2 d = ku::float2_fma(float2{p[i * 2], p[i * 2 + 1]}, scale_float2, neg_new_max_float2);
+    d.x = exp2f(d.x);
+    d.y = exp2f(d.y);
+    cur_sum = ku::float2_add(cur_sum, d);
+    s[i] = __float22half2_rn(d);
+  }
+  return cur_sum.x + cur_sum.y;
+}
 
 __device__ __forceinline__ float2 apply_rope(
     const float2& x, const float& cur_cos, const float& cur_sin) {
@@ -314,23 +392,32 @@ struct Kernel {
     static_assert(P_1 + 64 <= 512);
   };
 
+  using ElemT = std::conditional_t<(HLSE_FM_FP16 != 0), cute::half_t, bf16>;
+  static constexpr uint32_t kScaleStageOff = 36864u;
+  static_assert(kScaleStageOff + B_TOPK * 32u <= B_TOPK * D_QK * sizeof(ElemT));
+
   using MMAAtom_QK = SM100_MMA_F16BF16_WS_TS_NOELECT<
-      bf16, bf16, float, MMA_M, B_TOPK * NUM_MRGEMM_RAILS, UMMA::Major::K, UMMA::Major::K>;
+      ElemT, ElemT, float, MMA_M, B_TOPK * NUM_MRGEMM_RAILS, UMMA::Major::K, UMMA::Major::K>;
   using TiledMMA_QK = decltype(make_tiled_mma(MMAAtom_QK{}));
   using TiledMMA_SV = decltype(make_tiled_mma(
       SM100_MMA_F16BF16_WS_SS_NOELECT<
-          bf16, bf16, float, MMA_M, 256, UMMA::Major::K, UMMA::Major::MN>{}));
+          ElemT, ElemT, float, MMA_M, 256, UMMA::Major::K, UMMA::Major::MN>{}));
 
   struct SharedMemoryPlan {
-    CUTE_ALIGNAS(1024) bf16 kv_slots[NUM_KV_SLOTS][B_TOPK * D_QK];
-    CUTE_ALIGNAS(1024) bf16 s[H_Q_PER_CTA * B_TOPK];
+    CUTE_ALIGNAS(1024) ElemT kv_slots[NUM_KV_SLOTS][B_TOPK * D_QK];
+    CUTE_ALIGNAS(1024) ElemT s[H_Q_PER_CTA * B_TOPK];
     CUTE_ALIGNAS(1024) float p_exchange_buf[4][32 * NUM_P_ELEMS_PER_THREAD];
     CUTE_ALIGNAS(1024) uint8_t is_k_valid[NUM_INDICES_BUFS][ku::find_next_power_of_2(B_TOPK / 8)];
+#if HLSE_FM_TMA_GATHER4
+    CUTE_ALIGNAS(16) int32_t decode_tma_coords[NUM_INDICES_BUFS][B_TOPK];
+#else
     CUTE_ALIGNAS(16) int64_t decode_kv_offsets[NUM_INDICES_BUFS][B_TOPK];
+#endif
     float rowwise_max_buf[128];
     float rowwise_mi_buf[H_Q_PER_CTA];
     float rowwise_li_buf[128];
     float s_freq[32];
+    float s_sink[H_Q_PER_CTA];
 
     transac_bar_t bar_kv_slot_full[NUM_KV_SLOTS], bar_kv_slot_empty[NUM_KV_SLOTS];
     transac_bar_t bar_indices_full[NUM_INDICES_BUFS], bar_indices_empty[NUM_INDICES_BUFS];
@@ -415,7 +502,7 @@ struct Kernel {
       const uint32_t row = get_row_idx(0);
       const uint32_t row_swizzle = row % 8;
       const uint32_t row_start =
-          (uint32_t)((&sKV(row, 0) - smem.kv_slots[0]) * sizeof(bf16)) - row_swizzle * 16;
+          (uint32_t)((&sKV(row, 0) - smem.kv_slots[0]) * sizeof(ElemT)) - row_swizzle * 16;
       auto part_offset = [&](uint32_t part_idx) {
         return row_start + ((part_idx % 8 ^ row_swizzle) * 16) +
                part_idx / 8 * STS_ATOM_COL_STRIDE_BYTES;
@@ -460,8 +547,13 @@ struct Kernel {
       for (uint32_t token_idx = 0; token_idx < NUM_TOKENS_PER_THREAD; ++token_idx) {
         static constexpr uint32_t SCALE_BYTES_PER_LANE = scale_bytes_per_lane<F>();
         uint32_t row = get_row_idx(token_idx);
-        const uint8_t* scale_src = slot_base + row / 4 * RAW_KV_GROUP_BYTES +
-                                   row % 4 * F::RAW_TOKEN_SMEM_STRIDE + F::SCALE_OFFSET;
+        const uint8_t* scale_src =
+#if HLSE_FM_TMA_GATHER4
+            slot_base + kScaleStageOff + row * (F::IS_FP4 ? 32u : 16u);
+#else
+            slot_base + row / 4 * RAW_KV_GROUP_BYTES + row % 4 * F::RAW_TOKEN_SMEM_STRIDE +
+            F::SCALE_OFFSET;
+#endif
         if constexpr (F::IS_FP4) {
           const uint8_t* src = scale_src + get_chunk_base<F>(0) * 2;
           if constexpr (SCALE_BYTES_PER_LANE == 8) {
@@ -487,6 +579,24 @@ struct Kernel {
       CUTE_UNROLL
       for (uint32_t token_idx = 0; token_idx < NUM_TOKENS_PER_THREAD; ++token_idx) {
         uint32_t row = get_row_idx(token_idx);
+#if HLSE_FM_TMA_GATHER4
+        // 2D `tma_gather4` with `SWIZZLE_128B` stages 4-row groups at `grp * (1024 or 2048)` in
+        // 512 B tiles (4 rows x 128 B). Because `slot_base` is 1024 B aligned, `tile_128 & 1`
+        // shifts the 128B-line index by 4, giving swizzle XOR `((tile_128 & 1) << 2) | r_in_grp`.
+        const uint32_t grp = row >> 2;
+        const uint32_t r_in_grp = row & 3u;
+        constexpr uint32_t kGroupStride = F::IS_FP4 ? 1024u : 2048u;
+        uint8_t* grp_base = slot_base + grp * kGroupStride + r_in_grp * 128u;
+        CUTE_UNROLL
+        for (uint32_t g = 0; g < F::NUM_QUANT_CHUNKS_PER_LANE; ++g) {
+          const uint32_t c_global = get_chunk_base<F>(g / 4) + (g % 4);
+          const uint32_t tile_128 = c_global >> 3;
+          const uint32_t c_in_128 = c_global & 7u;
+          const uint32_t swz = ((tile_128 & 1u) << 2) | r_in_grp;
+          *(__int128_t*)(cached_input[token_idx][g]) =
+              ku::ld_shared(grp_base + tile_128 * 512u + (c_in_128 ^ swz) * 16u);
+        }
+#else
         uint8_t* row_base =
             slot_base + row / 4 * RAW_KV_GROUP_BYTES + row % 4 * F::RAW_TOKEN_SMEM_STRIDE;
         CUTE_UNROLL
@@ -494,6 +604,7 @@ struct Kernel {
           *(__int128_t*)(cached_input[token_idx][g]) =
               ku::ld_shared(row_base + (get_chunk_base<F>(g / 4) + g % 4) * 16);
         }
+#endif
       }
       NamedBarrier::arrive_and_wait(128, barrier_ids::WG1_DEQUANT_SYNC);
 
@@ -501,6 +612,43 @@ struct Kernel {
       for (uint32_t token_idx = 0; token_idx < NUM_TOKENS_PER_THREAD; ++token_idx) {
         static constexpr uint32_t NUM_STS_PER_CHUNK = num_sts_per_chunk<F>();
         uint8_t* token_base = slot_base + token_idx * STS_TOKEN_STRIDE_BYTES;
+#if HLSE_FM_FP16
+        __half2 fp4_scales[2];
+        __half2 fp8_scale_h2 = __half2half2(__float2half_rn(0.0f));
+        CUTE_UNROLL
+        for (uint32_t g = 0; g < F::NUM_QUANT_CHUNKS_PER_LANE; ++g) {
+          __half2 scale_lo, scale_hi;
+          if constexpr (F::IS_FP4) {
+            if (g % 2 == 0) {
+              fp8x4_to_f16x2x2(cached_scales[token_idx][g / 2], fp4_scales);
+            }
+            scale_lo = __low2half2(fp4_scales[g % 2]);
+            scale_hi = __high2half2(fp4_scales[g % 2]);
+          } else {
+            if (g % chunks_per_tile<F>() == 0) {
+              uint8_t eb = reinterpret_cast<const uint8_t*>(
+                  cached_scales[token_idx])[g / chunks_per_tile<F>()];
+              fp8_scale_h2 = e8m0_to_f16x2(eb);
+            }
+          }
+          CUTE_UNROLL
+          for (uint32_t j = 0; j < NUM_STS_PER_CHUNK; ++j) {
+            __half2 quad[4];
+            if constexpr (F::IS_FP4) {
+              fp4x8_to_f16x2x4(cached_input[token_idx][g][j], quad);
+              __half2 sc = j * 4 < F::QUANT_TILE_SIZE / 2 ? scale_lo : scale_hi;
+              CUTE_UNROLL
+              for (uint32_t k = 0; k < 4; ++k) quad[k] = __hmul2(quad[k], sc);
+            } else {
+              fp8x4_to_f16x2x2(cached_input[token_idx][g][j * 2 + 0], &quad[0]);
+              fp8x4_to_f16x2x2(cached_input[token_idx][g][j * 2 + 1], &quad[2]);
+              CUTE_UNROLL
+              for (uint32_t k = 0; k < 4; ++k) quad[k] = __hmul2(quad[k], fp8_scale_h2);
+            }
+            *(uint4*)(token_base + quant_sts_offset<F>(g, j)) = *(const uint4*)quad;
+          }
+        }
+#else
         ku::nvbf16x2 fp4_scales[2];
         CUTE_UNROLL
         for (uint32_t g = 0; g < F::NUM_QUANT_CHUNKS_PER_LANE; ++g) {
@@ -533,6 +681,7 @@ struct Kernel {
             *(uint4*)(token_base + quant_sts_offset<F>(g, j)) = *(const uint4*)quad;
           }
         }
+#endif
       }
 
       cutlass::arch::fence_view_async_shared();
@@ -553,7 +702,8 @@ struct Kernel {
     }
   };
 
-  static __device__ __forceinline__ void devfunc(const HlseKernelParams& params) {
+  static __device__ __forceinline__ void devfunc(
+      const HlseKernelParams& params, const HlseTmaParams& tma_params) {
 #ifdef KERUTILS_ENABLE_SM100A
     const uint32_t warp_idx = cutlass::canonical_warp_idx_sync();
     const uint32_t warpgroup_idx = __shfl_sync(0xffffffff, threadIdx.x / 128, 0);
@@ -563,7 +713,16 @@ struct Kernel {
     extern __shared__ char smem_buf[];
     SharedMemoryPlan& smem = *reinterpret_cast<SharedMemoryPlan*>(smem_buf);
 
-    if (warp_idx == 1 && elect_one_sync()) {
+    if (warp_idx == 0 && elect_one_sync()) {
+#if HLSE_FM_TMA_GATHER4
+      cute::prefetch_tma_descriptor(&tma_params.win_map);
+      if constexpr (HAS_FP4_KV) {
+        cute::prefetch_tma_descriptor(&tma_params.src_map);
+      }
+#else
+      (void)tma_params;
+#endif
+    } else if (warp_idx == 1 && elect_one_sync()) {
       CUTE_UNROLL
       for (uint32_t i = 0; i < NUM_KV_SLOTS; ++i) {
         smem.bar_kv_slot_full[i].init(128 + 1);
@@ -590,7 +749,11 @@ struct Kernel {
       smem.bar_li_mi_empty.init(128);
       CUTE_UNROLL
       for (uint32_t i = 0; i < NUM_RAW_BARS; ++i) {
+#if HLSE_FM_TMA_GATHER4
+        smem.bar_raw_kv_full[i].init(33);  // 1 TMA leader + 32 cp.async scale threads
+#else
         smem.bar_raw_kv_full[i].init(32);  // 32 threads of warp 11 cp.async.mbarrier.arrive.noinc
+#endif
         smem.bar_wg1_past_raw[i].init(4);
       }
       fence_barrier_init();
@@ -610,6 +773,14 @@ struct Kernel {
         f = dsv41_yarn_freq(f, static_cast<int>(lane_idx), params.factor, params.low, params.high);
       }
       smem.s_freq[lane_idx] = f;
+    } else if (warp_idx == 2) {
+      if (params.attn_sink != nullptr) {
+        smem.s_sink[lane_idx] = ld_g_f32(params.attn_sink + lane_idx) * CUDART_L2E_F;
+        smem.s_sink[lane_idx + 32u] = ld_g_f32(params.attn_sink + lane_idx + 32u) * CUDART_L2E_F;
+      } else {
+        smem.s_sink[lane_idx] = -CUDART_INF_F;
+        smem.s_sink[lane_idx + 32u] = -CUDART_INF_F;
+      }
     }
     __syncthreads();
 
@@ -617,7 +788,6 @@ struct Kernel {
       bool is_valid;
       uint32_t s_q_idx;
       uint32_t job_idx_mod_2;
-      int32_t req;
       int32_t pos;
       int32_t wstart;
       int32_t nent;
@@ -627,11 +797,10 @@ struct Kernel {
 
     auto _make_outer_loop_args = [&](uint32_t job_idx_mod_2, uint32_t cta_x_idx) -> OuterloopArgs {
       uint32_t s_q_idx = cta_x_idx;
-      int32_t req = find_request(params.offsets, params.requests, static_cast<int32_t>(s_q_idx));
       int64_t sl = ld_g_i64(params.slots + s_q_idx);
       int32_t pos = ld_g_i32(params.positions + s_q_idx);
       if (sl < 0 || pos < 0) {
-        return {true, s_q_idx, job_idx_mod_2, req, -1, 0, 0, 1u, 1u};
+        return {true, s_q_idx, job_idx_mod_2, -1, 0, 0, 1u, 1u};
       }
       int32_t wstart = max(0, pos + 1 - static_cast<int32_t>(HLSE_FM_WINDOW));
       int32_t wlen = pos - wstart + 1;
@@ -647,7 +816,7 @@ struct Kernel {
                                : 0u;
       }
       uint32_t num_kv_blocks = max(win_blocks + sp_blocks, 1u);
-      return {true, s_q_idx, job_idx_mod_2, req, pos, wstart, nent, win_blocks, num_kv_blocks};
+      return {true, s_q_idx, job_idx_mod_2, pos, wstart, nent, win_blocks, num_kv_blocks};
     };
 
     auto get_first_job = [&]() -> OuterloopArgs { return _make_outer_loop_args(0, blockIdx.x); };
@@ -673,9 +842,9 @@ struct Kernel {
       };
 
       auto load_q_and_save_to_tmem = [&](const OuterloopArgs& cur_job) {
-        static constexpr uint32_t NUM_CACHED_Q_BF16_PER_THREAD = D_QK / NUM_MRGEMM_RAILS;
+        static constexpr uint32_t NUM_CACHED_Q_ELEMS_PER_THREAD = D_QK / NUM_MRGEMM_RAILS;
         static constexpr uint32_t NUM_BF16_PER_LOAD = 256 / 16;  // 16 bf16 = 32 B
-        bf16 cached_q[NUM_CACHED_Q_BF16_PER_THREAD];
+        ElemT cached_q[NUM_CACHED_Q_ELEMS_PER_THREAD];
 
         float pos_f = static_cast<float>(max(0, cur_job.pos));
         dsv41_sincosf(pos_f * smem.s_freq[lane_idx], &cached_sin[1], &cached_cos[1]);
@@ -720,8 +889,19 @@ struct Kernel {
               float cur_cos = __shfl_sync(0xFFFFFFFFu, cached_cos[1], j / 2);
               float cur_sin = __shfl_sync(0xFFFFFFFFu, cached_sin[1], j / 2);
               float2 y = apply_rope(x, cur_cos, cur_sin);
+#if HLSE_FM_FP16
+              *(__half2*)(cached_q + local_tile_idx * TILE_SIZE + j) = __float22half2_rn(y);
+#else
               *(nv_bfloat162*)(cached_q + local_tile_idx * TILE_SIZE + j) =
                   nv_bfloat162{__float2bfloat16_rn(y.x), __float2bfloat16_rn(y.y)};
+#endif
+            }
+          } else if constexpr (HLSE_FM_FP16 != 0) {
+            CUTE_UNROLL
+            for (uint32_t j = 0; j < TILE_SIZE; j += 2) {
+              float2 x =
+                  bf16x2_to_float2(*(const nv_bfloat162*)(cached_q + local_tile_idx * TILE_SIZE + j));
+              *(__half2*)(cached_q + local_tile_idx * TILE_SIZE + j) = __float22half2_rn(x);
             }
           }
         }
@@ -729,7 +909,7 @@ struct Kernel {
         smem.bar_tQ_empty.wait(cur_job.job_idx_mod_2 ^ 1u);
         ku::tcgen05_after_thread_sync();
 
-        static constexpr uint32_t NUM_CACHED_UINT32 = NUM_CACHED_Q_BF16_PER_THREAD / 2;
+        static constexpr uint32_t NUM_CACHED_UINT32 = NUM_CACHED_Q_ELEMS_PER_THREAD / 2;
         ku::tmem_st_32dp32bNx<NUM_CACHED_UINT32 / 2>(tmem_cols::Q, cached_q);
         ku::tmem_st_32dp32bNx<NUM_CACHED_UINT32 / 2>(
             tmem_cols::Q + NUM_CACHED_UINT32 / 2, cached_q + NUM_CACHED_UINT32 / 2 * 2);
@@ -747,9 +927,7 @@ struct Kernel {
         smem.bar_li_mi_empty.arrive();
 
         uint32_t head_idx = idx_in_warpgroup % H_Q_PER_CTA;
-        float attn_sink = (params.attn_sink == nullptr)
-                              ? -CUDART_INF_F
-                              : ld_g_f32(params.attn_sink + head_idx) * CUDART_L2E_F;
+        float attn_sink = smem.s_sink[head_idx];
         float output_scale = li == 0.0f ? 0.0f : __fdividef(1.0f, li + exp2f(attn_sink - mi));
 
         smem.bar_tO_full.wait(cur_job.job_idx_mod_2);
@@ -908,8 +1086,8 @@ struct Kernel {
       OuterloopArgs cur_job = get_first_job();
       uint32_t local_warp_idx = warp_idx - 12;
       const uint32_t token_slice = local_warp_idx >= 2 ? 1u : 0u;
-      bf16* sS_base = smem.s + token_slice * (H_Q_PER_CTA * (B_TOPK / FOLD_FACTOR)) +
-                      (idx_in_warpgroup % H_Q_PER_CTA) * 8;
+      ElemT* sS_base = smem.s + token_slice * (H_Q_PER_CTA * (B_TOPK / FOLD_FACTOR)) +
+                       (idx_in_warpgroup % H_Q_PER_CTA) * 8;
       RingBufferState rs;
       do {
         static constexpr uint32_t NUM_ELEMS_PER_THREAD = B_TOPK * H_Q_PER_CTA / 128;
@@ -966,9 +1144,15 @@ struct Kernel {
           }
           mi = new_max;
 
+#if HLSE_FM_FP16
+          __half s[NUM_ELEMS_PER_THREAD];
+          float cur_sum =
+              get_s_from_p_f16<NUM_ELEMS_PER_THREAD>((__half2*)s, p, score_multiplier, new_max);
+#else
           nv_bfloat16 s[NUM_ELEMS_PER_THREAD];
           float cur_sum =
               get_s_from_p<NUM_ELEMS_PER_THREAD>((nv_bfloat162*)s, p, score_multiplier, new_max);
+#endif
           li = fmaf(li, scale_for_old, cur_sum);
 
           smem.bar_SO_empty.wait(rs.get<1>().second ^ 1u);
@@ -1115,17 +1299,36 @@ struct Kernel {
           phase ^= 1u;
         }
       } else if (warp_idx == 10) {
-        // HLSE 16-plane page-table resolver -> `decode_kv_offsets` + `is_k_valid`
+        // HLSE 16-plane page-table resolver -> `decode_tma_coords` (or `decode_kv_offsets`) + `is_k_valid`.
+        // `find_request` and the 3-page window table cache run here exclusively (never in WG0/1/3).
         OuterloopArgs cur_job = get_first_job();
         RingBufferState rs;
         static constexpr uint32_t NUM_INDICES_PER_THREAD = B_TOPK / 32;  // 2
 
         do {
+          int32_t req = (lane_idx == 0)
+                            ? find_request(params.offsets, params.requests,
+                                           static_cast<int32_t>(cur_job.s_q_idx))
+                            : 0;
+          req = __shfl_sync(0xFFFFFFFFu, req, 0);
           const int32_t* req_table =
-              params.tables + static_cast<int64_t>(cur_job.req) * params.pitch;
+              params.tables + static_cast<int64_t>(req) * params.pitch;
           const int32_t* tok_list =
               HAS_FP4_KV ? (params.list + static_cast<int64_t>(cur_job.s_q_idx) * HLSE_FM_TOPK)
                          : nullptr;
+
+          int32_t base_pgi = (cur_job.pos >= 0)
+                                 ? (cur_job.wstart / static_cast<int32_t>(HLSE_FM_PAGE))
+                                 : 0;
+          int32_t win_pg_lane =
+              (cur_job.pos >= 0 && lane_idx < 4u &&
+               static_cast<uint32_t>(base_pgi + static_cast<int32_t>(lane_idx)) <
+                   static_cast<uint32_t>(params.pitch))
+                  ? ld_g_i32(req_table + base_pgi + static_cast<int32_t>(lane_idx))
+                  : -1;
+          int32_t win_pg0 = __shfl_sync(0xFFFFFFFFu, win_pg_lane, 0);
+          int32_t win_pg1 = __shfl_sync(0xFFFFFFFFu, win_pg_lane, 1);
+          int32_t win_pg2 = __shfl_sync(0xFFFFFFFFu, win_pg_lane, 2);
 
           CUTE_NO_UNROLL
           for (uint32_t kv_block_idx = 0; kv_block_idx < cur_job.num_kv_blocks; ++kv_block_idx) {
@@ -1136,22 +1339,16 @@ struct Kernel {
             CUTE_UNROLL
             for (uint32_t i = 0; i < NUM_INDICES_PER_THREAD; ++i) {
               uint32_t row = i * 32u + lane_idx;
-              int64_t byte_off = -1;
+              int32_t pg = -1;
+              int32_t slot = 0;
               if (is_win) {
                 if (cur_job.pos >= 0) {
                   int32_t src = cur_job.wstart + static_cast<int32_t>(kv_block_idx * B_TOPK + row);
                   if (src <= cur_job.pos) {
                     int32_t pgi = src / static_cast<int32_t>(HLSE_FM_PAGE);
-                    int32_t pg =
-                        (static_cast<uint32_t>(pgi) < static_cast<uint32_t>(params.pitch))
-                            ? ld_g_i32(req_table + pgi)
-                            : -1;
-                    if (pg >= 0) {
-                      int32_t slot = src % static_cast<int32_t>(HLSE_FM_PAGE);
-                      byte_off = static_cast<int64_t>(pg) * params.page_stride_bytes +
-                                 static_cast<int64_t>(slot) * params.width_bytes +
-                                 params.window_off_bytes;
-                    }
+                    int32_t dp = pgi - base_pgi;
+                    pg = (dp == 0) ? win_pg0 : ((dp == 1) ? win_pg1 : win_pg2);
+                    slot = src % static_cast<int32_t>(HLSE_FM_PAGE);
                   }
                 }
               } else if constexpr (HAS_FP4_KV) {
@@ -1162,20 +1359,28 @@ struct Kernel {
                   int32_t src =
                       grp * static_cast<int32_t>(HLSE_FM_RATIO) + (HLSE_FM_RATIO - 1);
                   int32_t pgi = src / static_cast<int32_t>(HLSE_FM_PAGE);
-                  int32_t pg =
-                      (static_cast<uint32_t>(pgi) < static_cast<uint32_t>(params.pitch))
-                          ? ld_g_i32(req_table + pgi)
-                          : -1;
-                  if (pg >= 0) {
-                    int32_t slot = src % static_cast<int32_t>(HLSE_FM_PAGE);
-                    byte_off = static_cast<int64_t>(pg) * params.page_stride_bytes +
-                               static_cast<int64_t>(slot) * params.width_bytes +
-                               params.entry_off_bytes;
-                  }
+                  pg = (static_cast<uint32_t>(pgi) < static_cast<uint32_t>(params.pitch))
+                           ? ld_g_i32(req_table + pgi)
+                           : -1;
+                  slot = src % static_cast<int32_t>(HLSE_FM_PAGE);
                 }
+              }
+#if HLSE_FM_TMA_GATHER4
+              // Invalid rows encode `-8` so all 4 tiles `coord + {0..3}` are < 0 (TMA OOB 0-fill).
+              int32_t coord = (pg >= 0) ? (pg * params.page_stride_128 + slot * params.row_stride_128)
+                                        : -8;
+              smem.decode_tma_coords[indices_buf_idx][row] = coord;
+              uint32_t mask = __ballot_sync(0xFFFFFFFFu, coord >= 0);
+#else
+              int64_t byte_off = -1;
+              if (pg >= 0) {
+                byte_off = static_cast<int64_t>(pg) * params.page_stride_bytes +
+                           static_cast<int64_t>(slot) * params.width_bytes +
+                           (is_win ? params.window_off_bytes : params.entry_off_bytes);
               }
               smem.decode_kv_offsets[indices_buf_idx][row] = byte_off;
               uint32_t mask = __ballot_sync(0xFFFFFFFFu, byte_off >= 0);
+#endif
               if (lane_idx == 0) {
                 *((uint32_t*)smem.is_k_valid[indices_buf_idx] + i) = mask;
               }
@@ -1188,7 +1393,8 @@ struct Kernel {
           cur_job = get_next_job(cur_job);
         } while (cur_job.is_valid);
       } else if (warp_idx == 11) {
-        // 32-thread coalesced `cp.async.cg.shared.global.L2::256B` gather front
+        // KV gather front: 2D hardware `tma_gather4` (`box={128B,1}, SWIZZLE_128B`) + parallel
+        // `cp.async.cg` scale copies, or pure `cp.async.cg` fallback when not 128B-aligned.
         RingBufferState rs;
         auto issue_front = [&](const OuterloopArgs& job, uint32_t kv_block_idx) {
           uint32_t raw_buf = rs.get<NUM_RAW_BARS>().first;
@@ -1198,9 +1404,87 @@ struct Kernel {
           smem.bar_indices_full[indices_buf_idx].wait(indices_bar_phase);
 
           uint8_t* slot_base = (uint8_t*)smem.kv_slots[kv_slot_idx];
-          const int64_t* offs = smem.decode_kv_offsets[indices_buf_idx];
           const bool is_win = (kv_block_idx < job.win_blocks);
 
+#if HLSE_FM_TMA_GATHER4
+          const int32_t* coords_i32 = smem.decode_tma_coords[indices_buf_idx];
+          if (!HAS_FP4_KV || is_win) {
+            // 32 lanes stage 64 x 16 B window E8M0 scales via 2 `cp.async.cg`s/lane.
+            CUTE_UNROLL
+            for (uint32_t i = 0; i < 2; ++i) {
+              uint32_t row = i * 32u + lane_idx;
+              int32_t coord = coords_i32[row];
+              const uint8_t* src =
+                  params.win_base_u8 + static_cast<uint64_t>(coord >= 0 ? coord : 0) * 128ull +
+                  512ull;
+              uint32_t dst = cute::cast_smem_ptr_to_uint(slot_base + kScaleStageOff + row * 16u);
+              cp_async_cg_16_l2_256b(dst, src, coord >= 0 ? 16 : 0);
+            }
+            cutlass::arch::cpasync_barrier_arrive_noinc(
+                reinterpret_cast<uint64_t const*>(&smem.bar_raw_kv_full[raw_buf]));
+            if (elect_one_sync()) {
+              const int4* coords = reinterpret_cast<const int4*>(coords_i32);
+              CUTE_NO_UNROLL
+              for (uint32_t burst = 0; burst < 2; ++burst) {
+                int4 bc[8];
+                CUTE_UNROLL
+                for (uint32_t i = 0; i < 8; ++i) bc[i] = coords[burst * 8 + i];
+                CUTE_UNROLL
+                for (uint32_t i = 0; i < 8; ++i) {
+                  uint32_t grp = burst * 8 + i;
+                  CUTE_UNROLL
+                  for (int q = 0; q < 4; ++q) {
+                    int4 cq = {bc[i].x + q, bc[i].y + q, bc[i].z + q, bc[i].w + q};
+                    ku::tma_gather4(&tma_params.win_map, smem.bar_raw_kv_full[raw_buf],
+                                    slot_base + grp * 2048u + q * 512u, 0, cq,
+                                    static_cast<int64_t>(TMA::CacheHintSm90::EVICT_FIRST));
+                  }
+                }
+              }
+              smem.bar_raw_kv_full[raw_buf].arrive_and_expect_tx(64u * 512u);
+            }
+          } else {
+            // 32 lanes stage 64 x 32 B sparse E4M3 scales via 4 `cp.async.cg`s/lane.
+            const uint32_t sub = lane_idx & 1u;
+            const uint32_t row_in_16 = lane_idx >> 1;
+            CUTE_UNROLL
+            for (uint32_t g = 0; g < 4; ++g) {
+              uint32_t row = g * 16u + row_in_16;
+              int32_t coord = coords_i32[row];
+              const uint8_t* src =
+                  params.src_base_u8 + static_cast<uint64_t>(coord >= 0 ? coord : 0) * 128ull +
+                  256ull + sub * 16u;
+              uint32_t dst =
+                  cute::cast_smem_ptr_to_uint(slot_base + kScaleStageOff + row * 32u + sub * 16u);
+              cp_async_cg_16_l2_256b(dst, src, coord >= 0 ? 16 : 0);
+            }
+            cutlass::arch::cpasync_barrier_arrive_noinc(
+                reinterpret_cast<uint64_t const*>(&smem.bar_raw_kv_full[raw_buf]));
+            if (elect_one_sync()) {
+              const int4* coords = reinterpret_cast<const int4*>(coords_i32);
+              CUTE_NO_UNROLL
+              for (uint32_t burst = 0; burst < 2; ++burst) {
+                int4 bc[8];
+                CUTE_UNROLL
+                for (uint32_t i = 0; i < 8; ++i) bc[i] = coords[burst * 8 + i];
+                CUTE_UNROLL
+                for (uint32_t i = 0; i < 8; ++i) {
+                  uint32_t grp = burst * 8 + i;
+                  int4 c0 = bc[i];
+                  int4 c1 = {c0.x + 1, c0.y + 1, c0.z + 1, c0.w + 1};
+                  ku::tma_gather4(&tma_params.src_map, smem.bar_raw_kv_full[raw_buf],
+                                  slot_base + grp * 1024u, 0, c0,
+                                  static_cast<int64_t>(TMA::CacheHintSm90::EVICT_FIRST));
+                  ku::tma_gather4(&tma_params.src_map, smem.bar_raw_kv_full[raw_buf],
+                                  slot_base + grp * 1024u + 512u, 0, c1,
+                                  static_cast<int64_t>(TMA::CacheHintSm90::EVICT_FIRST));
+                }
+              }
+              smem.bar_raw_kv_full[raw_buf].arrive_and_expect_tx(64u * 256u);
+            }
+          }
+#else
+          const int64_t* offs = smem.decode_kv_offsets[indices_buf_idx];
           if (!HAS_FP4_KV || is_win) {
             const uint8_t* plane = params.win_plane_u8;
             CUTE_NO_UNROLL
@@ -1239,6 +1523,7 @@ struct Kernel {
 
           cutlass::arch::cpasync_barrier_arrive_noinc(
               reinterpret_cast<uint64_t const*>(&smem.bar_raw_kv_full[raw_buf]));
+#endif
           smem.bar_indices_empty[indices_buf_idx].arrive();
           rs.update();
         };
@@ -1311,8 +1596,10 @@ struct Kernel {
 using ActiveKernel = Kernel<(HLSE_FM_TOPK > 0)>;
 
 __global__ void __launch_bounds__(ActiveKernel::NUM_THREADS, 1)
-    hlse_flashmla_v41_h64_kernel(__grid_constant__ const HlseKernelParams params) {
-  ActiveKernel::devfunc(params);
+    hlse_flashmla_v41_h64_kernel(
+        __grid_constant__ const HlseKernelParams params,
+        __grid_constant__ const HlseTmaParams tma_params) {
+  ActiveKernel::devfunc(params, tma_params);
 }
 
 cudaError_t ensure_smem_configured() {
@@ -1377,10 +1664,18 @@ int32_t validate(hlse_flashmla_v41_h64_call* call) {
   if ((call->q_row_stride & 15) != 0 || call->q_row_stride < 64 * 512) {
     return fail(call, "flashmla_v41_h64: q_row_stride must be >= 32768 and 16-bf16 aligned");
   }
+  if (call->pages < 1) {
+    return fail(call, "flashmla_v41_h64: pages must be >= 1");
+  }
   if (((call->width * 2) & 15) != 0 || ((call->page_stride * 2) & 15) != 0 ||
       ((call->window_off * 2) & 15) != 0 || ((call->entry_off * 2) & 15) != 0) {
     return fail(call, "flashmla_v41_h64: KV plane strides/offsets must be 16B aligned");
   }
+#if HLSE_FM_TMA_GATHER4
+  if (((call->width * 2) & 127) != 0 || ((call->page_stride * 2) & 127) != 0) {
+    return fail(call, "flashmla_v41_h64: TMA_GATHER4 requires 128B-aligned width and page_stride");
+  }
+#endif
   return 0;
 }
 
@@ -1404,11 +1699,59 @@ extern "C" int32_t hlse_launch(hlse_flashmla_v41_h64_call* call, void* raw_strea
     return hlse_flashmla::fail(call, cudaGetErrorString(attr_err));
   }
 
+  const uint64_t row_bytes = static_cast<uint64_t>(call->width) * 2ull;
+  const uint64_t page_bytes = static_cast<uint64_t>(call->page_stride) * 2ull;
+  const uint64_t win_off_bytes = static_cast<uint64_t>(call->window_off) * 2ull;
+  const uint64_t entry_off_bytes = static_cast<uint64_t>(call->entry_off) * 2ull;
+  const uint8_t* win_base = static_cast<const uint8_t*>(call->win_plane_ptr) + win_off_bytes;
+  const uint8_t* src_base = static_cast<const uint8_t*>(call->src_plane_ptr) + entry_off_bytes;
+
+  hlse_flashmla::HlseTmaParams tma_params = {};
+#if HLSE_FM_TMA_GATHER4
+  const uint64_t span_bytes =
+      static_cast<uint64_t>(call->pages - 1) * page_bytes +
+      static_cast<uint64_t>(HLSE_FM_PAGE) * row_bytes;
+  auto encode_128b_map = [&](CUtensorMap* map, const uint8_t* base, uint64_t off_bytes) -> bool {
+    if ((reinterpret_cast<uintptr_t>(base) & 15u) != 0 || span_bytes <= off_bytes) {
+      return false;
+    }
+    const uint64_t dim1 = (span_bytes - off_bytes) / 128ull;
+    if (dim1 == 0 || dim1 > 0x7FFFFFFFull) {
+      return false;
+    }
+    const cuuint64_t dims[2] = {128ull, dim1};
+    const cuuint64_t strides[1] = {128ull};
+    const cuuint32_t box[2] = {128u, 1u};
+    const cuuint32_t elem_strides[2] = {1u, 1u};
+    return cuTensorMapEncodeTiled(
+               map,
+               CU_TENSOR_MAP_DATA_TYPE_UINT8,
+               2,
+               const_cast<uint8_t*>(base),
+               dims,
+               strides,
+               box,
+               elem_strides,
+               CU_TENSOR_MAP_INTERLEAVE_NONE,
+               CU_TENSOR_MAP_SWIZZLE_128B,
+               CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+               CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+  };
+  if (!encode_128b_map(&tma_params.win_map, win_base, win_off_bytes)) {
+    return hlse_flashmla::fail(call, "flashmla_v41_h64: win_map cuTensorMapEncodeTiled failed");
+  }
+  if (HLSE_FM_TOPK > 0 && !encode_128b_map(&tma_params.src_map, src_base, entry_off_bytes)) {
+    return hlse_flashmla::fail(call, "flashmla_v41_h64: src_map cuTensorMapEncodeTiled failed");
+  }
+#endif
+
   hlse_flashmla::HlseKernelParams params = {
       static_cast<const bf16*>(call->q_ptr),
       static_cast<const int32_t*>(call->list_ptr),
       static_cast<const uint8_t*>(call->win_plane_ptr),
       static_cast<const uint8_t*>(call->src_plane_ptr),
+      win_base,
+      src_base,
       static_cast<const int32_t*>(call->tables_ptr),
       static_cast<const int64_t*>(call->slots_ptr),
       static_cast<const float*>(call->sink_ptr),
@@ -1421,11 +1764,13 @@ extern "C" int32_t hlse_launch(hlse_flashmla_v41_h64_call* call, void* raw_strea
       static_cast<int32_t>(call->requests),
       static_cast<int32_t>(call->tokens),
       call->q_row_stride,
-      call->width * 2,
+      static_cast<int64_t>(row_bytes),
       static_cast<int32_t>(call->pitch),
-      call->page_stride * 2,
-      call->window_off * 2,
-      call->entry_off * 2,
+      static_cast<int64_t>(page_bytes),
+      static_cast<int64_t>(win_off_bytes),
+      static_cast<int64_t>(entry_off_bytes),
+      static_cast<int32_t>(row_bytes / 128ull),
+      static_cast<int32_t>(page_bytes / 128ull),
       call->scale * 1.44269504088896340736f,
       call->factor,
       call->low,
@@ -1446,7 +1791,7 @@ extern "C" int32_t hlse_launch(hlse_flashmla_v41_h64_call* call, void* raw_strea
   config.numAttrs = 1;
 
   cudaError_t err = cudaLaunchKernelEx(
-      &config, hlse_flashmla::hlse_flashmla_v41_h64_kernel, params);
+      &config, hlse_flashmla::hlse_flashmla_v41_h64_kernel, params, tma_params);
   if (err != cudaSuccess) {
     return hlse_flashmla::fail(call, cudaGetErrorString(err));
   }

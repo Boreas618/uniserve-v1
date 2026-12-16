@@ -902,6 +902,9 @@ fn launch_attend_inv_quant(
                     )));
                 }
             }
+            let use_tma_gather4 = (width * 2).is_multiple_of(128)
+                && (page_stride * 2).is_multiple_of(128)
+                && a.win_plane.shape()[0] >= 1;
             let module = compute::module(
                 FLASHMLA_V41_H64_SM100,
                 &[
@@ -910,6 +913,8 @@ fn launch_attend_inv_quant(
                     ("RATIO", Value::from(ratio)),
                     ("PAGE", Value::from(page_size)),
                     ("YARN", Value::Bool(has_yarn)),
+                    ("FP16", Value::Bool(true)),
+                    ("TMA_GATHER4", Value::Bool(use_tma_gather4)),
                 ],
             )?;
             let mut args = vec![
@@ -931,6 +936,7 @@ fn launch_attend_inv_quant(
                 Arg::from(width),
                 Arg::from(pitch),
                 Arg::from(page_stride),
+                Arg::from(a.win_plane.shape()[0]),
                 Arg::from(a.window),
                 Arg::from(entry),
                 Arg::from(a.scale),
