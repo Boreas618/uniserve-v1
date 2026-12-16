@@ -1114,16 +1114,36 @@ impl Replicas {
             // A held slot indexes the current candidate list. Recompute the index
             // if the schedule waits and the set of serving replicas changes.
             let held = lender.and_then(|source| {
+                // Compute each replica's prefix-sum scheduler base across all deployment replicas
+                // so heterogeneous pools (e.g. `DEP4 + TP4` with `[4, 1]` schedulers) never
+                // collide on precopy owner ordinals.
+                let all = self.list();
+                let mut bases = Vec::with_capacity(all.len());
+                let mut next_base = 0u32;
+                for replica in &all {
+                    bases.push((replica.ordinal(), next_base));
+                    let count = replica
+                        .client()
+                        .map_or(1, |client| client.capabilities().schedulers.max(1));
+                    next_base = next_base.saturating_add(count);
+                }
                 candidates
                     .iter()
                     .position(|candidate| {
                         candidate.replica.client().is_some_and(|client| {
-                            let schedulers_per_replica = client.capabilities().schedulers.max(1);
-                            let ordinal = candidate
-                                .slot
-                                .replica
-                                .saturating_mul(schedulers_per_replica)
-                                .saturating_add(candidate.slot.scheduler);
+                            let base = bases
+                                .iter()
+                                .find(|&&(ordinal, _)| ordinal == candidate.replica.ordinal())
+                                .map_or_else(
+                                    || {
+                                        candidate
+                                            .slot
+                                            .replica
+                                            .saturating_mul(client.capabilities().schedulers.max(1))
+                                    },
+                                    |&(_, base)| base,
+                                );
+                            let ordinal = base.saturating_add(candidate.slot.scheduler);
                             client.holds_precopy(source, ordinal)
                         })
                     })

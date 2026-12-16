@@ -835,6 +835,92 @@ mod tests {
         assert!(dedicated.expert_union_host_partitions().unwrap().is_none());
     }
 
+    /// Heterogeneous `[[replicas]]` pools parse from TOML, inherit unset deployment defaults,
+    /// apply independent per-pool overrides (`role`, `engine_host`, parallelism, `moe_config`,
+    /// `cuda_graph_config`, `speculative_config`), and reject invalid pool memory fractions.
+    #[test]
+    fn heterogeneous_replica_pools_parse_and_validate() {
+        let (_, engine) = lowered(&package(
+            "hosts = [\"host-0\", \"host-1\"]\n\
+             [admin_config]\njoin = 29731\n\
+             [moe_config]\nexpert_parallel = false\n\
+             [[replicas]]\n\
+             role = \"prefill\"\n\
+             engine_host = \"host-0\"\n\
+             tensor_parallel_size = 4\n\
+             max_num_batched_tokens = 16384\n\
+             [replicas.cuda_graph_config]\n\
+             decode_batch_sizes = [1, 2, 4]\n\
+             prefill_token_sizes = [512, 1024, 2048]\n\
+             [[replicas]]\n\
+             role = \"decode\"\n\
+             engine_host = \"host-1\"\n\
+             tensor_parallel_size = 1\n\
+             data_parallel_size = 4\n\
+             [replicas.moe_config]\n\
+             expert_parallel = true\n\
+             [replicas.cuda_graph_config]\n\
+             decode_batch_sizes = [1, 2, 4, 8, 16, 32, 64]\n\
+             prefill_token_sizes = [128]\n",
+        ))
+        .unwrap();
+
+        let expanded = engine.expand_replicas().unwrap();
+        assert_eq!(expanded.len(), 2);
+
+        // Pool 0: Prefill TP4 on host-0, non-EP, prefill-heavy graph ladder.
+        assert_eq!(
+            expanded[0].parallel.role,
+            proto::config::ReplicaRole::Prefill
+        );
+        assert_eq!(expanded[0].parallel.engine_host, "host-0");
+        assert_eq!(expanded[0].parallel.tensor_parallel_size.get(), 4);
+        assert_eq!(expanded[0].parallel.data_parallel_size.get(), 1);
+        assert!(!expanded[0].moe.expert_parallel);
+        assert!(!expanded[0].expert_union());
+        assert_eq!(
+            expanded[0].max_num_batched_tokens,
+            std::num::NonZeroUsize::new(16_384)
+        );
+        let ladder = |values: &[u32]| {
+            Some(
+                values
+                    .iter()
+                    .map(|&v| std::num::NonZeroU32::new(v).unwrap())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(
+            expanded[0].cuda_graph.prefill_token_sizes,
+            ladder(&[512, 1024, 2048])
+        );
+        assert!(expanded[0].parallel.replicas.is_empty());
+
+        // Pool 1: Decode DEP4 on host-1, EP=true expert union, decode-heavy graph ladder.
+        assert_eq!(
+            expanded[1].parallel.role,
+            proto::config::ReplicaRole::Decode
+        );
+        assert_eq!(expanded[1].parallel.engine_host, "host-1");
+        assert_eq!(expanded[1].parallel.tensor_parallel_size.get(), 1);
+        assert_eq!(expanded[1].parallel.data_parallel_size.get(), 4);
+        assert!(expanded[1].moe.expert_parallel);
+        assert!(expanded[1].expert_union());
+        assert_eq!(
+            expanded[1].cuda_graph.decode_batch_sizes,
+            ladder(&[1, 2, 4, 8, 16, 32, 64])
+        );
+        assert!(expanded[1].parallel.replicas.is_empty());
+
+        // Invalid per-pool memory fraction is rejected.
+        let bad = lowered(&package("[[replicas]]\nmem_fraction_static = 1.5\n"))
+            .expect_err("out-of-range replica mem_fraction_static resolved");
+        assert!(
+            format!("{bad:#}").contains("mem_fraction_static"),
+            "{bad:#}"
+        );
+    }
+
     /// Every egress entry is one dialable address: `<host>:<port>` with a port from 1 to 65535,
     /// or `unix:` and an absolute path; the allowlist is empty unless stated.
     #[test]

@@ -534,6 +534,8 @@ fn a_release_is_reported_once_per_host_its_ranks_gave_memory_back_on() {
             group("prefill", &["a", "a", "b"]),
             group("decode", &["b", "c"]),
         ],
+        role: proto::config::ReplicaRole::Unified,
+        replicas: Vec::new(),
     };
 
     let released = vec![

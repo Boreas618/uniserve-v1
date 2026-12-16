@@ -352,6 +352,8 @@ pub fn launch() -> EngineArgs {
             data_parallel_size: NonZeroUsize::MIN,
             engine_host: "localhost".to_owned(),
             worker_groups: vec![group.clone()],
+            role: proto::config::ReplicaRole::Unified,
+            replicas: Vec::new(),
         },
         max_running_requests: NonZeroUsize::new(SLOTS as usize).unwrap(),
         max_num_batched_tokens: None,

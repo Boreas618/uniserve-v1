@@ -416,6 +416,85 @@ fn multi_host_expert_unions_split_into_independent_intra_host_replicas() {
 }
 
 #[test]
+fn heterogeneous_replicas_produce_independent_configs_and_prefix_sum_scheduler_bases() {
+    use proto::config::{CudaGraphConfig, MoeConfig, ReplicaConfig, ReplicaRole};
+
+    let mut options = crate::test_support::default_config();
+    options.placement.hosts = vec!["host-0".to_owned(), "host-1".to_owned()];
+    options.service.admin.join = 29731;
+    // Pool 0: Decode DEP4 (4 schedulers) on host-0; Pool 1: Prefill TP4 (1 scheduler) on host-1.
+    // Putting the 4-scheduler replica FIRST proves prefix-sum `scheduler_base` prevents the
+    // `replica * dp` collision (`1 * 1 == 1` colliding with replica 0's local scheduler 1).
+    let ladder = |values: &[u32]| {
+        Some(
+            values
+                .iter()
+                .map(|&v| std::num::NonZeroU32::new(v).unwrap())
+                .collect::<Vec<_>>(),
+        )
+    };
+    options.placement.replicas = vec![
+        ReplicaConfig {
+            role: ReplicaRole::Decode,
+            engine_host: Some("host-0".to_owned()),
+            tensor_parallel_size: std::num::NonZeroUsize::new(1),
+            data_parallel_size: std::num::NonZeroUsize::new(4),
+            moe: Some(MoeConfig {
+                expert_parallel: true,
+                ..Default::default()
+            }),
+            cuda_graph: Some(CudaGraphConfig {
+                decode_batch_sizes: ladder(&[1, 2, 4, 8, 16, 32, 64]),
+                prefill_token_sizes: ladder(&[128]),
+            }),
+            ..Default::default()
+        },
+        ReplicaConfig {
+            role: ReplicaRole::Prefill,
+            engine_host: Some("host-1".to_owned()),
+            tensor_parallel_size: std::num::NonZeroUsize::new(4),
+            data_parallel_size: std::num::NonZeroUsize::new(1),
+            moe: Some(MoeConfig {
+                expert_parallel: false,
+                ..Default::default()
+            }),
+            cuda_graph: Some(CudaGraphConfig {
+                decode_batch_sizes: ladder(&[1, 2]),
+                prefill_token_sizes: ladder(&[512, 2048, 8192]),
+            }),
+            ..Default::default()
+        },
+    ];
+    let config = crate::config::engine_config(&options).expect("heterogeneous pools resolve");
+    let launches = epoch_launches(&config, 11, 4).unwrap();
+    assert_eq!(launches.len(), 2);
+
+    assert_eq!(launches[0].replica, 0);
+    assert_eq!(launches[0].scheduler_base, 0);
+    assert_eq!(launches[0].engine_config.parallel.role, ReplicaRole::Decode);
+    assert_eq!(launches[0].engine_config.parallel.engine_host, "host-0");
+    assert!(launches[0].engine_config.expert_union());
+    assert_eq!(
+        (0..4)
+            .map(|l| launches[0].scheduler_ordinal(l).unwrap())
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2, 3]
+    );
+
+    assert_eq!(launches[1].replica, 1);
+    assert_eq!(launches[1].scheduler_base, 4);
+    assert_eq!(
+        launches[1].engine_config.parallel.role,
+        ReplicaRole::Prefill
+    );
+    assert_eq!(launches[1].engine_config.parallel.engine_host, "host-1");
+    assert!(!launches[1].engine_config.expert_union());
+    assert_eq!(launches[1].scheduler_ordinal(0).unwrap(), 4);
+
+    assert_eq!(epoch_hosts(&config).unwrap(), ["host-0", "host-1"]);
+}
+
+#[test]
 fn tensor_parallel_replicas_sharding_their_experts_are_independent() {
     let config = deployment(2, 2, true);
     let launches = epoch_launches(&config, 7, 0).unwrap();

@@ -1391,6 +1391,8 @@ mod program_occupancy_tests {
                 data_parallel_size: std::num::NonZeroUsize::MIN,
                 engine_host: "test-host".to_owned(),
                 worker_groups: Vec::new(),
+                role: proto::config::ReplicaRole::Unified,
+                replicas: Vec::new(),
             },
             max_running_requests: std::num::NonZeroUsize::MIN,
             max_num_batched_tokens: None,

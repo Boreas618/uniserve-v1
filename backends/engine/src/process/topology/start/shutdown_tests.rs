@@ -252,6 +252,8 @@ fn test_engine_config() -> proto::config::EngineConfig {
             data_parallel_size: std::num::NonZeroUsize::MIN,
             engine_host: "localhost".to_owned(),
             worker_groups: vec![group],
+            role: proto::config::ReplicaRole::Unified,
+            replicas: Vec::new(),
         },
         max_running_requests: std::num::NonZeroUsize::new(4).expect("nonzero"),
         max_num_batched_tokens: None,

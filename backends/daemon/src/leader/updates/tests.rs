@@ -5926,7 +5926,7 @@ fn assert_exact_precopy_coverage(
                         .unwrap();
                     let targets = &assigned[pos];
                     for local in 0..dp {
-                        let ordinal = args.replica * dp + local;
+                        let ordinal = args.scheduler_ordinal(local).unwrap();
                         if source.target(targets) == Some(ordinal) {
                             claimers.push(ordinal);
                         }
@@ -6233,4 +6233,34 @@ fn precopy_targets_partition_by_device_overlap_components() {
     let got = precopy_targets_for(&dp2tp4_2host, &dep4_2host_launches).unwrap();
     assert_eq!(got, vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]]);
     assert_exact_precopy_coverage(&dp2tp4_2host, &dep4_2host_launches, &got);
+
+    // 11. Heterogeneous `DEP4 (host-0, 4 scheds, base=0) + TP4 (host-1, 1 sched, base=4)`:
+    // prefix-sum `scheduler_base` guarantees `[0, 1, 2, 3]` and `[4]` with zero collision.
+    let mut dep4_het = test_engine_launch(
+        0,
+        h0,
+        4,
+        vec![
+            test_worker_group("model-0", Model, &[(h0, 0)]),
+            test_worker_group("model-1", Model, &[(h0, 1)]),
+            test_worker_group("model-2", Model, &[(h0, 2)]),
+            test_worker_group("model-3", Model, &[(h0, 3)]),
+        ],
+    );
+    dep4_het.1.scheduler_base = 0;
+    let mut tp4_het = test_engine_launch(
+        1,
+        h1,
+        1,
+        vec![test_worker_group(
+            "model-0",
+            Model,
+            &[(h1, 0), (h1, 1), (h1, 2), (h1, 3)],
+        )],
+    );
+    tp4_het.1.scheduler_base = 4;
+    let het_launches = vec![dep4_het, tp4_het];
+    let got = precopy_targets_for(&dp2tp4_2host, &het_launches).unwrap();
+    assert_eq!(got, vec![vec![0, 1, 2, 3], vec![4]]);
+    assert_exact_precopy_coverage(&dp2tp4_2host, &het_launches, &got);
 }

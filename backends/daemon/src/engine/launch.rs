@@ -70,6 +70,7 @@ mod tests {
             epoch: 12,
             revision: 3,
             replica: 1,
+            scheduler_base: 1,
             predecessor: Some(Predecessor {
                 epoch: 11,
                 ..Default::default()

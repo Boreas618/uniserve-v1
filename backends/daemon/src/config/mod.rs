@@ -113,6 +113,7 @@ fn scoped_options() -> impl Iterator<Item = (&'static str, Scope)> {
         tensor_parallel_size: Shorthand,
         data_parallel_size: Every,
         worker_groups: Every,
+        replicas: Every,
         hosts: Every,
         engine_host: Every,
         // Classified field by field below.
@@ -369,6 +370,14 @@ pub struct NodeTopology {
     /// depths alone takes effect at the next step; any other is a new epoch ([`groups_effect`]).
     #[reload(by = groups_effect)]
     pub worker_groups: Option<Vec<proto::config::WorkerGroupConfig>>,
+    /// Optional heterogeneous execution-pool / replica specifications (`[[replicas]]`).
+    ///
+    /// Empty uses the deployment's homogeneous shorthand or `worker_groups`. When non-empty, each
+    /// entry defines an independent replica or pool (inheriting unset deployment defaults and
+    /// overriding `role`, `engine_host`, parallelism, `moe_config`, `cuda_graph_config`,
+    /// `scheduler_config`, `speculative_config`, or capacity limits).
+    #[reload(epoch)]
+    pub replicas: Vec<proto::config::ReplicaConfig>,
     /// The deployment's nodes, the leader first, each by its address: a DNS name or an IP
     /// literal that every other node resolves to reach it, which also names the node in the
     /// deployment (the ranks a layout places on it, `engine_host`). Each node runs `hlse
@@ -396,6 +405,7 @@ impl Default for NodeTopology {
             tensor_parallel_size: NonZeroUsize::MIN,
             data_parallel_size: NonZeroUsize::MIN,
             worker_groups: None,
+            replicas: Vec::new(),
             hosts: Vec::new(),
             engine_host: None,
             device: DeviceConfig::default(),
@@ -790,6 +800,8 @@ pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineCon
             data_parallel_size: config.placement.data_parallel_size,
             engine_host,
             worker_groups,
+            role: proto::config::ReplicaRole::Unified,
+            replicas: config.placement.replicas.clone(),
         },
         max_running_requests: config.engine.max_running_requests,
         max_num_batched_tokens: config.engine.max_num_batched_tokens,
@@ -841,6 +853,10 @@ pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineCon
 /// When a multi-host scheduler expert union interleaves hosts, places unequal rank counts across
 /// hosts, or assigns fewer than 2 ranks to a host.
 fn refuse_split_union(engine: &proto::config::EngineConfig) -> anyhow::Result<()> {
+    if !engine.parallel.replicas.is_empty() {
+        let _ = engine.expand_replicas()?;
+        return Ok(());
+    }
     let _ = engine.expert_union_host_partitions()?;
     Ok(())
 }
@@ -1102,6 +1118,28 @@ fn validate_compute_and_graphs(config: &Config, stated: &ExplicitKeys) -> anyhow
             seconds.is_finite() && seconds > 0.0,
             "`video_config.max_seconds` must be a positive number of seconds, got {seconds}"
         );
+    }
+    for (index, replica) in config.placement.replicas.iter().enumerate() {
+        if let Some(graphs) = &replica.cuda_graph {
+            increasing(
+                &format!("replicas[{index}].cuda_graph_config.decode_batch_sizes"),
+                &graphs.decode_batch_sizes,
+            )?;
+            increasing(
+                &format!("replicas[{index}].cuda_graph_config.prefill_token_sizes"),
+                &graphs.prefill_token_sizes,
+            )?;
+        }
+        if let Some(speculative) = &replica.speculative {
+            speculative.check().map_err(anyhow::Error::msg)?;
+        }
+        if let Some(fraction) = replica.mem_fraction_static {
+            anyhow::ensure!(
+                fraction.is_finite() && fraction > 0.0 && fraction <= 1.0,
+                "invalid `replicas[{index}].mem_fraction_static`: {fraction} must be finite and \
+                 in (0, 1]"
+            );
+        }
     }
     Ok(())
 }

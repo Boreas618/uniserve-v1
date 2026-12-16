@@ -371,6 +371,76 @@ impl ModelConfig {
     }
 }
 
+/// Serving role of an execution pool / replica in a deployment.
+///
+/// Defaults to [`ReplicaRole::Unified`] (serves both prefill and decode); explicit `prefill` and
+/// `decode` roles enable heterogeneous prefill/decode pools (for example `TP4` prefill without
+/// speculation paired with `DEP4` decode with speculation) and zero-IPC role-aware routing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplicaRole {
+    /// Serves both prefill and decode phases.
+    #[default]
+    Unified,
+    /// Dedicated prefill pool (prompt processing).
+    Prefill,
+    /// Dedicated decode pool (token generation).
+    Decode,
+}
+
+/// Heterogeneous replica / execution-pool specification (`[[replicas]]`).
+///
+/// Each entry inherits every unset option from the deployment's top-level configuration and
+/// overrides only what differs for that pool (host placement, role, parallelism, worker groups,
+/// MoE expert parallelism, CUDA graph ladder, scheduler limits, speculation, or memory fraction).
+/// A pool with `data_parallel_size > 1` either forms an intra-host expert union (when
+/// `moe_config.expert_parallel = true` and single-rank groups) or expands into independent
+/// replicas of the pool's configuration.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplicaConfig {
+    /// Serving role of this pool (`unified`, `prefill`, or `decode`).
+    #[serde(default)]
+    pub role: ReplicaRole,
+    /// Host running this pool's engine (defaults to first placed rank's host or deployment host).
+    #[serde(default)]
+    pub engine_host: Option<String>,
+    /// Tensor-parallel degree for this pool (defaults to deployment `tensor_parallel_size`).
+    #[serde(default)]
+    pub tensor_parallel_size: Option<NonZeroUsize>,
+    /// Data-parallel / scheduler count for this pool (defaults to `1`).
+    #[serde(default)]
+    pub data_parallel_size: Option<NonZeroUsize>,
+    /// Explicit worker groups for this pool; unset uses shorthand over `engine_host`,
+    /// `device_config`, `tensor_parallel_size`, and `data_parallel_size`.
+    #[serde(default)]
+    pub worker_groups: Option<Vec<WorkerGroupConfig>>,
+    /// Device kind/ordering override (`device_config`).
+    #[serde(default, rename = "device_config")]
+    pub device: Option<DeviceConfig>,
+    /// Mixture-of-experts override (`moe_config`).
+    #[serde(default, rename = "moe_config")]
+    pub moe: Option<MoeConfig>,
+    /// CUDA graph capture ladder override (`cuda_graph_config`).
+    #[serde(default, rename = "cuda_graph_config")]
+    pub cuda_graph: Option<CudaGraphConfig>,
+    /// Scheduler batching and chunking override (`scheduler_config`).
+    #[serde(default, rename = "scheduler_config")]
+    pub scheduler: Option<SchedulerConfig>,
+    /// Speculative decoding override (`speculative_config`).
+    #[serde(default, rename = "speculative_config")]
+    pub speculative: Option<SpeculativeConfig>,
+    /// Concurrently running requests override.
+    #[serde(default)]
+    pub max_running_requests: Option<NonZeroUsize>,
+    /// Token work admitted per step override.
+    #[serde(default)]
+    pub max_num_batched_tokens: Option<NonZeroUsize>,
+    /// Static device storage share override, in `(0, 1]`.
+    #[serde(default)]
+    pub mem_fraction_static: Option<f64>,
+}
+
 /// How an epoch's ranks divide the model and the requests.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
 #[serde(deny_unknown_fields)]
@@ -388,6 +458,15 @@ pub struct ParallelConfig {
     /// shorthand ([`WorkerGroupConfig::shorthand`]).
     #[reload(by = parallel_worker_groups_effect)]
     pub worker_groups: Vec<WorkerGroupConfig>,
+    /// Serving role of this replica (`unified`, `prefill`, or `decode`).
+    #[serde(default)]
+    #[reload(epoch)]
+    pub role: ReplicaRole,
+    /// Optional heterogeneous execution-pool specifications (`[[replicas]]`). Empty on expanded
+    /// per-replica engine configurations and homogeneous deployments.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[reload(epoch)]
+    pub replicas: Vec<ReplicaConfig>,
 }
 
 /// Everything an epoch's engine processes are built from.
@@ -608,6 +687,138 @@ impl EngineConfig {
         ))
     }
 
+    /// Expands this deployment configuration into one self-contained [`EngineConfig`] per
+    /// independent replica (or intra-host expert union).
+    ///
+    /// - When [`ParallelConfig::replicas`] is non-empty, each pool specification inherits every
+    ///   unset option from `self`, applies its overrides (role, parallelism, worker groups, MoE,
+    ///   CUDA graphs, scheduler, speculation, capacity), and recursively expands into independent
+    ///   replicas or intra-host expert unions with `parallel.replicas` cleared.
+    /// - When [`ParallelConfig::replicas`] is empty, splits multi-host scheduler expert unions
+    ///   into one intra-host union per host (`expert_union_host_partitions`), keeps single-host
+    ///   expert unions and `data_parallel_size == 1` as one replica, and otherwise chunks
+    ///   `worker_groups` into `data_parallel_size` independent replicas.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a pool's `mem_fraction_static`, `worker_groups`, or `expert_union_host_partitions`
+    /// is invalid, or when `worker_groups` do not divide evenly into independent replicas.
+    pub fn expand_replicas(&self) -> anyhow::Result<Vec<Self>> {
+        if !self.parallel.replicas.is_empty() {
+            let mut expanded = Vec::new();
+            for (index, spec) in self.parallel.replicas.iter().enumerate() {
+                let mut pool = self.clone();
+                pool.parallel.replicas.clear();
+                pool.parallel.role = spec.role;
+                let tp = spec
+                    .tensor_parallel_size
+                    .unwrap_or(self.parallel.tensor_parallel_size);
+                let dp = spec.data_parallel_size.unwrap_or(NonZeroUsize::MIN);
+                pool.parallel.tensor_parallel_size = tp;
+                pool.parallel.data_parallel_size = dp;
+                if let Some(device) = &spec.device {
+                    pool.device = device.clone();
+                }
+                if let Some(moe) = &spec.moe {
+                    pool.moe = moe.clone();
+                }
+                if let Some(cuda_graph) = &spec.cuda_graph {
+                    pool.cuda_graph = cuda_graph.clone();
+                }
+                if let Some(scheduler) = &spec.scheduler {
+                    pool.scheduler = scheduler.clone();
+                }
+                if let Some(speculative) = &spec.speculative {
+                    pool.speculative = speculative.clone();
+                }
+                if let Some(max_running_requests) = spec.max_running_requests {
+                    pool.max_running_requests = max_running_requests;
+                }
+                if let Some(max_num_batched_tokens) = spec.max_num_batched_tokens {
+                    pool.max_num_batched_tokens = Some(max_num_batched_tokens);
+                }
+                if let Some(fraction) = spec.mem_fraction_static {
+                    anyhow::ensure!(
+                        fraction.is_finite() && fraction > 0.0 && fraction <= 1.0,
+                        "invalid `replicas[{index}].mem_fraction_static`: {fraction} must be \
+                         finite and in (0, 1]"
+                    );
+                    pool.mem_fraction_static = fraction;
+                }
+                let host = spec
+                    .engine_host
+                    .clone()
+                    .or_else(|| {
+                        spec.worker_groups
+                            .as_ref()
+                            .and_then(|groups| {
+                                groups.iter().flat_map(|group| group.ranks.iter()).next()
+                            })
+                            .map(|rank| rank.host.trim())
+                            .filter(|host| !host.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| self.parallel.engine_host.clone());
+                pool.parallel.engine_host = host.clone();
+                pool.parallel.worker_groups = match &spec.worker_groups {
+                    Some(stated) => {
+                        WorkerGroupConfig::place(stated.clone(), &host).map_err(|error| {
+                            anyhow::anyhow!("placing `replicas[{index}].worker_groups`: {error:#}")
+                        })?
+                    }
+                    None => WorkerGroupConfig::shorthand(&host, &pool.device, tp.get(), dp.get())
+                        .map_err(|error| {
+                        anyhow::anyhow!("resolving `replicas[{index}]` ranks: {error:#}")
+                    })?,
+                };
+                expanded.extend(pool.expand_replicas()?);
+            }
+            return Ok(expanded);
+        }
+
+        if let Some(partitions) = self.expert_union_host_partitions()? {
+            if partitions.len() <= 1 {
+                return Ok(vec![self.clone()]);
+            }
+            return partitions
+                .into_iter()
+                .map(|(host, host_groups)| {
+                    let per_host = NonZeroUsize::new(host_groups.len()).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "intra-host expert union on `{host}` has zero worker groups"
+                        )
+                    })?;
+                    let mut replica = self.clone();
+                    replica.parallel.data_parallel_size = per_host;
+                    replica.parallel.worker_groups = host_groups.to_vec();
+                    replica.parallel.engine_host = host.to_owned();
+                    Ok(replica)
+                })
+                .collect();
+        }
+        let count = self.parallel.data_parallel_size.get();
+        if count == 1 || self.expert_union() {
+            return Ok(vec![self.clone()]);
+        }
+        let groups = &self.parallel.worker_groups;
+        anyhow::ensure!(
+            !groups.is_empty() && groups.len().is_multiple_of(count),
+            "the worker groups must form {count} equal independent replicas"
+        );
+        Ok(groups
+            .chunks(groups.len() / count)
+            .map(|chunk| {
+                let mut replica = self.clone();
+                replica.parallel.data_parallel_size = NonZeroUsize::MIN;
+                replica.parallel.worker_groups = chunk.to_vec();
+                if let Some(first) = chunk.iter().flat_map(|group| group.ranks.iter()).next() {
+                    replica.parallel.engine_host = first.host.clone();
+                }
+                replica
+            })
+            .collect())
+    }
+
     /// Whether moving an engine from `self` to `next` requires starting a new epoch, according
     /// to the single authoritative [`crate::reload::Reload`] classification on [`EngineConfig`].
     ///
@@ -817,12 +1028,16 @@ pub struct EngineArgs {
     #[serde(default)]
     pub revision: u64,
     /// The ordinal of the process's replica among the epoch's replicas, in the order the
-    /// deployment's worker groups state them: what numbers its schedulers across the
-    /// deployment, scheduler `s` of replica `r` being the deployment's scheduler `r + s` (an
-    /// engine of several schedulers is the deployment's one replica, whose experts they share).
-    /// It offsets the ports of each scheduler's own endpoints (`kv_events_config.endpoint`).
+    /// deployment's worker groups or `[[replicas]]` state them.
     #[serde(default)]
     pub replica: u32,
+    /// Prefix-sum base global scheduler ordinal for this replica (the sum of preceding replicas'
+    /// `data_parallel_size` scheduler counts), so scheduler `local` of this replica has unique
+    /// global ordinal `scheduler_base + local` across both homogeneous and heterogeneous pools.
+    /// It offsets the ports of each scheduler's own endpoints (`kv_events_config.endpoint`) and
+    /// keys precopy ownership without collision.
+    #[serde(default)]
+    pub scheduler_base: u32,
     /// The deployment, by its package's name: the name its daemon and storage server on every
     /// node serve it under, which keys its claims and pages at the storage server.
     pub deployment: String,
@@ -959,6 +1174,7 @@ impl EngineArgs {
             predecessor: None,
             revision: 0,
             replica: 0,
+            scheduler_base: 0,
             deployment: String::new(),
             host: String::new(),
             requests: String::new(),
@@ -981,6 +1197,27 @@ impl EngineArgs {
     /// maps read-only until it is promoted. A switch's target and a standby both start so.
     pub fn parked(&self) -> bool {
         self.predecessor.is_some()
+    }
+
+    /// Global scheduler ordinal for local scheduler `local` within this replica.
+    ///
+    /// Uses the prefix-sum [`Self::scheduler_base`] when set (supporting heterogeneous replicas
+    /// with mixed scheduler counts, e.g. `DEP4 + TP4`), and falls back to the homogeneous
+    /// `replica * data_parallel_size` base for legacy or synthetic launches with
+    /// `scheduler_base == 0 && replica > 0`.
+    pub fn scheduler_ordinal(&self, local: u32) -> anyhow::Result<u32> {
+        let base = if self.scheduler_base != 0 || self.replica == 0 {
+            self.scheduler_base
+        } else {
+            let per_replica =
+                u32::try_from(self.engine_config.parallel.data_parallel_size.get())
+                    .map_err(|_| anyhow::anyhow!("replica scheduler count exceeds u32::MAX"))?;
+            self.replica
+                .checked_mul(per_replica)
+                .ok_or_else(|| anyhow::anyhow!("global scheduler ordinal overflow"))?
+        };
+        base.checked_add(local)
+            .ok_or_else(|| anyhow::anyhow!("global scheduler ordinal overflow"))
     }
 }
 
@@ -1260,6 +1497,8 @@ pub(crate) fn sample_engine() -> EngineConfig {
             data_parallel_size: NonZeroUsize::MIN,
             engine_host: "host-0".to_owned(),
             worker_groups: groups,
+            role: ReplicaRole::Unified,
+            replicas: Vec::new(),
         },
         max_running_requests: positive(128),
         max_num_batched_tokens: None,

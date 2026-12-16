@@ -621,45 +621,7 @@ pub(crate) fn epoch_hosts(config: &proto::config::EngineConfig) -> anyhow::Resul
 pub(crate) fn replica_configs(
     config: &proto::config::EngineConfig,
 ) -> anyhow::Result<Vec<proto::config::EngineConfig>> {
-    if let Some(partitions) = config.expert_union_host_partitions()? {
-        if partitions.len() <= 1 {
-            return Ok(vec![config.clone()]);
-        }
-        return partitions
-            .into_iter()
-            .map(|(host, host_groups)| {
-                let per_host = std::num::NonZeroUsize::new(host_groups.len()).ok_or_else(|| {
-                    anyhow::anyhow!("intra-host expert union on `{host}` has zero worker groups")
-                })?;
-                let mut replica = config.clone();
-                replica.parallel.data_parallel_size = per_host;
-                replica.parallel.worker_groups = host_groups.to_vec();
-                replica.parallel.engine_host = host.to_owned();
-                Ok(replica)
-            })
-            .collect();
-    }
-    let count = config.parallel.data_parallel_size.get();
-    if count == 1 || config.expert_union() {
-        return Ok(vec![config.clone()]);
-    }
-    let groups = &config.parallel.worker_groups;
-    anyhow::ensure!(
-        !groups.is_empty() && groups.len().is_multiple_of(count),
-        "the worker groups must form {count} equal independent replicas"
-    );
-    Ok(groups
-        .chunks(groups.len() / count)
-        .map(|groups| {
-            let mut replica = config.clone();
-            replica.parallel.data_parallel_size = std::num::NonZeroUsize::MIN;
-            replica.parallel.worker_groups = groups.to_vec();
-            if let Some(first) = groups.iter().flat_map(|group| group.ranks.iter()).next() {
-                replica.parallel.engine_host = first.host.clone();
-            }
-            replica
-        })
-        .collect())
+    config.expand_replicas()
 }
 
 /// The launch arguments of every replica of an epoch numbered `epoch`.
@@ -668,17 +630,23 @@ pub(crate) fn epoch_launches(
     epoch: u64,
     revision: u64,
 ) -> anyhow::Result<Vec<proto::config::EngineArgs>> {
-    Ok(replica_configs(config)?
-        .into_iter()
-        .zip(0u32..)
-        .map(|(replica, ordinal)| {
-            let mut args = proto::config::EngineArgs::new(replica);
-            args.epoch = epoch;
-            args.revision = revision;
-            args.replica = ordinal;
-            args
-        })
-        .collect())
+    let replicas = replica_configs(config)?;
+    let mut scheduler_base = 0u32;
+    let mut launches = Vec::with_capacity(replicas.len());
+    for (ordinal, replica) in replicas.into_iter().enumerate() {
+        let count = u32::try_from(replica.parallel.data_parallel_size.get())
+            .context("replica scheduler count exceeds u32::MAX")?;
+        let mut args = proto::config::EngineArgs::new(replica);
+        args.epoch = epoch;
+        args.revision = revision;
+        args.replica = u32::try_from(ordinal).context("replica ordinal exceeds u32::MAX")?;
+        args.scheduler_base = scheduler_base;
+        scheduler_base = scheduler_base
+            .checked_add(count)
+            .context("global scheduler ordinal overflow")?;
+        launches.push(args);
+    }
+    Ok(launches)
 }
 
 /// The deployment `config` describes, refused as a request when it does not resolve.

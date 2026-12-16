@@ -2395,6 +2395,8 @@ mod tests {
                 data_parallel_size: NonZeroUsize::MIN,
                 engine_host: "test-host".to_owned(),
                 worker_groups: Vec::new(),
+                role: proto::config::ReplicaRole::Unified,
+                replicas: Vec::new(),
             },
             max_running_requests: NonZeroUsize::MIN,
             max_num_batched_tokens: None,
