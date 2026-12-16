@@ -108,7 +108,8 @@ impl Kernel<PermuteH64WqB> for PermuteH64WqBKernel {
     fn launch(&self, a: PermuteH64WqBArgs<'_>) -> Result<()> {
         let rows = a.raw_weight.len();
         let k_dim = a.raw_weight.width();
-        if rows != H64_HEADS * H64_DIM
+        if rows < H64_HEADS * H64_DIM
+            || !rows.is_multiple_of(H64_BLK)
             || k_dim == 0
             || !k_dim.is_multiple_of(H64_BLK)
             || a.raw_weight.dtype() != DType::Fp8
@@ -116,7 +117,7 @@ impl Kernel<PermuteH64WqB> for PermuteH64WqBKernel {
             || a.weight.shape() != a.raw_weight.shape()
             || a.raw_scale.dtype() != DType::E8m0
             || a.scale.dtype() != DType::E8m0
-            || a.raw_scale.shape() != [H64_HEADS * H64_CHUNKS, k_dim / H64_BLK]
+            || a.raw_scale.shape() != [rows / H64_BLK, k_dim / H64_BLK]
             || a.scale.shape() != a.raw_scale.shape()
         {
             return Err(Error::new(
@@ -134,7 +135,7 @@ impl Kernel<PermuteH64WqB> for PermuteH64WqBKernel {
             Arg::Write(a.scale),
             Arg::from(k_dim),
         ];
-        compute::launch(&module, Grid::linear(H64_HEADS * H64_CHUNKS), &mut args)
+        compute::launch(&module, Grid::linear(rows / H64_BLK), &mut args)
     }
 }
 
@@ -229,6 +230,29 @@ mod tests {
         }
         assert!(seen_o.iter().all(|&v| v));
         assert!(seen_sc.iter().all(|&v| v));
+    }
+
+    #[test]
+    fn merged_wq_b_permutation_preserves_trailing_indexer_rows() {
+        // `MERGE_INDEX_Q` concatenates `[32768, 1280]` `wq_b` + `[4096, 1280]` `indexer.wq_b`
+        // (`1024 + 128 = 1152` 32-row scale blocks). Leading 1024 blocks permute bijectively;
+        // trailing 128 indexer blocks stay identity-mapped.
+        let total_srows = (H64_HEADS * H64_DIM + 4096) / H64_BLK;
+        let q_srows = (H64_HEADS * H64_DIM) / H64_BLK;
+        let mut seen = vec![false; total_srows];
+        for dst_srow in 0..total_srows {
+            let src_srow = if dst_srow < q_srows {
+                ((dst_srow & 63) << 4) | (dst_srow >> 6)
+            } else {
+                dst_srow
+            };
+            assert!(!seen[src_srow], "duplicate src_srow {src_srow}");
+            seen[src_srow] = true;
+            if dst_srow >= q_srows {
+                assert_eq!(src_srow, dst_srow);
+            }
+        }
+        assert!(seen.iter().all(|&v| v));
     }
 
     #[test]

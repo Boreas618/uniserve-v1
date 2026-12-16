@@ -468,6 +468,21 @@ impl Attention {
             false => None,
         };
 
+        // On unsharded Blackwell (`TP=1`/`DEP`, `heads=64, dim=512, groups=8, rope=64`), permute
+        // `wq_b` rows (`[64_h, 16_blk32, 32_d] -> [16_blk32, 64_h, 32_d]`) and `wo_a` columns
+        // (`[8_g, rank, 8_h, 16_blk32, 32_d] -> [8_g, rank, 16_blk32, 8_h, 32_d]`) once at load
+        // time (0-ULP, aligned to exact 32-element MXFP8 scale blocks) so `attend_h64_k64_cuda`
+        // consumes `Q` and emits `O` with coalesced 4-warp vector IO.
+        let interleaved_h64 = parts == 1
+            && total_heads == 64
+            && dim == 512
+            && total_groups == 8
+            && attn.qk_rope_head_dim == 64
+            && q_lora_rank.is_multiple_of(32)
+            && o_lora_rank.is_multiple_of(32)
+            && (source.is_none() || idx.index_topk == 512)
+            && supports_tcgen05_sm10x().unwrap_or(false);
+
         let whole: AxisRuns<'_> = &[];
         let wq_b = if merge_index_q {
             let idx_fp8 = weights.at("indexer").with_dtype(DType::Fp8);
@@ -487,35 +502,68 @@ impl Attention {
                     (idx_scales.at("wq_b").at("scale"), whole),
                 ],
             )?;
-            let wq_b_arranged = Weights::concat(
-                &[merged_out / 32, q_lora_rank / 32],
-                &[
-                    (
-                        scales
-                            .at("wq_b")
-                            .at("scale")
-                            .layout(Mxfp8Gemm::WEIGHT_SCALES),
-                        whole,
-                    ),
-                    (
-                        idx_scales
-                            .at("wq_b")
-                            .at("scale")
-                            .layout(Mxfp8Gemm::WEIGHT_SCALES),
-                        whole,
-                    ),
-                ],
-            )?;
-            let wq_b_product_scale =
-                wq_b_arranged.reshape(&[wq_b_arranged.shape().iter().product()])?;
-            BlockScaled::from_parts_arranged(
-                wq_b_weight,
-                Some(wq_b_scale),
-                Some(wq_b_product_scale),
+            if interleaved_h64 {
+                BlockScaled::from_parts_interleaved_h64_q(wq_b_weight, wq_b_scale)?
+            } else {
+                let wq_b_arranged = Weights::concat(
+                    &[merged_out / 32, q_lora_rank / 32],
+                    &[
+                        (
+                            scales
+                                .at("wq_b")
+                                .at("scale")
+                                .layout(Mxfp8Gemm::WEIGHT_SCALES),
+                            whole,
+                        ),
+                        (
+                            idx_scales
+                                .at("wq_b")
+                                .at("scale")
+                                .layout(Mxfp8Gemm::WEIGHT_SCALES),
+                            whole,
+                        ),
+                    ],
+                )?;
+                let wq_b_product_scale =
+                    wq_b_arranged.reshape(&[wq_b_arranged.shape().iter().product()])?;
+                BlockScaled::from_parts_arranged(
+                    wq_b_weight,
+                    Some(wq_b_scale),
+                    Some(wq_b_product_scale),
+                )?
+            }
+        } else if interleaved_h64 {
+            BlockScaled::new_interleaved_h64_q(
+                fp8.at("wq_b"),
+                q_lora_rank,
+                total_heads * dim,
+                column,
             )?
         } else {
             BlockScaled::new(fp8.at("wq_b"), q_lora_rank, total_heads * dim, column)?
         };
+        let wo_a = if interleaved_h64 {
+            BlockScaled::new_interleaved_h64_wo_a(
+                fp8.at("wo_a"),
+                total_heads * dim / total_groups,
+                total_groups * o_lora_rank,
+                total_groups / parts,
+                column,
+            )?
+        } else {
+            BlockScaled::new_grouped(
+                fp8.at("wo_a"),
+                total_heads * dim / total_groups,
+                total_groups * o_lora_rank,
+                total_groups / parts,
+                column,
+            )?
+        };
+        if wq_b.is_interleaved_h64() != wo_a.is_interleaved_h64() {
+            return Err(Error::new(
+                "attention wq_b and wo_a interleaved_h64 layouts must match",
+            ));
+        }
         let wq_kv_weight = Weights::concat(
             &[q_lora_rank + dim, hidden],
             &[
@@ -567,13 +615,7 @@ impl Attention {
                 .at("kv_norm")
                 .at("weight")
                 .tensor(&[dim], Parallel::None)?,
-            wo_a: BlockScaled::new_grouped(
-                fp8.at("wo_a"),
-                total_heads * dim / total_groups,
-                total_groups * o_lora_rank,
-                total_groups / parts,
-                column,
-            )?,
+            wo_a,
             wo_b: BlockScaled::new(fp8.at("wo_b"), total_groups * o_lora_rank, hidden, row)?,
             sink: weights
                 .with_dtype(DType::F32)
@@ -919,6 +961,7 @@ impl Attention {
                 scale: 1.0 / (dim as f32).sqrt(),
                 codes: &mut att_codes,
                 scales: &mut att_scales,
+                interleaved_h64: self.wq_b.is_interleaved_h64() && self.wo_a.is_interleaved_h64(),
             };
             // Unsharded 64-head MQA (`TP=1`/`DEP`) uses 1-token x 64-head `attend_h64_k64_cuda`
             // directly over each token's own 512 selection, skipping 4-token `SelectionUnion`.

@@ -25,11 +25,12 @@ extern "C" __global__ void __launch_bounds__(256) permute_h64_wq_b_sm100(
     uint8_t* __restrict__ weight_ptr,
     uint8_t* __restrict__ scale_ptr,
     int64_t k_dim) {
-  // Grid: [1024, 1, 1] = 16_blk32 * 64_h; each CTA owns one 32-row x K tile and its 1 scale row.
+  // Grid: [total_rows / 32, 1, 1] (`1024` for standalone 32768-row `wq_b`, or `1152` for
+  // 36864-row `MERGE_INDEX_Q`). Leading `1024` scale blocks (`16_blk32 * 64_h`) are interleaved;
+  // any trailing `indexer.wq_b` rows (`>= 1024`) are copied verbatim.
   const int64_t dst_srow = static_cast<int64_t>(blockIdx.x);
-  const int64_t blk32 = dst_srow >> 6;
-  const int64_t head = dst_srow & 63;
-  const int64_t src_srow = (head << 4) | blk32;
+  const int64_t src_srow =
+      (dst_srow < 1024) ? (((dst_srow & 63) << 4) | (dst_srow >> 6)) : dst_srow;
   const int64_t tid = static_cast<int64_t>(threadIdx.x);
 
   const int64_t k_u4 = k_dim >> 4;

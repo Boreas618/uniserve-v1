@@ -159,6 +159,35 @@ impl BlockScaled {
         })
     }
 
+    /// Permutes the leading `64 * 512` rows of an already-assembled FP8 `wq_b` (including merged
+    /// `[36864, 1280]` `wq_b + indexer.wq_b` where trailing indexer rows stay verbatim) into the
+    /// H64 32-dim interleaved layout on Blackwell `sm_100a`.
+    pub fn from_parts_interleaved_h64_q(raw_weight: Tensor, raw_scale: Tensor) -> Result<Self> {
+        let rows = raw_weight.len();
+        let k_dim = raw_weight.width();
+        if raw_weight.dtype() != DType::Fp8
+            || raw_scale.dtype() != DType::E8m0
+            || rows < H64_HEADS * H64_DIM
+            || !rows.is_multiple_of(H64_BLK)
+            || !k_dim.is_multiple_of(H64_BLK)
+            || !supports_tcgen05_sm10x().unwrap_or(false)
+        {
+            return Self::from_parts(raw_weight, Some(raw_scale));
+        }
+        let mut weight = Tensor::new(&raw_weight.shape(), DType::Fp8);
+        let mut scale = Tensor::new(&raw_scale.shape(), DType::E8m0);
+        call::<PermuteH64WqB>(PermuteH64WqBArgs {
+            raw_weight: &raw_weight,
+            raw_scale: &raw_scale,
+            weight: &mut weight,
+            scale: &mut scale,
+        })?;
+        drop((raw_weight, raw_scale));
+        let mut linear = Self::from_parts(weight, Some(scale))?;
+        linear.interleaved_h64 = true;
+        Ok(linear)
+    }
+
     /// Loads an unsharded 64-head `wq_b` (`output == 64 * 512`) with 0-ULP load-time row
     /// permutation `[64_h, 16_blk32, 32_d, K] -> [16_blk32, 64_h, 32_d, K]` on Blackwell
     /// `sm_100a` FP8 checkpoints, falling back to [`Self::new`] when preconditions do not hold.
@@ -185,18 +214,7 @@ impl BlockScaled {
             .with_dtype(DType::E8m0)
             .at("scale")
             .tensor(&[output / H64_BLK, input / H64_BLK], parallel)?;
-        let mut weight = Tensor::new(&raw_weight.shape(), DType::Fp8);
-        let mut scale = Tensor::new(&raw_scale.shape(), DType::E8m0);
-        call::<PermuteH64WqB>(PermuteH64WqBArgs {
-            raw_weight: &raw_weight,
-            raw_scale: &raw_scale,
-            weight: &mut weight,
-            scale: &mut scale,
-        })?;
-        drop((raw_weight, raw_scale));
-        let mut linear = Self::from_parts(weight, Some(scale))?;
-        linear.interleaved_h64 = true;
-        Ok(linear)
+        Self::from_parts_interleaved_h64_q(raw_weight, raw_scale)
     }
 
     /// Loads an unsharded 8-group `wo_a` (`groups == 8, input == 4096`) with 0-ULP load-time

@@ -375,6 +375,9 @@ pub struct AttentionQuantArgs<'a> {
     pub scale: f32,
     pub codes: &'a mut Tensor,
     pub scales: &'a mut Tensor,
+    /// Whether `query` uses interleaved `[tokens, 16_blk32, 64_h, 32_bf16]` and `(codes, scales)`
+    /// use interleaved `[tokens, 8_g, 16_blk32, 8_h, 32_fp8]` / `[tokens, 8_g, 16_blk32, 8_h]`.
+    pub interleaved_h64: bool,
 }
 
 /// Fused attention + inverse partial-RoPE + per-32 MXFP8 quantization, writing `(codes, scales)`
@@ -414,6 +417,7 @@ impl Op for AttentionQuant {
             Arg::from(a.scale),
             Arg::Write(a.codes),
             Arg::Write(a.scales),
+            Arg::from(usize::from(a.interleaved_h64)),
         ]);
         arguments
     }
@@ -447,6 +451,7 @@ impl Op for AttentionQuant {
             scale,
             codes,
             scales,
+            interleaved_h64,
         ] = listed(Self::NAME, arguments)?;
         let source = match has_source.integer()? {
             0 => None,
@@ -474,6 +479,7 @@ impl Op for AttentionQuant {
             scale: scale.float()?,
             codes: codes.write()?,
             scales: scales.write()?,
+            interleaved_h64: interleaved_h64.integer::<usize>()? != 0,
         })
     }
 }
@@ -578,13 +584,13 @@ impl Op for AttendRopeInvQuantDedup {
         let len = arguments.len();
         let (Some(dedup_upack), Some(dedup_meta)) = (arguments.pop(), arguments.pop()) else {
             return Err(hlse::Error::new(format!(
-                "{} takes 29 arguments, got {len}",
+                "{} takes 30 arguments, got {len}",
                 Self::NAME
             )));
         };
-        if arguments.len() != 27 {
+        if arguments.len() != 28 {
             return Err(hlse::Error::new(format!(
-                "{} takes 29 arguments, got {len}",
+                "{} takes 30 arguments, got {len}",
                 Self::NAME
             )));
         }
@@ -764,6 +770,13 @@ fn launch_attend_inv_quant(
         // fill Blackwell's `M=64` UMMA natively (`attend_h64_k64_cuda`), sharing one KV load and
         // dequantization across all 64 heads without 4-token union bloat or `dedup_selection_g4`.
         let use_h64 = heads == 64 && (topk == 0 || topk == 512) && q_row_stride.is_multiple_of(8);
+        if a.interleaved_h64 && !use_h64 {
+            return Err(hlse::Error::new(format!(
+                "attend_inv_quant: interleaved_h64 requires attend_h64_k64_cuda \
+                 (heads=64, topk in {{0,512}}, q_row_stride%8==0), got heads={heads}, \
+                 topk={topk}, q_row_stride={q_row_stride}"
+            )));
+        }
         let use_g4 = !use_h64
             && heads >= 16
             && heads.is_multiple_of(16)
@@ -886,6 +899,9 @@ fn launch_attend_inv_quant(
                 if slice_cluster {
                     fields.push(("CLUSTER_REDUCE", Value::Bool(true)));
                 }
+                if a.interleaved_h64 {
+                    fields.push(("H64_INTERLEAVED", Value::Bool(true)));
+                }
                 if q_row_stride != heads * dim {
                     fields.push(("Q_ROW_STRIDE", Value::from(q_row_stride)));
                 }
@@ -959,6 +975,9 @@ fn launch_attend_inv_quant(
                         ("ROPE_Q", Value::Bool(rope_q)),
                         ("SPLITKV", Value::Bool(true)),
                     ];
+                    if a.interleaved_h64 {
+                        fields.push(("H64_INTERLEAVED", Value::Bool(true)));
+                    }
                     if q_row_stride != heads * dim {
                         fields.push(("Q_ROW_STRIDE", Value::from(q_row_stride)));
                     }
@@ -998,17 +1017,18 @@ fn launch_attend_inv_quant(
                         &mut args,
                     )?;
 
-                    let reduce_mod = compute::module(
-                        ATTEND_SM100,
-                        &[
-                            ("kernel", Value::Text("attend_h64_splitkv_reduce_cuda")),
-                            ("HEADS", Value::from(heads)),
-                            ("DIM", Value::from(dim)),
-                            ("WINDOW", Value::from(a.positions)),
-                            ("TOPK", Value::from(topk)),
-                            ("YARN", Value::Bool(has_yarn)),
-                        ],
-                    )?;
+                    let mut rfields = vec![
+                        ("kernel", Value::Text("attend_h64_splitkv_reduce_cuda")),
+                        ("HEADS", Value::from(heads)),
+                        ("DIM", Value::from(dim)),
+                        ("WINDOW", Value::from(a.positions)),
+                        ("TOPK", Value::from(topk)),
+                        ("YARN", Value::Bool(has_yarn)),
+                    ];
+                    if a.interleaved_h64 {
+                        rfields.push(("H64_INTERLEAVED", Value::Bool(true)));
+                    }
+                    let reduce_mod = compute::module(ATTEND_SM100, &rfields)?;
                     let mut rargs = vec![
                         Arg::Read(&partial),
                         Arg::Read(a.sink),
@@ -1201,6 +1221,11 @@ fn launch_attend_inv_quant(
         );
     }
 
+    if a.interleaved_h64 {
+        return Err(hlse::Error::new(
+            "attend_inv_quant: interleaved_h64 requires Blackwell sm_100a attend_h64_k64_cuda",
+        ));
+    }
     if rope_q {
         return Err(hlse::Error::new(
             "attend_rope_inv_quant requires sm_100+ with head_dim=512, rope_dim=64, heads%16==0",

@@ -209,6 +209,7 @@ def compile(request):
             )
         cluster_reduce = bool(request.fields.get("CLUSTER_REDUCE", False))
         splitkv = bool(request.fields.get("SPLITKV", False))
+        h64_interleaved = bool(request.fields.get("H64_INTERLEAVED", False))
         parts = base_defs["DSV41_PARTS"]
         if not fuse_quant or base_defs["DSV41_HEADS"] != 64:
             raise SystemExit(
@@ -235,6 +236,7 @@ def compile(request):
                 **base_defs,
                 "DSV41_CLUSTER_REDUCE": 1 if cluster_reduce else 0,
                 "DSV41_SPLITKV": 1 if splitkv else 0,
+                "DSV41_H64_INTERLEAVED": 1 if h64_interleaved else 0,
                 "HLSE_KERNEL_ATTEND_H64_K64": 1,
             },
         )
@@ -378,11 +380,13 @@ def compile(request):
         return
 
     if kernel == "attend_h64_splitkv_reduce_cuda":
+        h64_interleaved = bool(request.fields.get("H64_INTERLEAVED", False))
         unit = cuda.Unit(
             source=source,
             standard="c++20",
             definitions={
                 **base_defs,
+                "DSV41_H64_INTERLEAVED": 1 if h64_interleaved else 0,
                 "HLSE_KERNEL_ATTEND_H64_SPLITKV_REDUCE": 1,
             },
         )

@@ -86,6 +86,9 @@
 #ifndef DSV41_O_SCALE_MN_U32
 #define DSV41_O_SCALE_MN_U32 0
 #endif
+#ifndef DSV41_H64_INTERLEAVED
+#define DSV41_H64_INTERLEAVED 0
+#endif
 
 namespace {
 
@@ -7177,7 +7180,6 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_attend_h64_splitkv_re
   const int warp = tid >> 5;
   const int lane = tid & 31;
   const int head = static_cast<int>(blockIdx.y) * 16 + warp;
-  const int64_t head_g = tok * 64 + head;
 
   // Preload immutable `sink` (all 16 heads) and `freq` + YaRN (warp 0) before PDL wait.
   float sink_pre = (lane == 0) ? __ldg(sink_ptr + head) : 0.0f;
@@ -7292,6 +7294,18 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_attend_h64_splitkv_re
   for (int j = 0; j < 8; ++j) {
     pk[j] = dsv41_pack_e4m3x2(f[j].x * inv_scale, f[j].y * inv_scale);
   }
+#if DSV41_H64_INTERLEAVED
+  const int g = head >> 3;
+  const int h_in_g = head & 7;
+  const int blk32 = lane >> 1;
+  const int64_t code_u4_idx =
+      ((((tok * 8 + g) * 16 + blk32) * 8 + h_in_g) * 2) + (lane & 1);
+  reinterpret_cast<uint4*>(codes_ptr)[code_u4_idx] = *reinterpret_cast<const uint4*>(pk);
+  if ((lane & 1) == 0) {
+    scales_ptr[tok * 1024 + (g * 16 + blk32) * 8 + h_in_g] = exp_code;
+  }
+#else
+  const int64_t head_g = tok * 64 + head;
   reinterpret_cast<uint4*>(codes_ptr)[head_g * 32 + lane] = *reinterpret_cast<const uint4*>(pk);
 
   uint32_t b0 = exp_code;
@@ -7305,6 +7319,7 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_attend_h64_splitkv_re
   if (lane == 0) {
     *reinterpret_cast<uint4*>(scales_ptr + head_g * 16) = make_uint4(w4, q1, q2, q3);
   }
+#endif
 }
 #endif  // HLSE_KERNEL_ATTEND_H64_SPLITKV_REDUCE
 
