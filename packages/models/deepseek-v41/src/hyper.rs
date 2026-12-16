@@ -477,11 +477,10 @@ impl Streams {
     /// or an MoE's [`RoutedSum`]. Callers without tensor-parallel reduction call
     /// [`Self::write_and_read_norm_quant_opts`] instead.
     ///
-    /// - When the tensor axis has the Lamport module's symmetric buffers and the batch fits them
-    ///   (`hc == 4`, `hidden == 5120`, BF16 payload `<= 24 MiB`), launches
-    ///   [`AllReduceHcPostReduceNormQuant`] (zero-barrier Lamport rings for decode batches,
-    ///   single-launch fused two-shot for prefill), which adds a routed sum's rows at its input
-    ///   load.
+    /// - When the tensor axis has the Lamport module's symmetric buffers (`hc == 4`,
+    ///   `hidden == 5120`), launches [`AllReduceHcPostReduceNormQuant`] (zero-barrier Lamport
+    ///   rings for decode batches, fused two-shot automatically chunked across the 24 MiB window
+    ///   for prefill), which adds a routed sum's rows at its input load.
     /// - Otherwise sums a routed sum's rows ([`Partial::into_rows`]), reduces `f` in place via
     ///   `layers::ops::AllReduce` and runs [`Self::write_and_read_norm_quant_opts`].
     ///

@@ -15,8 +15,8 @@ use super::{
     LAMPORT_DATA_IN_BYTES, LAMPORT_DATA_SLOT_BYTES, LAMPORT_EMPTY, LAMPORT_FLAG_INPUT_F32,
     LAMPORT_FLAG_SKIP_PUBLISH, LAMPORT_FLAG_SWIZZLE_SCALES, LAMPORT_MAX_ROUTES,
     LAMPORT_RINGS_BYTES, LAMPORT_RINGS_LOCAL_BYTES, LAMPORT_ROW_WIDTH, LAMPORT_TWO_SHOT_BYTES,
-    LAMPORT_TWO_SHOT_LOCAL_BYTES, LAMPORT_TWO_SHOT_WINDOW_BYTES, Param, capability_at_least,
-    device_sms, launch, supports_tcgen05_sm10x, warps,
+    LAMPORT_TWO_SHOT_LOCAL_BYTES, Param, capability_at_least, device_sms, launch,
+    supports_tcgen05_sm10x, warps,
 };
 
 /// The Lamport rings' symmetric buffer name (layout constants in `super`).
@@ -158,6 +158,21 @@ struct HcMixKernel;
 
 const MIX_DEPTH: usize = 32;
 
+/// Computes `(tiles, chunk, runs)` for `hc_mix_tcgen05_sm100` (`BM = 128`, 2 CTAs/SM): keeps the
+/// grid inside a single `2 * sms` resident wave whenever `tiles <= 2 * sms` (eliminating 3rd-wave
+/// tail imbalance) while rounding each K-chunk to whole 128-channel slabs.
+pub(crate) fn select_hc_mix_sm100_split(
+    tokens: usize,
+    width: usize,
+    sms: usize,
+) -> (usize, usize, usize) {
+    let tiles = tokens.div_ceil(128).max(1);
+    let target_runs = (2 * sms / tiles).clamp(1, (width / 128).max(1));
+    let chunk = width.div_ceil(target_runs).div_ceil(128) * 128;
+    let runs = width.div_ceil(chunk);
+    (tiles, chunk, runs)
+}
+
 fn launch_hc_mix(
     x: &Tensor,
     weight: &Tensor,
@@ -167,10 +182,7 @@ fn launch_hc_mix(
 ) -> Result<(usize, Tensor)> {
     let (tokens, width, mixes, padded) = dims;
     if sm100_hc_shape {
-        let tiles = tokens.div_ceil(64);
-        let target_runs = (2 * sms).div_ceil(tiles).clamp(1, (width / 128).max(1));
-        let chunk = width.div_ceil(target_runs).div_ceil(128) * 128;
-        let runs = width.div_ceil(chunk);
+        let (tiles, chunk, runs) = select_hc_mix_sm100_split(tokens, width, sms);
         let mut partial = Tensor::temporary(&[runs, tokens, padded + 1], DType::F32);
         let module = compute::module(
             HC_ROPE_QUANT_SM100,
@@ -872,10 +884,8 @@ impl Kernel<AllReduceHcPostReduceNormQuant> for AllReduceHcPostReduceNormQuantKe
                 )));
             }
         }
-        let bytes = tokens.saturating_mul(width * 2);
         let shape_ok = capability_at_least(10, 0)?
             && width == 5120
-            && bytes <= LAMPORT_TWO_SHOT_WINDOW_BYTES
             && matches!(a.f.dtype(), DType::Bf16 | DType::F32)
             && a.residual.dtype() == DType::Bf16
             && a.weights.dtype() == DType::F32
@@ -992,10 +1002,8 @@ impl Kernel<AllReduceHcPostReduceNorm> for AllReduceHcPostReduceNormKernel {
             ))
         })?;
         let f_is_f32 = a.f.dtype() == DType::F32;
-        let bytes = tokens.saturating_mul(width * 2);
         let shape_ok = capability_at_least(10, 0)?
             && width == 5120
-            && bytes <= LAMPORT_TWO_SHOT_WINDOW_BYTES
             && matches!(a.f.dtype(), DType::Bf16 | DType::F32)
             && a.residual.dtype() == DType::Bf16
             && a.weights.dtype() == DType::F32
@@ -1092,10 +1100,8 @@ impl Kernel<AllReduceHcPost> for AllReduceHcPostKernel {
         let axis = Axis::of(a.axis as u32)
             .ok_or_else(|| Error::new(format!("all_reduce_hc_post: unknown axis {}", a.axis)))?;
         let f_is_f32 = a.f.dtype() == DType::F32;
-        let bytes = tokens.saturating_mul(width * 2);
         let shape_ok = capability_at_least(10, 0)?
             && width == 5120
-            && bytes <= LAMPORT_TWO_SHOT_WINDOW_BYTES
             && matches!(a.f.dtype(), DType::Bf16 | DType::F32)
             && a.residual.dtype() == DType::Bf16
             && a.weights.dtype() == DType::F32
@@ -1350,15 +1356,11 @@ impl Kernel<LamportAllGatherI32> for LamportAllGatherI32Kernel {
 }
 
 /// Whether `tokens` rows of width `width` BF16 can take the fused NVSwitch Multimem HC collective
-/// path (`op = 0, 3, 4`: 0-barrier 3-ring Lamport for small payloads, single-launch fused 2-shot
-/// up to 24 MiB / `2457` rows) on `axis`.
+/// path (`op = 0, 3, 4`: 0-barrier 3-ring Lamport for small payloads, and fused 2-shot
+/// automatically chunked on 128-row swizzle boundaries over the 24 MiB window for large prefills)
+/// on `axis`.
 pub(crate) fn lamport_hc_fits(axis: Axis, tokens: usize, width: usize) -> Result<bool> {
-    let bytes = tokens.saturating_mul(width * 2);
-    if tokens == 0
-        || width != 5120
-        || bytes > LAMPORT_TWO_SHOT_WINDOW_BYTES
-        || !capability_at_least(10, 0)?
-    {
+    if tokens == 0 || width != 5120 || !capability_at_least(10, 0)? {
         return Ok(false);
     }
     Ok(LamportBuffers::reserve(axis)?.is_some())
@@ -1451,4 +1453,28 @@ pub(crate) fn spread_is_overlapped(
         && width.is_multiple_of(128)
         && x.dtype() == DType::Bf16
         && weight.dtype() == DType::F32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hc_mix_sm100_split_stays_single_wave_across_prefill_shapes() {
+        for sms in [64usize, 148, 192] {
+            for tokens in [512usize, 1024, 2048, 4096, 8192] {
+                let (tiles, chunk, runs) = select_hc_mix_sm100_split(tokens, 20480, sms);
+                assert_eq!(tiles, tokens.div_ceil(128));
+                assert!(chunk.is_multiple_of(128));
+                assert!(runs * chunk >= 20480);
+                assert!(
+                    tiles * runs <= 2 * sms,
+                    "sms={sms} tokens={tokens}: {tiles} * {runs} > {}",
+                    2 * sms
+                );
+            }
+        }
+        // At 148 SMs and 4096 tokens: 32 tiles x 9 runs = 288 CTAs <= 296 (97.3% single-wave fill).
+        assert_eq!(select_hc_mix_sm100_split(4096, 20480, 148), (32, 2304, 9));
+    }
 }

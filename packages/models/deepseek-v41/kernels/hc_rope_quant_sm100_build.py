@@ -27,7 +27,7 @@ def compile(request):
             "width": "i64",
             "chunk": "i64",
         }
-        shared = 2 * 2 * (64 * 128 + 64 * 128) + 64
+        shared = 2 * 2 * (128 * 128 + 64 * 128) + 64
         cuda.cubin(
             request,
             unit,

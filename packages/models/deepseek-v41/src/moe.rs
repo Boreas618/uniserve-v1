@@ -19,7 +19,7 @@ use std::ops::Range;
 
 use hlse::checkpoint::{AxisRuns, Layout, Rows, Tiles};
 use hlse::compute::{Started, collective};
-use layers::ops::{Gemm, GemmArgs};
+use layers::ops::{Gemm, GemmArgs, Mxfp8Gemm};
 use layers::prelude::*;
 
 use crate::config::MoeConfig;
@@ -530,6 +530,27 @@ impl Experts {
                 ),
             ],
         )?;
+        let shared_up_arranged = Weights::concat(
+            &[2 * shared_scales.len(), hidden / 32],
+            &[
+                (
+                    shared_scale_weights
+                        .at("w1")
+                        .at("scale")
+                        .layout(Mxfp8Gemm::WEIGHT_SCALES),
+                    shared_s_sel.as_slice(),
+                ),
+                (
+                    shared_scale_weights
+                        .at("w3")
+                        .at("scale")
+                        .layout(Mxfp8Gemm::WEIGHT_SCALES),
+                    shared_s_sel.as_slice(),
+                ),
+            ],
+        )?;
+        let shared_up_product_scale =
+            shared_up_arranged.reshape(&[shared_up_arranged.shape().iter().product()])?;
         let row = match parts {
             1 => Parallel::None,
             _ => Parallel::Row(split),
@@ -540,7 +561,11 @@ impl Experts {
             bias,
             up_gate,
             down,
-            shared_up_gate: BlockScaled::from_parts(shared_up_weight, Some(shared_up_scale))?,
+            shared_up_gate: BlockScaled::from_parts_arranged(
+                shared_up_weight,
+                Some(shared_up_scale),
+                Some(shared_up_product_scale),
+            )?,
             shared_down: BlockScaled::new(shared_fp8.at("w2"), intermediate, hidden, row)?,
             slots,
             identity_slots,
@@ -1023,6 +1048,11 @@ impl Experts {
                 };
                 drop((sh_codes, sh_scales));
                 accum_f32
+            } else if shared_ready.is_none() && tokens > crate::kernels::BLOCK_LINEAR_MAX_ROWS {
+                // Above `BLOCK_LINEAR_MAX_ROWS`, arithmetic intensity favors 2SM cuBLASLt
+                // `Mxfp8Gemm` + streaming `SwigluQuant` + 2SM `Mxfp8Gemm` over 1SM
+                // `SharedUpSwigluQuant`.
+                self.shared(x_codes, x_scales)?
             } else {
                 let (sh_codes, sh_scales) = match shared_ready {
                     Some(ready) => ready,
@@ -1176,34 +1206,52 @@ impl Experts {
             })?;
             drop((shared_out, products, routes));
         } else if let Some((su_w, su_s, sd_w, sd_s)) = shared_fused {
-            let (sh_codes, sh_scales) = match shared_ready {
-                Some(ready) => ready,
-                None => {
-                    let mut sh_codes = Tensor::temporary(&[tokens, shared_inter], DType::Fp8);
-                    let mut sh_scales =
-                        Tensor::temporary(&[tokens, shared_inter / 32], DType::E8m0);
-                    call::<SharedUpSwigluQuant>(SharedUpSwigluQuantArgs {
-                        codes: x_codes,
-                        scales: x_scales,
-                        weight: su_w,
-                        w_scale: su_s,
-                        limit: self.limit,
-                        h_codes: &mut sh_codes,
-                        h_scales: &mut sh_scales,
-                    })?;
-                    (sh_codes, sh_scales)
-                }
-            };
-            call::<SharedDownCombine>(SharedDownCombineArgs {
-                h_codes: &sh_codes,
-                h_scales: &sh_scales,
-                weight: sd_w,
-                w_scale: sd_s,
-                products: &products,
-                top,
-                out: &mut out,
-            })?;
-            drop((sh_codes, sh_scales, products, routes));
+            if shared_ready.is_none()
+                && tokens > crate::kernels::BLOCK_LINEAR_MAX_ROWS
+                && capability_at_least(10, 0)?
+            {
+                // Above `BLOCK_LINEAR_MAX_ROWS`, route both shared-expert projections through 2SM
+                // cuBLASLt `Mxfp8Gemm` (with load-arranged weight scales and 1D pre-swizzled
+                // `SwigluQuant` scales) and fuse the FP32 shared output with BF16 routed products
+                // in streaming `SharedOverlapCombine`.
+                let shared_out = self.shared(x_codes, x_scales)?;
+                call::<SharedOverlapCombine>(SharedOverlapCombineArgs {
+                    shared_out: &shared_out,
+                    products: &products,
+                    top,
+                    out: &mut out,
+                })?;
+                drop((shared_out, products, routes));
+            } else {
+                let (sh_codes, sh_scales) = match shared_ready {
+                    Some(ready) => ready,
+                    None => {
+                        let mut sh_codes = Tensor::temporary(&[tokens, shared_inter], DType::Fp8);
+                        let mut sh_scales =
+                            Tensor::temporary(&[tokens, shared_inter / 32], DType::E8m0);
+                        call::<SharedUpSwigluQuant>(SharedUpSwigluQuantArgs {
+                            codes: x_codes,
+                            scales: x_scales,
+                            weight: su_w,
+                            w_scale: su_s,
+                            limit: self.limit,
+                            h_codes: &mut sh_codes,
+                            h_scales: &mut sh_scales,
+                        })?;
+                        (sh_codes, sh_scales)
+                    }
+                };
+                call::<SharedDownCombine>(SharedDownCombineArgs {
+                    h_codes: &sh_codes,
+                    h_scales: &sh_scales,
+                    weight: sd_w,
+                    w_scale: sd_s,
+                    products: &products,
+                    top,
+                    out: &mut out,
+                })?;
+                drop((sh_codes, sh_scales, products, routes));
+            }
         } else {
             let shared = self.shared(x_codes, x_scales)?;
             call::<Combine>(CombineArgs {
@@ -1644,9 +1692,21 @@ impl Experts {
         let up_gate = self
             .shared_up_gate
             .forward_quantized(x_codes, x_scales, 1, DType::Bf16)?;
+        let rows = x_codes.len();
         let width = up_gate.width() / 2;
-        let mut h_codes = Tensor::temporary(&[x_codes.len(), width], DType::Fp8);
-        let mut h_scales = Tensor::temporary(&[x_codes.len(), width / 32], DType::E8m0);
+        let mut h_codes = Tensor::temporary(&[rows, width], DType::Fp8);
+        let swizzle_scales = rows > 16
+            && width.is_multiple_of(32)
+            && up_gate.dtype() == DType::Bf16
+            && capability_at_least(10, 0).unwrap_or(false);
+        let mut h_scales = if swizzle_scales {
+            Tensor::temporary(
+                &[rows.next_multiple_of(128) * (width / 32).next_multiple_of(4)],
+                DType::E8m0,
+            )
+        } else {
+            Tensor::temporary(&[rows, width / 32], DType::E8m0)
+        };
 
         call::<SwigluQuant>(SwigluQuantArgs {
             x: &up_gate,

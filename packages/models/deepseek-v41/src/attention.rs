@@ -16,7 +16,7 @@ use std::cell::RefCell;
 use hlse::checkpoint::AxisRuns;
 use hlse::compute::Started;
 use layers::nn::RmsNorm;
-use layers::ops::{Gemm, GemmArgs, InvFreq, InvFreqArgs};
+use layers::ops::{Gemm, GemmArgs, InvFreq, InvFreqArgs, Mxfp8Gemm};
 use layers::prelude::*;
 
 use crate::config::{AttentionConfig, Config, RopeConfig};
@@ -402,9 +402,34 @@ impl Attention {
                 (scales.at("wkv").at("scale"), whole),
             ],
         )?;
+        let wq_kv_arranged = Weights::concat(
+            &[(q_lora_rank + dim) / 32, hidden / 32],
+            &[
+                (
+                    scales
+                        .at("wq_a")
+                        .at("scale")
+                        .layout(Mxfp8Gemm::WEIGHT_SCALES),
+                    whole,
+                ),
+                (
+                    scales
+                        .at("wkv")
+                        .at("scale")
+                        .layout(Mxfp8Gemm::WEIGHT_SCALES),
+                    whole,
+                ),
+            ],
+        )?;
+        let wq_kv_product_scale =
+            wq_kv_arranged.reshape(&[wq_kv_arranged.shape().iter().product()])?;
 
         Ok(Self {
-            wq_kv: BlockScaled::from_parts(wq_kv_weight, Some(wq_kv_scale))?,
+            wq_kv: BlockScaled::from_parts_arranged(
+                wq_kv_weight,
+                Some(wq_kv_scale),
+                Some(wq_kv_product_scale),
+            )?,
             q_norm: weights
                 .at("q_norm")
                 .at("weight")

@@ -106,10 +106,20 @@ impl BlockScaled {
 
     /// The map of `weight` and its `scale`, read by the caller, whole on this rank.
     pub fn from_parts(weight: Tensor, scale: Option<Tensor>) -> Result<Self> {
+        Self::from_parts_arranged(weight, scale, None)
+    }
+
+    /// The map of `weight`, its `scale`, and optional load-arranged 1D `Mxfp8Gemm::WEIGHT_SCALES`
+    /// (`product_scale`) so large-M `Mxfp8Gemm` dispatches skip per-call weight-scale swizzling.
+    pub fn from_parts_arranged(
+        weight: Tensor,
+        scale: Option<Tensor>,
+        product_scale: Option<Tensor>,
+    ) -> Result<Self> {
         Ok(Self {
             weight,
             scale,
-            product_scale: None,
+            product_scale,
             reduces: false,
         })
     }
@@ -151,8 +161,16 @@ impl BlockScaled {
         let rows = codes.len();
         let depth = codes.width() / groups.max(1);
         let columns = self.features() / groups.max(1);
+        // Above `BLOCK_LINEAR_MAX_ROWS`, arithmetic intensity favors 2SM cuBLASLt `Mxfp8Gemm`
+        // followed by streaming `quantize_swizzled` over 1SM `BlockLinearQuant`.
+        let max_fused_rows = if supports_tcgen05_sm10x().unwrap_or(false) {
+            crate::kernels::BLOCK_LINEAR_MAX_ROWS
+        } else {
+            16usize
+        };
         if !self.reduces
             && rows > 0
+            && rows <= max_fused_rows
             && groups > 1
             && columns.is_multiple_of(128)
             && depth.is_multiple_of(128)
@@ -375,30 +393,60 @@ impl BlockScaled {
         } else {
             16usize
         };
+        let columns = self.features() / groups.max(1);
         if !codes.is_empty()
-            && groups == 1
+            && groups >= 1
             && depth.is_multiple_of(32)
             && matches!(dtype, DType::Bf16 | DType::F32)
             && !(rows <= max_block_linear_rows
-                && self.features().is_multiple_of(128)
+                && columns.is_multiple_of(128)
                 && depth.is_multiple_of(128)
                 && dtype == DType::Bf16
-                && scale.len() == self.features() / 32)
+                && scale.len() == groups * (columns / 32))
         {
-            // A single-group product reads the scales the load arranged; a grouped one arranges
-            // the checkpoint's per call, per group.
-            let w_scale = match (&self.product_scale, groups) {
-                (Some(arranged), 1) => arranged,
-                _ => scale,
-            };
-            call::<Mxfp8Gemm>(Mxfp8GemmArgs {
-                codes,
-                a_scale,
-                weight: &self.weight,
-                w_scale,
-                groups,
-                out: &mut out,
-            })?;
+            if groups == 1 {
+                let w_scale = self.product_scale.as_ref().unwrap_or(scale);
+                call::<Mxfp8Gemm>(Mxfp8GemmArgs {
+                    codes,
+                    a_scale,
+                    weight: &self.weight,
+                    w_scale,
+                    groups: 1,
+                    out: &mut out,
+                })?;
+                return Ok(out);
+            }
+            // Dispatch each group independently (`groups = 1`) over strided slices so cuBLASLt's
+            // `VEC32_UE8M0` scale pointers advance cleanly per group instead of reusing group 0's
+            // scale pointers under strided-batched execution.
+            let k_sf = depth / 32;
+            let per_g_arranged = columns.next_multiple_of(128) * k_sf.next_multiple_of(4);
+            let a_scale_1d = a_scale.shape().len() == 1;
+            let a_per_g = rows.next_multiple_of(128) * k_sf.next_multiple_of(4);
+            for g in 0..groups {
+                let w_g = self.weight.narrow(0, g * columns, columns)?;
+                let ws_g = match &self.product_scale {
+                    Some(arranged) if columns.is_multiple_of(128) => {
+                        arranged.narrow(0, g * per_g_arranged, per_g_arranged)?
+                    }
+                    _ => scale.narrow(0, g * (columns / 32), columns / 32)?,
+                };
+                let c_g = codes.narrow(1, g * depth, depth)?;
+                let as_g = if a_scale_1d {
+                    a_scale.narrow(0, g * a_per_g, a_per_g)?
+                } else {
+                    a_scale.narrow(1, g * k_sf, k_sf)?
+                };
+                let mut out_g = out.narrow(1, g * columns, columns)?;
+                call::<Mxfp8Gemm>(Mxfp8GemmArgs {
+                    codes: &c_g,
+                    a_scale: &as_g,
+                    weight: &w_g,
+                    w_scale: &ws_g,
+                    groups: 1,
+                    out: &mut out_g,
+                })?;
+            }
             return Ok(out);
         }
         call::<BlockLinear>(BlockLinearArgs {

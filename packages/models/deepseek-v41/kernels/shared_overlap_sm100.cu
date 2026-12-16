@@ -245,9 +245,9 @@ __device__ __forceinline__ uint8_t load_coherent_u8(const uint8_t* ptr) {
   return static_cast<uint8_t>(v);
 }
 
-__device__ __forceinline__ uint4 load_coherent_u4(const void* ptr) {
+__device__ __forceinline__ uint4 load_streaming_u4(const void* ptr) {
   uint4 v;
-  asm volatile("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+  asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
                : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                : "l"(ptr));
   return v;
@@ -867,11 +867,13 @@ __device__ __forceinline__ void shared_combine_bf16_impl(
     const uint4* prod_u4 = reinterpret_cast<const uint4*>(products) +
                            static_cast<int64_t>(m) * kTop * n_u4 + col_u4;
 
-    // Issue all `kTop` routed product loads in flight, then accumulate in exact order `0..kTop-1`.
+    // Issue all `kTop` streaming routed product loads in flight (evict-first so single-use
+    // `[tokens * top, hidden]` products do not evict L2-resident `shared_out` or `out`), then
+    // accumulate in exact order `0..kTop-1`.
     uint4 pv[kTop];
 #pragma unroll
     for (int r = 0; r < kTop; ++r) {
-      pv[r] = load_coherent_u4(prod_u4 + static_cast<int64_t>(r) * n_u4);
+      pv[r] = load_streaming_u4(prod_u4 + static_cast<int64_t>(r) * n_u4);
     }
 
     float a0 = s_lo.x, a1 = s_lo.y, a2 = s_lo.z, a3 = s_lo.w;

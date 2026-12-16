@@ -4098,12 +4098,13 @@ cudaError_t dispatch_hc_mode(
     }
   }
 
-  // Prefill (`rows > 408`, e.g. 512 / 2048): the two-shot buffer.
+  // Prefill (`rows > 408`, e.g. 512 / 2048 / 4096+): the two-shot buffer, automatically chunked
+  // on 128-row swizzle-tile boundaries whenever `rows` exceeds the 24 MiB two-shot window so
+  // large prefills stay on fused NVSwitch `multimem.ld_reduce` + `multimem.st` instead of falling
+  // back to unfused NCCL `all_reduce` + standalone `hc_post_reduce_norm_quant`.
   void* uc_ts = static_cast<char*>(call->two_shot_unicast) + kTwoShotOffset;
   void* mc_ts = static_cast<char*>(call->two_shot_multicast) + kTwoShotOffset;
   const int max_ts_grid = std::min<int>(kTwoShotMaxCtas, sms);
-  const int grid = static_cast<int>(
-      std::min<int64_t>(call->rows_or_count, static_cast<int64_t>(max_ts_grid)));
 
   constexpr auto fn_ts = &dsv41_ar_hc_twoshot<NRanks, WriteHOut, DoNorm, DoQuant, HasRoutes>;
   ensure_kernel_attrs<fn_ts>(false);
@@ -4114,14 +4115,53 @@ cudaError_t dispatch_hc_mode(
       static_cast<char*>(call->two_shot_unicast) + kTwoShotFlagOffset);
   auto* state = reinterpret_cast<uint64_t*>(
       static_cast<char*>(call->two_shot_local) + kTwoShotLocalOffset);
-  return launch_pdl(
-      fn_ts,
-      dim3(static_cast<unsigned>(grid), 1, 1),
-      dim3(640, 1, 1),
-      stream,
-      f, routes, top, res, w, g, ho, xo, co, so,
-      uc_ts, mc_ts, mc_flag, uc_flag, state,
-      call->rank, call->rows_or_count, call->eps, kArrivalStride, flags);
+
+  constexpr int64_t kRowElems = 5120LL;
+  constexpr int64_t kTwoShotMaxRows = kTwoShotBytes / (kRowElems * 2LL);
+  constexpr int64_t kSwizzleRowAlign = 128LL;
+  constexpr int64_t kTwoShotChunkMaxRows = kTwoShotMaxRows & ~(kSwizzleRowAlign - 1LL);
+  static_assert(kTwoShotChunkMaxRows >= kSwizzleRowAlign &&
+                    kTwoShotChunkMaxRows * kRowElems * 2LL <= kTwoShotBytes,
+                "two-shot chunk capacity must fit the two-shot window on 128-row boundaries");
+
+  const int64_t total_rows = call->rows_or_count;
+  int64_t chunk_cap = total_rows;
+  if (total_rows > kTwoShotMaxRows) {
+    const int64_t n_chunks = (total_rows + kTwoShotChunkMaxRows - 1LL) / kTwoShotChunkMaxRows;
+    chunk_cap = (((total_rows + n_chunks - 1LL) / n_chunks) + (kSwizzleRowAlign - 1LL)) &
+                ~(kSwizzleRowAlign - 1LL);
+  }
+  const bool f_is_f32 = (flags & static_cast<int32_t>(kFlagInputF32)) != 0;
+  for (int64_t row_off = 0; row_off < total_rows; row_off += chunk_cap) {
+    const int64_t cur_rows = std::min<int64_t>(chunk_cap, total_rows - row_off);
+    const int grid = static_cast<int>(
+        std::min<int64_t>(cur_rows, static_cast<int64_t>(max_ts_grid)));
+    const void* f_chunk =
+        f_is_f32 ? static_cast<const void*>(static_cast<const float*>(f) + row_off * kRowElems)
+                 : static_cast<const void*>(static_cast<const __nv_bfloat16*>(f) +
+                                            row_off * kRowElems);
+    const float* routes_chunk =
+        HasRoutes ? (routes + row_off * static_cast<int64_t>(top) * kRowElems) : nullptr;
+    const __nv_bfloat16* res_chunk = res + row_off * 4LL * kRowElems;
+    const float* w_chunk = w + row_off * 24LL;
+    __nv_bfloat16* ho_chunk = WriteHOut ? (ho + row_off * 4LL * kRowElems) : nullptr;
+    __nv_bfloat16* xo_chunk = (xo != nullptr) ? (xo + row_off * kRowElems) : nullptr;
+    uint8_t* co_chunk = DoQuant ? (co + row_off * kRowElems) : nullptr;
+    // `row_off` is always a multiple of `kSwizzleRowAlign = 128`, so both row-major `[rows, 160]`
+    // and 128x4 swizzled `[ceil128(rows) * 160]` scales advance contiguously by `row_off * 160`.
+    uint8_t* so_chunk = DoQuant ? (so + row_off * (kRowElems / 32LL)) : nullptr;
+
+    const cudaError_t st = launch_pdl(
+        fn_ts,
+        dim3(static_cast<unsigned>(grid), 1, 1),
+        dim3(640, 1, 1),
+        stream,
+        f_chunk, routes_chunk, top, res_chunk, w_chunk, g, ho_chunk, xo_chunk, co_chunk, so_chunk,
+        uc_ts, mc_ts, mc_flag, uc_flag, state,
+        call->rank, cur_rows, call->eps, kArrivalStride, flags);
+    if (st != cudaSuccess) return st;
+  }
+  return cudaSuccess;
 }
 
 template <Use U, bool WriteHOut, bool DoNorm, bool DoQuant>
@@ -4288,11 +4328,6 @@ int32_t use_impl(hlse_dsv41_lamport_call* call, cudaStream_t stream) {
     return 0;
   }
   if (base_op == 0 || base_op == 3 || base_op == 4) {
-    const int64_t bytes = call->rows_or_count * 5120 * 2;
-    if (bytes > kTwoShotBytes) {
-      return fail_msg(call->error, sizeof(call->error),
-                      "dsv41_lamport fused HC payload exceeds 24 MiB two-shot capacity");
-    }
     if (call->f == nullptr || call->residual == nullptr || call->weights == nullptr) {
       return fail_msg(call->error, sizeof(call->error), "dsv41_lamport fused HC null input pointer");
     }

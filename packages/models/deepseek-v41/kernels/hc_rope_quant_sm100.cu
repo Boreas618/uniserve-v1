@@ -302,10 +302,54 @@ __device__ __forceinline__ uint2 dsv41_ld_nc_u2(const void* p) {
 
 #ifdef HLSE_KERNEL_HC_MIX_TCGEN05
 // Blackwell sm_100a `tcgen05` BF16 2-split (`hi + lo` exact-FP32) `hc_mix` + fused `sq_sum`.
-// K_SLAB = 128 BF16 (2 x 64-BF16 SW128 tiles per stage), BM = 64, STAGES = 2, 3 CTAs/SM.
+// K_SLAB = 128 BF16 (2 x 64-BF16 SW128 tiles per stage), BM = 128 (100% TMEM 128-lane utilization,
+// halving FP32 `fn` reads/conversions vs BM = 64), STAGES = 2, 2 CTAs/SM, 256-bit streaming
+// `ld.global.cs.v4.u64` on `x_ptr` (preventing 160 MiB activation streams from evicting `fn` in
+// L2) hoisted before `mbar_wait` to overlap HBM latency with `tcgen05.mma`.
 // Writes `partial[runs, tokens, 33]` FP32 with mixes in `0..23` and `sq_sum` in `32`
 // (drop-in compatible with `hc_mix_weights_sm100`).
 namespace {
+
+struct hc_u4x2_t {
+  uint4 lo;
+  uint4 hi;
+};
+
+__device__ __forceinline__ const __nv_bfloat16* hc_launder_after_wait(const __nv_bfloat16* ptr) {
+  asm volatile("" : "+l"(ptr) : : "memory");
+  return ptr;
+}
+
+__device__ __forceinline__ hc_u4x2_t hc_ld_global_cs_v4u64(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+  uint64_t q0, q1, q2, q3;
+  asm("ld.global.cs.v4.u64 {%0,%1,%2,%3}, [%4];"
+      : "=l"(q0), "=l"(q1), "=l"(q2), "=l"(q3)
+      : "l"(p));
+  hc_u4x2_t r;
+  r.lo = make_uint4(
+      static_cast<uint32_t>(q0),
+      static_cast<uint32_t>(q0 >> 32),
+      static_cast<uint32_t>(q1),
+      static_cast<uint32_t>(q1 >> 32));
+  r.hi = make_uint4(
+      static_cast<uint32_t>(q2),
+      static_cast<uint32_t>(q2 >> 32),
+      static_cast<uint32_t>(q3),
+      static_cast<uint32_t>(q3 >> 32));
+  return r;
+#else
+  const uint4* q = reinterpret_cast<const uint4*>(p);
+  uint4 a, b;
+  asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+      : "=r"(a.x), "=r"(a.y), "=r"(a.z), "=r"(a.w)
+      : "l"(q));
+  asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+      : "=r"(b.x), "=r"(b.y), "=r"(b.z), "=r"(b.w)
+      : "l"(q + 1));
+  return hc_u4x2_t{a, b};
+#endif
+}
 
 __device__ __forceinline__ uint32_t hc_smem_u32(const void* ptr) {
   uint32_t addr;
@@ -357,7 +401,7 @@ __device__ __forceinline__ void hc_tcgen05_commit(uint32_t mbar) {
 
 }  // namespace
 
-extern "C" __global__ void __launch_bounds__(256, 3) hc_mix_tcgen05_sm100(
+extern "C" __global__ void __launch_bounds__(256, 2) hc_mix_tcgen05_sm100(
     const __nv_bfloat16* __restrict__ x_ptr,
     const float* __restrict__ fn_ptr,
     float* __restrict__ partial_ptr,
@@ -367,7 +411,7 @@ extern "C" __global__ void __launch_bounds__(256, 3) hc_mix_tcgen05_sm100(
   // The hyper-connection mixing weights: model parameters, which no kernel of a step writes, read
   // before the wait.
   HLSE_PDL_CONSTANT(fn_ptr);
-  static constexpr int BM = 64;
+  static constexpr int BM = 128;
   static constexpr int STAGES = 2;
   static constexpr int XT_BYTES = BM * 128;
   static constexpr int WT_BYTES = 64 * 128;
@@ -420,10 +464,11 @@ extern "C" __global__ void __launch_bounds__(256, 3) hc_mix_tcgen05_sm100(
   // It precedes the empty-run zero fill, which writes the step's `partial` buffer, and
   // `tcgen05.alloc`, so this grid never holds TMEM a co-resident predecessor `tcgen05` grid needs.
   DSV41_PDL_WAIT();
+  x_ptr = hc_launder_after_wait(x_ptr);
 
   if (n_slabs <= 0) {
-    if (warp < 4 && lane < 16) {
-      int tok = m0 + warp * 16 + lane;
+    if (warp < 4) {
+      int tok = m0 + warp * 32 + lane;
       if (tok < tokens) {
         float* dst = partial_ptr + (static_cast<int64_t>(run) * tokens + tok) * 33;
         for (int m = 0; m < 24; ++m) dst[m] = 0.0f;
@@ -442,73 +487,100 @@ extern "C" __global__ void __launch_bounds__(256, 3) hc_mix_tcgen05_sm100(
   __syncthreads();
   const uint32_t tmem = s_tmem;
 
-  constexpr int X_ITERS = BM / 16;
+  constexpr int X_ITERS = BM / 32;  // 4 iterations of 32 rows x 16 BF16 (256-bit) per thread
   float sq_acc[X_ITERS];
 #pragma unroll
   for (int it = 0; it < X_ITERS; ++it) sq_acc[it] = 0.0f;
 
-  const int xr_base = tid >> 4;
-  const int xc16 = tid & 15;
-  const int x_sub = xc16 >> 3;
-  const int x_c8 = xc16 & 7;
+  // 256 threads = 32 rows x 8 32-byte (16 BF16) chunks across each 128-BF16 K-slab.
+  const int xr_base = tid >> 3;           // 0..31
+  const int xc32 = tid & 7;               // 0..7
+  const int x_sub = xc32 >> 2;            // 0..1
+  const int x_c8_lo = (xc32 & 3) << 1;    // 0, 2, 4, 6
+  const int x_c8_hi = x_c8_lo + 1;        // 1, 3, 5, 7
 
   int stage = 0;
   uint32_t eph = 1u;
   for (int si = 0; si < n_slabs; ++si) {
+    const int64_t k0 = k_start + static_cast<int64_t>(si) * 128;
+
+    // Issue all 4 x 256-bit streaming activation loads and FP32 weight loads into registers
+    // BEFORE waiting on `empty_bar[stage]`, overlapping HBM/L2 fetch latency with `tcgen05.mma`.
+    hc_u4x2_t rx[X_ITERS];
+#pragma unroll
+    for (int it = 0; it < X_ITERS; ++it) {
+      const int r = it * 32 + xr_base;
+      const int tok = m0 + r;
+      if (tok < tokens) {
+        rx[it] = hc_ld_global_cs_v4u64(x_ptr + static_cast<int64_t>(tok) * width + k0 + xc32 * 16);
+      } else {
+        rx[it].lo = make_uint4(0u, 0u, 0u, 0u);
+        rx[it].hi = make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+
+    uint4 w_hi[2];
+    uint4 w_lo[2];
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+      const int idx = it * 256 + tid;
+      if (idx < 24 * 16) {
+        const int r = idx >> 4;
+        const int c16 = idx & 15;
+        const float4 f0 = __ldg(reinterpret_cast<const float4*>(
+            fn_ptr + static_cast<int64_t>(r) * width + k0 + c16 * 8));
+        const float4 f1 = __ldg(reinterpret_cast<const float4*>(
+            fn_ptr + static_cast<int64_t>(r) * width + k0 + c16 * 8 + 4));
+        const __nv_bfloat162 h0 = __floats2bfloat162_rn(f0.x, f0.y);
+        const __nv_bfloat162 h1 = __floats2bfloat162_rn(f0.z, f0.w);
+        const __nv_bfloat162 h2 = __floats2bfloat162_rn(f1.x, f1.y);
+        const __nv_bfloat162 h3 = __floats2bfloat162_rn(f1.z, f1.w);
+        const float2 fh0 = __bfloat1622float2(h0);
+        const float2 fh1 = __bfloat1622float2(h1);
+        const float2 fh2 = __bfloat1622float2(h2);
+        const float2 fh3 = __bfloat1622float2(h3);
+        const __nv_bfloat162 l0 = __floats2bfloat162_rn(f0.x - fh0.x, f0.y - fh0.y);
+        const __nv_bfloat162 l1 = __floats2bfloat162_rn(f0.z - fh1.x, f0.w - fh1.y);
+        const __nv_bfloat162 l2 = __floats2bfloat162_rn(f1.x - fh2.x, f1.y - fh2.y);
+        const __nv_bfloat162 l3 = __floats2bfloat162_rn(f1.z - fh3.x, f1.w - fh3.y);
+        const __nv_bfloat162 hi[4] = {h0, h1, h2, h3};
+        const __nv_bfloat162 lo[4] = {l0, l1, l2, l3};
+        w_hi[it] = *reinterpret_cast<const uint4*>(hi);
+        w_lo[it] = *reinterpret_cast<const uint4*>(lo);
+      }
+    }
+
     if (si >= STAGES) {
       if (tid == 0) hc_mbar_wait(empty_bar[stage], eph);
       __syncthreads();
     }
-    int64_t k0 = k_start + static_cast<int64_t>(si) * 128;
 
 #pragma unroll
     for (int it = 0; it < X_ITERS; ++it) {
-      int r = it * 16 + xr_base;
-      int tok = m0 + r;
-      uint4 raw =
-          (tok < tokens)
-              ? dsv41_ld_u4(x_ptr + static_cast<int64_t>(tok) * width + k0 + xc16 * 8)
-              : make_uint4(0u, 0u, 0u, 0u);
-      *reinterpret_cast<uint4*>(s_x[stage][x_sub] + hc_sw128_off(r, x_c8)) = raw;
-      const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+      const int r = it * 32 + xr_base;
+      *reinterpret_cast<uint4*>(s_x[stage][x_sub] + hc_sw128_off(r, x_c8_lo)) = rx[it].lo;
+      *reinterpret_cast<uint4*>(s_x[stage][x_sub] + hc_sw128_off(r, x_c8_hi)) = rx[it].hi;
+      const __nv_bfloat162* b_lo = reinterpret_cast<const __nv_bfloat162*>(&rx[it].lo);
+      const __nv_bfloat162* b_hi = reinterpret_cast<const __nv_bfloat162*>(&rx[it].hi);
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        float2 f = __bfloat1622float2(b2[j]);
-        sq_acc[it] = fmaf(f.x, f.x, sq_acc[it]);
-        sq_acc[it] = fmaf(f.y, f.y, sq_acc[it]);
+        const float2 f0 = __bfloat1622float2(b_lo[j]);
+        const float2 f1 = __bfloat1622float2(b_hi[j]);
+        sq_acc[it] = fmaf(f0.x, f0.x, fmaf(f0.y, f0.y, sq_acc[it]));
+        sq_acc[it] = fmaf(f1.x, f1.x, fmaf(f1.y, f1.y, sq_acc[it]));
       }
     }
 
 #pragma unroll
     for (int it = 0; it < 2; ++it) {
-      int idx = it * 256 + tid;
+      const int idx = it * 256 + tid;
       if (idx < 24 * 16) {
-        int r = idx >> 4;
-        int c16 = idx & 15;
-        int sub = c16 >> 3;
-        int c8 = c16 & 7;
-        float4 f0 = __ldg(reinterpret_cast<const float4*>(
-            fn_ptr + static_cast<int64_t>(r) * width + k0 + c16 * 8));
-        float4 f1 = __ldg(reinterpret_cast<const float4*>(
-            fn_ptr + static_cast<int64_t>(r) * width + k0 + c16 * 8 + 4));
-        __nv_bfloat162 h0 = __floats2bfloat162_rn(f0.x, f0.y);
-        __nv_bfloat162 h1 = __floats2bfloat162_rn(f0.z, f0.w);
-        __nv_bfloat162 h2 = __floats2bfloat162_rn(f1.x, f1.y);
-        __nv_bfloat162 h3 = __floats2bfloat162_rn(f1.z, f1.w);
-        float2 fh0 = __bfloat1622float2(h0);
-        float2 fh1 = __bfloat1622float2(h1);
-        float2 fh2 = __bfloat1622float2(h2);
-        float2 fh3 = __bfloat1622float2(h3);
-        __nv_bfloat162 l0 = __floats2bfloat162_rn(f0.x - fh0.x, f0.y - fh0.y);
-        __nv_bfloat162 l1 = __floats2bfloat162_rn(f0.z - fh1.x, f0.w - fh1.y);
-        __nv_bfloat162 l2 = __floats2bfloat162_rn(f1.x - fh2.x, f1.y - fh2.y);
-        __nv_bfloat162 l3 = __floats2bfloat162_rn(f1.z - fh3.x, f1.w - fh3.y);
-        __nv_bfloat162 hi[4] = {h0, h1, h2, h3};
-        __nv_bfloat162 lo[4] = {l0, l1, l2, l3};
-        *reinterpret_cast<uint4*>(s_w[stage][sub] + hc_sw128_off(r, c8)) =
-            *reinterpret_cast<const uint4*>(hi);
-        *reinterpret_cast<uint4*>(s_w[stage][sub] + hc_sw128_off(24 + r, c8)) =
-            *reinterpret_cast<const uint4*>(lo);
+        const int r = idx >> 4;
+        const int c16 = idx & 15;
+        const int sub = c16 >> 3;
+        const int c8 = c16 & 7;
+        *reinterpret_cast<uint4*>(s_w[stage][sub] + hc_sw128_off(r, c8)) = w_hi[it];
+        *reinterpret_cast<uint4*>(s_w[stage][sub] + hc_sw128_off(24 + r, c8)) = w_lo[it];
       }
     }
     asm volatile("fence.proxy.async.shared::cta;" : : : "memory");
@@ -539,11 +611,10 @@ extern "C" __global__ void __launch_bounds__(256, 3) hc_mix_tcgen05_sm100(
 #pragma unroll
   for (int it = 0; it < X_ITERS; ++it) {
     float v = sq_acc[it];
-    v += __shfl_xor_sync(0xFFFFFFFFu, v, 8, 16);
-    v += __shfl_xor_sync(0xFFFFFFFFu, v, 4, 16);
-    v += __shfl_xor_sync(0xFFFFFFFFu, v, 2, 16);
-    v += __shfl_xor_sync(0xFFFFFFFFu, v, 1, 16);
-    if (xc16 == 0) s_sq[it * 16 + xr_base] = v;
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 4, 8);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 2, 8);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 1, 8);
+    if (xc32 == 0) s_sq[it * 32 + xr_base] = v;
   }
   __syncthreads();
 
@@ -573,17 +644,15 @@ extern "C" __global__ void __launch_bounds__(256, 3) hc_mix_tcgen05_sm100(
           "=f"(v_lo[6]), "=f"(v_lo[7]), "=f"(v_lo[8]), "=f"(v_lo[9]), "=f"(v_lo[10]),
           "=f"(v_lo[11]), "=f"(v_lo[12]), "=f"(v_lo[13]), "=f"(v_lo[14]), "=f"(v_lo[15])
         : "r"(row_tmem + 32u));
-    if (lane < 16) {
-      int r = warp * 16 + lane;
-      int tok = m0 + r;
-      if (tok < tokens) {
-        float* dst = partial_ptr + (static_cast<int64_t>(run) * tokens + tok) * 33;
+    const int r = warp * 32 + lane;
+    const int tok = m0 + r;
+    if (tok < tokens) {
+      float* dst = partial_ptr + (static_cast<int64_t>(run) * tokens + tok) * 33;
 #pragma unroll
-        for (int m = 0; m < 8; ++m) dst[m] = v_hi[m] + v_hi[24 + m];
+      for (int m = 0; m < 8; ++m) dst[m] = v_hi[m] + v_hi[24 + m];
 #pragma unroll
-        for (int m = 8; m < 24; ++m) dst[m] = v_hi[m] + v_lo[m - 8];
-        dst[32] = s_sq[r];
-      }
+      for (int m = 8; m < 24; ++m) dst[m] = v_hi[m] + v_lo[m - 8];
+      dst[32] = s_sq[r];
     }
   }
   __syncthreads();
