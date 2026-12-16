@@ -6133,11 +6133,17 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
     {
       constexpr int kChPerPart = DSV41_DIM / DSV41_PARTS;
       constexpr int kCgPerPart = kChPerPart / 32;
+      constexpr int kF4PerPart = kChPerPart / 4;
       constexpr int kCh16PerPart = kChPerPart / 16;
       constexpr int kCh16Shift = (DSV41_PARTS == 2) ? 4 : 3;
       constexpr int kRopeStartC16 = kCh16PerPart - 4;
-      constexpr bool kUseFp16Dsmem = (DSV41_PARTS > 2);
+      // Unified exact FP32 cluster DSMEM reduce for `PARTS in {2, 4}`:
+      // `s_recv[PARTS][64][kF4PerPart]` occupies exactly 128 KiB (`s_k0 + s_k1`), and Warps 0..3
+      // stream peer slices directly out of TMEM via `dsv41_stas_cluster_f4` (zero `s_send` SMEM
+      // roundtrip, zero FP16 rounding).
       float2 (*s_ml)[64] = reinterpret_cast<float2 (*)[64]>(s_p);
+      float (*s_w)[64] = reinterpret_cast<float (*)[64]>(s_p + 4096);
+      float4 (*s_recv)[64][kF4PerPart] = reinterpret_cast<float4 (*)[64][kF4PerPart]>(s_k0);
 
       if (tid == 0) {
         uint32_t active_peers = 0u;
@@ -6147,17 +6153,14 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
             active_peers += 1u;
           }
         }
-        const uint32_t elem_bytes = kUseFp16Dsmem ? 2u : 4u;
         const uint32_t exp_tx =
-            4u * (static_cast<uint32_t>((DSV41_PARTS - 1) * 128) +
-                  active_peers * static_cast<uint32_t>(16 * kChPerPart) * elem_bytes);
+            static_cast<uint32_t>((DSV41_PARTS - 1) * 512) +
+            active_peers * static_cast<uint32_t>(64 * kChPerPart * 4);
         asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
                      :
                      : "r"(mb_dsmem), "r"(exp_tx)
                      : "memory");
       }
-      __syncthreads();
-
       if (tid == 384) {
         mbar_inval(mb_kfull_base + 0u);
         mbar_inval(mb_kfull_base + 8u);
@@ -6175,376 +6178,161 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
         mbar_inval(mb_pfull);
         mbar_inval(mb_qstaged);
       }
+      __syncthreads();
+      // Cluster barrier #1: all CTAs have finished main-loop `s_k0..s_k1`/`s_p` and armed `mb_dsmem`.
+      dsv41_cluster_sync_relaxed();
 
-      if constexpr (kUseFp16Dsmem) {
-        constexpr int kU4PerPart = kChPerPart / 8;
-        uint4 (*s_recv)[64][kU4PerPart] = reinterpret_cast<uint4 (*)[64][kU4PerPart]>(s_k0);
-        uint4 (*s_send)[64][kU4PerPart] = reinterpret_cast<uint4 (*)[64][kU4PerPart]>(s_k2);
-
-        if (warp < 4) {
-          const int h = lane & 15;
-          const int half = lane >> 4;
-          const int gh = warp * 16 + h;
-          const uint32_t warp_row = static_cast<uint32_t>(warp) << 21;
-          if (lane < 16) {
-            s_ml[part][gh] = make_float2(c_m_ln2, c_l);
-          }
-          if (has_work) {
-            const float inv_l = (c_l > 0.0f) ? (1.0f / c_l) : 0.0f;
-            auto store_cg_fp16 = [&](const uint32_t (&rv)[32], int cg_idx) {
-              const int blk32 = half * 8 + cg_idx;
-              const int dp = blk32 / kCgPerPart;
-              const int loc_u4_base = (blk32 - dp * kCgPerPart) * 4;
-              uint4 packed[4];
-#pragma unroll
-              for (int q4 = 0; q4 < 4; ++q4) {
-                __half2 h0 = __floats2half2_rn(
-                    __uint_as_float(rv[8 * q4 + 0]) * inv_l,
-                    __uint_as_float(rv[8 * q4 + 1]) * inv_l);
-                __half2 h1 = __floats2half2_rn(
-                    __uint_as_float(rv[8 * q4 + 2]) * inv_l,
-                    __uint_as_float(rv[8 * q4 + 3]) * inv_l);
-                __half2 h2 = __floats2half2_rn(
-                    __uint_as_float(rv[8 * q4 + 4]) * inv_l,
-                    __uint_as_float(rv[8 * q4 + 5]) * inv_l);
-                __half2 h3 = __floats2half2_rn(
-                    __uint_as_float(rv[8 * q4 + 6]) * inv_l,
-                    __uint_as_float(rv[8 * q4 + 7]) * inv_l);
-                packed[q4] = make_uint4(
-                    half2_to_u32(h0), half2_to_u32(h1), half2_to_u32(h2), half2_to_u32(h3));
-              }
-              if (dp == part) {
-#pragma unroll
-                for (int q4 = 0; q4 < 4; ++q4) {
-                  s_recv[part][gh][dsv41_sw_f4(gh, loc_u4_base + q4)] = packed[q4];
-                }
-              } else {
-                const int sidx = (dp < part) ? dp : (dp - 1);
-#pragma unroll
-                for (int q4 = 0; q4 < 4; ++q4) {
-                  s_send[sidx][gh][dsv41_sw_f4(gh, loc_u4_base + q4)] = packed[q4];
-                }
-              }
-            };
-            g4_tcgen05_fence_after();
-#pragma unroll 1
-            for (int cg = 0; cg < 8; ++cg) {
-              uint32_t rv[32];
-              tcgen05_ld_x32(rv, tmem + static_cast<uint32_t>(cg * 32) + warp_row);
-              asm volatile("tcgen05.wait::ld.sync.aligned;");
-              store_cg_fp16(rv, cg);
-            }
-            g4_tcgen05_fence_before();
-          }
-        }
-        asm volatile("fence.proxy.async.shared::cta;" : : : "memory");
-        __syncthreads();
-        dsv41_cluster_sync_relaxed();
-
-        if (tid == 0) {
-          constexpr uint32_t ml_bytes = 4u * 128u;
-          constexpr uint32_t o_bytes = 4u * static_cast<uint32_t>(16 * kChPerPart * 2);
+      if (warp < 4) {
+        const int h = lane & 15;
+        const int half = lane >> 4;
+        const int gh = warp * 16 + h;
+        const uint32_t warp_row = static_cast<uint32_t>(warp) << 21;
+        if (lane < 16) {
+          const float2 ml_v = make_float2(c_m_ln2, c_l);
+          s_ml[part][gh] = ml_v;
 #pragma unroll
           for (int dp = 0; dp < DSV41_PARTS; ++dp) {
             if (dp != part) {
-              uint32_t dst_ml, rem_mb;
-              asm volatile("mapa.shared::cluster.u32 %0, %1, %2;"
-                           : "=r"(dst_ml)
-                           : "r"(smem_u32(&s_ml[part][0])), "r"(dp));
-              asm volatile("mapa.shared::cluster.u32 %0, %1, %2;"
-                           : "=r"(rem_mb)
-                           : "r"(mb_dsmem), "r"(dp));
-              asm volatile(
-                  "cp.async.bulk.shared::cluster.shared::cta.mbarrier::complete_tx::bytes "
-                  "[%0], [%1], %2, [%3];"
-                  :
-                  : "r"(dst_ml), "r"(smem_u32(&s_ml[part][0])), "r"(ml_bytes), "r"(rem_mb)
-                  : "memory");
-              if (has_work) {
-                const int sidx = (dp < part) ? dp : (dp - 1);
-                uint32_t dst_o;
-                asm volatile("mapa.shared::cluster.u32 %0, %1, %2;"
-                             : "=r"(dst_o)
-                             : "r"(smem_u32(&s_recv[part][0][0])), "r"(dp));
-                asm volatile(
-                    "cp.async.bulk.shared::cluster.shared::cta.mbarrier::complete_tx::bytes "
-                    "[%0], [%1], %2, [%3];"
-                    :
-                    : "r"(dst_o), "r"(smem_u32(&s_send[sidx][0][0])), "r"(o_bytes), "r"(rem_mb)
-                    : "memory");
-              }
-            }
-          }
-          mbar_wait(mb_dsmem, 0u);
-        }
-        __syncthreads();
-
-        float (*s_w)[64] = reinterpret_cast<float (*)[64]>(s_p + 4096);
-        if (tid < 64) {
-          const int gh = tid;
-          const float sink = s_sink[gh];
-          float mx = sink;
-          float2 ml_loc[DSV41_PARTS];
-          float mp_loc[DSV41_PARTS];
-#pragma unroll
-          for (int p = 0; p < DSV41_PARTS; ++p) {
-            ml_loc[p] = s_ml[p][gh];
-            mp_loc[p] = (ml_loc[p].y > 0.0f) ? ml_loc[p].x : -1e30f;
-            mx = fmaxf(mx, mp_loc[p]);
-          }
-          float w_loc[DSV41_PARTS];
-          float denom = __expf(sink - mx);
-#pragma unroll
-          for (int p = 0; p < DSV41_PARTS; ++p) {
-            w_loc[p] = (ml_loc[p].y > 0.0f) ? (ml_loc[p].y * __expf(mp_loc[p] - mx)) : 0.0f;
-            denom += w_loc[p];
-          }
-          const float inv = 1.0f / denom;
-#pragma unroll
-          for (int p = 0; p < DSV41_PARTS; ++p) {
-            s_w[p][gh] = w_loc[p] * inv;
-          }
-        }
-        __syncthreads();
-
-        constexpr int total_chunks = 64 * kCh16PerPart;
-        const int ch_off = part * kChPerPart;
-        const int sc_off = part * (kChPerPart / 32);
-        if (warp < 12) {
-          for (int idx = tid; idx < total_chunks; idx += 384) {
-            const int gh = idx >> kCh16Shift;
-            const int c16 = idx & (kCh16PerPart - 1);
-            float a[16] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
-                           0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-            const int u4_base = c16 * 2;
-#pragma unroll
-            for (int p = 0; p < DSV41_PARTS; ++p) {
-              const float wp = s_w[p][gh];
-              if (wp != 0.0f) {
-#pragma unroll
-                for (int q = 0; q < 2; ++q) {
-                  const uint4 v = s_recv[p][gh][dsv41_sw_f4(gh, u4_base + q)];
-                  const uint32_t u[4] = {v.x, v.y, v.z, v.w};
-#pragma unroll
-                  for (int j = 0; j < 4; ++j) {
-                    __half2 hh;
-                    asm("mov.b32 %0, %1;" : "=r"(*reinterpret_cast<uint32_t*>(&hh)) : "r"(u[j]));
-                    float2 fv = __half22float2(hh);
-                    a[q * 8 + j * 2 + 0] = fmaf(fv.x, wp, a[q * 8 + j * 2 + 0]);
-                    a[q * 8 + j * 2 + 1] = fmaf(fv.y, wp, a[q * 8 + j * 2 + 1]);
-                  }
-                }
-              }
-            }
-            float2 f[8];
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-              f[j] = __bfloat1622float2(__floats2bfloat162_rn(a[2 * j], a[2 * j + 1]));
-            }
-            if (part == (DSV41_PARTS - 1) && c16 >= kRopeStartC16) {
-              const int pb = (c16 - kRopeStartC16) * 8;
-#pragma unroll
-              for (int j = 0; j < 8; ++j) {
-                const float c = s_cos[0][pb + j];
-                const float ns = s_sin[0][pb + j];
-                f[j] = __bfloat1622float2(
-                    __floats2bfloat162_rn(f[j].x * c - f[j].y * ns, f[j].x * ns + f[j].y * c));
-              }
-            }
-            float amax = 1e-4f;
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-              amax = fmaxf(amax, fmaxf(fabsf(f[j].x), fabsf(f[j].y)));
-            }
-            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1, 2));
-            const uint8_t ec = dsv41_e8m0_pow2_ceil(amax * (1.0f / 448.0f));
-            const float inv_sc = dsv41_inv_e8m0(ec);
-            uint32_t pk[4];
-#pragma unroll
-            for (int q = 0; q < 4; ++q) {
-              pk[q] =
-                  static_cast<uint32_t>(
-                      dsv41_pack_e4m3x2(f[2 * q].x * inv_sc, f[2 * q].y * inv_sc)) |
-                  (static_cast<uint32_t>(
-                       dsv41_pack_e4m3x2(f[2 * q + 1].x * inv_sc, f[2 * q + 1].y * inv_sc))
-                   << 16);
-            }
-            const int64_t head_g = static_cast<int64_t>(tok) * 64 + gh;
-            *reinterpret_cast<uint4*>(out_codes_ptr + head_g * 512 + ch_off + c16 * 16) =
-                make_uint4(pk[0], pk[1], pk[2], pk[3]);
-            if ((c16 & 1) == 0) {
-              out_scales_ptr[head_g * 16 + sc_off + (c16 >> 1)] = ec;
+              dsv41_stas_cluster_f2(&s_ml[part][gh], mb_dsmem, static_cast<uint32_t>(dp), ml_v);
             }
           }
         }
-      } else {
-        // Exact FP32 TMA DSMEM (`PARTS == 2`)
-        constexpr int kF4PerPart = kChPerPart / 4;
-        float4 (*s_recv)[64][kF4PerPart] = reinterpret_cast<float4 (*)[64][kF4PerPart]>(s_k0);
-        float4 (*s_send)[64][kF4PerPart] = reinterpret_cast<float4 (*)[64][kF4PerPart]>(s_k2);
-
-        if (warp < 4) {
-          const int h = lane & 15;
-          const int half = lane >> 4;
-          const int gh = warp * 16 + h;
-          const uint32_t warp_row = static_cast<uint32_t>(warp) << 21;
-          if (lane < 16) {
-            s_ml[part][gh] = make_float2(c_m_ln2, c_l);
-          }
-          if (has_work) {
-            auto store_cg_fp32 = [&](const uint32_t (&rv)[32], int cg_idx) {
-              const int blk32 = half * 8 + cg_idx;
-              const int dp = blk32 / kCgPerPart;
-              const int loc_c4_base = (blk32 - dp * kCgPerPart) * 8;
-              if (dp == part) {
+        if (has_work) {
+          auto scatter_cg_fp32 = [&](const uint32_t (&rv)[32], int cg_idx) {
+            const int blk32 = half * 8 + cg_idx;
+            const int dp = blk32 / kCgPerPart;
+            const int loc_c4_base = (blk32 - dp * kCgPerPart) * 8;
+            if (dp == part) {
 #pragma unroll
-                for (int q4 = 0; q4 < 8; ++q4) {
-                  s_recv[part][gh][dsv41_sw_f4(gh, loc_c4_base + q4)] = make_float4(
-                      __uint_as_float(rv[4 * q4 + 0]), __uint_as_float(rv[4 * q4 + 1]),
-                      __uint_as_float(rv[4 * q4 + 2]), __uint_as_float(rv[4 * q4 + 3]));
-                }
-              } else {
-#pragma unroll
-                for (int q4 = 0; q4 < 8; ++q4) {
-                  s_send[0][gh][dsv41_sw_f4(gh, loc_c4_base + q4)] = make_float4(
-                      __uint_as_float(rv[4 * q4 + 0]), __uint_as_float(rv[4 * q4 + 1]),
-                      __uint_as_float(rv[4 * q4 + 2]), __uint_as_float(rv[4 * q4 + 3]));
-                }
+              for (int q4 = 0; q4 < 8; ++q4) {
+                s_recv[part][gh][dsv41_sw_f4(gh, loc_c4_base + q4)] = make_float4(
+                    __uint_as_float(rv[4 * q4 + 0]), __uint_as_float(rv[4 * q4 + 1]),
+                    __uint_as_float(rv[4 * q4 + 2]), __uint_as_float(rv[4 * q4 + 3]));
               }
-            };
-            g4_tcgen05_fence_after();
-            uint32_t rv0[32], rv1[32];
-            tcgen05_ld_x32(rv0, tmem + 0u + warp_row);
+            } else {
+#pragma unroll
+              for (int q4 = 0; q4 < 8; ++q4) {
+                const float4 v = make_float4(
+                    __uint_as_float(rv[4 * q4 + 0]), __uint_as_float(rv[4 * q4 + 1]),
+                    __uint_as_float(rv[4 * q4 + 2]), __uint_as_float(rv[4 * q4 + 3]));
+                dsv41_stas_cluster_f4(
+                    &s_recv[part][gh][dsv41_sw_f4(gh, loc_c4_base + q4)], mb_dsmem,
+                    static_cast<uint32_t>(dp), v);
+              }
+            }
+          };
+          g4_tcgen05_fence_after();
+          uint32_t rv0[32], rv1[32];
+          tcgen05_ld_x32(rv0, tmem + 0u + warp_row);
 #pragma unroll 1
-            for (int cg = 0; cg < 8; cg += 2) {
-              tcgen05_ld_x32(rv1, tmem + static_cast<uint32_t>((cg + 1) * 32) + warp_row);
-              asm volatile("tcgen05.wait::ld.sync.aligned;");
-              store_cg_fp32(rv0, cg);
-              if (cg + 2 < 8) {
-                tcgen05_ld_x32(rv0, tmem + static_cast<uint32_t>((cg + 2) * 32) + warp_row);
-              }
-              store_cg_fp32(rv1, cg + 1);
+          for (int cg = 0; cg < 8; cg += 2) {
+            tcgen05_ld_x32(rv1, tmem + static_cast<uint32_t>((cg + 1) * 32) + warp_row);
+            asm volatile("tcgen05.wait::ld.sync.aligned;");
+            scatter_cg_fp32(rv0, cg);
+            if (cg + 2 < 8) {
+              tcgen05_ld_x32(rv0, tmem + static_cast<uint32_t>((cg + 2) * 32) + warp_row);
             }
-            g4_tcgen05_fence_before();
+            scatter_cg_fp32(rv1, cg + 1);
           }
+          g4_tcgen05_fence_before();
         }
-        asm volatile("fence.proxy.async.shared::cta;" : : : "memory");
-        __syncthreads();
-        dsv41_cluster_sync_relaxed();
+      }
+      if (tid == 0) {
+        mbar_wait(mb_dsmem, 0u);
+      }
+      __syncthreads();
 
-        if (tid == 0) {
-          constexpr uint32_t ml_bytes = 4u * 128u;
-          constexpr uint32_t o_bytes = 4u * static_cast<uint32_t>(16 * kChPerPart * 4);
-          const int dp = part ^ 1;
-          uint32_t dst_ml, rem_mb;
-          asm volatile("mapa.shared::cluster.u32 %0, %1, %2;"
-                       : "=r"(dst_ml)
-                       : "r"(smem_u32(&s_ml[part][0])), "r"(dp));
-          asm volatile("mapa.shared::cluster.u32 %0, %1, %2;"
-                       : "=r"(rem_mb)
-                       : "r"(mb_dsmem), "r"(dp));
-          asm volatile(
-              "cp.async.bulk.shared::cluster.shared::cta.mbarrier::complete_tx::bytes "
-              "[%0], [%1], %2, [%3];"
-              :
-              : "r"(dst_ml), "r"(smem_u32(&s_ml[part][0])), "r"(ml_bytes), "r"(rem_mb)
-              : "memory");
-          if (has_work) {
-            uint32_t dst_o;
-            asm volatile("mapa.shared::cluster.u32 %0, %1, %2;"
-                         : "=r"(dst_o)
-                         : "r"(smem_u32(&s_recv[part][0][0])), "r"(dp));
-            asm volatile(
-                "cp.async.bulk.shared::cluster.shared::cta.mbarrier::complete_tx::bytes "
-                "[%0], [%1], %2, [%3];"
-                :
-                : "r"(dst_o), "r"(smem_u32(&s_send[0][0][0])), "r"(o_bytes), "r"(rem_mb)
-                : "memory");
-          }
-          mbar_wait(mb_dsmem, 0u);
+      // Precompute normalized per-part softmax weights once per head (`64` threads) rather than
+      // recomputing `__expf` in every output-chunk iteration.
+      if (tid < 64) {
+        const int gh = tid;
+        const float sink = s_sink[gh];
+        float mx = sink;
+        float2 ml_loc[DSV41_PARTS];
+        float mp_loc[DSV41_PARTS];
+#pragma unroll
+        for (int p = 0; p < DSV41_PARTS; ++p) {
+          ml_loc[p] = s_ml[p][gh];
+          mp_loc[p] = (ml_loc[p].y > 0.0f) ? ml_loc[p].x : -1e30f;
+          mx = fmaxf(mx, mp_loc[p]);
         }
-        __syncthreads();
+        float e_loc[DSV41_PARTS];
+        float denom = __expf(sink - mx);
+#pragma unroll
+        for (int p = 0; p < DSV41_PARTS; ++p) {
+          e_loc[p] = (ml_loc[p].y > 0.0f) ? __expf(mp_loc[p] - mx) : 0.0f;
+          denom += ml_loc[p].y * e_loc[p];
+        }
+        const float inv = 1.0f / denom;
+#pragma unroll
+        for (int p = 0; p < DSV41_PARTS; ++p) {
+          s_w[p][gh] = e_loc[p] * inv;
+        }
+      }
+      __syncthreads();
 
-        constexpr int total_chunks = 64 * kCh16PerPart;
-        const int ch_off = part * kChPerPart;
-        const int sc_off = part * (kChPerPart / 32);
-        if (warp < 12) {
-          for (int idx = tid; idx < total_chunks; idx += 384) {
-            const int gh = idx >> kCh16Shift;
-            const int c16 = idx & (kCh16PerPart - 1);
-            float2 ml[DSV41_PARTS];
-            float mp[DSV41_PARTS];
-            const float sink = s_sink[gh];
-            float mx = sink;
+      constexpr int total_chunks = 64 * kCh16PerPart;
+      const int ch_off = part * kChPerPart;
+      const int sc_off = part * (kChPerPart / 32);
+      if (warp < 12) {
+        for (int idx = tid; idx < total_chunks; idx += 384) {
+          const int gh = idx >> kCh16Shift;
+          const int c16 = idx & (kCh16PerPart - 1);
+          float a[16] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                         0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+          const int c4_base = c16 * 4;
 #pragma unroll
-            for (int p = 0; p < DSV41_PARTS; ++p) {
-              ml[p] = s_ml[p][gh];
-              mp[p] = (ml[p].y > 0.0f) ? ml[p].x : -1e30f;
-              mx = fmaxf(mx, mp[p]);
-            }
-            float w[DSV41_PARTS];
-            float denom = __expf(sink - mx);
+          for (int p = 0; p < DSV41_PARTS; ++p) {
+            const float wp = s_w[p][gh];
+            if (wp != 0.0f) {
 #pragma unroll
-            for (int p = 0; p < DSV41_PARTS; ++p) {
-              w[p] = (ml[p].y > 0.0f) ? __expf(mp[p] - mx) : 0.0f;
-              denom += ml[p].y * w[p];
-            }
-            const float inv = 1.0f / denom;
-            float a[16] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
-                           0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-            const int c4_base = c16 * 4;
-#pragma unroll
-            for (int p = 0; p < DSV41_PARTS; ++p) {
-              if (w[p] != 0.0f) {
-#pragma unroll
-                for (int q = 0; q < 4; ++q) {
-                  const float4 v = s_recv[p][gh][dsv41_sw_f4(gh, c4_base + q)];
-                  a[4 * q + 0] += v.x * w[p];
-                  a[4 * q + 1] += v.y * w[p];
-                  a[4 * q + 2] += v.z * w[p];
-                  a[4 * q + 3] += v.w * w[p];
-                }
+              for (int q = 0; q < 4; ++q) {
+                const float4 v = s_recv[p][gh][dsv41_sw_f4(gh, c4_base + q)];
+                a[4 * q + 0] = fmaf(v.x, wp, a[4 * q + 0]);
+                a[4 * q + 1] = fmaf(v.y, wp, a[4 * q + 1]);
+                a[4 * q + 2] = fmaf(v.z, wp, a[4 * q + 2]);
+                a[4 * q + 3] = fmaf(v.w, wp, a[4 * q + 3]);
               }
             }
-            float2 f[8];
+          }
+          float2 f[8];
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            f[j] = __bfloat1622float2(__floats2bfloat162_rn(a[2 * j], a[2 * j + 1]));
+          }
+          if (part == (DSV41_PARTS - 1) && c16 >= kRopeStartC16) {
+            const int pb = (c16 - kRopeStartC16) * 8;
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-              f[j] = __bfloat1622float2(__floats2bfloat162_rn(a[2 * j] * inv, a[2 * j + 1] * inv));
+              const float c = s_cos[0][pb + j];
+              const float ns = s_sin[0][pb + j];
+              f[j] = __bfloat1622float2(
+                  __floats2bfloat162_rn(f[j].x * c - f[j].y * ns, f[j].x * ns + f[j].y * c));
             }
-            if (part == (DSV41_PARTS - 1) && c16 >= kRopeStartC16) {
-              const int pb = (c16 - kRopeStartC16) * 8;
+          }
+          float amax = 1e-4f;
 #pragma unroll
-              for (int j = 0; j < 8; ++j) {
-                const float c = s_cos[0][pb + j];
-                const float ns = s_sin[0][pb + j];
-                f[j] = __bfloat1622float2(
-                    __floats2bfloat162_rn(f[j].x * c - f[j].y * ns, f[j].x * ns + f[j].y * c));
-              }
-            }
-            float amax = 1e-4f;
+          for (int j = 0; j < 8; ++j) {
+            amax = fmaxf(amax, fmaxf(fabsf(f[j].x), fabsf(f[j].y)));
+          }
+          amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1, 2));
+          const uint8_t ec = dsv41_e8m0_pow2_ceil(amax * (1.0f / 448.0f));
+          const float inv_sc = dsv41_inv_e8m0(ec);
+          uint32_t pk[4];
 #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-              amax = fmaxf(amax, fmaxf(fabsf(f[j].x), fabsf(f[j].y)));
-            }
-            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1, 2));
-            const uint8_t ec = dsv41_e8m0_pow2_ceil(amax * (1.0f / 448.0f));
-            const float inv_sc = dsv41_inv_e8m0(ec);
-            uint32_t pk[4];
-#pragma unroll
-            for (int q = 0; q < 4; ++q) {
-              pk[q] =
-                  static_cast<uint32_t>(
-                      dsv41_pack_e4m3x2(f[2 * q].x * inv_sc, f[2 * q].y * inv_sc)) |
-                  (static_cast<uint32_t>(
-                       dsv41_pack_e4m3x2(f[2 * q + 1].x * inv_sc, f[2 * q + 1].y * inv_sc))
-                   << 16);
-            }
-            const int64_t head_g = static_cast<int64_t>(tok) * 64 + gh;
-            *reinterpret_cast<uint4*>(out_codes_ptr + head_g * 512 + ch_off + c16 * 16) =
-                make_uint4(pk[0], pk[1], pk[2], pk[3]);
-            if ((c16 & 1) == 0) {
-              out_scales_ptr[head_g * 16 + sc_off + (c16 >> 1)] = ec;
-            }
+          for (int q = 0; q < 4; ++q) {
+            pk[q] =
+                static_cast<uint32_t>(
+                    dsv41_pack_e4m3x2(f[2 * q].x * inv_sc, f[2 * q].y * inv_sc)) |
+                (static_cast<uint32_t>(
+                     dsv41_pack_e4m3x2(f[2 * q + 1].x * inv_sc, f[2 * q + 1].y * inv_sc))
+                 << 16);
+          }
+          const int64_t head_g = static_cast<int64_t>(tok) * 64 + gh;
+          *reinterpret_cast<uint4*>(out_codes_ptr + head_g * 512 + ch_off + c16 * 16) =
+              make_uint4(pk[0], pk[1], pk[2], pk[3]);
+          if ((c16 & 1) == 0) {
+            out_scales_ptr[head_g * 16 + sc_off + (c16 >> 1)] = ec;
           }
         }
       }

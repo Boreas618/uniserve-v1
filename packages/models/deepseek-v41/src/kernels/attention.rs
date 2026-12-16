@@ -695,9 +695,10 @@ fn launch_attend_inv_quant(
         let prededup = if use_g4 && topk == 512 { dedup } else { None };
         let use_h32 = !rope_q && !use_h64 && !use_g4 && !use_lean && heads == 32 && tokens >= 9;
         let parts = if use_h64 {
-            // Keep `h64_k64` on exact FP32 cluster DSMEM (`parts == 2`) rather than FP16
-            // `parts == 4`, which accumulates >0.25 nat drift across 40 layers on DEP4.
-            if (topk == 512 || tokens < 32) && tokens * 2 <= sms {
+            // Both `parts == 2` and `parts == 4` use exact FP32 `st.async` cluster DSMEM.
+            if topk == 512 && tokens * 4 <= sms {
+                4
+            } else if (topk == 512 || tokens < 32) && tokens * 2 <= sms {
                 2
             } else {
                 1

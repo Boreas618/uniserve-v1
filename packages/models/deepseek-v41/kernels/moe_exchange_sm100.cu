@@ -101,6 +101,14 @@ __device__ __forceinline__ float4 ld_global_f4(const void* ptr) {
   return v;
 }
 
+__device__ __forceinline__ float4 ld_global_f4_cs(const void* ptr) {
+  float4 v;
+  asm volatile("ld.global.cs.v4.f32 {%0, %1, %2, %3}, [%4];"
+               : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+               : "l"(ptr));
+  return v;
+}
+
 __device__ __forceinline__ uint8_t dsv41_e8m0_pow2_ceil(float x) {
   uint32_t bits = __float_as_uint(x);
   uint32_t exp = (bits >> 23) & 0xFFu;
@@ -402,13 +410,11 @@ __global__ void __launch_bounds__(320, 2) combine_masked_f32_sm100(
 
   const int64_t n_u4 = hidden >> 3;
   const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
   // Under DEP (`shared_ptr == nullptr && live_ptr != nullptr`), `out_ptr` is `dispatched.sums`
   // (`own->combined`), which `collective::combine` only reads at indices `< live`. Skipping
   // trailing padding rows `[effective .. tokens)` avoids ~80% dead writes on capacity-padded steps.
   const int64_t row_limit = (shared_ptr == nullptr && live_ptr != nullptr) ? effective : tokens;
-
-  __shared__ int32_t s_k[kTop];
-  __shared__ int32_t s_n;
 
   for (int64_t tok = static_cast<int64_t>(blockIdx.x); tok < row_limit;
        tok += static_cast<int64_t>(gridDim.x)) {
@@ -427,25 +433,17 @@ __global__ void __launch_bounds__(320, 2) combine_masked_f32_sm100(
       continue;
     }
 
-    if (tid < 32) {
-      bool hit = false;
-      if (tid < kTop) {
-        const int64_t local_e =
-            static_cast<int64_t>(ld_global_i32(routes_ptr + tok * (2 * kTop) + tid)) - first;
-        hit = (local_e >= 0 && local_e < held);
-      }
-      const uint32_t mask = __ballot_sync(0xFFFFFFFFu, hit);
-      if (hit) {
-        s_k[__popc(mask & ((1u << tid) - 1u))] = tid;
-      }
-      if (tid == 0) {
-        s_n = __popc(mask);
-      }
+    // Zero-SMEM, zero-`__syncthreads()` per-warp route bitmask: each warp reads only `kTop`
+    // (`3`/`6`) L1-broadcast `int32_t` expert ids into a 1-register bitmask `mask`.
+    bool hit = false;
+    if (lane < kTop) {
+      const int64_t local_e =
+          static_cast<int64_t>(ld_global_i32(routes_ptr + tok * (2 * kTop) + lane)) - first;
+      hit = (local_e >= 0 && local_e < held);
     }
-    __syncthreads();
+    const uint32_t mask = __ballot_sync(0xFFFFFFFFu, hit);
 
-    const int n_act = s_n;
-    if (n_act == 0 && shared_ptr == nullptr) {
+    if (mask == 0u && shared_ptr == nullptr) {
       for (int64_t col8 = tid; col8 < n_u4; col8 += 320) {
         const int64_t col = col8 * 8;
         if constexpr (kOutF32) {
@@ -462,8 +460,8 @@ __global__ void __launch_bounds__(320, 2) combine_masked_f32_sm100(
         const int64_t col = col8 * 8;
         float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         if (shared_ptr != nullptr) {
-          const float4 s0 = ld_global_f4(shared_ptr + tok * hidden + col);
-          const float4 s1 = ld_global_f4(shared_ptr + tok * hidden + col + 4);
+          const float4 s0 = ld_global_f4_cs(shared_ptr + tok * hidden + col);
+          const float4 s1 = ld_global_f4_cs(shared_ptr + tok * hidden + col + 4);
           acc[0] = s0.x;
           acc[1] = s0.y;
           acc[2] = s0.z;
@@ -473,10 +471,11 @@ __global__ void __launch_bounds__(320, 2) combine_masked_f32_sm100(
           acc[6] = s1.z;
           acc[7] = s1.w;
         }
-        for (int i = 0; i < n_act; ++i) {
-          const float* row = products_ptr + (tok * kTop + s_k[i]) * hidden + col;
-          const float4 p0 = ld_global_f4(row);
-          const float4 p1 = ld_global_f4(row + 4);
+        for (uint32_t m = mask; m != 0u; m &= (m - 1u)) {
+          const int k = __ffs(static_cast<int>(m)) - 1;
+          const float* row = products_ptr + (tok * kTop + k) * hidden + col;
+          const float4 p0 = ld_global_f4_cs(row);
+          const float4 p1 = ld_global_f4_cs(row + 4);
           acc[0] += p0.x;
           acc[1] += p0.y;
           acc[2] += p0.z;
@@ -501,9 +500,6 @@ __global__ void __launch_bounds__(320, 2) combine_masked_f32_sm100(
               *reinterpret_cast<const uint4*>(packed);
         }
       }
-    }
-    if (tok + static_cast<int64_t>(gridDim.x) < row_limit) {
-      __syncthreads();
     }
   }
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
