@@ -60,7 +60,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
-      HLSE_TOOLS_DIR: ${{ runner.temp }}/hlse-tools
       VERUS_LOGS: artifacts/verification/verus-core
     steps:
       - uses: actions/checkout@v4
@@ -70,11 +69,15 @@ jobs:
       - uses: extractions/setup-just@v2
       - uses: actions/cache@v4
         with:
-          path: ${{ env.HLSE_TOOLS_DIR }}/verus
+          path: ${{ runner.temp }}/hlse-tools/verus
           key: verus-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/verification/scripts/versions.env') }}
-      - run: tools/verification/scripts/install_tools.sh verus
+      - env:
+          HLSE_TOOLS_DIR: ${{ runner.temp }}/hlse-tools
+        run: tools/verification/scripts/install_tools.sh verus
       - run: just verify-manifests
-      - run: just verus-core
+      - env:
+          HLSE_TOOLS_DIR: ${{ runner.temp }}/hlse-tools
+        run: just verus-core
       - name: Summarize Verus verification
         if: always()
         run: |
@@ -93,8 +96,6 @@ jobs:
   tla-sany:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    env:
-      HLSE_TOOLS_DIR: ${{ runner.temp }}/hlse-tools
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -104,11 +105,15 @@ jobs:
       - uses: extractions/setup-just@v2
       - uses: actions/cache@v4
         with:
-          path: ${{ env.HLSE_TOOLS_DIR }}/tla
+          path: ${{ runner.temp }}/hlse-tools/tla
           key: tla-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/verification/scripts/versions.env') }}
-      - run: tools/verification/scripts/install_tools.sh tla
+      - env:
+          HLSE_TOOLS_DIR: ${{ runner.temp }}/hlse-tools
+        run: tools/verification/scripts/install_tools.sh tla
       - run: just verify-manifests
       - name: Parse all TLA+ modules with SANY
+        env:
+          HLSE_TOOLS_DIR: ${{ runner.temp }}/hlse-tools
         run: |
           mkdir -p artifacts/verification
           set -o pipefail
@@ -145,8 +150,6 @@ jobs:
       fail-fast: false
       matrix:
         model: ${{ fromJson(needs.tla-discover.outputs.proof_models) }}
-    env:
-      HLSE_TOOLS_DIR: ${{ runner.temp }}/hlse-tools
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -155,7 +158,7 @@ jobs:
           java-version: "21"
       - uses: actions/cache@v4
         with:
-          path: ${{ env.HLSE_TOOLS_DIR }}/tla
+          path: ${{ runner.temp }}/hlse-tools/tla
           key: tla-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/verification/scripts/versions.env') }}
       - uses: actions/cache@v4
         with:
@@ -163,8 +166,12 @@ jobs:
           key: tlacache-${{ matrix.model }}-${{ hashFiles(format('tools/verification/{0}/**/*.tla', matrix.model)) }}
           restore-keys: |
             tlacache-${{ matrix.model }}-
-      - run: tools/verification/scripts/install_tools.sh tlaps
-      - run: tools/verification/scripts/prove.sh "${{ matrix.model }}"
+      - env:
+          HLSE_TOOLS_DIR: ${{ runner.temp }}/hlse-tools
+        run: tools/verification/scripts/install_tools.sh tlaps
+      - env:
+          HLSE_TOOLS_DIR: ${{ runner.temp }}/hlse-tools
+        run: tools/verification/scripts/prove.sh "${{ matrix.model }}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -183,7 +190,6 @@ jobs:
       matrix:
         model: ${{ fromJson(needs.tla-discover.outputs.suite_models) }}
     env:
-      HLSE_TOOLS_DIR: ${{ runner.temp }}/hlse-tools
       TLC_LOGS: artifacts/verification/${{ matrix.model }}/suite
     steps:
       - uses: actions/checkout@v4
@@ -196,10 +202,14 @@ jobs:
           java-version: "21"
       - uses: actions/cache@v4
         with:
-          path: ${{ env.HLSE_TOOLS_DIR }}/tla
+          path: ${{ runner.temp }}/hlse-tools/tla
           key: tla-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/verification/scripts/versions.env') }}
-      - run: tools/verification/scripts/install_tools.sh tla
-      - run: python3 tools/verification/scripts/runner.py suite-all --exclude-part verus "${{ matrix.model }}"
+      - env:
+          HLSE_TOOLS_DIR: ${{ runner.temp }}/hlse-tools
+        run: tools/verification/scripts/install_tools.sh tla
+      - env:
+          HLSE_TOOLS_DIR: ${{ runner.temp }}/hlse-tools
+        run: python3 tools/verification/scripts/runner.py suite-all --exclude-part verus "${{ matrix.model }}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

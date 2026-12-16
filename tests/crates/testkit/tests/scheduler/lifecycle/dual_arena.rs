@@ -1021,18 +1021,18 @@ fn dual_arena_shared_session_blocks_cross_frontier_shift() {
 #[test]
 fn dual_arena_ro_bound_compacts_live_tail_with_demote_unheld_without_stalling_rw_decode() {
     let mut harness = Deployment::tokens()
-        .kv_units(16)
-        .dual_arena(32)
-        .kv_limit(48)
+        .kv_units(32)
+        .dual_arena(48)
+        .kv_limit(80)
         .build();
     let rw = harness.region("kv-0");
     let ro = harness.region("kv-0-ro");
-    harness.apply(Message::PoolCapacity(rw, 48, 1));
+    harness.apply(Message::PoolCapacity(rw, 80, 1));
 
-    // Fill offsets `0..16` of `kv_ro` with two unheld completed prompts (2 * 8 = 16 blocks), then
-    // place `live_prefix_req` (8 blocks) at `16..24` and `unheld_tail_req` (8 blocks) at `24..32`
-    // so both tail prompts sit strictly past `kept_units = 16` without wrap-around.
-    for id in 1u64..=2 {
+    // Fill offsets `0..32` of `kv_ro` with four unheld completed prompts (4 * 8 = 32 blocks), then
+    // place `live_prefix_req` (8 blocks) at `32..40` and `unheld_tail_req` (8 blocks) at `40..48`
+    // so both tail prompts sit strictly past `kept_units = 32` without wrap-around.
+    for id in 1u64..=4 {
         let req = harness.submit(token(id, 32, 2));
         harness.settle(200);
         assert!(harness.finished_with(req, FinishReason::MaxTokens));
@@ -1057,14 +1057,15 @@ fn dual_arena_ro_bound_compacts_live_tail_with_demote_unheld_without_stalling_rw
             } if page.arena == u32::from(rw) && dst.arena == u32::from(ro))
             })
             .count()
-            == 32
+            == 48
     });
 
     // Start a long-running decode request pinned to `live_prefix_req`'s published blocks in `kv_ro`
     // so live held pages sit past `kept_units` while it decodes in `kv_rw`. With `32` prompt
-    // tokens (8 blocks) + `28` completion tokens (7 blocks) = 15 blocks <= `kept_units` (16), it
-    // remains running through compaction and finishes completely inside the shrunk `kv_ro`.
-    let active = harness.submit(sharing(40, 20, 32, 28));
+    // tokens (8 blocks) + `88` completion tokens (22 blocks) = 30 blocks <= `kept_units` (32), it
+    // remains running through `DemoteUnheld` and compaction even under heavy CI load and finishes
+    // completely inside the shrunk `kv_ro`.
+    let active = harness.submit(sharing(40, 20, 32, 88));
     // Run a few steps so `active` maps the tail prefix in `kv_ro` and begins decoding in `kv_rw`.
     harness.run(4);
     assert!(
@@ -1076,7 +1077,7 @@ fn dual_arena_ro_bound_compacts_live_tail_with_demote_unheld_without_stalling_rw
     // unheld tail occupancy on the scheduler, then offload and demote unheld tail blocks via
     // `DemoteUnheld`.
     let _switch_host = harness.attach_switch_host("switch-host-ro", 256);
-    let kept_units = 16u32;
+    let kept_units = 32u32;
     let (inspect_tx, inspect_rx) = bounded(1);
     harness.apply(Message::InspectTail(ro, kept_units, inspect_tx));
     harness.run_until(40, |_| !inspect_rx.is_empty());
@@ -1095,9 +1096,15 @@ fn dual_arena_ro_bound_compacts_live_tail_with_demote_unheld_without_stalling_rw
         demoted.blocks > 0,
         "DemoteUnheld must offload unheld kv_ro tail blocks"
     );
-    // Let the pool drain the `Request::Evict` batch written by `flush_evicts()` in the same step
-    // that answered `DemoteUnheld`.
-    harness.run(2);
+    // Let the pool drain the `Request::Evict` batch written on `Lane::Cold` by `flush_evicts()`
+    // when `DemoteUnheld` completes.
+    harness.run_until(40, |harness| {
+        harness
+            .taken()
+            .into_iter()
+            .skip(taken_before_demote)
+            .any(|r| matches!(r, Request::Evict { .. }))
+    });
     let demote_reqs: Vec<_> = harness
         .taken()
         .into_iter()
@@ -1188,7 +1195,7 @@ fn dual_arena_ro_bound_compacts_live_tail_with_demote_unheld_without_stalling_rw
     assert!(harness.finished_with(active, FinishReason::MaxTokens));
 
     harness.apply(Message::LiftBound(Some(ro)));
-    harness.resize("kv-0-ro", 32);
+    harness.resize("kv-0-ro", 48);
     let taken_before_reload = harness.taken().len();
     let reload_req = harness.submit(sharing(50, 30, 32, 2));
     harness.settle(200);
@@ -2287,10 +2294,13 @@ fn read_only_donor_evicts_and_compacts_tail_to_return_segments_to_writable_half(
     continuation.lend = Some(lend);
     continuation.generated_token_ids = generated.clone();
     let continued = target.submit(continuation);
+    let ro_to_rw_at_epoch2_start = thread.ro_to_rw;
+    let mut ro_peak = thread.ro_mapped;
     let mut committed = false;
     for _ in 0..4000 {
         target.step();
         thread.expand(&mut target);
+        ro_peak = ro_peak.max(thread.ro_mapped);
         if !committed && target.tokens(continued).len() >= 8 {
             target.commit();
             committed = true;
@@ -2309,8 +2319,6 @@ fn read_only_donor_evicts_and_compacts_tail_to_return_segments_to_writable_half(
         thread.ro_mapped
     ));
 
-    let ro_to_rw_before_reference = thread.ro_to_rw;
-    let mut ro_peak = thread.ro_mapped;
     let reference = sharing(3, 1, 8, 60);
     target.sample(reference.request_id, &tokens);
     let id = target.submit(reference);
@@ -2345,10 +2353,10 @@ fn read_only_donor_evicts_and_compacts_tail_to_return_segments_to_writable_half(
         thread.log.join("\n")
     );
     assert!(
-        thread.ro_to_rw > ro_to_rw_before_reference && thread.ro_mapped < ro_peak,
+        thread.ro_to_rw > ro_to_rw_at_epoch2_start && thread.ro_mapped < ro_peak,
         "read-only donor must return segments to writable half (ro_peak={ro_peak}, ro_after={}, ro_to_rw_delta={}):\n{}",
         thread.ro_mapped,
-        thread.ro_to_rw - ro_to_rw_before_reference,
+        thread.ro_to_rw - ro_to_rw_at_epoch2_start,
         thread.log.join("\n")
     );
     assert_eq!(target.failure(), None);

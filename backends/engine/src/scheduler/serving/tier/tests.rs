@@ -2489,9 +2489,11 @@ fn forget_unlisted_large_catalogue_deduplicates_relists_without_evicts() {
     assert_eq!(sched.serving.contexts().shared_blocks(0).len(), TOTAL);
     assert_eq!(sched.blocks.catalogue.len(), TOTAL);
 
-    // Enqueue two empty `Listing::Shrunk` reconciliations back-to-back (`Pair` posts one
-    // full-ring `List` at a time and releases the second once the first answers).
+    // Enqueue two empty `Listing::Shrunk` reconciliations back-to-back: post the first so it is
+    // in flight and the second sits held behind it (`Pair` posts one full-ring `List` at a time
+    // and releases the second once the first answers; two unposted calls would coalesce into one).
     sched.relist_shrunk();
+    sched.pair.post().unwrap();
     sched.relist_shrunk();
     sched.pair.post().unwrap();
     for _ in 0..2 {

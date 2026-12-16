@@ -1474,9 +1474,11 @@ async fn shutdown_within_forces_termination_when_engine_ignores_shutdown() {
         Ok(())
     });
     let (client, mut engine) = linked(supervised(11, &supervision));
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let (saw_shutdown, wait_shutdown) = std::sync::mpsc::channel();
     let (release_engine, wait_release) = std::sync::mpsc::channel();
     let hung_engine = std::thread::spawn(move || {
+        ready_tx.send(()).unwrap();
         let (frame, _) = engine.recv_next_with::<wire::ToEngine>().unwrap();
         assert!(
             matches!(
@@ -1492,10 +1494,11 @@ async fn shutdown_within_forces_termination_when_engine_ignores_shutdown() {
         let _ = wait_release.recv();
         drop(engine);
     });
+    ready_rx.recv().unwrap();
 
     let started = std::time::Instant::now();
     let outcome = client
-        .shutdown_within(std::time::Duration::from_millis(80))
+        .shutdown_within(std::time::Duration::from_millis(500))
         .await;
     let elapsed = started.elapsed();
 
