@@ -30,6 +30,7 @@
 //! shadow outputs ([`Comparison::lend`]) and, once the reference ran, compares them with what the
 //! reference wrote ([`compare`]).
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use platform::{Lease, PinnedBuffer, Stream};
@@ -134,6 +135,9 @@ pub struct Compared {
 struct Tally {
     /// The paths of the functions the update changed: a call at a path or below one is compared.
     changed: Vec<String>,
+    /// Operator keys skipped for the remainder of this diagnostic forward because the replaced
+    /// generation's kernel rejected the candidate's argument signature before launching any work.
+    skipped: BTreeSet<String>,
     /// Whether a call is being compared: between its [`Comparison::lend`] and its
     /// [`Comparison::compare`].
     comparing: bool,
@@ -151,6 +155,7 @@ struct Tally {
 impl Tally {
     fn begin(&mut self, changed: Vec<String>) {
         self.changed = changed;
+        self.skipped.clear();
         self.comparing = false;
         self.calls = 0;
         self.largest = 0.0;
@@ -160,6 +165,7 @@ impl Tally {
 
     fn compares(&self, key: &str) -> bool {
         !self.comparing
+            && !self.skipped.contains(key)
             && self.changed.iter().any(|path| {
                 key == path
                     || key
@@ -500,6 +506,50 @@ impl Comparison {
         self.tally.record_refusal(refused(format!(
             "the candidate of `{key}` failed: {reason}"
         )));
+    }
+
+    /// Commits the candidate's already-computed shadow outputs back into the real written tensors
+    /// and skips per-operator comparison of `key` for the remainder of this diagnostic forward.
+    ///
+    /// Used when the replaced (kept) generation's kernel at `key` rejects the candidate's argument
+    /// list before launching any GPU work (for example, when a model-internal operator changed its
+    /// argument arity or ABI between generations). Restoring the candidate's valid outputs keeps
+    /// downstream layers numerically intact so every other changed operator on the step is still
+    /// measured and reported cleanly instead of aborting the diagnostic forward.
+    ///
+    /// # Errors
+    ///
+    /// A copy the driver refuses, or a whole-written shadow output with no whole-byte size.
+    pub fn accept_candidate_and_skip(
+        &mut self,
+        key: &str,
+        reason: &str,
+        stream: &Stream,
+    ) -> Result<()> {
+        if self.tally.comparing {
+            for shadow in &self.outputs {
+                if let Some(parts) = &shadow.parts {
+                    part_copies(&shadow.real, &parts.spans, &parts.candidate, false, stream)?;
+                } else {
+                    let bytes = shadow.output.byte_len()?;
+                    drop(platform::copy(
+                        &span(&shadow.real, bytes)?,
+                        &span(&shadow.output, bytes)?,
+                        stream,
+                    )?);
+                }
+            }
+            self.outputs.clear();
+            self.cursor = DIFFERENCES_AREA;
+            self.tally.exit_call();
+        }
+        self.tally.skipped.insert(key.to_owned());
+        tracing::info!(
+            function = key,
+            %reason,
+            "skipping per-operator shadow comparison for changed-signature operator; restoring candidate outputs"
+        );
+        Ok(())
     }
 
     /// Where in the region an area of `bytes` lies, from an [`ALIGNMENT`] boundary, and its
@@ -1177,5 +1227,39 @@ mod tests {
                 worst: Some("op_a".to_owned()),
             }
         );
+    }
+
+    /// Skipping an uncomparable changed-signature operator excludes only that operator for the
+    /// remainder of the diagnostic forward without poisoning `finish()`, while `begin()` resets
+    /// the skipped set for the next forward.
+    #[test]
+    fn skipping_changed_signature_operator_does_not_refuse_or_block_other_operators() {
+        let mut tally = super::Tally::default();
+        tally.begin(vec![
+            "split_q_kv_norm_commit".into(),
+            "attend_rope_inv_quant".into(),
+        ]);
+        assert!(tally.compares("split_q_kv_norm_commit"));
+        assert!(tally.compares("attend_rope_inv_quant"));
+
+        // Mark `split_q_kv_norm_commit` skipped (e.g. 22 vs 21 argument signature change).
+        tally.skipped.insert("split_q_kv_norm_commit".to_owned());
+        assert!(!tally.compares("split_q_kv_norm_commit"));
+        assert!(tally.compares("attend_rope_inv_quant"));
+
+        // Unrelated changed operators continue recording and finish cleanly.
+        tally.record_result("attend_rope_inv_quant", "module", 1, 2048, 0.254);
+        assert_eq!(
+            tally.finish().expect("skipped op must not refuse forward"),
+            super::Compared {
+                calls: 1,
+                largest: 0.254,
+                worst: Some("attend_rope_inv_quant".to_owned()),
+            }
+        );
+
+        // Next diagnostic forward clears `skipped`.
+        tally.begin(vec!["split_q_kv_norm_commit".into()]);
+        assert!(tally.compares("split_q_kv_norm_commit"));
     }
 }

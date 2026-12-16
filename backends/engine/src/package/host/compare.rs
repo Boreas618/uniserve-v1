@@ -20,10 +20,24 @@ pub(crate) type PostCompare = Box<dyn FnOnce() -> Result<(), String>>;
 
 type SavedBuffers = (Vec<(u32, Tensor)>, Vec<(Tensor, Vec<u64>, Tensor)>);
 
+/// Outcome of invoking the replaced (kept) generation's reference kernel for one compared call.
+enum ReplacedOutcome {
+    /// Reference kernel ran cleanly and returned its path.
+    Launched(&'static str),
+    /// No reference kernel is registered at `key` in the replaced generation.
+    Missing,
+    /// Reference kernel rejected the candidate's argument list before launching any GPU work
+    /// (for example, an internal operator whose arity or ABI changed between generations).
+    Incompatible(String),
+}
+
 /// Independent diagnostic comparison state shared between `sanitizer::CompareHook` and [`Runtime`].
 #[derive(Default)]
 pub(crate) struct Compare {
     active: AtomicBool,
+    /// Whether the most recent `restore_compare` rolled back overwritten state-field pages on the
+    /// arena (so restoring only `Comparison.outputs` would not reinstate candidate state writes).
+    restored_state: AtomicBool,
     replaced: Mutex<Option<Weak<dyn Replaced>>>,
     scratch: Mutex<SavedBuffers>,
     /// The calls a profile run is recording now, innermost last
@@ -53,6 +67,7 @@ impl Compare {
     pub(crate) fn with_replaced(replaced: Option<Weak<dyn Replaced>>) -> Self {
         Self {
             active: AtomicBool::new(false),
+            restored_state: AtomicBool::new(false),
             replaced: Mutex::new(replaced),
             scratch: Mutex::new((Vec::new(), Vec::new())),
             recorded: Mutex::new(Vec::new()),
@@ -79,6 +94,7 @@ impl Compare {
 
     pub(crate) fn clear(&self) {
         self.active.store(false, Ordering::Relaxed);
+        self.restored_state.store(false, Ordering::Relaxed);
         let mut scratch = lock(&self.scratch);
         scratch.0.clear();
         scratch.1.clear();
@@ -204,9 +220,9 @@ impl Compare {
         handles: &mut Handles<ObjectEntry>,
         key: &str,
         arguments: &[Argument],
-    ) -> Result<Option<&'static str>, String> {
+    ) -> Result<ReplacedOutcome, String> {
         let Some(replaced) = self.upgrade_replaced() else {
-            return Ok(None);
+            return Ok(ReplacedOutcome::Missing);
         };
         let step = runtime.lent_step();
         struct KeepGuard(bool);
@@ -219,14 +235,20 @@ impl Compare {
         }
         ::ops::comparison::keep(true).map_err(|error| error.to_string())?;
         let mut keep = KeepGuard(true);
-        let mut launched = runtime.launched_count();
+        let before = runtime.launched_count();
+        let mut launched = before;
         let outcome = replaced.launch_reference(key, arguments, handles, &mut launched, &step);
         while runtime.launched_count() < launched {
             runtime.record_launch();
         }
         keep.0 = false;
         ::ops::comparison::keep(false).map_err(|error| error.to_string())?;
-        outcome
+        match outcome {
+            Ok(Some(reference)) => Ok(ReplacedOutcome::Launched(reference)),
+            Ok(None) => Ok(ReplacedOutcome::Missing),
+            Err(reason) if launched == before => Ok(ReplacedOutcome::Incompatible(reason)),
+            Err(reason) => Err(reason),
+        }
     }
 
     pub(crate) fn lend_compare(
@@ -324,6 +346,8 @@ impl Compare {
             )
         };
 
+        self.restored_state
+            .store(!saved.is_empty(), Ordering::Relaxed);
         if !saved.is_empty() {
             match ::ops::comparison::current() {
                 Some((_, stream)) => {
@@ -378,11 +402,12 @@ impl Compare {
         let (comparison, _) = ::ops::comparison::current()
             .ok_or_else(|| "a call is compared outside a diagnostic forward".to_owned())?;
 
-        if self
-            .launch_replaced(runtime, handles, key, arguments)?
-            .is_none()
-        {
-            return Err(format!("no replaced reference kernel covers `{key}`"));
+        match self.launch_replaced(runtime, handles, key, arguments)? {
+            ReplacedOutcome::Launched(_) => {}
+            ReplacedOutcome::Missing => {
+                return Err(format!("no replaced reference kernel covers `{key}`"));
+            }
+            ReplacedOutcome::Incompatible(ref_err) => return Err(ref_err),
         }
         ::ops::comparison::lock(&comparison).refuse(key, reason);
         Ok(())
@@ -411,17 +436,28 @@ impl Compare {
             .ok_or_else(|| "a call is compared outside a diagnostic forward".to_owned())?;
         let written = &runtime.outputs(handles, written);
 
-        let Some(reference) = self.launch_replaced(runtime, handles, key, arguments)? else {
-            return Err(format!("no replaced reference kernel covers `{key}`"));
-        };
-        prepare_compare_written(
-            runtime,
-            handles,
-            key,
-            reference,
-            written,
-            &(comparison, stream),
-        )
+        match self.launch_replaced(runtime, handles, key, arguments)? {
+            ReplacedOutcome::Launched(reference) => prepare_compare_written(
+                runtime,
+                handles,
+                key,
+                reference,
+                written,
+                &(comparison, stream),
+            ),
+            ReplacedOutcome::Incompatible(reason)
+                if !self.restored_state.load(Ordering::Relaxed) =>
+            {
+                let key = key.to_owned();
+                Ok(Box::new(move || {
+                    ::ops::comparison::lock(&comparison)
+                        .accept_candidate_and_skip(&key, &reason, &stream)
+                        .map_err(|error| error.to_string())
+                }))
+            }
+            ReplacedOutcome::Incompatible(reason) => Err(reason),
+            ReplacedOutcome::Missing => Err(format!("no replaced reference kernel covers `{key}`")),
+        }
     }
 
     pub(crate) fn rerun_call(
@@ -937,4 +973,105 @@ fn prepare_compare_written(
         ::ops::comparison::compare(&comparison, &key, &reference, &references, &stream)
             .map_err(|error| error.to_string())
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::package::host::{Files, Step};
+
+    struct StubReplaced {
+        launch_before_error: bool,
+    }
+
+    impl Replaced for StubReplaced {
+        fn has_reference(&self, key: &str) -> bool {
+            key == "split_q_kv_norm_commit" || key == "attend_rope_inv_quant"
+        }
+
+        fn launch_reference(
+            &self,
+            key: &str,
+            _arguments: &[Argument],
+            _tensors: &mut Handles<ObjectEntry>,
+            launched: &mut u64,
+            _step: &Step,
+        ) -> Result<Option<&'static str>, String> {
+            if self.launch_before_error {
+                *launched += 1;
+                return Err(format!("`{key}` faulted after launching GPU work"));
+            }
+            Err(format!("`{key}` takes 22 arguments, and the list holds 21"))
+        }
+    }
+
+    struct NoopPackages;
+    impl ::ops::Packages for NoopPackages {
+        fn launch(
+            &self,
+            key: &str,
+            _arguments: &[::ops::Argument<'_>],
+            _extents: Option<&dyn ::ops::Extents>,
+        ) -> ::ops::Result<String> {
+            Err(::ops::Error::Unsupported {
+                operation: "noop",
+                reason: key.to_owned(),
+            })
+        }
+    }
+
+    /// Regression for `#1727`: when a replaced (kept) operator rejects the candidate's arguments
+    /// before launching any GPU kernel (`launched == before`, e.g. `split_q_kv_norm_commit` 22 vs
+    /// 21 arguments), `launch_replaced` classifies it as `ReplacedOutcome::Incompatible` (enabling
+    /// candidate output restoration and skip) rather than aborting the diagnostic forward; a fault
+    /// after launching GPU work (`launched > before`) still propagates `Err`.
+    #[test]
+    fn launch_replaced_classifies_pre_launch_arity_mismatch_vs_post_launch_fault() {
+        let comparison = Arc::new(Mutex::new(::ops::Comparison::new(platform::Lease::empty())));
+        ::ops::comparison::lock(&comparison).begin(
+            vec![
+                "split_q_kv_norm_commit".to_owned(),
+                "attend_rope_inv_quant".to_owned(),
+            ],
+            Arc::new(::ops::Generation::new(0)),
+            Arc::new(NoopPackages),
+        );
+
+        let ctx = ::ops::Context::meta(None);
+        ctx.set_comparison(Some(Arc::clone(&comparison)));
+        let _guard = ctx.enter();
+
+        let mut handles = Handles::new();
+        let mut runtime = Runtime::new(Files::default());
+
+        let arity_replaced: Arc<dyn Replaced> = Arc::new(StubReplaced {
+            launch_before_error: false,
+        });
+        let compare_arity = Compare::with_replaced(Some(Arc::downgrade(&arity_replaced)));
+        let outcome = compare_arity
+            .launch_replaced(&mut runtime, &mut handles, "split_q_kv_norm_commit", &[])
+            .expect("pre-launch signature mismatch must return Ok(Incompatible)");
+        assert!(
+            matches!(outcome, ReplacedOutcome::Incompatible(ref msg) if msg.contains("takes 22 arguments")),
+            "expected Incompatible arity mismatch, got unexpected outcome"
+        );
+
+        let fault_replaced: Arc<dyn Replaced> = Arc::new(StubReplaced {
+            launch_before_error: true,
+        });
+        let compare_fault = Compare::with_replaced(Some(Arc::downgrade(&fault_replaced)));
+        let err = match compare_fault.launch_replaced(
+            &mut runtime,
+            &mut handles,
+            "attend_rope_inv_quant",
+            &[],
+        ) {
+            Ok(_) => panic!("post-launch fault must propagate Err"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("faulted after launching GPU work"),
+            "unexpected error: {err}"
+        );
+    }
 }
