@@ -1969,9 +1969,9 @@ impl Scheduler {
 
     /// Whether any unshared dual-arena immutable donor (`kv_ro`) on group `index` that sits above
     /// its single-segment floor is currently running a `BoundMode::Compact` shrink or is
-    /// `DonorPinned` while a transient `Store`/`Clone` copy or same-epoch P/D standing handoff
-    /// lend reading it drains (whose completion emits deterministic `DonorFreed` and
-    /// `WakeShortage` wakeups).
+    /// `DonorPinned` while a transient `Store`/`Clone` copy, an active cross-arena `Publish` move
+    /// targeting `kv_ro`'s held tail, or a same-epoch P/D standing handoff lend reading it drains
+    /// (whose completion emits deterministic `DonorFreed` and `WakeShortage` wakeups).
     ///
     /// Keeps `alone` shortage checks from prematurely refusing a request that fits in the dual
     /// arena's reach while a transient `kv_ro` pin is actively draining, without masking genuinely
@@ -2017,6 +2017,11 @@ impl Scheduler {
             if !self.arenas.expand.donor_pinned(ro) {
                 continue;
             }
+            let held_bound = self
+                .arenas
+                .compact_held
+                .get(&ro)
+                .map_or(0, |&(bound_bytes, _)| bound_bytes);
             if store_bytes
                 || has_handoff_lend
                 || self
@@ -2025,6 +2030,10 @@ impl Scheduler {
                     .values()
                     .any(|&(gid, c, _)| gid == group_id && c == class)
                 || self.blocks.cloning.values().any(|&(_, c, _, _)| c == class)
+                || self
+                    .arenas
+                    .in_flight_publishes
+                    .has_pending_past(ro, held_bound)
             {
                 return true;
             }

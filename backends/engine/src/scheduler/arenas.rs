@@ -1,7 +1,7 @@
 //! Context layout metadata, arena sizing, dual-arena expansion policy, mapped-segment ceilings,
 //! and resize/bound tracking.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crossbeam_channel::Sender;
 use hlse_core::Machine as _;
@@ -44,6 +44,201 @@ pub(super) struct PendingTarget {
     pub(super) reply: Option<ResizeReply>,
     /// Ensures at most one automatic `Request::Lease` re-acquisition on `Cause::Class` refusal.
     pub(super) lease_retried: bool,
+    /// Monotonic submission sequence number for pairing post-`Moved` `SetTarget` completions
+    /// against [`InFlightPublishes`].
+    pub(super) seq: u64,
+}
+
+/// One live cross-arena `Publish` (`kv_rw -> kv_ro`) move (`Completion::Move` with
+/// `src.arena != dst.arena`) tracked from emission until its destination page settles in
+/// `BufferPool` (`Completion::Fixed(false)` / `Completion::Freed` / `Completion::Undone`, or a
+/// post-`Moved` `Completion::Fixed(true)` when another session pins the destination).
+#[derive(Debug, Clone)]
+pub(super) struct InFlightPublish {
+    pub(super) dst: runtime::Page,
+    pub(super) worker_done: bool,
+    pub(super) deferred_until: BTreeMap<runtime::GroupId, u64>,
+    pub(super) settled_by_target_seq: Option<u64>,
+    pub(super) resized_after_moved: bool,
+}
+
+/// O(1)-indexed tracker of live cross-arena `Publish` moves (`kv_rw -> kv_ro`), keyed by move
+/// `id` and destination `(arena, offset)`.
+///
+/// Allows [`BoundMode::Compact`] and [`Scheduler::dual_donor_releasing_for_group`] to see
+/// in-flight cross-arena publish moves (including moves started before `begin_bound` or from
+/// `Request::Load` / `retry_unpublished`), expedite non-urgent carriers, and distinguish active
+/// local GPU moves from moves parked in `BufferPool` `held_ends` behind external drain lends.
+#[derive(Default)]
+pub(super) struct InFlightPublishes {
+    by_id: HashMap<u64, InFlightPublish>,
+    by_dst: HashMap<(u32, u64), u64>,
+}
+
+impl InFlightPublishes {
+    pub(super) fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
+    }
+
+    pub(super) fn insert(&mut self, id: u64, dst: runtime::Page) {
+        if let Some(prev) = self.by_id.remove(&id) {
+            self.by_dst.remove(&(prev.dst.arena, prev.dst.offset));
+        }
+        if let Some(prev_id) = self.by_dst.insert((dst.arena, dst.offset), id)
+            && prev_id != id
+        {
+            self.by_id.remove(&prev_id);
+        }
+        self.by_id.insert(
+            id,
+            InFlightPublish {
+                dst,
+                worker_done: false,
+                deferred_until: BTreeMap::new(),
+                settled_by_target_seq: None,
+                resized_after_moved: false,
+            },
+        );
+    }
+
+    pub(super) fn remove_by_dst(&mut self, arena: u32, offset: u64) -> Option<InFlightPublish> {
+        let id = self.by_dst.remove(&(arena, offset))?;
+        self.by_id.remove(&id)
+    }
+
+    /// Removes a tracked publish on `Completion::Fixed { fixed: true }` only after the worker
+    /// already returned `Request::Moved` (`worker_done == true`), which occurs when `BufferPool`
+    /// finished the move and re-stated `fixed = true` because another session pins the page.
+    pub(super) fn remove_if_worker_done_by_dst(&mut self, arena: u32, offset: u64) -> bool {
+        let Some(&id) = self.by_dst.get(&(arena, offset)) else {
+            return false;
+        };
+        if self.by_id.get(&id).is_some_and(|entry| entry.worker_done) {
+            self.by_dst.remove(&(arena, offset));
+            self.by_id.remove(&id);
+            return true;
+        }
+        false
+    }
+
+    /// Marks cross-arena publish `id` as finished on the GPU worker (`Request::Moved { id, after }`)
+    /// and records any unreturned `after` batch stamps, returning its destination page if tracked.
+    pub(super) fn note_moved(
+        &mut self,
+        id: u64,
+        pending_after: &[(runtime::GroupId, u64)],
+    ) -> Option<runtime::Page> {
+        let entry = self.by_id.get_mut(&id)?;
+        entry.worker_done = true;
+        for &(group, stamp) in pending_after {
+            entry
+                .deferred_until
+                .entry(group)
+                .and_modify(|cur| *cur = (*cur).max(stamp))
+                .or_insert(stamp);
+        }
+        Some(entry.dst)
+    }
+
+    /// Clears satisfied `deferred_until` batch stamps on `group` once `returned` advances, returning
+    /// the destination pages of any tracked publishes whose last deferred stamp just cleared.
+    pub(super) fn clear_deferred_retires(
+        &mut self,
+        group: runtime::GroupId,
+        returned: u64,
+    ) -> Vec<runtime::Page> {
+        let mut ready = Vec::new();
+        for entry in self.by_id.values_mut() {
+            if entry
+                .deferred_until
+                .get(&group)
+                .is_some_and(|&stamp| returned >= stamp)
+            {
+                entry.deferred_until.remove(&group);
+                if entry.worker_done && entry.deferred_until.is_empty() {
+                    ready.push(entry.dst);
+                }
+            }
+        }
+        ready
+    }
+
+    /// Records `seq` on every tracked publish targeting `arena` that was already worker-complete
+    /// with all deferred stamps returned when `Request::SetTarget` (`seq`) was submitted.
+    pub(super) fn note_target_submitted(&mut self, arena: u32, seq: u64) {
+        for entry in self.by_id.values_mut() {
+            if entry.dst.arena == arena
+                && entry.worker_done
+                && entry.deferred_until.is_empty()
+                && entry.settled_by_target_seq.is_none()
+            {
+                entry.settled_by_target_seq = Some(seq);
+            }
+        }
+    }
+
+    /// Marks tracked publishes on `arena` whose post-`Moved` `SetTarget` (`<= seq`) completed
+    /// without unfixing the destination first, proving `Request::Moved` was parked in `held_ends`.
+    pub(super) fn mark_resized_through(&mut self, arena: u32, seq: u64) {
+        for entry in self.by_id.values_mut() {
+            if entry.dst.arena == arena
+                && entry
+                    .settled_by_target_seq
+                    .is_some_and(|settled_seq| settled_seq <= seq)
+            {
+                entry.resized_after_moved = true;
+            }
+        }
+    }
+
+    /// Whether any cross-arena publish targeting `arena` past `bytes` has not yet been proved
+    /// parked in `held_ends` by a post-`Moved` `SetTarget`.
+    pub(super) fn has_pending_past(&self, arena: u32, bytes: u64) -> bool {
+        self.by_id.values().any(|entry| {
+            entry.dst.arena == arena
+                && entry.dst.offset.saturating_add(entry.dst.bytes) > bytes
+                && !entry.resized_after_moved
+        })
+    }
+
+    /// Whether any cross-arena publish targeting `arena` past `bytes` is still executing on (or
+    /// queued for) a GPU worker (`!worker_done`).
+    pub(super) fn has_worker_pending_past(&self, arena: u32, bytes: u64) -> bool {
+        self.by_id.values().any(|entry| {
+            entry.dst.arena == arena
+                && entry.dst.offset.saturating_add(entry.dst.bytes) > bytes
+                && !entry.worker_done
+        })
+    }
+
+    /// Prunes tracked publishes on arenas matching `arena_filter` whose destination page is no
+    /// longer present in an authoritative `Completion::Upcall { held: Some(held), .. }` snapshot.
+    pub(super) fn prune_absent_held(
+        &mut self,
+        arena_filter: impl Fn(u32) -> bool,
+        held: &[runtime::Page],
+    ) {
+        if self.by_id.is_empty() {
+            return;
+        }
+        let present: HashSet<(u32, u64)> =
+            held.iter().map(|page| (page.arena, page.offset)).collect();
+        let stale: Vec<(u64, (u32, u64))> = self
+            .by_id
+            .iter()
+            .filter_map(|(&id, entry)| {
+                (arena_filter(entry.dst.arena)
+                    && !present.contains(&(entry.dst.arena, entry.dst.offset)))
+                .then_some((id, (entry.dst.arena, entry.dst.offset)))
+            })
+            .collect();
+        for (id, dst_key) in stale {
+            self.by_id.remove(&id);
+            if self.by_dst.get(&dst_key) == Some(&id) {
+                self.by_dst.remove(&dst_key);
+            }
+        }
+    }
 }
 
 /// Owns the session's context/region layout metadata, mapped-segment ceilings, dual-arena
@@ -95,6 +290,11 @@ pub(super) struct ArenaState {
     pub(super) ro_releasing_owners: HashMap<storage::runtime::OwnerId, usize>,
     /// Each `SetTarget` the pool has not answered, in submission FIFO order.
     pub(super) resizing: Vec<PendingTarget>,
+    /// Next monotonic sequence number assigned to a submitted `PendingTarget`.
+    pub(super) next_target_seq: u64,
+    /// Live cross-arena `Publish` (`kv_rw -> kv_ro`) moves tracked from `Completion::Move` until
+    /// their destination page unfixes or frees in `BufferPool`.
+    pub(super) in_flight_publishes: InFlightPublishes,
     /// Bounds the scheduler waits for its regions to reach (`Message::Bound`), one per arena.
     pub(super) bounds: Vec<Bound>,
     /// Byte intervals `[start, end)` per arena where a release plan of the leaving epoch keeps its
@@ -317,6 +517,8 @@ impl ArenaState {
             compact_held: HashMap::new(),
             ro_releasing_owners: HashMap::new(),
             resizing: Vec::new(),
+            next_target_seq: 1,
+            in_flight_publishes: InFlightPublishes::default(),
             bounds: Vec::new(),
             fences: HashMap::new(),
             fenced_keys: HashMap::new(),
@@ -1234,6 +1436,11 @@ impl Scheduler {
 
     /// Submits declarative `SetTarget { arena, bytes }` to the pool.
     pub(super) fn submit_target(&mut self, arena: u32, bytes: u64, reply: Option<ResizeReply>) {
+        let seq = self.arenas.next_target_seq;
+        self.arenas.next_target_seq = self.arenas.next_target_seq.saturating_add(1);
+        self.arenas
+            .in_flight_publishes
+            .note_target_submitted(arena, seq);
         self.pair
             .submit(runtime::Request::SetTarget { arena, bytes });
         self.arenas.resizing.push(PendingTarget {
@@ -1241,6 +1448,7 @@ impl Scheduler {
             asked: bytes,
             reply,
             lease_retried: false,
+            seq,
         });
         if let Err(error) = self.arenas.expand_take_if_dual(
             arena,
@@ -1374,6 +1582,9 @@ impl Scheduler {
             self.respond_to_drain();
             self.give_back();
         }
+        self.arenas
+            .in_flight_publishes
+            .mark_resized_through(arena, pending.seq);
         self.bound_resized(arena, cur_bytes);
     }
 
@@ -1440,6 +1651,11 @@ impl Scheduler {
             .iter()
             .position(|entry| entry.arena == arena)
             .map(|position| self.arenas.resizing.remove(position));
+        if let Some(seq) = pending.as_ref().map(|entry| entry.seq) {
+            self.arenas
+                .in_flight_publishes
+                .mark_resized_through(arena, seq);
+        }
         let still_resizing = self.resizing(arena);
         let was_expanding = self.arenas.is_expanding(arena);
         if let Err(error) = self.arenas.expand_take_if_dual(

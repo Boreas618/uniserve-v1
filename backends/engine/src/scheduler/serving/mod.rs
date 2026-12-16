@@ -2652,6 +2652,23 @@ impl Scheduler {
                 let migrate_instance = (migrate && demands.is_empty())
                     .then(|| self.allocator.upcall_instance(arena, &demands, &held))
                     .flatten();
+                if let Some(ref held_pages) = held
+                    && !self.arenas.in_flight_publishes.is_empty()
+                {
+                    if let Some(target_arena) = arena {
+                        self.arenas
+                            .in_flight_publishes
+                            .prune_absent_held(|dst_arena| dst_arena == target_arena, held_pages);
+                    } else if let Some(inst) =
+                        self.allocator.upcall_instance(arena, &demands, &held)
+                    {
+                        let allocator = &self.allocator;
+                        self.arenas.in_flight_publishes.prune_absent_held(
+                            |dst_arena| allocator.arena_in_instance(dst_arena, inst),
+                            held_pages,
+                        );
+                    }
+                }
                 // An empty periodic `migrate(&[])` that moves nothing is answered without
                 // snapshotting all request records and indexing owners on every step completion.
                 let answers = if migrate
@@ -2765,7 +2782,7 @@ impl Scheduler {
                 return;
             }
             Completion::Move { id, page, to, .. } => self.allocator.moving(&page, &to).map(|()| {
-                self.note_compact_move(id, &page, &to);
+                self.note_compact_move(id, &page, &to, true);
                 Vec::new()
             }),
             // Zero-copy duplicate repoint targets an already-resident shared page (no freshly
@@ -2773,13 +2790,16 @@ impl Scheduler {
             // repoints for active bounds just like `Completion::Move`, while the accompanying
             // `Completion::Fixed` fixes `page` until `Completion::Freed` returns it.
             Completion::Repoint { id, page, to, .. } => {
-                self.note_compact_move(id, &page, &runtime::Location::Page(to));
+                self.note_compact_move(id, &page, &runtime::Location::Page(to), false);
                 Ok(Vec::new())
             }
             // The pool states places fixed before the question that follows them on the same
             // completion queue, which the loop reads in order: the allocator answers that
             // question knowing them.
-            Completion::Fixed { pages, fixed } => self.allocator.fixed(&pages, fixed),
+            Completion::Fixed { pages, fixed } => {
+                self.handle_fixed(&pages, fixed);
+                return;
+            }
             // A lend ended at its importer's return (or its transfer to the importing session).
             // The pool freed the lent owner's pages or published them as cached blocks: none is
             // the owner's any more.
@@ -2831,6 +2851,59 @@ impl Scheduler {
         self.wake_short_imports();
     }
 
+    /// Applies `Completion::Fixed { pages, fixed }` to the allocator and, when tail pages unfix
+    /// (`fixed == false`, e.g. a cross-arena `Publish` destination transitioning from
+    /// `Hold::Moving` to evictable `Hold::Live`), clears matching [`InFlightPublishes`] entries,
+    /// wakes `DualExpandPolicy` via [`Self::expand_donor_freed`] for pinned `kv_ro` donors whose
+    /// `compact_held` tail just unfixed, and wakes active bounds covering those tail pages.
+    pub(super) fn handle_fixed(&mut self, pages: &[runtime::Page], fixed: bool) {
+        let answers = match self.allocator.fixed(pages, fixed) {
+            Ok(answers) => answers,
+            Err(fault) => {
+                self.fail(Error::Schedule(fault));
+                return;
+            }
+        };
+        for answer in answers {
+            self.pair.submit(answer);
+        }
+        if pages.is_empty() {
+            return;
+        }
+        if fixed {
+            for page in pages {
+                self.arenas
+                    .in_flight_publishes
+                    .remove_if_worker_done_by_dst(page.arena, page.offset);
+            }
+            return;
+        }
+        let mut unfixed_ro_arenas: Vec<u32> = Vec::new();
+        for page in pages {
+            self.arenas
+                .in_flight_publishes
+                .remove_by_dst(page.arena, page.offset);
+            if self
+                .dual_pair(page.arena)
+                .is_some_and(|(_, ro)| ro == page.arena)
+                && self
+                    .arenas
+                    .compact_held
+                    .get(&page.arena)
+                    .is_some_and(|&(bound_bytes, _)| {
+                        page.offset.saturating_add(page.bytes) > bound_bytes
+                    })
+                && !unfixed_ro_arenas.contains(&page.arena)
+            {
+                unfixed_ro_arenas.push(page.arena);
+            }
+        }
+        for ro in unfixed_ro_arenas {
+            self.expand_donor_freed(ro);
+        }
+        self.note_bounds_unfixed(pages);
+    }
+
     /// Returns unused tentative pages (`Completion::Undone`) from a failed or unstarted
     /// allocation answer (or failed move destination) back to the slab allocator without
     /// treating them as newly freed held capacity.
@@ -2842,6 +2915,11 @@ impl Scheduler {
     /// (`ControlInput::DrainFreedPages`), preventing self-exciting `Grow -> Shortage -> Undone ->
     /// WakeShortage` livelocks.
     pub(super) fn handle_undone(&mut self, pages: &[runtime::Page]) {
+        for page in pages {
+            self.arenas
+                .in_flight_publishes
+                .remove_by_dst(page.arena, page.offset);
+        }
         let answers = self.allocator.freed(pages);
         self.note_compact_freed(pages);
         self.approach_bounds(Some(pages));
@@ -2861,6 +2939,11 @@ impl Scheduler {
     /// into the native slab allocator (or custom WASM fallback), followed by a single `give_back`
     /// and `approach_bounds` pass.
     pub(super) fn handle_freed(&mut self, pages: &[runtime::Page]) {
+        for page in pages {
+            self.arenas
+                .in_flight_publishes
+                .remove_by_dst(page.arena, page.offset);
+        }
         let answers = self.allocator.freed(pages);
         // The freed places count in the allocator's room from now on, so the page reserve's
         // evictions on their way back count them no more.

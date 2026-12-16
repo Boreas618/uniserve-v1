@@ -795,6 +795,11 @@ impl Scheduler {
         } else {
             0
         };
+        let waiting_lends = if is_compact {
+            self.standing_handoff_lends_for_arena(arena)
+        } else {
+            BTreeSet::new()
+        };
         self.arenas.bounds.push(Bound {
             arena,
             bytes,
@@ -819,7 +824,7 @@ impl Scheduler {
             move_readers: HashSet::new(),
             move_clones: HashSet::new(),
             awaited_lends: false,
-            waiting_lends: BTreeSet::new(),
+            waiting_lends,
             lend_returned: false,
         });
         self.sync_expand_bound(arena);
@@ -1441,7 +1446,7 @@ impl Scheduler {
             || !bound.moving.is_empty()
             || !bound.move_readers.is_empty()
             || !bound.move_clones.is_empty()
-            || (!bound.waiting_lends.is_empty() && !bound.lend_returned)
+            || (!bound.is_compact() && !bound.waiting_lends.is_empty() && !bound.lend_returned)
             || self
                 .pair
                 .has_intra_arena_moves_past(bound.arena, bound.bytes)
@@ -1543,12 +1548,16 @@ impl Scheduler {
     }
 
     /// Clears satisfied deferred retire stamps on `group` once `returned` advances, waking only
-    /// the bounds whose own deferred stamps just drained.
+    /// the bounds whose own deferred stamps (or tracked cross-arena tail publishes) just drained.
     pub(in crate::scheduler) fn clear_bound_deferred_retires(
         &mut self,
         group: runtime::GroupId,
         returned: u64,
     ) {
+        let ready_publishes = self
+            .arenas
+            .in_flight_publishes
+            .clear_deferred_retires(group, returned);
         if self.arenas.bounds.is_empty() {
             return;
         }
@@ -1568,11 +1577,18 @@ impl Scheduler {
             if cleared_compact {
                 bound.compact_retiring_until.remove(&group);
             }
-            if (cleared_deferred || cleared_compact)
+            let cleared_publish = bound.compact.is_some()
+                && ready_publishes.iter().any(|dst| {
+                    dst.arena == bound.arena && dst.offset.saturating_add(dst.bytes) > bound.bytes
+                });
+            if ((cleared_deferred || cleared_compact)
                 && bound.deferred_until.is_empty()
                 && bound.moving.is_empty()
                 && bound.move_readers.is_empty()
-                && bound.move_clones.is_empty()
+                && bound.move_clones.is_empty())
+                || (cleared_publish
+                    && bound.move_readers.is_empty()
+                    && bound.move_clones.is_empty())
             {
                 bound.freed = true;
                 if matches!(bound.compact, Some(CompactState::Probing { .. })) {
@@ -1935,18 +1951,30 @@ impl Scheduler {
     }
 
     /// Records an intra-arena `Completion::Move` or `Completion::Repoint` for any active bound on
-    /// that arena so neither [`BoundMode::Compact`] nor [`BoundMode::Reclaim`] submits a premature
-    /// `SetTarget` or declares itself held while the worker is still executing the move.
+    /// that arena, and (when `record_publish` is `true`) records cross-arena `Publish` moves
+    /// (`kv_rw -> kv_ro`) in [`ArenaState::in_flight_publishes`] so [`BoundMode::Compact`] tracks
+    /// them whether they started before or after `begin_bound`.
     pub(in crate::scheduler) fn note_compact_move(
         &mut self,
         id: u64,
         page: &runtime::Page,
         to: &runtime::Location,
+        record_publish: bool,
     ) {
         let runtime::Location::Page(dest) = to else {
             return;
         };
         if page.arena != dest.arena {
+            if record_publish {
+                self.arenas.in_flight_publishes.insert(id, *dest);
+                let dst_end = dest.offset.saturating_add(dest.bytes);
+                for bound in &mut self.arenas.bounds {
+                    if bound.arena == dest.arena && bound.compact.is_some() && dst_end > bound.bytes
+                    {
+                        bound.compact = Some(CompactState::Preparing);
+                    }
+                }
+            }
             return;
         }
         for bound in &mut self.arenas.bounds {
@@ -1961,25 +1989,27 @@ impl Scheduler {
         }
     }
 
-    /// Settles intra-arena moves whose workers have returned `Request::Moved { id, after }` (already
-    /// queued on `Lane::Hot` via `Pair::stamped` strictly ahead of any `Request::SetTarget` issued
-    /// here).
+    /// Settles intra-arena moves and cross-arena `Publish` moves whose workers have returned
+    /// `Request::Moved { id, after }` (already queued on `Lane::Hot` via `Pair::stamped` strictly
+    /// ahead of any `Request::SetTarget` issued here).
     ///
-    /// Any unreturned GPU batch stamps in `after` are tracked in `bound.deferred_until` so the
+    /// Any unreturned GPU batch stamps in `after` are tracked in `bound.deferred_until` (for
+    /// intra-arena moves) or on the [`InFlightPublish`] entry (for cross-arena publishes) so the
     /// follow-up `SetTarget` still waits for the worker's own batch retirement. Once those local
-    /// stamps return (or when `after` is already satisfied), the bound no longer waits on
-    /// `Completion::Freed`: if the BufferPool parked the move end in `HeldEnd` because an external
-    /// copy or cross-host borrow reads the source page, the follow-up `SetTarget` returns short and
-    /// `BoundMode::Reclaim` immediately answers `Bounded::Held` instead of AB-BA deadlocking with
-    /// cross-host precopy staging reclaim.
+    /// stamps return (or when `after` is already satisfied), the bound retries `SetTarget`
+    /// immediately without waiting indefinitely if `BufferPool` parked the move end in `held_ends`
+    /// behind an external cross-epoch drain lend.
     pub(in crate::scheduler) fn note_compact_moved(
         &mut self,
         moved: &[(u64, Vec<(runtime::GroupId, u64)>)],
     ) {
-        if moved.is_empty() || self.arenas.bounds.is_empty() {
+        if moved.is_empty() {
             return;
         }
+        let has_bounds = !self.arenas.bounds.is_empty();
         let mut touched = vec![false; self.arenas.bounds.len()];
+        let mut publish_touched = vec![false; self.arenas.bounds.len()];
+        let mut publish_ready = vec![false; self.arenas.bounds.len()];
         for (id, after) in moved {
             let pending: Vec<(runtime::GroupId, u64)> = after
                 .iter()
@@ -1989,6 +2019,26 @@ impl Scheduler {
                         .is_some_and(|index| self.groups[index].returned() < stamp)
                 })
                 .collect();
+            if let Some(dst) = self.arenas.in_flight_publishes.note_moved(*id, &pending) {
+                if has_bounds {
+                    let dst_end = dst.offset.saturating_add(dst.bytes);
+                    for (index, bound) in self.arenas.bounds.iter().enumerate() {
+                        if bound.arena == dst.arena
+                            && bound.compact.is_some()
+                            && dst_end > bound.bytes
+                        {
+                            publish_touched[index] = true;
+                            if pending.is_empty() {
+                                publish_ready[index] = true;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if !has_bounds {
+                continue;
+            }
             for (index, bound) in self.arenas.bounds.iter_mut().enumerate() {
                 if !bound.moving.remove_id(*id) {
                     continue;
@@ -2003,15 +2053,18 @@ impl Scheduler {
                 }
             }
         }
+        if !has_bounds {
+            return;
+        }
         let mut woke = false;
-        for (index, &was_touched) in touched.iter().enumerate() {
-            if !was_touched {
+        for index in 0..self.arenas.bounds.len() {
+            if !touched[index] && !publish_touched[index] {
                 continue;
             }
             // Snapshot any already-submitted local `Store` or active `Clone` copies reading
             // `arena` at the instant `Request::Moved` settles. Only copies already in flight
-            // before `Request::Moved` can hold `BufferPool` `HeldEnd` on the moved source page,
-            // and because this is a finite one-shot snapshot, later `offer()` stores or external
+            // before `Request::Moved` can hold `BufferPool` `HeldEnd` on the moved page, and
+            // because this is a finite one-shot snapshot, later `offer()` stores or external
             // cross-host `Import` copies can never starve or deadlock the bound.
             let arena = self.arenas.bounds[index].arena;
             let local_stores: Vec<Key> = self
@@ -2039,12 +2092,24 @@ impl Scheduler {
                 .collect();
             self.arenas.bounds[index].move_readers.extend(local_stores);
             self.arenas.bounds[index].move_clones.extend(local_clones);
+            if publish_touched[index] {
+                // One-shot snapshot of active same-epoch non-drain lends when a pre-bound tail
+                // `Publish` (`dst.end() > bound.bytes`) settles: if one of those lends parked
+                // `Request::Moved` in `BufferPool` `held_ends`, `Compact` waits for that finite
+                // set rather than prematurely answering `Bounded::Held`.
+                let lends = self.standing_handoff_lends_for_arena(arena);
+                self.arenas.bounds[index].waiting_lends.extend(lends);
+            }
 
-            if self.arenas.bounds[index].moving.is_empty()
+            let intra_ready = touched[index]
+                && self.arenas.bounds[index].moving.is_empty()
                 && self.arenas.bounds[index].move_readers.is_empty()
                 && self.arenas.bounds[index].move_clones.is_empty()
-                && !self.has_pending_deferred_retires(&self.arenas.bounds[index])
-            {
+                && !self.has_pending_deferred_retires(&self.arenas.bounds[index]);
+            let pub_ready = publish_ready[index]
+                && self.arenas.bounds[index].move_readers.is_empty()
+                && self.arenas.bounds[index].move_clones.is_empty();
+            if intra_ready || pub_ready {
                 self.arenas.bounds[index].freed = true;
                 if matches!(
                     self.arenas.bounds[index].compact,
@@ -2156,6 +2221,7 @@ impl Scheduler {
                     woke = true;
                 }
             } else {
+                self.arenas.bounds[index].waiting_lends.remove(&owner);
                 self.arenas.bounds[index].freed = true;
                 if matches!(
                     self.arenas.bounds[index].compact,
@@ -2165,6 +2231,31 @@ impl Scheduler {
                 }
                 woke = true;
             }
+        }
+        if woke {
+            self.approach_bounds(Some(&[]));
+        }
+    }
+
+    /// Wakes active bounds whose tail (`> bound.bytes`) had one or more pages transition from
+    /// fixed (`Hold::Moving`) to evictable (`Hold::Live`) via `Completion::Fixed { fixed: false }`.
+    pub(in crate::scheduler) fn note_bounds_unfixed(&mut self, pages: &[runtime::Page]) {
+        if pages.is_empty() || self.arenas.bounds.is_empty() {
+            return;
+        }
+        let mut woke = false;
+        for bound in &mut self.arenas.bounds {
+            let tail_unfixed = pages.iter().any(|page| {
+                page.arena == bound.arena && page.offset.saturating_add(page.bytes) > bound.bytes
+            });
+            if !tail_unfixed {
+                continue;
+            }
+            bound.freed = true;
+            if matches!(bound.compact, Some(CompactState::Probing { .. })) {
+                bound.compact = Some(CompactState::Preparing);
+            }
+            woke = true;
         }
         if woke {
             self.approach_bounds(Some(&[]));
@@ -2440,6 +2531,15 @@ impl Scheduler {
             } else {
                 false
             };
+            let pending_tail_publish_moves = self
+                .arenas
+                .in_flight_publishes
+                .has_pending_past(arena, bytes);
+            let pending_tail_publish_workers = self
+                .arenas
+                .in_flight_publishes
+                .has_worker_pending_past(arena, bytes);
+            let pending_waiting_lends = !self.arenas.bounds[index].waiting_lends.is_empty();
             let pending_compact_retires = self.arenas.bounds[index]
                 .compact_retiring_until
                 .iter()
@@ -2454,6 +2554,7 @@ impl Scheduler {
                 || !self.arenas.bounds[index].moving.is_empty()
                 || !self.arenas.bounds[index].move_readers.is_empty()
                 || !self.arenas.bounds[index].move_clones.is_empty()
+                || pending_waiting_lends
                 || self.has_pending_deferred_retires(&self.arenas.bounds[index])
                 || pending_compact_retires
                 || self.allocator.has_unstarted(arena)
@@ -2461,13 +2562,16 @@ impl Scheduler {
                 || evictions_in_flight
                 || copies_reading_arena
                 || pending_releases
-                || pending_publishes;
+                || pending_publishes
+                || pending_tail_publish_moves;
 
             if in_flight {
                 if (evictions_in_flight
                     || copies_reading_arena
                     || pending_releases
                     || pending_publishes
+                    || pending_tail_publish_moves
+                    || pending_waiting_lends
                     || pending_compact_retires)
                     && matches!(
                         self.arenas.bounds[index].compact,
@@ -2475,6 +2579,21 @@ impl Scheduler {
                     )
                 {
                     self.arenas.bounds[index].compact = Some(CompactState::Preparing);
+                }
+                if pending_tail_publish_workers && !halted {
+                    for &(gidx, gid) in &groups_of_arena {
+                        if self.control.pending_carrier(u32::from(gid.0)) == Some(false) {
+                            let depth = u32::try_from(self.groups[gidx].config.queue_depth.max(1))
+                                .unwrap_or(u32::MAX);
+                            if self.groups[gidx].in_flight < depth {
+                                if !to_carry.contains(&gid) {
+                                    to_carry.push(gid);
+                                }
+                            } else if !urgent_carriers.contains(&gid) {
+                                urgent_carriers.push(gid);
+                            }
+                        }
+                    }
                 }
                 if stores_reading_arena && !halted {
                     for &(gid, class, _) in self.tier.store_copies.values() {
@@ -7000,5 +7119,767 @@ mod tests {
         push_completion(&mut pool, retry_id, Completion::Resized { bytes: part });
         sched.step();
         assert_eq!(bound_rx.try_recv(), Ok(Bounded::Reached(1)));
+    }
+
+    /// Regression for `DonorPinned` bug 1 (`f22a` `arena=6` 63s silence):
+    /// 1. When `kv_ro` is `DonorPinned` after `BoundMode::Compact` answered `Bounded::Held`,
+    ///    `Completion::Fixed { fixed: false }` on a page BELOW the held bound must NOT spuriously
+    ///    clear `donor_pinned`, whereas `Completion::Fixed { fixed: false }` on a tail page PAST
+    ///    the held bound (e.g. a cross-arena `Publish` destination transitioning from
+    ///    `Hold::Moving` to evictable `Hold::Live`) MUST clear `donor_pinned` and immediately
+    ///    unlock `RoToRw` expansion.
+    /// 2. While a `BoundMode::Compact` bound is active on `kv_ro`, `Completion::Fixed { fixed: false }`
+    ///    on a tail page past `bound.bytes` must immediately re-submit `Request::SetTarget` without
+    ///    requiring `Completion::Freed` and converge to `Bounded::Reached`.
+    #[test]
+    fn completion_fixed_false_on_tail_unpins_donor_and_wakes_compact_bound() {
+        let part = PAGE;
+        let (mut sched, mut pool, submitted, _stamped) = make_dual_scheduler(8, 2);
+        finish_initial_listing(&mut sched, &mut pool);
+
+        let low_page = storage::runtime::Page {
+            arena: 1,
+            offset: 0,
+            bytes: PAGE,
+        };
+        let tail_page = storage::runtime::Page {
+            arena: 1,
+            offset: PAGE,
+            bytes: PAGE,
+        };
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Upcall {
+                question: 1,
+                migrate: false,
+                arena: Some(1),
+                demands: Vec::new(),
+                held: Some(vec![low_page, tail_page]),
+            },
+        );
+        sched.step();
+        let _ = drain_requests(&mut pool);
+
+        // Start a `RoToRw` expansion flight, drive `BoundMode::Compact` on `kv_ro` (arena 1) to
+        // `Bounded::Held`, and latch `DonorPinned` via `CancelExpand { donor_pinned: true }`.
+        assert!(sched.expand_arena(0, PAGE));
+        let flight_id = sched
+            .arenas
+            .expand
+            .active_flight_id(0)
+            .expect("RoToRw expansion flight must be active");
+        let (bound_tx, bound_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(1, 1, None, BoundMode::Compact, bound_tx));
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Lease { .. } => push_completion(&mut pool, id, Completion::Done),
+                PoolRequest::SetTarget { arena: 1, .. } => {
+                    push_completion(&mut pool, id, Completion::Resized { bytes: 2 * part });
+                }
+                _ => {}
+            }
+        }
+        sched.step();
+        let _ = submitted.lock().unwrap().drain(..);
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Upcall {
+                question: 2,
+                migrate: true,
+                arena: Some(1),
+                demands: Vec::new(),
+                held: None,
+            },
+        );
+        sched.step();
+        assert!(matches!(bound_rx.try_recv(), Ok(Bounded::Held { .. })));
+
+        sched.apply(Message::CancelExpand {
+            target: 0,
+            flight_id: crate::scheduler::ExpandFlightId::Policy(flight_id),
+            free_units: None,
+            donor_pinned: true,
+        });
+        sched.step();
+        assert!(
+            sched.arenas.expand.donor_pinned(1),
+            "CancelExpand must latch donor_pinned(1)"
+        );
+
+        // Below-bound `Completion::Fixed(false)` must NOT spuriously clear `donor_pinned(1)`.
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Fixed {
+                pages: vec![low_page],
+                fixed: false,
+            },
+        );
+        sched.step();
+        assert!(
+            sched.arenas.expand.donor_pinned(1),
+            "below-bound Completion::Fixed(false) must not clear donor_pinned(1)"
+        );
+
+        // Past-bound `Completion::Fixed(false)` MUST clear `donor_pinned(1)` and allow expansion.
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Fixed {
+                pages: vec![tail_page],
+                fixed: false,
+            },
+        );
+        sched.step();
+        assert!(
+            !sched.arenas.expand.donor_pinned(1),
+            "past-bound Completion::Fixed(false) must clear donor_pinned(1)"
+        );
+        assert!(
+            sched.expand_arena(0, PAGE),
+            "clearing donor_pinned via Completion::Fixed(false) must unlock RoToRw expansion"
+        );
+
+        // Part 2: an active `BoundMode::Compact` bound whose tail page is fixed must immediately
+        // re-submit `SetTarget` when `Completion::Fixed { fixed: false }` arrives (without
+        // `Completion::Freed`) and settle `Bounded::Reached(1)`.
+        sched.groups[0].in_flight = 0;
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Fixed {
+                pages: vec![tail_page],
+                fixed: true,
+            },
+        );
+        sched.step();
+        let (bound_tx2, bound_rx2) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(1, 1, None, BoundMode::Compact, bound_tx2));
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Lease { .. } => push_completion(&mut pool, id, Completion::Done),
+                PoolRequest::SetTarget { arena: 1, bytes } if bytes == part => {
+                    push_completion(&mut pool, id, Completion::Resized { bytes: 2 * part });
+                }
+                _ => {}
+            }
+        }
+        sched.step();
+        let _ = drain_requests(&mut pool);
+        assert!(bound_rx2.try_recv().is_err());
+
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Fixed {
+                pages: vec![tail_page],
+                fixed: false,
+            },
+        );
+        sched.step();
+        let retry_id = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(id, req)| {
+                matches!(req, PoolRequest::SetTarget { arena: 1, bytes } if bytes == part)
+                    .then_some(id)
+            })
+            .expect(
+                "Completion::Fixed(false) on tail must re-submit SetTarget for BoundMode::Compact",
+            );
+        push_completion(&mut pool, retry_id, Completion::Resized { bytes: part });
+        sched.step();
+        assert_eq!(bound_rx2.try_recv(), Ok(Bounded::Reached(1)));
+    }
+
+    /// Regression for `DonorPinned` bugs 2 & 4 (pre-bound cross-arena `Publish` moves + carrier
+    /// expedition + no `held_ends` / cross-session `Fixed(true)` deadlock):
+    /// 1. A cross-arena `Completion::Move` (`kv_rw -> kv_ro`) emitted BEFORE `begin_bound` (and
+    ///    already popped from `Pair.moves`) must keep `BoundMode::Compact` out of premature
+    ///    `Probing -> Bounded::Held`, expedite a non-urgent carrier (`pending_carrier == Some(false)`),
+    ///    re-submit `SetTarget` strictly behind `Request::Moved`, and converge to `Bounded::Reached`
+    ///    once `Completion::Fixed(false)` unfixes the destination.
+    /// 2. If `Request::Moved` was parked in `BufferPool` `held_ends` by an external cross-epoch
+    ///    drain lend, the post-`Moved` `SetTarget` returning short clears the move from blocking
+    ///    `Compact` so it probes and settles `Bounded::Held` immediately with zero deadlock.
+    /// 3. A post-`Moved` `Completion::Fixed { fixed: true }` (cross-session pin) prunes the
+    ///    settled publish entry cleanly.
+    #[test]
+    fn compact_bound_tracks_pre_bound_cross_arena_publish_move_and_avoids_held_end_deadlock() {
+        let part = PAGE;
+        let (mut sched, mut pool, submitted, _stamped) = make_dual_scheduler(8, 2);
+        finish_initial_listing(&mut sched, &mut pool);
+
+        let src_page = storage::runtime::Page {
+            arena: 0,
+            offset: 0,
+            bytes: PAGE,
+        };
+        let dst_tail = storage::runtime::Page {
+            arena: 1,
+            offset: PAGE,
+            bytes: PAGE,
+        };
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Upcall {
+                question: 1,
+                migrate: false,
+                arena: Some(1),
+                demands: Vec::new(),
+                held: Some(vec![
+                    storage::runtime::Page {
+                        arena: 1,
+                        offset: 0,
+                        bytes: PAGE,
+                    },
+                    dst_tail,
+                ]),
+            },
+        );
+        sched.step();
+        let _ = drain_requests(&mut pool);
+
+        // Emit a pre-bound cross-arena `Publish` move (`kv_rw -> kv_ro` tail); `step()` pops it
+        // onto a carrier batch (`!pair.has_moves()`), and we simulate a non-urgent pending carrier
+        // (`pending_carrier == Some(false)`) to also verify carrier expedition.
+        use hlse_core::Machine as _;
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Move {
+                id: 77,
+                page: src_page,
+                to: storage::runtime::Location::Page(dst_tail),
+                after: Vec::new(),
+            },
+        );
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Fixed {
+                pages: vec![dst_tail],
+                fixed: true,
+            },
+        );
+        sched.step();
+        for batch in std::mem::take(&mut *submitted.lock().unwrap()) {
+            sched.apply(Message::Output(
+                batch,
+                Ok(BatchOutput {
+                    calls: Vec::new(),
+                    timing: TimingCounters::default(),
+                    forward_stats: None,
+                }),
+            ));
+        }
+        assert!(!sched.pair.has_moves());
+        sched
+            .control
+            .take(hlse_core::serving::ControlInput::MarkCarrier {
+                group: 0,
+                urgent: false,
+            });
+        while sched.control.next().is_some() {}
+        assert_eq!(sched.control.pending_carrier(0), Some(false));
+        let _ = submitted.lock().unwrap().drain(..);
+
+        // Start `BoundMode::Compact` on `kv_ro` (arena 1): initial `SetTarget` returns short.
+        let (bound_tx, bound_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(1, 1, None, BoundMode::Compact, bound_tx));
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Lease { .. } => push_completion(&mut pool, id, Completion::Done),
+                PoolRequest::SetTarget { arena: 1, bytes } if bytes == part => {
+                    push_completion(&mut pool, id, Completion::Resized { bytes: 2 * part });
+                }
+                _ => {}
+            }
+        }
+        // `advance_compact_bounds` must expedite the non-urgent carrier for move 77 without
+        // entering `Probing` or answering `Bounded::Held`.
+        sched.step();
+        assert!(
+            !submitted.lock().unwrap().is_empty(),
+            "Compact bound must expedite non-urgent carrier for pending cross-arena publish move"
+        );
+        let _ = submitted.lock().unwrap().drain(..);
+        assert!(bound_rx.try_recv().is_err());
+
+        // Even if an empty periodic `migrate(&[])` upcall fires while move 77 is still executing,
+        // `Compact` must NOT answer `Bounded::Held`.
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Upcall {
+                question: 2,
+                migrate: true,
+                arena: Some(1),
+                demands: Vec::new(),
+                held: None,
+            },
+        );
+        sched.step();
+        let _ = drain_requests(&mut pool);
+        assert!(
+            bound_rx.try_recv().is_err(),
+            "Compact must not answer Held while pre-bound cross-arena publish move is executing"
+        );
+
+        // Worker finishes move 77 (`Request::Moved`): `Compact` immediately re-submits `SetTarget`
+        // strictly behind `Request::Moved` on `Lane::Hot`.
+        sched.apply(Message::Submit(vec![PoolRequest::Moved {
+            id: 77,
+            ok: true,
+            after: Vec::new(),
+        }]));
+        sched.step();
+        let post_moved_id = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(id, req)| {
+                matches!(req, PoolRequest::SetTarget { arena: 1, bytes } if bytes == part)
+                    .then_some(id)
+            })
+            .expect("Request::Moved for tail publish must immediately retry SetTarget");
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Fixed {
+                pages: vec![dst_tail],
+                fixed: false,
+            },
+        );
+        push_completion(
+            &mut pool,
+            post_moved_id,
+            Completion::Resized { bytes: part },
+        );
+        sched.step();
+        assert_eq!(bound_rx.try_recv(), Ok(Bounded::Reached(1)));
+
+        // Part 2: no deadlock when `Request::Moved` is parked in `held_ends` behind an external
+        // cross-epoch drain lend. Grow `kv_ro` back to 2 units first.
+        sched.groups[0].in_flight = 0;
+        let (r_tx, r_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Resize(1, 2, r_tx));
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Lease { .. } => push_completion(&mut pool, id, Completion::Done),
+                PoolRequest::SetTarget { arena: 1, .. } => {
+                    push_completion(&mut pool, id, Completion::Resized { bytes: 2 * part });
+                }
+                _ => {}
+            }
+        }
+        sched.step();
+        assert_eq!(r_rx.try_recv(), Ok(2));
+
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Move {
+                id: 78,
+                page: src_page,
+                to: storage::runtime::Location::Page(dst_tail),
+                after: Vec::new(),
+            },
+        );
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Fixed {
+                pages: vec![dst_tail],
+                fixed: true,
+            },
+        );
+        sched.step();
+        for batch in std::mem::take(&mut *submitted.lock().unwrap()) {
+            sched.apply(Message::Output(
+                batch,
+                Ok(BatchOutput {
+                    calls: Vec::new(),
+                    timing: TimingCounters::default(),
+                    forward_stats: None,
+                }),
+            ));
+        }
+
+        let (bound_tx2, bound_rx2) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(1, 1, None, BoundMode::Compact, bound_tx2));
+        sched.step();
+        // Leave initial `SetTarget #1` in flight while `Request::Moved(78)` arrives: `SetTarget #1`
+        // returning short MUST NOT falsely mark move 78 as `resized_after_moved`.
+        let st1 = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(id, req)| match req {
+                PoolRequest::Lease { .. } => {
+                    push_completion(&mut pool, id, Completion::Done);
+                    None
+                }
+                PoolRequest::SetTarget { arena: 1, bytes } if bytes == part => Some(id),
+                _ => None,
+            })
+            .expect("initial SetTarget #1 submitted");
+        sched.apply(Message::Submit(vec![PoolRequest::Moved {
+            id: 78,
+            ok: true,
+            after: Vec::new(),
+        }]));
+        push_completion(&mut pool, st1, Completion::Resized { bytes: 2 * part });
+        sched.step();
+        assert!(
+            sched.arenas.in_flight_publishes.has_pending_past(1, part),
+            "pre-Moved SetTarget #1 returning short must not clear pending tail publish"
+        );
+        let st2 = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(id, req)| {
+                matches!(req, PoolRequest::SetTarget { arena: 1, bytes } if bytes == part)
+                    .then_some(id)
+            })
+            .expect("post-Moved SetTarget #2 must be submitted");
+        // Post-`Moved` `SetTarget #2` returns short WITHOUT `Completion::Fixed(false)`: proves
+        // move 78 is parked in `held_ends`, so `Compact` must probe and answer `Bounded::Held`
+        // rather than deadlocking.
+        push_completion(&mut pool, st2, Completion::Resized { bytes: 2 * part });
+        sched.step();
+        assert!(
+            !sched.arenas.in_flight_publishes.has_pending_past(1, part),
+            "post-Moved SetTarget #2 returning short must mark parked publish resized_after_moved"
+        );
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Upcall {
+                question: 3,
+                migrate: true,
+                arena: Some(1),
+                demands: Vec::new(),
+                held: None,
+            },
+        );
+        sched.step();
+        assert!(
+            matches!(bound_rx2.try_recv(), Ok(Bounded::Held { .. })),
+            "Compact must settle Bounded::Held with zero deadlock when publish is parked in held_ends"
+        );
+
+        // Part 3: post-`Moved` `Completion::Fixed { fixed: true }` (cross-session pin) prunes entry.
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Move {
+                id: 79,
+                page: src_page,
+                to: storage::runtime::Location::Page(dst_tail),
+                after: Vec::new(),
+            },
+        );
+        sched.step();
+        for batch in std::mem::take(&mut *submitted.lock().unwrap()) {
+            sched.apply(Message::Output(
+                batch,
+                Ok(BatchOutput {
+                    calls: Vec::new(),
+                    timing: TimingCounters::default(),
+                    forward_stats: None,
+                }),
+            ));
+        }
+        sched.apply(Message::Submit(vec![PoolRequest::Moved {
+            id: 79,
+            ok: true,
+            after: Vec::new(),
+        }]));
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Fixed {
+                pages: vec![dst_tail],
+                fixed: true,
+            },
+        );
+        sched.step();
+        assert!(
+            !sched.arenas.in_flight_publishes.has_pending_past(1, part),
+            "post-Moved Completion::Fixed(true) must prune settled publish entry"
+        );
+    }
+
+    /// Regression for `DonorPinned` bug 3 (`f22a` `arena=9` `scheduler=2` same-epoch P/D lends):
+    /// `BoundMode::Compact` on `kv_ro` must submit its initial `SetTarget` immediately (so
+    /// unrelated below-bound lends never delay shrinking), snapshot pre-bound same-epoch non-drain
+    /// `handoff.standing` lends once into `waiting_lends` to avoid premature `Bounded::Held`,
+    /// ignore cross-epoch `drain == true` lends (no AB-BA deadlock) and post-bound lends (no
+    /// starvation), and settle once the snapshotted pre-bound lends return.
+    #[test]
+    fn compact_bound_waits_once_for_same_epoch_standing_lends_ignoring_post_bound_and_drain_lends()
+    {
+        let part = PAGE;
+        let (mut sched, mut pool, submitted, _stamped) = make_dual_scheduler(8, 2);
+        finish_initial_listing(&mut sched, &mut pool);
+
+        let ro_pages = vec![
+            storage::runtime::Page {
+                arena: 1,
+                offset: 0,
+                bytes: PAGE,
+            },
+            storage::runtime::Page {
+                arena: 1,
+                offset: PAGE,
+                bytes: PAGE,
+            },
+        ];
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Upcall {
+                question: 1,
+                migrate: false,
+                arena: Some(1),
+                demands: Vec::new(),
+                held: Some(ro_pages),
+            },
+        );
+        sched.step();
+        let _ = drain_requests(&mut pool);
+
+        let pre_lend = storage::runtime::OwnerId(501);
+        let drain_lend = storage::runtime::OwnerId(502);
+        let post_lend = storage::runtime::OwnerId(503);
+        sched.handoff.standing.insert(
+            pre_lend,
+            crate::scheduler::handoff::StandingLend {
+                request: proto::request::RequestId(501),
+                home: 0,
+                drain: false,
+                detaching: false,
+            },
+        );
+        sched.handoff.standing.insert(
+            drain_lend,
+            crate::scheduler::handoff::StandingLend {
+                request: proto::request::RequestId(502),
+                home: 0,
+                drain: true,
+                detaching: false,
+            },
+        );
+
+        let (bound_tx, bound_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(1, 1, None, BoundMode::Compact, bound_tx));
+        sched.step();
+        // Initial `SetTarget` must fire immediately (not blocked behind `waiting_lends`).
+        let first_st = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(id, req)| match req {
+                PoolRequest::Lease { .. } => {
+                    push_completion(&mut pool, id, Completion::Done);
+                    None
+                }
+                PoolRequest::SetTarget { arena: 1, bytes } if bytes == part => Some(id),
+                _ => None,
+            })
+            .expect("Compact must submit initial SetTarget immediately even with standing lends");
+        push_completion(&mut pool, first_st, Completion::Resized { bytes: 2 * part });
+
+        // Insert a post-bound same-epoch lend after `begin_bound`.
+        sched.handoff.standing.insert(
+            post_lend,
+            crate::scheduler::handoff::StandingLend {
+                request: proto::request::RequestId(503),
+                home: 0,
+                drain: false,
+                detaching: false,
+            },
+        );
+        let _ = submitted.lock().unwrap().drain(..);
+        sched.step();
+        assert_eq!(
+            submitted.lock().unwrap().len(),
+            0,
+            "Compact must wait for pre-bound same-epoch standing lend without probing"
+        );
+        assert!(bound_rx.try_recv().is_err());
+
+        // Return ONLY `pre_lend` while `drain_lend` (drain=true) and `post_lend` (post-bound)
+        // remain standing: `Compact` must immediately retry `SetTarget`, and when that still
+        // returns short it must NOT wait on `drain_lend` or `post_lend` — it probes and settles.
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Returned { owner: pre_lend },
+        );
+        sched.step();
+        let retry_st = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(id, req)| {
+                matches!(req, PoolRequest::SetTarget { arena: 1, bytes } if bytes == part)
+                    .then_some(id)
+            })
+            .expect("returning pre-bound standing lend must immediately retry SetTarget");
+        push_completion(&mut pool, retry_st, Completion::Resized { bytes: 2 * part });
+        sched.step();
+        assert!(
+            !submitted.lock().unwrap().is_empty(),
+            "once pre-bound lends return, Compact must launch probe without waiting on drain/post-bound lends"
+        );
+        let _ = submitted.lock().unwrap().drain(..);
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Upcall {
+                question: 2,
+                migrate: true,
+                arena: Some(1),
+                demands: Vec::new(),
+                held: None,
+            },
+        );
+        sched.step();
+        assert!(
+            matches!(bound_rx.try_recv(), Ok(Bounded::Held { .. })),
+            "Compact must settle Held without starving on post-bound or AB-BA deadlocking on drain lends"
+        );
+    }
+
+    /// Regression for `DonorPinned` bug 5 (`dual_donor_releasing_for_group`):
+    /// while `kv_ro` is `DonorPinned`, an active cross-arena `Publish` move targeting `kv_ro`'s
+    /// held tail (`dst.end() > compact_held[ro].0`) must make `dual_donor_releasing_for_group`
+    /// return `true` (so an `alone` shortage on `kv_rw` defers cleanly rather than failing with
+    /// `Cause::Size`), while a below-bound publish or a publish already proved parked in
+    /// `held_ends` (`resized_after_moved`) must return `false`.
+    #[test]
+    fn dual_donor_releasing_reflects_pending_tail_cross_arena_publish_only() {
+        let part = PAGE;
+        let (mut sched, mut pool, submitted, _stamped) = make_dual_scheduler(8, 2);
+        finish_initial_listing(&mut sched, &mut pool);
+
+        let src_page = storage::runtime::Page {
+            arena: 0,
+            offset: 0,
+            bytes: PAGE,
+        };
+        let low_ro = storage::runtime::Page {
+            arena: 1,
+            offset: 0,
+            bytes: PAGE,
+        };
+        let tail_ro = storage::runtime::Page {
+            arena: 1,
+            offset: PAGE,
+            bytes: PAGE,
+        };
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Upcall {
+                question: 1,
+                migrate: false,
+                arena: Some(1),
+                demands: Vec::new(),
+                held: Some(vec![low_ro, tail_ro]),
+            },
+        );
+        sched.step();
+        let _ = drain_requests(&mut pool);
+
+        // Latch `DonorPinned` on `kv_ro` (`arena = 1`, `compact_held[1] = (PAGE, seq)`).
+        assert!(sched.expand_arena(0, PAGE));
+        let flight_id = sched.arenas.expand.active_flight_id(0).unwrap();
+        let (bound_tx, bound_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(1, 1, None, BoundMode::Compact, bound_tx));
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Lease { .. } => push_completion(&mut pool, id, Completion::Done),
+                PoolRequest::SetTarget { arena: 1, .. } => {
+                    push_completion(&mut pool, id, Completion::Resized { bytes: 2 * part });
+                }
+                _ => {}
+            }
+        }
+        sched.step();
+        let _ = submitted.lock().unwrap().drain(..);
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Upcall {
+                question: 2,
+                migrate: true,
+                arena: Some(1),
+                demands: Vec::new(),
+                held: None,
+            },
+        );
+        sched.step();
+        assert!(matches!(bound_rx.try_recv(), Ok(Bounded::Held { .. })));
+        sched.apply(Message::CancelExpand {
+            target: 0,
+            flight_id: crate::scheduler::ExpandFlightId::Policy(flight_id),
+            free_units: None,
+            donor_pinned: true,
+        });
+        sched.step();
+        assert!(sched.arenas.expand.donor_pinned(1));
+        assert!(
+            !sched.dual_donor_releasing_for_group(0),
+            "idle DonorPinned kv_ro with no active readers or publishes must not report releasing"
+        );
+
+        // A below-bound cross-arena publish (`dst = low_ro <= held_bound`) must NOT report releasing.
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Move {
+                id: 87,
+                page: src_page,
+                to: storage::runtime::Location::Page(low_ro),
+                after: Vec::new(),
+            },
+        );
+        sched.step();
+        assert!(
+            !sched.dual_donor_releasing_for_group(0),
+            "below-bound cross-arena publish must not mark DonorPinned kv_ro as releasing"
+        );
+
+        // A tail cross-arena publish (`dst = tail_ro > held_bound`) MUST report releasing.
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Move {
+                id: 88,
+                page: src_page,
+                to: storage::runtime::Location::Page(tail_ro),
+                after: Vec::new(),
+            },
+        );
+        sched.step();
+        assert!(
+            sched.dual_donor_releasing_for_group(0),
+            "active tail cross-arena publish into DonorPinned kv_ro must report releasing"
+        );
+
+        // Once the publish unfixes (`Completion::Fixed(false)`), `donor_pinned(1)` clears and
+        // `dual_donor_releasing_for_group(0)` returns `false`.
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Fixed {
+                pages: vec![tail_ro],
+                fixed: false,
+            },
+        );
+        sched.step();
+        assert!(!sched.arenas.expand.donor_pinned(1));
+        assert!(!sched.dual_donor_releasing_for_group(0));
     }
 }
