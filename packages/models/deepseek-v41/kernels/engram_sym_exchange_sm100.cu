@@ -74,6 +74,7 @@ static constexpr int kMaxRanks = 16;
 static constexpr int kMaxGridCtas = 256;
 static constexpr int kThreads = 1024;
 static constexpr int kWarpsPerCta = kThreads / 32;
+static constexpr int kTileHashes = kThreads;
 static constexpr int64_t kHeaderBytes = 64;
 static constexpr int64_t kLocalStateBytes = 256;
 static constexpr uint64_t kPollTimeoutNs = 10000000000ULL;  // 10 s fail-stop deadline
@@ -173,19 +174,30 @@ __device__ __forceinline__ void st_release_gpu_u64(uint64_t* ptr, uint64_t v) {
   asm volatile("st.release.gpu.global.u64 [%0], %1;" : : "l"(ptr), "l"(v) : "memory");
 }
 
-__device__ __forceinline__ uint4 ld_relaxed_sys_u4(const void* ptr) {
-  uint4 v;
-  asm volatile("ld.relaxed.sys.global.v4.u32 {%0, %1, %2, %3}, [%4];"
-               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+__device__ __forceinline__ uint2 ld_relaxed_sys_u2(const void* ptr) {
+  uint2 v;
+  asm volatile("ld.relaxed.sys.global.v2.u32 {%0, %1}, [%2];"
+               : "=r"(v.x), "=r"(v.y)
                : "l"(ptr));
   return v;
 }
 
-__device__ __forceinline__ void st_relaxed_sys_u4(void* ptr, uint4 v) {
-  asm volatile("st.relaxed.sys.global.v4.u32 [%0], {%1, %2, %3, %4};"
+__device__ __forceinline__ void st_relaxed_sys_u2(void* ptr, uint2 v) {
+  asm volatile("st.relaxed.sys.global.v2.u32 [%0], {%1, %2};"
                :
-               : "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+               : "l"(ptr), "r"(v.x), "r"(v.y)
                : "memory");
+}
+
+__device__ __forceinline__ uint8_t ld_relaxed_sys_u8(const void* ptr) {
+  uint32_t v;
+  asm volatile("ld.relaxed.sys.global.u8 %0, [%1];" : "=r"(v) : "l"(ptr));
+  return static_cast<uint8_t>(v);
+}
+
+__device__ __forceinline__ void st_relaxed_sys_u8(void* ptr, uint8_t v) {
+  const uint32_t v32 = static_cast<uint32_t>(v);
+  asm volatile("st.relaxed.sys.global.u8 [%0], %1;" : : "l"(ptr), "r"(v32) : "memory");
 }
 
 __device__ __forceinline__ void prefetch_l2(const void* ptr) {
@@ -340,9 +352,36 @@ __global__ void __launch_bounds__(kThreads, 1) engram_sym_exchange_sm100(
   __shared__ int64_t s_max_live;
   __shared__ int64_t s_peer_chunk_tokens[kMaxRanks];
   __shared__ int64_t s_peer_prefix[kMaxRanks + 1];
+  __shared__ uint8_t* s_peer_out_u8[kMaxRanks];
+  __shared__ uint8_t* s_peer_sc_u8[kMaxRanks];
   __shared__ int64_t s_total_rows[kMaxEngramLayers];
+  __shared__ const uint8_t* s_tables[kMaxEngramLayers];
+  __shared__ const uint8_t* s_scales[kMaxEngramLayers];
+  __shared__ int64_t s_firsts[kMaxEngramLayers];
+  __shared__ int64_t s_row_counts[kMaxEngramLayers];
+  __shared__ int32_t s_hit_row[kTileHashes];
+  __shared__ uint32_t s_hit_dst[kTileHashes];
+  __shared__ uint16_t s_hit_meta[kTileHashes];
+  __shared__ int s_n_hits;
+  __shared__ int s_has_oob;
 
   if (tid == 0) {
+    s_tables[0] = t0;
+    s_tables[1] = t1;
+    s_tables[2] = t2;
+    s_tables[3] = t3;
+    s_scales[0] = s0;
+    s_scales[1] = s1;
+    s_scales[2] = s2;
+    s_scales[3] = s3;
+    s_firsts[0] = first0;
+    s_firsts[1] = first1;
+    s_firsts[2] = first2;
+    s_firsts[3] = first3;
+    s_row_counts[0] = rows0;
+    s_row_counts[1] = rows1;
+    s_row_counts[2] = rows2;
+    s_row_counts[3] = rows3;
     s_base_epoch = ld_acquire_gpu_u64(&local_state->epoch);
     s_bar_base = ld_acquire_gpu_u64(&local_state->bar_base);
     s_local_gen = ld_acquire_gpu_u64(&local_state->bar_gen_2);
@@ -451,6 +490,9 @@ __global__ void __launch_bounds__(kThreads, 1) engram_sym_exchange_sm100(
         const int64_t pct = static_cast<int64_t>(ld_relaxed_sys_u64(&ph->chunk_tokens));
         s_peer_chunk_tokens[p] = pct;
         s_peer_prefix[p] = prefix;
+        uint8_t* p_out = peers_u8 + p * region_bytes + slot_offset + kHeaderBytes + hash_bytes;
+        s_peer_out_u8[p] = p_out;
+        s_peer_sc_u8[p] = p_out + num_layers * pct * cols * dim;
         prefix += pct;
         if (chunk_idx == 0) {
           const int64_t pl = static_cast<int64_t>(ld_relaxed_sys_u64(&ph->live_tokens));
@@ -471,147 +513,156 @@ __global__ void __launch_bounds__(kThreads, 1) engram_sym_exchange_sm100(
     }
     __syncthreads();
 
-    // Phase B: Warp-coalesced hash read + parallel host-RAM L2 prefetch + 2-row pipelined
-    // dequant/NVSwitch store across all `grid_ctas * 32` resident warps (`4,864` warps on B200).
+    // Phase B: CTA-balanced hash scan + simultaneous Cycle-0 host-RAM L2 prefetch + half-bandwidth
+    // FP8+E8M0 NVSwitch wire transport across all `grid_ctas * 32` resident warps.
+    //
+    // Each CTA scans its contiguous hash slice in `<= 1024`-hash tiles (1 coalesced 128B/warp
+    // NVSwitch read per thread), issues `prefetch.global.L2` for every owned row in the CTA before
+    // `__syncthreads()`, then distributes the resulting hits evenly across all 32 warps (eliminating
+    // per-warp binomial straggler tails) while writing compact `dim` B FP8 + `dim/32` B E8M0
+    // directly into the peer's existing `my_out` slot (-48.4% NVSwitch write traffic, 0 ULP).
     const int64_t total_chunk_tokens = s_peer_prefix[ranks];
     if (total_chunk_tokens > 0) {
-      const int64_t base_units = total_chunk_tokens * num_layers;
-      int64_t chunk_cols = (cols < 32) ? cols : 32;
-      if (cols <= 32) {
-        if (base_units * 4 <= total_warps && cols >= 16) {
-          chunk_cols = (cols + 3) / 4;
-        } else if (base_units * 2 <= total_warps && cols >= 8) {
-          chunk_cols = (cols + 1) / 2;
+      const int64_t row_lc = num_layers * cols;
+      const int64_t total_hashes = total_chunk_tokens * row_lc;
+      const int64_t hashes_per_cta = (total_hashes + grid_ctas - 1) / grid_ctas;
+      const int64_t cta_start = cta * hashes_per_cta;
+      const int64_t cta_end_raw = cta_start + hashes_per_cta;
+      const int64_t cta_end = (cta_end_raw < total_hashes) ? cta_end_raw : total_hashes;
+
+      for (int64_t tile_start = cta_start; tile_start < cta_end; tile_start += kTileHashes) {
+        if (tid == 0) {
+          s_n_hits = 0;
+          s_has_oob = 0;
         }
-      }
-      const int64_t col_chunks = (cols + chunk_cols - 1) / chunk_cols;
-      const int64_t total_units = base_units * col_chunks;
+        __syncthreads();
 
-      for (int64_t unit = warp_id; unit < total_units; unit += total_warps) {
-        const int64_t base_id = unit / col_chunks;
-        const int64_t cc = unit - base_id * col_chunks;
-        const int64_t gtok = base_id / num_layers;
-        const int64_t layer = base_id - gtok * num_layers;
-        const int64_t c_base = cc * chunk_cols;
-        const int64_t c_rem = cols - c_base;
-        const int c_len = static_cast<int>((c_rem < chunk_cols) ? c_rem : chunk_cols);
+        const int64_t gh = tile_start + tid;
+        if (gh < cta_end) {
+          const int64_t gtok = gh / row_lc;
+          const int64_t rem = gh - gtok * row_lc;
+          const int64_t layer = rem / cols;
+          const int64_t col = rem - layer * cols;
 
-        int64_t peer = 0;
-        while (peer + 1 < ranks && gtok >= s_peer_prefix[peer + 1]) {
-          ++peer;
-        }
-        const int64_t t = gtok - s_peer_prefix[peer];
-        const int64_t n_p = s_peer_chunk_tokens[peer];
-
-        const uint8_t* peer_slot_base = peers_u8 + peer * region_bytes + slot_offset;
-        const int32_t* peer_hashes = reinterpret_cast<const int32_t*>(peer_slot_base + kHeaderBytes);
-
-        int32_t h_i32 = -1;
-        if (lane < c_len) {
-          h_i32 = ld_relaxed_sys_i32(peer_hashes + (t * num_layers + layer) * cols + c_base + lane);
-        }
-
-        const uint8_t* table_ptr = t0;
-        const uint8_t* scale_ptr = s0;
-        int64_t first = first0;
-        int64_t rows = rows0;
-        if (layer == 1) {
-          table_ptr = t1;
-          scale_ptr = s1;
-          first = first1;
-          rows = rows1;
-        } else if (layer == 2) {
-          table_ptr = t2;
-          scale_ptr = s2;
-          first = first2;
-          rows = rows2;
-        } else if (layer == 3) {
-          table_ptr = t3;
-          scale_ptr = s3;
-          first = first3;
-          rows = rows3;
-        }
-
-        const int64_t local_row = static_cast<int64_t>(h_i32) - first;
-        const bool owned = (lane < c_len) && (local_row >= 0) && (local_row < rows);
-        const bool oob =
-            (rank == 0) && (lane < c_len) &&
-            (h_i32 < 0 || static_cast<int64_t>(h_i32) >= s_total_rows[layer]);
-
-        // Issue L2 prefetches for ALL owned host-RAM rows of this chunk in parallel before loads.
-        if (owned) {
-          const uint8_t* t_pf = table_ptr + local_row * dim;
-          const uint8_t* s_pf = scale_ptr + local_row * scale_cols;
-          prefetch_l2(t_pf);
-          if (dim > 128) {
-            prefetch_l2(t_pf + 128);
+          int64_t peer = 0;
+          while (peer + 1 < ranks && gtok >= s_peer_prefix[peer + 1]) {
+            ++peer;
           }
-          prefetch_l2(s_pf);
-        }
+          const int64_t t = gtok - s_peer_prefix[peer];
+          const int64_t n_p = s_peer_chunk_tokens[peer];
 
-        uint32_t hit_mask = __ballot_sync(0xFFFFFFFFu, owned);
-        __nv_bfloat16* peer_out =
-            reinterpret_cast<__nv_bfloat16*>(
-                const_cast<uint8_t*>(peer_slot_base) + kHeaderBytes + hash_bytes);
-        __nv_bfloat16* tok_out_base = peer_out + ((layer * n_p + t) * cols + c_base) * dim;
+          const uint8_t* peer_slot_base = peers_u8 + peer * region_bytes + slot_offset;
+          const int32_t* peer_hashes =
+              reinterpret_cast<const int32_t*>(peer_slot_base + kHeaderBytes);
+          const int32_t h_i32 =
+              ld_relaxed_sys_i32(peer_hashes + (t * num_layers + layer) * cols + col);
 
-        if (hit_mask != 0u) {
-          if (dim == 256) {
-            // Fast 2-row software-pipelined path for DeepSeek-V4.1 `head_dim = 256` (32 lanes x 8B).
-            int cur_b = __ffs(hit_mask) - 1;
-            hit_mask &= hit_mask - 1u;
-            int64_t cur_row = __shfl_sync(0xFFFFFFFFu, local_row, cur_b);
-            uint2 cur_p8 = __ldg(
-                reinterpret_cast<const uint2*>(table_ptr + cur_row * 256 + static_cast<int64_t>(lane) * 8));
-            uint8_t cur_sc = __ldg(scale_ptr + cur_row * 8 + (lane >> 2));
+          const int64_t local_row = static_cast<int64_t>(h_i32) - s_firsts[layer];
+          if (local_row >= 0 && local_row < s_row_counts[layer]) {
+            const int slot_idx = atomicAdd(&s_n_hits, 1);
+            s_hit_row[slot_idx] = static_cast<int32_t>(local_row);
+            s_hit_dst[slot_idx] = static_cast<uint32_t>((layer * n_p + t) * cols + col);
+            s_hit_meta[slot_idx] = static_cast<uint16_t>((layer << 8) | peer);
 
-            while (hit_mask != 0u) {
-              const int next_b = __ffs(hit_mask) - 1;
-              hit_mask &= hit_mask - 1u;
-              const int64_t next_row = __shfl_sync(0xFFFFFFFFu, local_row, next_b);
-              const uint2 next_p8 = __ldg(
-                  reinterpret_cast<const uint2*>(table_ptr + next_row * 256 + static_cast<int64_t>(lane) * 8));
-              const uint8_t next_sc = __ldg(scale_ptr + next_row * 8 + (lane >> 2));
-
-              st_relaxed_sys_u4(
-                  tok_out_base + static_cast<int64_t>(cur_b) * 256 + static_cast<int64_t>(lane) * 8,
-                  dequant8_fp8_to_bf16_u4(cur_p8, cur_sc));
-
-              cur_b = next_b;
-              cur_p8 = next_p8;
-              cur_sc = next_sc;
+            const uint8_t* t_pf = s_tables[layer] + local_row * dim;
+            const uint8_t* s_pf = s_scales[layer] + local_row * scale_cols;
+            prefetch_l2(t_pf);
+            if (dim > 128) {
+              prefetch_l2(t_pf + 128);
             }
-            st_relaxed_sys_u4(
-                tok_out_base + static_cast<int64_t>(cur_b) * 256 + static_cast<int64_t>(lane) * 8,
-                dequant8_fp8_to_bf16_u4(cur_p8, cur_sc));
+            prefetch_l2(s_pf);
+          } else if (
+              rank == 0 && (h_i32 < 0 || static_cast<int64_t>(h_i32) >= s_total_rows[layer])) {
+            const int slot_idx = atomicAdd(&s_n_hits, 1);
+            s_hit_row[slot_idx] = -1;
+            s_hit_dst[slot_idx] = static_cast<uint32_t>((layer * n_p + t) * cols + col);
+            s_hit_meta[slot_idx] = static_cast<uint16_t>((layer << 8) | peer);
+            s_has_oob = 1;
+          }
+        }
+        __syncthreads();
+
+        const int n_hits = s_n_hits;
+        if (n_hits > 0) {
+          if (dim == 256 && s_has_oob == 0) {
+            if (warp_in_cta < n_hits) {
+              int k = warp_in_cta;
+              int64_t cur_row = static_cast<int64_t>(s_hit_row[k]);
+              int64_t cur_dst = static_cast<int64_t>(s_hit_dst[k]);
+              uint16_t cur_meta = s_hit_meta[k];
+              int cur_layer = static_cast<int>(cur_meta >> 8);
+              int cur_peer = static_cast<int>(cur_meta & 0xFFu);
+
+              uint2 cur_p8 = __ldg(reinterpret_cast<const uint2*>(
+                  s_tables[cur_layer] + cur_row * 256 + static_cast<int64_t>(lane) * 8));
+              uint8_t cur_sc =
+                  (lane < 8) ? __ldg(s_scales[cur_layer] + cur_row * 8 + lane) : uint8_t{0};
+
+              for (int next_k = k + kWarpsPerCta; next_k < n_hits; next_k += kWarpsPerCta) {
+                const int64_t next_row = static_cast<int64_t>(s_hit_row[next_k]);
+                const int64_t next_dst = static_cast<int64_t>(s_hit_dst[next_k]);
+                const uint16_t next_meta = s_hit_meta[next_k];
+                const int next_layer = static_cast<int>(next_meta >> 8);
+                const int next_peer = static_cast<int>(next_meta & 0xFFu);
+
+                const uint2 next_p8 = __ldg(reinterpret_cast<const uint2*>(
+                    s_tables[next_layer] + next_row * 256 + static_cast<int64_t>(lane) * 8));
+                const uint8_t next_sc =
+                    (lane < 8) ? __ldg(s_scales[next_layer] + next_row * 8 + lane) : uint8_t{0};
+
+                st_relaxed_sys_u2(
+                    s_peer_out_u8[cur_peer] + cur_dst * 256 + static_cast<int64_t>(lane) * 8,
+                    cur_p8);
+                if (lane < 8) {
+                  st_relaxed_sys_u8(s_peer_sc_u8[cur_peer] + cur_dst * 8 + lane, cur_sc);
+                }
+
+                cur_dst = next_dst;
+                cur_peer = next_peer;
+                cur_p8 = next_p8;
+                cur_sc = next_sc;
+              }
+
+              st_relaxed_sys_u2(
+                  s_peer_out_u8[cur_peer] + cur_dst * 256 + static_cast<int64_t>(lane) * 8,
+                  cur_p8);
+              if (lane < 8) {
+                st_relaxed_sys_u8(s_peer_sc_u8[cur_peer] + cur_dst * 8 + lane, cur_sc);
+              }
+            }
           } else {
-            while (hit_mask != 0u) {
-              const int b = __ffs(hit_mask) - 1;
-              hit_mask &= hit_mask - 1u;
-              const int64_t hit_row = __shfl_sync(0xFFFFFFFFu, local_row, b);
-              __nv_bfloat16* dst_base = tok_out_base + static_cast<int64_t>(b) * dim;
-              const uint8_t* t_row = table_ptr + hit_row * dim;
-              const uint8_t* s_row = scale_ptr + hit_row * scale_cols;
-              for (int64_t d = static_cast<int64_t>(lane) * 8; d < dim; d += 256) {
-                const uint2 packed8 = __ldg(reinterpret_cast<const uint2*>(t_row + d));
-                const uint8_t sc_byte = __ldg(s_row + (d >> 5));
-                st_relaxed_sys_u4(dst_base + d, dequant8_fp8_to_bf16_u4(packed8, sc_byte));
+            for (int k = warp_in_cta; k < n_hits; k += kWarpsPerCta) {
+              const int64_t hit_row = static_cast<int64_t>(s_hit_row[k]);
+              const int64_t hit_dst = static_cast<int64_t>(s_hit_dst[k]);
+              const uint16_t meta = s_hit_meta[k];
+              const int layer = static_cast<int>(meta >> 8);
+              const int peer = static_cast<int>(meta & 0xFFu);
+
+              uint8_t* dst_fp8 = s_peer_out_u8[peer] + hit_dst * dim;
+              uint8_t* dst_sc = s_peer_sc_u8[peer] + hit_dst * scale_cols;
+
+              if (hit_row >= 0) {
+                const uint8_t* t_row = s_tables[layer] + hit_row * dim;
+                const uint8_t* s_row = s_scales[layer] + hit_row * scale_cols;
+                for (int64_t d = static_cast<int64_t>(lane) * 8; d < dim; d += 256) {
+                  const uint2 packed8 = __ldg(reinterpret_cast<const uint2*>(t_row + d));
+                  st_relaxed_sys_u2(dst_fp8 + d, packed8);
+                }
+                for (int64_t sc_i = lane; sc_i < scale_cols; sc_i += 32) {
+                  st_relaxed_sys_u8(dst_sc + sc_i, __ldg(s_row + sc_i));
+                }
+              } else {
+                for (int64_t d = static_cast<int64_t>(lane) * 8; d < dim; d += 256) {
+                  st_relaxed_sys_u2(dst_fp8 + d, make_uint2(0u, 0u));
+                }
+                for (int64_t sc_i = lane; sc_i < scale_cols; sc_i += 32) {
+                  st_relaxed_sys_u8(dst_sc + sc_i, uint8_t{0});
+                }
               }
             }
           }
         }
-
-        if (rank == 0) {
-          uint32_t oob_mask = __ballot_sync(0xFFFFFFFFu, oob);
-          while (oob_mask != 0u) {
-            const int b = __ffs(oob_mask) - 1;
-            oob_mask &= oob_mask - 1u;
-            __nv_bfloat16* dst_base = tok_out_base + static_cast<int64_t>(b) * dim;
-            for (int64_t d = static_cast<int64_t>(lane) * 8; d < dim; d += 256) {
-              st_relaxed_sys_u4(dst_base + d, make_uint4(0u, 0u, 0u, 0u));
-            }
-          }
-        }
+        __syncthreads();
       }
     }
 
@@ -643,19 +694,43 @@ __global__ void __launch_bounds__(kThreads, 1) engram_sym_exchange_sm100(
     }
     __syncthreads();
 
-    // Phase C: Copy this rank's completed chunk output into `[num_layers * tokens, cols * dim]`.
+    // Phase C: Dequantize this rank's completed FP8+E8M0 chunk from local HBM into BF16 `out_ptr`
+    // (`[num_layers * tokens, cols * dim]`, 0 ULP bit-exact).
     if (my_chunk_tokens > 0) {
-      const int64_t u4_per_layer = my_chunk_tokens * row_u4;
-      const int64_t copy_u4_total = num_layers * u4_per_layer;
-      for (int64_t i = global_tid; i < copy_u4_total; i += total_threads) {
-        const int64_t l = i / u4_per_layer;
-        const int64_t rem = i - l * u4_per_layer;
-        const int64_t t = rem / row_u4;
-        const int64_t u4_idx = rem - t * row_u4;
-        const uint4 v = ld_relaxed_sys_u4(
-            reinterpret_cast<const uint4*>(my_out + (l * my_chunk_tokens + t) * row_elems) +
-            u4_idx);
-        reinterpret_cast<uint4*>(out_ptr + (l * tokens + chunk_start + t) * row_elems)[u4_idx] = v;
+      const uint8_t* my_fp8 = reinterpret_cast<const uint8_t*>(my_out);
+      const int64_t my_rows_per_layer = my_chunk_tokens * cols;
+      const int64_t total_my_rows = num_layers * my_rows_per_layer;
+      const uint8_t* my_sc = my_fp8 + total_my_rows * dim;
+
+      if (dim == 256) {
+        for (int64_t r = warp_id; r < total_my_rows; r += total_warps) {
+          const int64_t l = r / my_rows_per_layer;
+          const int64_t rem = r - l * my_rows_per_layer;
+          const int64_t t = rem / cols;
+          const int64_t col = rem - t * cols;
+          const uint2 p8 =
+              ld_relaxed_sys_u2(my_fp8 + r * 256 + static_cast<int64_t>(lane) * 8);
+          const uint8_t sc = ld_relaxed_sys_u8(my_sc + r * 8 + (lane >> 2));
+          __nv_bfloat16* dst =
+              out_ptr + ((l * tokens + chunk_start + t) * cols + col) * 256;
+          reinterpret_cast<uint4*>(dst)[lane] = dequant8_fp8_to_bf16_u4(p8, sc);
+        }
+      } else {
+        for (int64_t r = warp_id; r < total_my_rows; r += total_warps) {
+          const int64_t l = r / my_rows_per_layer;
+          const int64_t rem = r - l * my_rows_per_layer;
+          const int64_t t = rem / cols;
+          const int64_t col = rem - t * cols;
+          const uint8_t* src_fp8 = my_fp8 + r * dim;
+          const uint8_t* src_sc = my_sc + r * scale_cols;
+          __nv_bfloat16* dst =
+              out_ptr + ((l * tokens + chunk_start + t) * cols + col) * dim;
+          for (int64_t d = static_cast<int64_t>(lane) * 8; d < dim; d += 256) {
+            const uint2 p8 = ld_relaxed_sys_u2(src_fp8 + d);
+            const uint8_t sc = ld_relaxed_sys_u8(src_sc + (d >> 5));
+            reinterpret_cast<uint4*>(dst + d)[0] = dequant8_fp8_to_bf16_u4(p8, sc);
+          }
+        }
       }
     }
 
