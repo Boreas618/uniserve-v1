@@ -74,7 +74,7 @@ const ENGRAM_SYM_LOCAL_BYTES: usize = 256;
 const ENGRAM_SYM_MAX_RANKS: usize = 16;
 
 /// Maximum resident CTAs for the lock-free intra-GPU barrier (`kMaxGridCtas`).
-const ENGRAM_SYM_MAX_GRID_CTAS: usize = 64;
+const ENGRAM_SYM_MAX_GRID_CTAS: usize = 256;
 
 const fn align_up_64(n: usize) -> usize {
     n.div_ceil(64) * 64
