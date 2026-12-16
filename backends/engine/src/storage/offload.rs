@@ -9,9 +9,10 @@
 //! the tensors the blocks read. The stack is the checkpoint path whose numbered children (at least
 //! two so streaming saves device memory) hold the most bytes of those matrices (`model.layers` of a
 //! text model, `transformer.transformer_blocks` of a diffusion network), as the tree of a
-//! checkpoint's names is the tree of its modules. A matrix is a weight of two axes that the model
-//! does not write after its load; vectors (norms, biases) and every weight outside the stack stay
-//! in device storage, as do expert stacks, which are no matrices. Within each layer the matrices
+//! checkpoint's names is the tree of its modules. Read-only layer weights of rank at least two
+//! (2D projection matrices and 3D stacked MoE expert weights and block scales) stream through the
+//! slots; 0D/1D tensors (norms, biases, scalar scales) and weights outside the stack stay in
+//! device storage. Within each layer the offloaded weights
 //! lie back to back in the load's order, 256-byte aligned as a device allocation is, and every
 //! layer takes one range of the same extent: the largest layer's bytes, rounded up to the device's
 //! allocation granularity, so layers of other shapes (a hybrid model's) stream alike.
@@ -125,27 +126,36 @@ fn layer_of(name: &str) -> Option<(String, usize)> {
     Some((segments[..at].join("."), number))
 }
 
+/// Whether `key` has matrix or higher rank (2D projections and 3D stacked MoE expert weights and
+/// block scales) eligible for layer-wise host offloading, leaving 0D/1D norms, biases, and scalar
+/// scales device-resident.
+fn is_offloadable_rank(key: &WeightKey) -> bool {
+    key.shape.dims().len() >= 2
+}
+
 impl Plan {
     /// The stack of the weights a load of `loads`, `(key, writable, length)` in its order as a
-    /// meta load states them, reads within `scope`: the matrices of the stack path that holds
-    /// the most of their bytes among those with at least two numbered layers, each layer's packed
-    /// back to back, and every layer's range `granularity`-aligned.
+    /// meta load states them, reads within `scope`: the rank >= 2 read-only weights (2D matrices
+    /// and 3D stacked expert weights) of the stack path that holds the most of their bytes among
+    /// those with at least two numbered layers, each layer's packed back to back, and every
+    /// layer's range `granularity`-aligned.
     ///
     /// # Errors
     ///
-    /// [`Error::Unsupported`] when no stack of at least two layers holds a matrix of the scope.
+    /// [`Error::Unsupported`] when no stack of at least two layers holds an offloadable weight of
+    /// the scope.
     pub(crate) fn of(
         loads: &[(WeightKey, bool, u64)],
         scope: &Scope,
         granularity: u64,
     ) -> Result<Self> {
         let min_layers = 2;
-        // Each candidate's stack and layer: a matrix the model only reads, every tensor of which
-        // lies in the scope and in one layer of one stack.
+        // Each candidate's stack and layer: a rank >= 2 weight the model only reads, every tensor
+        // of which lies in the scope and in one layer of one stack.
         let mut candidates: Vec<(&WeightKey, String, usize, u64)> = Vec::new();
         let mut seen = HashSet::new();
         for (key, writable, length) in loads {
-            if *writable || *length == 0 || key.shape.dims().len() != 2 {
+            if *writable || *length == 0 || !is_offloadable_rank(key) {
                 continue;
             }
             if !key.tensors.iter().all(|name| scope.holds(name)) {
@@ -246,11 +256,11 @@ impl Plan {
         self.places.contains_key(key)
     }
 
-    /// Whether `key` is a matrix of the stack's layers that the plan does not hold: a load that
-    /// reads other weights of the stack than the one the plan was made from.
+    /// Whether `key` is an offloadable (rank >= 2) weight of the stack's layers that the plan does
+    /// not hold: a load that reads other weights of the stack than the one the plan was made from.
     fn strays(&self, key: &WeightKey) -> bool {
         !self.holds(key)
-            && key.shape.dims().len() == 2
+            && is_offloadable_rank(key)
             && key.tensors.iter().any(|name| {
                 layer_of(name).is_some_and(|(stack, number)| {
                     stack == self.stack && self.layers.contains(&number)
@@ -1005,8 +1015,8 @@ mod tests {
         assert_eq!(plan.stack, "model.layers");
     }
 
-    /// Writable tables, expert stacks and single-layer checkpoints are not streamed, while small
-    /// 2- and 3-layer stacks size their device slots dynamically below their layer count.
+    /// Writable tables and single-layer checkpoints are not streamed, while small 2- and 3-layer
+    /// stacks size their device slots dynamically below their layer count.
     #[test]
     fn a_block_without_a_stack_is_refused() {
         let mut loads = text(1);
@@ -1036,6 +1046,66 @@ mod tests {
             .map(|(key, _, length)| (key, true, length))
             .collect();
         assert!(Plan::of(&tables, &Scope::Whole, 2 * MIB).is_err());
+    }
+
+    /// 3D stacked MoE expert weights (both single-tensor stacks and per-expert concatenated stacks)
+    /// belong to their layer's offloaded range alongside 2D projections, while 1D norms stay
+    /// device-resident and unplanned 3D expert stacks in the same layer are caught by `strays`.
+    #[test]
+    fn stacked_3d_expert_weights_are_streamed_with_their_layers() {
+        let directory = std::env::temp_dir();
+        let mut loads = Vec::new();
+        let mut expert_keys = Vec::new();
+        let mut concat_keys = Vec::new();
+        for layer in 0..4 {
+            let at = |name: &str| format!("model.layers.{layer}.{name}");
+            loads.push(weight(&at("input_layernorm.weight"), &[256]));
+            loads.push(weight(&at("self_attn.qkv_proj.weight"), &[768, 256]));
+
+            let stacked = weight(&at("mlp.experts.gate_up_proj"), &[8, 512, 256]);
+            expert_keys.push(stacked.0.clone());
+            loads.push(stacked);
+
+            let t0 = at("mlp.experts.0.down_proj.weight");
+            let t1 = at("mlp.experts.1.down_proj.weight");
+            let concat_key = WeightKey {
+                files: vec![identity(&directory, "model.safetensors")],
+                dtype: DType::BF16,
+                stored: DType::BF16,
+                layout: weights::Layout::default(),
+                tensors: vec![t0.clone(), t1.clone()],
+                shape: Shape::from(vec![2, 256, 256]),
+                regions: vec![
+                    weights::Region::whole(&t0, &[256, 256]),
+                    weights::Region::whole(&t1, &[256, 256]),
+                ],
+                provenance: None,
+            };
+            let concat_len = 2 * 2 * 256 * 256_u64;
+            concat_keys.push(concat_key.clone());
+            loads.push((concat_key, false, concat_len));
+        }
+
+        let plan = Plan::of(&loads, &Scope::Whole, 2 * MIB).unwrap();
+        assert_eq!(plan.stack, "model.layers");
+        assert_eq!(plan.layers, vec![0, 1, 2, 3]);
+        for key in expert_keys.iter().chain(&concat_keys) {
+            assert!(plan.holds(key), "3D expert stack {key} must be offloaded");
+            assert_eq!(plan.place(key).unwrap().offset % ALIGNMENT, 0);
+        }
+        let per_layer_bytes =
+            (768 * 256 * 2_u64) + (8 * 512 * 256 * 2_u64) + (2 * 256 * 256 * 2_u64);
+        assert_eq!(plan.bytes(), 4 * per_layer_bytes);
+
+        let keys: HashSet<&WeightKey> = plan.order.iter().collect();
+        let (offsets, total_host) = plan.host_layout(&keys).unwrap();
+        assert!(total_host >= plan.bytes());
+        for key in &expert_keys {
+            assert!(offsets.contains_key(key));
+        }
+
+        let (unplanned_3d, _, _) = weight("model.layers.2.mlp.experts.down_proj", &[8, 256, 512]);
+        assert!(plan.strays(&unplanned_3d));
     }
 
     /// A load that reads another matrix of the stack's layers than the plan's strays from it.
