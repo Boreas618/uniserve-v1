@@ -202,20 +202,19 @@ impl ModelRunner {
     /// on this process's host: the members of its worker groups there ([`members`]).
     pub(crate) fn ranks(&self) -> Result<Vec<Self>> {
         let attention = self.attention_ranks()?;
+        let device_count = u32::try_from(self.devices.len())
+            .context("more local devices than the protocol addresses")?;
         // Dedicated expert ranks hold the experts between them, whatever the schedulers number.
         let expert_ranks = match attention {
             0 => self.member.expert_parallel,
-            _ => self.devices.len() as u32 - attention,
+            _ => device_count.checked_sub(attention).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "this node serves {device_count} devices, fewer than the {attention} \
+                     attention ranks preceding its dedicated experts"
+                )
+            })?,
         };
         let union_ranks = expert_ranks + attention;
-        let tensor = self.member.tensor_parallel;
-        if tensor > 1 && union_ranks > 1 {
-            bail!(
-                "a deployment of {tensor} tensor ranks and {union_ranks} expert ranks in one \
-                 process: a tensor group and an expert union of one process's devices are not \
-                 served together"
-            );
-        }
         // This process's members of the deployment's worker groups, each on the device that
         // places it ([`members`]).
         let members = members(&self.launch)?;
@@ -250,15 +249,43 @@ impl ModelRunner {
             );
         }
         let groups = &self.engine_config().parallel.worker_groups;
+        if attention > 0 {
+            let leading_serving = members
+                .iter()
+                .take(attention as usize)
+                .all(|&(_, group, _, _)| groups[group].role.serves_requests());
+            let trailing_experts = members
+                .iter()
+                .skip(attention as usize)
+                .all(|&(_, group, _, _)| !groups[group].role.serves_requests());
+            if !leading_serving || !trailing_experts {
+                bail!(
+                    "a dedicated expert union must list its {attention} serving attention ranks \
+                     before its {expert_ranks} `role = \"experts\"` ranks"
+                );
+            }
+        }
         members
             .into_iter()
             .enumerate()
             .map(|(index, (rank, group, _, device))| {
-                let mut rank_runner = self.clone();
+                // Place serving ranks via `self.placed(rank)` so tensor-parallel serving groups
+                // inside an expert union (e.g. TP > 1 attention ranks beside dedicated expert
+                // workers) retain their exact tensor split, world size, and communicator position;
+                // dedicated expert ranks hold no attention tensor group (`world_size = 1`).
+                let mut rank_runner = if groups[group].role.serves_requests() {
+                    self.placed(rank)?
+                } else {
+                    let mut expert = self.clone();
+                    expert.rank = rank;
+                    expert.world_size = 1;
+                    expert.group.clone_from(&groups[group].id.0);
+                    expert.member.tensor_parallel = 1;
+                    expert.member.tensor_rank = 0;
+                    expert.member.position = 0;
+                    expert
+                };
                 rank_runner.devices = vec![device];
-                rank_runner.rank = rank;
-                rank_runner.world_size = 1;
-                rank_runner.group.clone_from(&groups[group].id.0);
                 rank_runner.member.union_rank = index as u32;
                 rank_runner.member.attention_ranks = attention;
                 rank_runner.member.expert_parallel = expert_ranks;

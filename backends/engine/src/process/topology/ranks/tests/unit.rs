@@ -365,6 +365,120 @@ mod widest_unit {
         assert_eq!(widest_member.capacity(), 16_384);
         assert!(widest_member.capacity() >= widest_tokens);
     }
+
+    /// A tensor-parallel serving group (`TP=2` attention) beside dedicated `role = "experts"`
+    /// workers in one in-process expert union places attention ranks with their exact TP split and
+    /// tensor communicator while dedicated expert ranks hold `world_size = 1`, `tensor = (1, 0)`,
+    /// and participate in host consensus with `member = None`; pure single-rank unions (`DEP`)
+    /// still produce `parallel_groups() == None`.
+    #[test]
+    fn tensor_parallel_attention_coexists_with_dedicated_expert_union() {
+        use proto::config::{
+            BlockConfig, DeviceKind, WorkerGroupConfig, WorkerGroupId, WorkerGroupRole, WorkerRank,
+        };
+
+        use crate::process::topology::ranks::ModelRunner;
+
+        let mut launch = testkit::serving::launch();
+        let host = launch.host.clone();
+        launch.engine_config.parallel.tensor_parallel_size = NonZeroUsize::new(2).unwrap();
+        launch.engine_config.parallel.data_parallel_size = NonZeroUsize::new(1).unwrap();
+        launch.engine_config.moe.expert_parallel = true;
+        launch.engine_config.parallel.worker_groups = vec![
+            WorkerGroupConfig {
+                id: WorkerGroupId("attention".to_owned()),
+                role: WorkerGroupRole::Model,
+                copies: 1,
+                ranks: vec![
+                    WorkerRank {
+                        host: host.clone(),
+                        device: DeviceKind::Cuda.rank_device(0),
+                    },
+                    WorkerRank {
+                        host: host.clone(),
+                        device: DeviceKind::Cuda.rank_device(1),
+                    },
+                ],
+                blocks: [(
+                    proto::config::DEFAULT_BLOCK.to_owned(),
+                    BlockConfig {
+                        tensor_parallel_size: 2,
+                        ..BlockConfig::parallel(vec![0, 1])
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                queue_depth: 2,
+                mem_fraction_static: None,
+            },
+            WorkerGroupConfig {
+                id: WorkerGroupId("experts".to_owned()),
+                role: WorkerGroupRole::Experts,
+                copies: 1,
+                ranks: vec![
+                    WorkerRank {
+                        host: host.clone(),
+                        device: DeviceKind::Cuda.rank_device(2),
+                    },
+                    WorkerRank {
+                        host: host.clone(),
+                        device: DeviceKind::Cuda.rank_device(3),
+                    },
+                ],
+                blocks: Default::default(),
+                queue_depth: 2,
+                mem_fraction_static: None,
+            },
+        ];
+        launch.devices = vec![0, 1, 2, 3];
+        launch.world_size = 4;
+
+        let model_runner = ModelRunner::of(&launch, None).unwrap();
+        let runners = model_runner
+            .ranks()
+            .expect("TP=2 + dedicated experts resolves");
+        assert_eq!(runners.len(), 4);
+
+        // Ranks 0..2: TP=2 attention ranks participating in the tensor communicator and union 0..2.
+        for (i, runner) in runners[..2].iter().enumerate() {
+            assert_eq!(runner.world_size(), 2);
+            assert_eq!(runner.union(), Some((4, i as u32)));
+            let split = runner.text_split().unwrap();
+            assert_eq!((split.tensor.parts, split.tensor.index), (2, i as u32));
+            assert_eq!((split.experts.parts, split.experts.index), (2, 0));
+            let pg = runner
+                .parallel_groups()
+                .unwrap()
+                .expect("TP attention ranks form a tensor communicator");
+            assert_eq!(pg.groups, vec![vec![0, 1]]);
+            assert_eq!(pg.member, Some((0, i)));
+        }
+
+        // Ranks 2..4: dedicated expert ranks (`world_size = 1`, `tensor = (1, 0)`, `member = None`).
+        for (i, runner) in runners[2..].iter().enumerate() {
+            assert_eq!(runner.world_size(), 1);
+            assert_eq!(runner.union(), Some((4, (i + 2) as u32)));
+            let split = runner.text_split().unwrap();
+            assert_eq!((split.tensor.parts, split.tensor.index), (1, 0));
+            assert_eq!((split.experts.parts, split.experts.index), (2, i as u32));
+            let pg = runner
+                .parallel_groups()
+                .unwrap()
+                .expect("dedicated expert ranks join host communicator consensus");
+            assert_eq!(pg.groups, vec![vec![0, 1]]);
+            assert_eq!(pg.member, None);
+        }
+
+        // Misordered groups (`experts` before `attention`) are rejected explicitly.
+        let mut misordered = launch.clone();
+        misordered.engine_config.parallel.worker_groups.reverse();
+        let err = ModelRunner::of(&misordered, None)
+            .unwrap()
+            .ranks()
+            .err()
+            .expect("experts before attention must fail");
+        assert!(format!("{err:#}").contains("before its"), "{err:#}");
+    }
 }
 
 mod drafter_identity_unit {

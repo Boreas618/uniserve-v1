@@ -208,26 +208,66 @@ impl ModelRunner {
     /// ([`Self::ranks`]), with this rank's place among them: every worker group of more than one
     /// rank, its ranks as members of the host group, whose members are the deployment's ranks,
     /// in the group's member order (`member_order`), so a rank's place in its communicator is
-    /// its position. `None` for a member of an expert union, whose tensor group spans the whole
-    /// host group.
+    /// its position.
+    ///
+    /// For an expert union (`self.union.is_some()`), returns `None` when every serving group has a
+    /// single rank (e.g. `DEP4`), and otherwise includes every multi-rank serving group (e.g.
+    /// `TP > 1` attention ranks beside dedicated expert workers) with `member: None` on dedicated
+    /// expert ranks so every host rank participates in communicator consensus while only tensor
+    /// peers join the tensor communicator.
     ///
     /// # Errors
     ///
     /// As [`Self::placed`] fails for a rank of a text group.
     pub(crate) fn parallel_groups(&self) -> Result<Option<Collective>> {
-        // A member of an expert union, and a rank placed by the one block of its model, whose
-        // communicators are its blocks' ([`Self::block_collectives`]). A model of several blocks
-        // keeps the group's communicator too: what one block's call writes reaches the ranks of
-        // another block that read it over it (`crate::runner::media`).
+        // A rank placed by the one block of its model forms communicators through
+        // [`Self::block_collectives`]. A model of several blocks keeps the group's communicator
+        // too: what one block's call writes reaches the ranks of another block that read it over
+        // it (`crate::runner::media`).
         let several = self
             .declared
             .as_ref()
             .is_some_and(|blocks| blocks.len() > 1);
-        if self.union.is_some() || (self.declared.is_some() && !several) {
+        if self.declared.is_some() && !several {
             return Ok(None);
         }
         let groups = &self.engine_config().parallel.worker_groups;
         let firsts = WorkerGroupConfig::first_ranks(groups);
+        let (group, _) =
+            WorkerGroupConfig::member_rank(groups, self.rank as usize).with_context(|| {
+                format!("the deployment's worker groups place no rank {}", self.rank)
+            })?;
+        if self.union.is_some() {
+            let mut tp_groups = Vec::new();
+            let mut my_group = None;
+            for (index, (first, worker_group)) in firsts.iter().zip(groups).enumerate() {
+                if worker_group.role.serves_requests() && worker_group.ranks.len() > 1 {
+                    if index == group {
+                        my_group = Some(tp_groups.len());
+                    }
+                    tp_groups.push(
+                        member_order(worker_group)
+                            .into_iter()
+                            .map(|member| first + member)
+                            .collect(),
+                    );
+                }
+            }
+            if tp_groups.is_empty() {
+                return Ok(None);
+            }
+            let member = match my_group {
+                Some(group_index) => Some((
+                    group_index,
+                    self.placed(self.rank)?.member.position as usize,
+                )),
+                None => None,
+            };
+            return Ok(Some(Collective {
+                groups: tp_groups,
+                member,
+            }));
+        }
         let members: Vec<Vec<usize>> = firsts
             .iter()
             .zip(groups)
@@ -238,10 +278,6 @@ impl ModelRunner {
                     .collect()
             })
             .collect();
-        let (group, _) =
-            WorkerGroupConfig::member_rank(groups, self.rank as usize).with_context(|| {
-                format!("the deployment's worker groups place no rank {}", self.rank)
-            })?;
         // A text group's rank is placed along its group's one axis. A rank its model's blocks
         // placed is at its index in its group's rank list ([`Self::block_members`]), and its
         // place in the communicator is that index's in the member order.
