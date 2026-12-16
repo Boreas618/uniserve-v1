@@ -706,11 +706,12 @@ mod tests {
         assert_eq!(engine.max_num_batched_tokens, None);
     }
 
-    /// An expert union of schedulers lies on one host: one whose one-rank groups span two hosts is
-    /// refused naming both, the same union on one host's GPUs resolves, and dedicated expert
-    /// workers on another host than the attention ranks resolve.
+    /// A scheduler-based expert union partitions into contiguous, equal-sized intra-host unions
+    /// (`>= 2` ranks per host): single-host unions and balanced multi-host unions (such as `2+2`
+    /// or `4+4` `DEP4 + DEP4`) resolve alongside cross-host dedicated expert workers, whereas
+    /// interleaved hosts, unequal host counts, or `< 2` ranks on a host are refused.
     #[test]
-    fn an_expert_union_of_schedulers_lies_on_one_host() {
+    fn multi_host_expert_unions_partition_into_equal_contiguous_intra_host_unions() {
         let union = |placements: &[&str]| {
             let groups: String = placements
                 .iter()
@@ -730,19 +731,78 @@ mod tests {
             ))
         };
 
-        let error = lowered(&union(&[
+        // Balanced contiguous multi-host unions (2+2 and 4+4 DEP4+DEP4) resolve cleanly.
+        let (_, two_by_two) = lowered(&union(&[
             "host-0/cuda:0",
             "host-0/cuda:1",
             "host-1/cuda:0",
             "host-1/cuda:1",
         ]))
-        .expect_err("a union over two hosts resolved");
-        let reason = format!("{error:#}");
+        .unwrap();
+        assert!(two_by_two.expert_union());
+        let partitions = two_by_two.expert_union_host_partitions().unwrap().unwrap();
+        assert_eq!(partitions.len(), 2);
+        assert_eq!(partitions[0].0, "host-0");
+        assert_eq!(partitions[0].1.len(), 2);
+        assert_eq!(partitions[1].0, "host-1");
+        assert_eq!(partitions[1].1.len(), 2);
+
+        let (_, dep4_by_2) = lowered(&union(&[
+            "host-0/cuda:0",
+            "host-0/cuda:1",
+            "host-0/cuda:2",
+            "host-0/cuda:3",
+            "host-1/cuda:0",
+            "host-1/cuda:1",
+            "host-1/cuda:2",
+            "host-1/cuda:3",
+        ]))
+        .unwrap();
+        assert!(dep4_by_2.expert_union());
+        let partitions = dep4_by_2.expert_union_host_partitions().unwrap().unwrap();
+        assert_eq!(partitions.len(), 2);
+        assert_eq!(partitions[0].1.len(), 4);
+        assert_eq!(partitions[1].1.len(), 4);
+
+        // Fewer than 2 ranks per host (1+1) is refused.
+        let single_per_host = lowered(&union(&["host-0/cuda:0", "host-1/cuda:0"]))
+            .expect_err("a 1+1 multi-host union resolved");
+        let reason = format!("{single_per_host:#}");
         assert!(
-            reason.contains("host-0, host-1") && reason.contains("one host"),
+            reason.contains("host-0 (1)") && reason.contains("host-1 (1)"),
             "{reason}"
         );
 
+        // Unequal per-host counts (3+2) is refused.
+        let unequal = lowered(&union(&[
+            "host-0/cuda:0",
+            "host-0/cuda:1",
+            "host-0/cuda:2",
+            "host-1/cuda:0",
+            "host-1/cuda:1",
+        ]))
+        .expect_err("an unequal 3+2 multi-host union resolved");
+        let reason = format!("{unequal:#}");
+        assert!(
+            reason.contains("host-0 (3)") && reason.contains("host-1 (2)"),
+            "{reason}"
+        );
+
+        // Interleaved hosts across non-contiguous worker groups is refused.
+        let interleaved = lowered(&union(&[
+            "host-0/cuda:0",
+            "host-1/cuda:0",
+            "host-0/cuda:1",
+            "host-1/cuda:1",
+        ]))
+        .expect_err("an interleaved multi-host union resolved");
+        let reason = format!("{interleaved:#}");
+        assert!(
+            reason.contains("interleave") && reason.contains("host-0"),
+            "{reason}"
+        );
+
+        // Single-host expert union still resolves as one partition.
         let (_, engine) = lowered(&union(&[
             "host-1/cuda:0",
             "host-1/cuda:1",
@@ -751,7 +811,16 @@ mod tests {
         ]))
         .unwrap();
         assert!(engine.expert_union());
+        assert_eq!(
+            engine
+                .expert_union_host_partitions()
+                .unwrap()
+                .unwrap()
+                .len(),
+            1
+        );
 
+        // Dedicated cross-host expert group resolves without scheduler host-partitioning.
         let (_, dedicated) = lowered(&package(
             "hosts = [\"host-0\", \"host-1\"]\n\
              [admin_config]\njoin = 29731\n\
@@ -763,6 +832,7 @@ mod tests {
         ))
         .unwrap();
         assert!(dedicated.expert_union());
+        assert!(dedicated.expert_union_host_partitions().unwrap().is_none());
     }
 
     /// Every egress entry is one dialable address: `<host>:<port>` with a port from 1 to 65535,

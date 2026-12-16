@@ -369,6 +369,53 @@ fn communicating_expert_ranks_stay_in_one_replica() {
 }
 
 #[test]
+fn multi_host_expert_unions_split_into_independent_intra_host_replicas() {
+    let mut options = crate::test_support::default_config();
+    options.placement.tensor_parallel_size = std::num::NonZeroUsize::new(1).unwrap();
+    options.placement.data_parallel_size = std::num::NonZeroUsize::new(8).unwrap();
+    options.placement.hosts = vec!["host-0".to_owned()];
+    options.placement.device.worker_hosts = vec!["host-1".to_owned()];
+    options.engine.moe.expert_parallel = true;
+    let config = crate::config::engine_config(&options).expect("DEP4+DEP4 resolves");
+
+    let replicas = replica_configs(&config).unwrap();
+    assert_eq!(replicas.len(), 2);
+    let hosts: Vec<&str> = replicas
+        .iter()
+        .map(|replica| replica.parallel.engine_host.as_str())
+        .collect();
+    assert_eq!(hosts, ["host-0", "host-1"]);
+
+    for (expected_host, replica) in ["host-0", "host-1"].into_iter().zip(&replicas) {
+        assert!(replica.expert_union());
+        assert_eq!(replica.parallel.data_parallel_size.get(), 4);
+        assert_eq!(replica.parallel.worker_groups.len(), 4);
+        let devices: Vec<String> = replica
+            .parallel
+            .worker_groups
+            .iter()
+            .flat_map(|group| group.ranks.iter().map(|rank| rank.device.to_string()))
+            .collect();
+        assert_eq!(devices, rank_devices(0..4));
+        let world =
+            crate::engine::control::world_hosts(replica).expect("intra-host replica places");
+        assert_eq!(world.len(), 1);
+        assert_eq!(world[0].host, expected_host);
+    }
+
+    let launches = epoch_launches(&config, 9, 3).unwrap();
+    assert_eq!(launches.len(), 2);
+    assert_eq!(launches[0].replica, 0);
+    assert_eq!(launches[1].replica, 1);
+    assert!(
+        launches
+            .iter()
+            .all(|launch| launch.epoch == 9 && launch.revision == 3)
+    );
+    assert_eq!(epoch_hosts(&config).unwrap(), ["host-0", "host-1"]);
+}
+
+#[test]
 fn tensor_parallel_replicas_sharding_their_experts_are_independent() {
     let config = deployment(2, 2, true);
     let launches = epoch_launches(&config, 7, 0).unwrap();

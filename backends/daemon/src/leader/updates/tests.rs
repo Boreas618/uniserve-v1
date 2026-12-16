@@ -5914,7 +5914,7 @@ fn assert_exact_precopy_coverage(
                         .unwrap();
                     let targets = &assigned[pos];
                     for local in 0..dp {
-                        let ordinal = args.replica + local;
+                        let ordinal = args.replica * dp + local;
                         if source.target(targets) == Some(ordinal) {
                             claimers.push(ordinal);
                         }
@@ -6177,4 +6177,48 @@ fn precopy_targets_partition_by_device_overlap_components() {
     let got = precopy_targets_for(&tp8_2host, &dp2tp4_2host_launches).unwrap();
     assert_eq!(got, vec![vec![0], vec![1]]);
     assert_exact_precopy_coverage(&tp8_2host, &dp2tp4_2host_launches, &got);
+
+    // 10. Multi-host independent intra-host expert unions (`DEP4 + DEP4`): replica 0 on `host-0`
+    // owns global scheduler ordinals `[0, 1, 2, 3]` and replica 1 on `host-1` owns `[4, 5, 6, 7]`
+    // with zero ordinal collision across replicas.
+    let dep4_2host_launches = vec![
+        test_engine_launch(
+            0,
+            h0,
+            4,
+            vec![
+                test_worker_group("model-0", Model, &[(h0, 0)]),
+                test_worker_group("model-1", Model, &[(h0, 1)]),
+                test_worker_group("model-2", Model, &[(h0, 2)]),
+                test_worker_group("model-3", Model, &[(h0, 3)]),
+            ],
+        ),
+        test_engine_launch(
+            1,
+            h1,
+            4,
+            vec![
+                test_worker_group("model-4", Model, &[(h1, 0)]),
+                test_worker_group("model-5", Model, &[(h1, 1)]),
+                test_worker_group("model-6", Model, &[(h1, 2)]),
+                test_worker_group("model-7", Model, &[(h1, 3)]),
+            ],
+        ),
+    ];
+    let dep4_2host: Vec<_> = dep4_2host_launches
+        .iter()
+        .map(|(_, args)| args.engine_config.clone())
+        .collect();
+    let dp2tp4_2host: Vec<_> = dp2tp4_2host_launches
+        .iter()
+        .map(|(_, args)| args.engine_config.clone())
+        .collect();
+
+    let got = precopy_targets_for(&dep4_2host, &dep4_2host_launches).unwrap();
+    assert_eq!(got, vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]]);
+    assert_exact_precopy_coverage(&dep4_2host, &dep4_2host_launches, &got);
+
+    let got = precopy_targets_for(&dp2tp4_2host, &dep4_2host_launches).unwrap();
+    assert_eq!(got, vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]]);
+    assert_exact_precopy_coverage(&dp2tp4_2host, &dep4_2host_launches, &got);
 }

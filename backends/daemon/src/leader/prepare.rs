@@ -609,13 +609,30 @@ pub(crate) fn epoch_hosts(config: &proto::config::EngineConfig) -> anyhow::Resul
     Ok(hosts)
 }
 
-/// The engine configuration of each data-parallel replica of `config`.
+/// The engine configuration of each independent replica (or intra-host expert union) of `config`.
 pub(crate) fn replica_configs(
     config: &proto::config::EngineConfig,
 ) -> anyhow::Result<Vec<proto::config::EngineConfig>> {
-    let union = config.expert_union();
+    if let Some(partitions) = config.expert_union_host_partitions()? {
+        if partitions.len() <= 1 {
+            return Ok(vec![config.clone()]);
+        }
+        return partitions
+            .into_iter()
+            .map(|(host, host_groups)| {
+                let per_host = std::num::NonZeroUsize::new(host_groups.len()).ok_or_else(|| {
+                    anyhow::anyhow!("intra-host expert union on `{host}` has zero worker groups")
+                })?;
+                let mut replica = config.clone();
+                replica.parallel.data_parallel_size = per_host;
+                replica.parallel.worker_groups = host_groups.to_vec();
+                replica.parallel.engine_host = host.to_owned();
+                Ok(replica)
+            })
+            .collect();
+    }
     let count = config.parallel.data_parallel_size.get();
-    if count == 1 || union {
+    if count == 1 || config.expert_union() {
         return Ok(vec![config.clone()]);
     }
     let groups = &config.parallel.worker_groups;

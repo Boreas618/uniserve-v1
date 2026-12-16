@@ -591,7 +591,11 @@ fn precopy_targets_for(
         let parallel = &args.engine_config.parallel;
         let count =
             u32::try_from(parallel.data_parallel_size.get()).map_err(|e| refused(e.into()))?;
-        let ordinals: Vec<u32> = (0..count).map(|local| args.replica + local).collect();
+        let base = args
+            .replica
+            .checked_mul(count)
+            .ok_or_else(|| refused(anyhow::anyhow!("scheduler ordinal overflow")))?;
+        let ordinals: Vec<u32> = (0..count).map(|local| base + local).collect();
         let devices: BTreeSet<(&str, proto::config::RankDevice)> = parallel
             .worker_groups
             .iter()

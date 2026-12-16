@@ -827,41 +827,21 @@ pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineCon
     Ok(engine)
 }
 
-/// Refuses an expert union of schedulers (`data_parallel_size` above one with
-/// `moe_config.expert_parallel` and no dedicated expert group) whose ranks lie on several hosts.
+/// Validates that a scheduler-based expert union (`data_parallel_size > 1` with
+/// `moe_config.expert_parallel` and no dedicated expert group) partitions cleanly into one or
+/// more contiguous, equal-sized intra-host expert unions (`>= 2` ranks per host).
 ///
-/// The schedulers' workers exchange every routed layer's tokens over NVLink peers
-/// (`ops::collective::expert_exchange`), so the union runs in one engine process on one host, which
-/// holds every member: a host's engine refuses a share of the union. Refused here, the
-/// deployment or the update names the layout before any process starts, rather than failing
-/// once its engines meet.
+/// Within each host, the union's schedulers exchange routed tokens over NVLink peers
+/// (`ops::collective::expert_exchange`) inside one engine process; across hosts, each host runs
+/// an independent intra-node expert union replica (e.g., 2-node `DEP4 + DEP4`) that migrates KV
+/// across replicas through the existing disaggregation / Fabric path.
 ///
 /// # Errors
 ///
-/// When such a union's ranks lie on more than one host.
+/// When a multi-host scheduler expert union interleaves hosts, places unequal rank counts across
+/// hosts, or assigns fewer than 2 ranks to a host.
 fn refuse_split_union(engine: &proto::config::EngineConfig) -> anyhow::Result<()> {
-    let groups = &engine.parallel.worker_groups;
-    let dedicated = groups
-        .iter()
-        .any(|group| group.role == proto::config::WorkerGroupRole::Experts);
-    if !engine.expert_union() || dedicated {
-        return Ok(());
-    }
-
-    let hosts: std::collections::BTreeSet<&str> = groups
-        .iter()
-        .flat_map(|group| group.ranks.iter())
-        .map(|rank| rank.host.as_str())
-        .collect();
-    anyhow::ensure!(
-        hosts.len() == 1,
-        "the {} schedulers share their routed experts (`moe_config.expert_parallel`) over ranks \
-         on {} hosts ({}): an expert union of schedulers exchanges tokens over one host's \
-         NVLink peers, so its ranks lie on one host",
-        engine.parallel.data_parallel_size,
-        hosts.len(),
-        hosts.into_iter().collect::<Vec<_>>().join(", ")
-    );
+    let _ = engine.expert_union_host_partitions()?;
     Ok(())
 }
 

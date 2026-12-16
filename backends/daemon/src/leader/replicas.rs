@@ -237,16 +237,23 @@ impl LinkWindow {
     }
 }
 
+/// Live-decode handoff link key `(source_replica, dest_replica, dest_scheduler)`.
+///
+/// Keying per destination scheduler matches [`LinkWindow::for_destination`] so multi-scheduler
+/// destination replicas (such as intra-host `ExpertUnion`s) pipeline handoffs concurrently across
+/// independent destination GPUs rather than serializing all local schedulers onto one link.
+type HandoffLink = (usize, u32, u32);
+
 /// Deployment-wide post-swap `SetTransfer` serialization and per-link sliding-window handoff
 /// pipeline shared across bulk `reevaluate_transfers` and single-entry `reevaluate_entry`.
 #[derive(Default)]
 struct HandoffGate {
     /// Program epoch this pipeline state belongs to; advancing `epoch` clears prior state.
     epoch: u64,
-    /// Currently in-flight `gen > 0` live-decode handoffs per `(source_replica, dest_replica)`.
-    in_flight: BTreeMap<(usize, u32), Vec<InFlightHandoff>>,
-    /// Remaining queued `gen > 0` live-decode handoffs per `(source_replica, dest_replica)`.
-    queued: BTreeMap<(usize, u32), std::collections::VecDeque<DecidedTransfer>>,
+    /// Currently in-flight `gen > 0` live-decode handoffs per `(source_replica, dest_replica, dest_scheduler)`.
+    in_flight: BTreeMap<HandoffLink, Vec<InFlightHandoff>>,
+    /// Remaining queued `gen > 0` live-decode handoffs per `(source_replica, dest_replica, dest_scheduler)`.
+    queued: BTreeMap<HandoffLink, std::collections::VecDeque<DecidedTransfer>>,
     /// Whether one background tail-wave driver task is already running for `self.epoch`.
     driver_active: bool,
 }
@@ -270,7 +277,7 @@ impl HandoffGate {
         });
     }
 
-    fn in_flight_load(&self, link: (usize, u32)) -> (usize, u64) {
+    fn in_flight_load(&self, link: HandoffLink) -> (usize, u64) {
         self.in_flight.get(&link).map_or((0, 0), |flights| {
             let tokens = flights
                 .iter()
@@ -279,7 +286,7 @@ impl HandoffGate {
         })
     }
 
-    fn is_tracked(&self, link: (usize, u32), item: &DecidedTransfer) -> bool {
+    fn is_tracked(&self, link: HandoffLink, item: &DecidedTransfer) -> bool {
         if self.in_flight.get(&link).is_some_and(|flights| {
             flights.iter().any(|flight| {
                 flight.wal_id == item.wal_id
@@ -299,22 +306,23 @@ impl HandoffGate {
     }
 
     fn drop_failed_source(&mut self, ordinal: usize) {
-        self.queued.retain(|&(source, _), _| source != ordinal);
-        self.in_flight.retain(|&(source, _), _| source != ordinal);
+        self.queued.retain(|&(source, _, _), _| source != ordinal);
+        self.in_flight
+            .retain(|&(source, _, _), _| source != ordinal);
     }
 
-    /// Pops as many queued live-decode handoffs per `(source_replica, dest_replica)` link as fit
-    /// within each link's live [`LinkWindow`], appending their `SetTransfer` commands and WAL
-    /// confirmation records into `by_replica` / `pending_confirm` / `staged_links`.
+    /// Pops as many queued live-decode handoffs per `(source_replica, dest_replica, dest_scheduler)`
+    /// link as fit within each link's live [`LinkWindow`], appending their `SetTransfer` commands
+    /// and WAL confirmation records into `by_replica` / `pending_confirm` / `staged_links`.
     fn stage_ready_links(
         &mut self,
         wal: &Wal,
         serving: &[Arc<Replica>],
         by_replica: &mut BTreeMap<usize, TransferBatch>,
         pending_confirm: &mut Vec<PendingTransferConfirm>,
-        staged_links: &mut Vec<((usize, u32), InFlightHandoff)>,
+        staged_links: &mut Vec<(HandoffLink, InFlightHandoff)>,
     ) {
-        let links: Vec<(usize, u32)> = self.queued.keys().copied().collect();
+        let links: Vec<HandoffLink> = self.queued.keys().copied().collect();
         for link in links {
             let (mut in_flight_count, mut in_flight_tokens) = self.in_flight_load(link);
             let Some(queue) = self.queued.get_mut(&link) else {
@@ -400,7 +408,7 @@ async fn commit_transfer_wave(
     epoch: u64,
     by_replica: BTreeMap<usize, TransferBatch>,
     pending_confirm: Vec<PendingTransferConfirm>,
-    staged_links: Vec<((usize, u32), InFlightHandoff)>,
+    staged_links: Vec<(HandoffLink, InFlightHandoff)>,
     gate: &mut HandoffGate,
 ) {
     if by_replica.is_empty() {
@@ -1109,11 +1117,15 @@ impl Replicas {
                 candidates
                     .iter()
                     .position(|candidate| {
-                        let ordinal = candidate.slot.replica + candidate.slot.scheduler;
-                        candidate
-                            .replica
-                            .client()
-                            .is_some_and(|client| client.holds_precopy(source, ordinal))
+                        candidate.replica.client().is_some_and(|client| {
+                            let schedulers_per_replica = client.capabilities().schedulers.max(1);
+                            let ordinal = candidate
+                                .slot
+                                .replica
+                                .saturating_mul(schedulers_per_replica)
+                                .saturating_add(candidate.slot.scheduler);
+                            client.holds_precopy(source, ordinal)
+                        })
                     })
                     .and_then(|index| u32::try_from(index).ok())
             });
@@ -1329,7 +1341,8 @@ impl Replicas {
         }
 
         // Wave 0: apply all immediate entries plus the first live-decode handoff on each
-        // currently-free `(source_replica, dest_replica)` link under the shared `handoff_gate`.
+        // currently-free `(source_replica, dest_replica, dest_scheduler)` link under the shared
+        // `handoff_gate`.
         let spawn_driver = {
             let mut gate = self.handoff_gate.lock().await;
             if self.program_epoch() != epoch {
@@ -1339,7 +1352,7 @@ impl Replicas {
             gate.prune_settled(wal);
 
             for item in decode_items {
-                let link = (item.replica.ordinal(), item.dest.0);
+                let link = (item.replica.ordinal(), item.dest.0, item.dest.1);
                 if !gate.is_tracked(link, &item) {
                     gate.queued.entry(link).or_default().push_back(item);
                 }

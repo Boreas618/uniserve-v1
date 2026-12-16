@@ -372,10 +372,20 @@ impl Engine {
                 (Arc::clone(&store), Arc::clone(&egress), probing.clone()),
             )
             .with_context(|| format!("starting scheduler {index}"))?;
-            // Scheduler `index` of replica `launch.replica` is the deployment's scheduler
-            // `replica + index` (`EngineArgs::replica`).
+            // Scheduler `index` of replica `launch.replica` (each replica serving
+            // `schedulers_per_replica` schedulers: `1` for independent replicas, `per_host` for
+            // intra-host expert unions) has global scheduler ordinal
+            // `launch.replica * schedulers_per_replica + index`.
+            let schedulers_per_replica =
+                u32::try_from(launch.engine_config.parallel.data_parallel_size.get())
+                    .context("replica scheduler count exceeds u32::MAX")?;
+            let global_ordinal = launch
+                .replica
+                .checked_mul(schedulers_per_replica)
+                .and_then(|base| base.checked_add(u32::try_from(index).ok()?))
+                .context("global scheduler ordinal overflow")?;
             scheduler.number(
-                launch.replica + u32::try_from(index)?,
+                global_ordinal,
                 launch
                     .predecessor
                     .as_ref()

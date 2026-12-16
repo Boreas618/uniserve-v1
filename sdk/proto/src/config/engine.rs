@@ -523,6 +523,90 @@ impl EngineConfig {
             && (dedicated || (self.parallel.data_parallel_size.get() > 1 && single_ranks))
     }
 
+    /// Partitions a scheduler-based expert union (`expert_union()` with no dedicated `Experts`
+    /// group) into contiguous per-host intra-node expert unions.
+    ///
+    /// Each host's ranks exchange routed experts strictly over intra-node NVLink peers:
+    /// - A single-host union yields one partition covering every group on that host.
+    /// - A multi-host deployment (`hosts = [r0, r1]`, `data_parallel_size = 8`,
+    ///   `expert_parallel = true`) yields one independent intra-node expert union per host when
+    ///   every host holds a single contiguous run of equal size `per_host >= 2` (for example two
+    ///   4-GPU `DEP4` unions).
+    ///
+    /// Returns `Ok(None)` when `self` is not a scheduler-based expert union (either
+    /// `!self.expert_union()` or a dedicated `WorkerGroupRole::Experts` union).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a multi-host scheduler expert union interleaves hosts across
+    /// non-contiguous groups, assigns unequal rank counts across hosts, or places fewer than 2
+    /// ranks on a host.
+    pub fn expert_union_host_partitions(
+        &self,
+    ) -> anyhow::Result<Option<Vec<(&str, &[WorkerGroupConfig])>>> {
+        let groups = &self.parallel.worker_groups;
+        let dedicated = groups
+            .iter()
+            .any(|group| group.role == WorkerGroupRole::Experts);
+        if !self.expert_union() || dedicated {
+            return Ok(None);
+        }
+        if groups.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+
+        let mut runs: Vec<(&str, usize, usize)> = Vec::new();
+        let mut seen_hosts = std::collections::BTreeSet::new();
+        for (index, group) in groups.iter().enumerate() {
+            let Some(host) = group.ranks.first().map(|rank| rank.host.as_str()) else {
+                anyhow::bail!(
+                    "worker group `{}` in an expert union has no placed rank",
+                    group.id
+                );
+            };
+            if let Some(last) = runs.last_mut()
+                && last.0 == host
+            {
+                last.2 = index + 1;
+            } else {
+                if !seen_hosts.insert(host) {
+                    anyhow::bail!(
+                        "the {} schedulers sharing routed experts (`moe_config.expert_parallel`) \
+                         interleave host `{host}` across non-contiguous worker groups: each \
+                         host's intra-node expert union must occupy one contiguous run",
+                        self.parallel.data_parallel_size,
+                    );
+                }
+                runs.push((host, index, index + 1));
+            }
+        }
+
+        let per_host = runs[0].2 - runs[0].1;
+        if runs.len() > 1 {
+            let unequal = runs.iter().any(|&(_, start, end)| end - start != per_host);
+            if unequal || per_host < 2 {
+                let summary: Vec<String> = runs
+                    .iter()
+                    .map(|&(host, start, end)| format!("{host} ({})", end - start))
+                    .collect();
+                anyhow::bail!(
+                    "the {} schedulers sharing routed experts (`moe_config.expert_parallel`) span \
+                     {} hosts [{}]: each host's intra-node expert union must hold an equal count \
+                     of at least 2 ranks",
+                    self.parallel.data_parallel_size,
+                    runs.len(),
+                    summary.join(", "),
+                );
+            }
+        }
+
+        Ok(Some(
+            runs.into_iter()
+                .map(|(host, start, end)| (host, &groups[start..end]))
+                .collect(),
+        ))
+    }
+
     /// Whether moving an engine from `self` to `next` requires starting a new epoch, according
     /// to the single authoritative [`crate::reload::Reload`] classification on [`EngineConfig`].
     ///

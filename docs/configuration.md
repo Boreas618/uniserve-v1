@@ -478,7 +478,7 @@ Chat models only.
 
 | Option | Default | Effect | Meaning |
 | --- | --- | --- | --- |
-| `expert_parallel` | `false` | `epoch` | Shard routed experts, each rank holding whole experts: across schedulers of one rank each (`data_parallel_size` above one, whose ranks then lie on one host), or over each scheduler's tensor-parallel ranks; refused with pipeline or sequence splits |
+| `expert_parallel` | `false` | `epoch` | Shard routed experts, each rank holding whole experts: across schedulers of one rank each (`data_parallel_size` above one, forming one intra-host expert union per host of equal size `>= 2`), or over each scheduler's tensor-parallel ranks; refused with pipeline or sequence splits |
 | `expert_order` | The checkpoint's order | `order` | For each routed expert layer, by module path, the logical expert IDs in the order of the physical slots that hold them |
 | `beside_rows` | `1024` | `epoch` | Rows per rank of an expert union's middle capture class (a few prompts prefilled beside decodes) |
 
@@ -626,7 +626,7 @@ Condition media of video requests. A `file://` or `http(s)://` reference is reso
 
 ## Replicas
 
-A deployment's replicas are its schedulers, `data_parallel_size` of them, each with its own KV cache and worker groups; a replica's id is its scheduler's index, which labels the observations' `replica` rows. Every replica is built to serve both phases. Which replica computes a request's prompt and which generates its tokens is the deployment's schedule's decision on the leader ([Schedule](#schedule)): the built-in schedule sends a request to the replica with the fewest requests in flight and generates it there; `disaggregation` computes prompts on the first replicas and generates tokens on the others. Replicas of one rank each with `moe_config.expert_parallel` share their experts and run in one engine.
+A deployment's replicas are its schedulers, `data_parallel_size` of them, each with its own KV cache and worker groups; a replica's id is its scheduler's index, which labels the observations' `replica` rows. Every replica is built to serve both phases. Which replica computes a request's prompt and which generates its tokens is the deployment's schedule's decision on the leader ([Schedule](#schedule)): the built-in schedule sends a request to the replica with the fewest requests in flight and generates it there; `disaggregation` computes prompts on the first replicas and generates tokens on the others. Replicas of one rank each with `moe_config.expert_parallel` share their experts within each host as an independent intra-host expert union engine (with cross-host unions migrating KV over `KvConnector`).
 
 ```rust
 // The deployment's main: prompts on the first replicas, tokens on the others.
