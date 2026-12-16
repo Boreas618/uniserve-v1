@@ -139,6 +139,13 @@ pub(crate) fn fabric_ucx_names(class: &Path) -> io::Result<Vec<String>> {
     Ok(fabric(class)?.iter().map(Port::ucx_name).collect())
 }
 
+/// Whether this host currently exposes at least one active, addressed RDMA fabric port under
+/// [`CLASS`]. Hosts without usable RDMA ports fall back to the built-in TCP data-plane transport
+/// under `Transports::Selected`.
+pub(crate) fn has_usable_fabric() -> bool {
+    fabric(Path::new(CLASS)).is_ok_and(|ports| !ports.is_empty())
+}
+
 /// The link layer attribute's value of an InfiniBand port.
 const INFINIBAND: &str = "InfiniBand";
 

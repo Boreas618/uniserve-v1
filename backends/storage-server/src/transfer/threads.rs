@@ -2536,9 +2536,17 @@ impl Copier for NetworkCopier<'_> {
     const MAX_BATCH_PIECES: usize = MAX_NETWORK_BATCH_PIECES;
 
     fn submit_batch(&mut self, task: u64, pieces: &[Span<End>]) -> Result<Self::Flight, String> {
-        if pieces.iter().any(|piece| piece.folded_rows().0 > 1)
+        let needs_tcp_device_bounce = pieces.iter().any(|piece| {
+            matches!(&piece.source, End::Remote(source) if source.reach.is_tcp())
+                && matches!(&piece.destination, End::Given { hold: Some(_), .. })
+        });
+        if (pieces.iter().any(|piece| piece.folded_rows().0 > 1) || needs_tcp_device_bounce)
             && let Some(plan) = plan_strided_bounce(pieces, self.cost)?
         {
+            return self.submit_bounce_batch(task, pieces, plan);
+        }
+        if needs_tcp_device_bounce {
+            let plan = plan_tcp_device_bounce(pieces)?;
             return self.submit_bounce_batch(task, pieces, plan);
         }
 
@@ -2712,6 +2720,49 @@ impl Copier for NetworkCopier<'_> {
             self.stream_reclaim_gens.remove(device);
         }
     }
+}
+
+/// Builds a direct 1:1 host-bounce READ plan for TCP data-plane transfers targeting GPU device
+/// destinations (for example 1D contiguous spans where `plan_strided_bounce` did not fire):
+/// TCP sockets stream bytes into `NetworkCopier::bounce_pool`, and `unpack_bounce` copies them
+/// H2D into destination VRAM via the GPU's hardware copy engine.
+fn plan_tcp_device_bounce(pieces: &[Span<End>]) -> Result<StridedBouncePlan, String> {
+    let mut reads = Vec::with_capacity(pieces.len());
+    let mut unpacks = Vec::with_capacity(pieces.len());
+    let mut total_bounce_bytes = 0u64;
+
+    for (piece_index, piece) in pieces.iter().enumerate() {
+        let End::Remote(source) = &piece.source else {
+            return Err("a READ moves bytes from another host's storage into this host's".into());
+        };
+        let extent = piece_extent(piece.rows, piece.bytes, piece.source_pitch)
+            .ok_or_else(|| "a piece's source range overflows".to_owned())?;
+        if !source.holds(piece.source_offset, extent) {
+            return Err(format!(
+                "a move's bytes lie outside what {} exposed",
+                source.endpoint
+            ));
+        }
+        let bounce_offset = total_bounce_bytes;
+        total_bounce_bytes = total_bounce_bytes
+            .checked_add(extent)
+            .ok_or_else(|| "TCP bounce buffer size overflows".to_owned())?;
+        reads.push(BounceRead {
+            source: Arc::clone(source),
+            source_offset: piece.source_offset - source.offset,
+            bounce_offset,
+            bytes: extent,
+        });
+        unpacks.push(BounceUnpack {
+            piece_index,
+            bounce_offset,
+        });
+    }
+    Ok(StridedBouncePlan {
+        reads,
+        unpacks,
+        total_bounce_bytes,
+    })
 }
 
 /// Coalesces a batch containing 2D strided RDMA READs into contiguous 1D remote reads per

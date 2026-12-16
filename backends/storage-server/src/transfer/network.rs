@@ -93,15 +93,17 @@ use ::storage::settings::Transports;
 use hlse::kv::Transport;
 
 use super::TryOnce;
-use super::contexts::Hold;
+use super::contexts::{Contexts, Hold};
 use super::fabric_cache::{CacheToken, FabricCache, WatcherScope};
 use super::mooncake;
 use super::nixl;
-use super::staging::{self, Place, Staging};
+use super::ports;
+use super::staging::{self, Place, Staging, StagingStreams};
 use super::storage::Mapping;
+use super::tcp;
 use super::transport::{
     ActiveTransfer, MemoryKind, MooncakeEndpoint, NixlEndpoint, RegionHandle, RegisteredRange,
-    RemoteTarget, Transport as RdmaTransport,
+    RemoteTarget, TcpEndpoint, Transport as RdmaTransport,
 };
 use platform::{Admission, Background};
 
@@ -132,6 +134,11 @@ pub(super) struct Network {
     agent: TryOnce<nixl::Agent>,
     /// The Transfer Engine once started; transient initialization errors are not cached.
     engine: TryOnce<mooncake::Engine>,
+    /// Built-in authenticated TCP data-plane engine used when the host has no usable RDMA ports
+    /// under `Transports::Selected` (or when forced in tests).
+    tcp: TryOnce<tcp::Engine>,
+    /// Test-only override forcing the TCP data plane even on hosts with RDMA hardware.
+    force_tcp: bool,
     /// Other hosts' Storage Servers by endpoint, each multiplexing concurrent peer RPCs over one
     /// persistent TCP connection per deployment so concurrent `Expose` and `Unexpose` calls never
     /// head-of-line block each other while preserving one `ClientId` per `(endpoint, deployment)`.
@@ -1434,6 +1441,24 @@ impl Network {
         )
     }
 
+    #[cfg(test)]
+    pub(super) fn new_tcp(
+        node: String,
+        peer_staging_bytes: Option<u64>,
+        reader: Option<PeerReader>,
+    ) -> Self {
+        let mut net = Self::with_max_hosts(
+            Transports::Selected,
+            node,
+            peer_staging_bytes,
+            reader,
+            MAX_HOSTS,
+            Arc::new(FabricCache::new()),
+        );
+        net.force_tcp = true;
+        net
+    }
+
     fn with_max_hosts(
         transports: Transports,
         node: String,
@@ -1449,12 +1474,35 @@ impl Network {
             reader,
             agent: TryOnce::new(),
             engine: TryOnce::new(),
+            tcp: TryOnce::new(),
+            force_tcp: false,
             hosts: Mutex::new(HostsTable::new(max_hosts)),
             fabric_unreachable: Mutex::new(HashSet::new()),
             secrets: Mutex::new(HashMap::new()),
             fabric_cache,
             watchers: Arc::new(Watchers::default()),
         }
+    }
+
+    /// Whether cross-host data-plane transfers use the built-in TCP transport instead of RDMA
+    /// (true under `Transports::Selected` when this host has no active, addressed RDMA port under
+    /// `/sys/class/infiniband`, or when forced in tests). Explicit `Transports::Rdma` never
+    /// silently falls back to TCP.
+    pub(super) fn uses_tcp_data_plane(&self) -> bool {
+        self.force_tcp || (self.transports == Transports::Selected && !ports::has_usable_fabric())
+    }
+
+    /// The process's built-in TCP data-plane engine, started lazily on first use.
+    pub(super) fn tcp_engine(&self) -> Result<&tcp::Engine, String> {
+        self.tcp.get_or_try_init(|| {
+            let engine = tcp::Engine::new(&self.node)
+                .map_err(|error| format!("starting the TCP data-plane engine: {error}"))?;
+            tracing::info!(
+                endpoint = engine.advertised_addr(),
+                "started the built-in TCP cross-host data-plane engine (no usable RDMA ports)"
+            );
+            Ok(engine)
+        })
     }
 
     /// Process-wide lifecycle-bound NVLink fabric import cache.
@@ -1651,6 +1699,15 @@ impl Network {
         len: usize,
         writable: bool,
     ) -> Result<RegisteredRange, String> {
+        if self.uses_tcp_data_plane() {
+            let engine = self.tcp_engine()?;
+            // SAFETY: forwarded from caller.
+            return unsafe {
+                <tcp::Engine as RdmaTransport>::register(engine, kind, address, len, writable)
+            }
+            .map(RegisteredRange::Tcp)
+            .map_err(|error| format!("registering TCP storage: {error}"));
+        }
         match transport {
             Transport::Nixl => {
                 let agent = self.agent()?;
@@ -1734,9 +1791,15 @@ impl Network {
         )
     }
 
-    /// Exports this process's peer-discovery metadata for `transport` (NIXL agent metadata blob or
-    /// Mooncake Transfer Engine segment name bytes).
+    /// Exports this process's peer-discovery metadata for `transport` (NIXL agent metadata blob,
+    /// Mooncake Transfer Engine segment name bytes, or tagged TCP data-plane metadata).
     pub(super) fn export_metadata(&self, transport: Transport) -> Result<Vec<u8>, String> {
+        if self.uses_tcp_data_plane() {
+            return self
+                .tcp_engine()?
+                .export_metadata()
+                .map_err(|error| format!("exporting the TCP data-plane metadata: {error}"));
+        }
         match transport {
             Transport::Nixl => self
                 .agent()?
@@ -2189,6 +2252,27 @@ impl Network {
                     .into_iter()
                     .map(|range| (range, RemoteTarget::FabricOnly))
                     .collect()
+            } else if let Some((addr, token)) = tcp::parse_metadata(&metadata) {
+                tracing::debug!(
+                    endpoint,
+                    exposure,
+                    tcp_peer = addr,
+                    regions = ranges.len(),
+                    "another host exposed regions over the built-in TCP data plane"
+                );
+                ranges
+                    .into_iter()
+                    .map(|range| {
+                        let target = RemoteTarget::Tcp(TcpEndpoint {
+                            addr: addr.clone(),
+                            token,
+                            key: range.key,
+                            offset: range.address,
+                            len: range.bytes,
+                        });
+                        (range, target)
+                    })
+                    .collect()
             } else if transport == Transport::Mooncake {
                 // The metadata is the engine's segment name, opened afresh so that its description
                 // states the regions just registered.
@@ -2377,6 +2461,8 @@ impl Drop for LeaseBatchGuard<'_> {
 /// On a failure nothing of it stays placed.
 pub(super) fn register(
     background: &Background,
+    contexts: &Contexts,
+    staging_streams: &Arc<StagingStreams>,
     network: &Network,
     ranges: Vec<Exposing>,
     transport: Transport,
@@ -2468,7 +2554,13 @@ pub(super) fn register(
             offset: *offset,
         })
         .collect();
-    staging::place(background, &staging_ranges, &exposure.places)?;
+    staging::place(
+        background,
+        contexts,
+        staging_streams,
+        &staging_ranges,
+        &exposure.places,
+    )?;
     let metadata = network.export_metadata(transport)?;
     Ok((metadata, registered, exposure))
 }
@@ -4069,5 +4161,298 @@ mod tests {
             "legacy peer must not produce a strong-cache token"
         );
         peer.join().unwrap();
+    }
+
+    /// Full pure-CPU end-to-end cross-host KV and weight transfer over the built-in TCP data
+    /// plane without any `/sys/class/infiniband`, NIXL, or Mooncake library:
+    /// 1. Source `Network` stages and registers two host ranges (simulating KV + weight slices)
+    ///    via `network::register`, exporting `HLSE-TCP-V1\0...` metadata.
+    /// 2. Destination `Network` calls `expose_sources` against a fake peer server serving that
+    ///    TCP metadata, receives `RemoteTarget::Tcp` sources, registers its local destination
+    ///    buffer via `register_local`, posts a batched `post_reads`, and awaits completion via
+    ///    `ActiveTransfer::wait_cancellable`.
+    /// 3. Destination bytes match the source ranges bit-for-bit, and `unexpose` cleanly releases
+    ///    the remote exposure and staging reservation.
+    #[test]
+    fn tcp_data_plane_end_to_end_transfers_kv_and_weight_ranges_without_rdma() {
+        use std::sync::mpsc;
+
+        use ::storage::protocol::{
+            ClientMessage, Request, Response, ServerMessage, VERSIONS, Welcome,
+        };
+
+        use super::super::contexts::{Contexts, Reservations};
+
+        platform::background::run(platform::Admission::Immediate, |background| {
+            const BYTES: u64 = 16_384;
+            let (kv_fd, _) =
+                crate::memory::shared_memory("test-tcp-src-kv", BYTES, None, false).unwrap();
+            let (wt_fd, _) =
+                crate::memory::shared_memory("test-tcp-src-wt", BYTES, None, false).unwrap();
+            let (dst_fd, _) =
+                crate::memory::shared_memory("test-tcp-dst", BYTES * 2, None, false).unwrap();
+            let gpus = super::super::devices::Gpus::of(&[]).unwrap();
+
+            let kv_src = Arc::new(Mapping::new(
+                LinkEnd::Host,
+                BYTES,
+                true,
+                kv_fd,
+                &gpus,
+                Arc::new(|_| {}),
+                None,
+            ));
+            let wt_src = Arc::new(Mapping::new(
+                LinkEnd::Host,
+                BYTES,
+                true,
+                wt_fd,
+                &gpus,
+                Arc::new(|_| {}),
+                None,
+            ));
+            let dst_map = Arc::new(Mapping::new(
+                LinkEnd::Host,
+                BYTES * 2,
+                true,
+                dst_fd,
+                &gpus,
+                Arc::new(|_| {}),
+                None,
+            ));
+
+            // Fill source KV and weight buffers with distinct deterministic byte patterns.
+            let expected_kv: Vec<u8> = (0..BYTES as usize)
+                .map(|i| ((i * 13 + 5) & 0xff) as u8)
+                .collect();
+            let expected_wt: Vec<u8> = (0..BYTES as usize)
+                .map(|i| ((i * 29 + 11) & 0xff) as u8)
+                .collect();
+            // SAFETY: exclusive test mappings with bounds checked by `host_ptr`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    expected_kv.as_ptr(),
+                    kv_src.host_ptr(0, BYTES, true).unwrap(),
+                    BYTES as usize,
+                );
+                std::ptr::copy_nonoverlapping(
+                    expected_wt.as_ptr(),
+                    wt_src.host_ptr(0, BYTES, true).unwrap(),
+                    BYTES as usize,
+                );
+            }
+
+            // Source side: stage & register over built-in TCP data plane.
+            let source_net = Network::new_tcp("127.0.0.1".to_owned(), None, None);
+            let (_r, w) = rustix::pipe::pipe().unwrap();
+            let (res_tx, _res_rx) = mpsc::channel();
+            let contexts = Contexts::new(
+                Vec::new(),
+                Reservations {
+                    sender: res_tx,
+                    wake: Arc::new(w),
+                },
+            )
+            .unwrap();
+            let staging_streams = Arc::new(StagingStreams::default());
+            let staging = Arc::new(Staging::new(
+                Transport::Nixl,
+                staging::Origin {
+                    end: LinkEnd::Host,
+                    device: None,
+                    on_drop: Arc::new(|_| {}),
+                },
+            ));
+            let (metadata, regs, exposure) = register(
+                background,
+                &contexts,
+                &staging_streams,
+                &source_net,
+                vec![
+                    Exposing {
+                        mapped: Arc::clone(&kv_src),
+                        hold: None,
+                        offset: 0,
+                        bytes: BYTES,
+                        staging: Arc::clone(&staging),
+                    },
+                    Exposing {
+                        mapped: Arc::clone(&wt_src),
+                        hold: None,
+                        offset: 0,
+                        bytes: BYTES,
+                        staging,
+                    },
+                ],
+                Transport::Nixl,
+            )
+            .unwrap();
+            assert!(
+                tcp::parse_metadata(&metadata).is_some(),
+                "TCP-mode source must export HLSE-TCP-V1 metadata"
+            );
+
+            // Fake peer Storage Server returning the source's TCP metadata + registrations.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint = listener.local_addr().unwrap().to_string();
+            let peer = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let mut conn = ::service::Connection::new(stream).unwrap();
+                let Some(ClientMessage::Hello(hello)) =
+                    conn.recv::<ClientMessage>(Duration::from_secs(5)).unwrap()
+                else {
+                    panic!("expected Hello");
+                };
+                conn.send(&ServerMessage::Welcome(Welcome::of_version(
+                    &hello,
+                    VERSIONS.newest(),
+                )))
+                .unwrap();
+                let Some(ClientMessage::Request {
+                    id,
+                    request: Request::Expose { ranges, .. },
+                }) = conn.recv::<ClientMessage>(Duration::from_secs(5)).unwrap()
+                else {
+                    panic!("expected Expose");
+                };
+                // Map requested regions back to our staged `regs` (kv -> regs[0], weight -> regs[1]).
+                let ordered: Vec<Registration> = ranges
+                    .iter()
+                    .map(|ext| match &ext.region {
+                        Region::Part { .. } => regs[0].clone(),
+                        Region::Tensor { .. } => regs[1].clone(),
+                        other => panic!("unexpected region {other:?}"),
+                    })
+                    .collect();
+                conn.send(&ServerMessage::Response {
+                    id,
+                    response: Response::Exposed {
+                        exposure: 707,
+                        metadata,
+                        regions: ordered,
+                    },
+                })
+                .unwrap();
+                let Some(ClientMessage::Request {
+                    id: unexpose_id,
+                    request: Request::Unexpose { exposure, .. },
+                }) = conn.recv::<ClientMessage>(Duration::from_secs(5)).unwrap()
+                else {
+                    panic!("expected Unexpose");
+                };
+                assert_eq!(exposure, 707);
+                conn.send(&ServerMessage::Response {
+                    id: unexpose_id,
+                    response: Response::Unexposed,
+                })
+                .unwrap();
+            });
+
+            // Destination side: expose, register local host destination, post TCP READs, verify.
+            let dest_net = Network::new_tcp("127.0.0.1".to_owned(), Some(1 << 20), None);
+            dest_net.admit("dep".into(), PeerSecret([0x33; 32]));
+            let kv_region = Region::Part {
+                region: "kv".to_owned(),
+                rank: 0,
+            };
+            let wt_region = Region::Tensor {
+                key: ::storage::Key([0x44; 32]),
+                at: None,
+            };
+            let moves = vec![
+                Inbound {
+                    endpoint: endpoint.clone(),
+                    deployment: "dep".to_owned(),
+                    transport: Transport::Nixl,
+                    region: kv_region.clone(),
+                    remote_offset: 0,
+                    local: Arc::clone(&dst_map),
+                    hold: None,
+                    local_offset: 0,
+                    bytes: BYTES,
+                    rows: 1,
+                    remote_pitch: 0,
+                    local_pitch: 0,
+                    round: 0,
+                },
+                Inbound {
+                    endpoint: endpoint.clone(),
+                    deployment: "dep".to_owned(),
+                    transport: Transport::Nixl,
+                    region: wt_region.clone(),
+                    remote_offset: 0,
+                    local: Arc::clone(&dst_map),
+                    hold: None,
+                    local_offset: BYTES,
+                    bytes: BYTES,
+                    rows: 1,
+                    remote_pitch: 0,
+                    local_pitch: 0,
+                    round: 0,
+                },
+            ];
+            let cancelled = AtomicBool::new(false);
+            let (sources, leases) = dest_net
+                .expose_sources(&moves, &HashSet::new(), &cancelled)
+                .unwrap();
+            let src_kv = exposed_source(&sources, &moves[0]).unwrap();
+            let src_wt = exposed_source(&sources, &moves[1]).unwrap();
+            assert!(src_kv.reach.is_tcp());
+            assert!(src_wt.reach.is_tcp());
+
+            let dst_handle = dest_net
+                .register_local(background, Transport::Nixl, &dst_map, None)
+                .unwrap();
+            let mut transfer = dest_net
+                .post_reads(
+                    &endpoint,
+                    &[
+                        Span {
+                            source: &src_kv.reach,
+                            source_offset: 0,
+                            destination: dst_handle,
+                            destination_offset: 0,
+                            bytes: BYTES,
+                            rows: 1,
+                            source_pitch: 0,
+                            destination_pitch: 0,
+                        },
+                        Span {
+                            source: &src_wt.reach,
+                            source_offset: 0,
+                            destination: dst_handle,
+                            destination_offset: BYTES,
+                            bytes: BYTES,
+                            rows: 1,
+                            source_pitch: 0,
+                            destination_pitch: 0,
+                        },
+                    ],
+                )
+                .unwrap();
+            transfer
+                .wait_cancellable(Instant::now(), Duration::from_secs(5), |d| {
+                    std::thread::sleep(d);
+                    crate::timer::WaitAction::Continue
+                })
+                .unwrap();
+
+            // Verify bit-exact KV and weight copies!
+            // SAFETY: transfer completed; `dst_map` is exclusively owned by this test.
+            let got = unsafe {
+                std::slice::from_raw_parts(
+                    dst_map.host_ptr(0, BYTES * 2, false).unwrap(),
+                    (BYTES * 2) as usize,
+                )
+            };
+            assert_eq!(&got[..BYTES as usize], expected_kv.as_slice());
+            assert_eq!(&got[BYTES as usize..], expected_wt.as_slice());
+
+            dest_net.unexpose(leases);
+            peer.join().unwrap();
+            drop(exposure);
+            staging_streams.clear();
+            drop(contexts);
+        });
     }
 }

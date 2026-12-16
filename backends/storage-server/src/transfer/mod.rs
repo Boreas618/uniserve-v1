@@ -102,6 +102,7 @@ pub(crate) mod nixl;
 mod ports;
 pub(crate) mod staging;
 mod storage;
+pub(crate) mod tcp;
 mod threads;
 mod transport;
 
@@ -345,6 +346,7 @@ pub fn run(
         gpus,
         calibration: Arc::clone(&calibration),
         fabric_cache,
+        staging_streams: Arc::new(staging::StagingStreams::default()),
         contexts: Arc::clone(&contexts),
         allocations: HashMap::new(),
         created: HashMap::new(),
@@ -1378,6 +1380,9 @@ struct TransferServer {
     network: Arc<Network>,
     /// Lifecycle-bound NVLink fabric import cache shared with `network` and GPU context release.
     fabric_cache: Arc<FabricCache>,
+    /// Reusable per-GPU transient stream pool for staging copies, cleared on `Event::Reclaim` and
+    /// shutdown so `PrimaryContext` still returns to 0 MiB.
+    staging_streams: Arc<staging::StagingStreams>,
     helpers: Helpers,
     allocators: Allocators,
     /// What the helpers finished.
@@ -1425,6 +1430,7 @@ impl Drop for TransferServer {
         self.helpers.join_all();
         // Drop cached fabric imports and release GPU holds before `self.contexts` drops.
         self.fabric_cache.clear_all();
+        self.staging_streams.clear();
         self.exposures.clear();
         self.stagings.clear();
         self.sessions.clear();
@@ -1744,6 +1750,7 @@ impl TransferServer {
                         "received explicit memory-pressure reclaim; releasing GPU context when idle"
                     );
                     self.fabric_cache.evict_device(found.device);
+                    self.staging_streams.release_device(found.device);
                     self.threads.release_device(found.device);
                     self.contexts.request_release(found.device);
                 }
@@ -1930,9 +1937,19 @@ impl TransferServer {
             .collect::<Result<Vec<_>, String>>();
         // Each range holds its GPU; the task-wide holds taken to find them go with the helper.
         let network = Arc::clone(&self.network);
+        let contexts = Arc::clone(&self.contexts);
+        let staging_streams = Arc::clone(&self.staging_streams);
         self.helpers.spawn_work(move |background| {
-            let registered = exposed
-                .and_then(|exposed| network::register(background, &network, exposed, transport));
+            let registered = exposed.and_then(|exposed| {
+                network::register(
+                    background,
+                    &contexts,
+                    &staging_streams,
+                    &network,
+                    exposed,
+                    transport,
+                )
+            });
             drop(holds);
             Some(Done::Registered {
                 request,
@@ -1943,20 +1960,27 @@ impl TransferServer {
 
     /// The staging of the peer connection `peer` at the end of `mapped`, for `transport`: reuses
     /// the live staging while another exposure of the same peer holds it, or creates a fresh one
-    /// without pinning any storage or GPU [`Hold`] beyond its live chunks.
+    /// without pinning any storage or GPU [`Hold`] beyond its live chunks. Under the built-in TCP
+    /// data plane (hosts without usable RDMA ports), device exposures stage into host memory via
+    /// D2H hardware copies so TCP sockets stream directly from host DRAM.
     fn staging(
         &mut self,
         peer: u64,
         mapped: &Mapping,
         transport: hlse::kv::Transport,
     ) -> Result<Arc<Staging>, String> {
-        let end = mapped.link_end();
+        let tcp_host_stage = self.network.uses_tcp_data_plane();
+        let end = if tcp_host_stage {
+            LinkEnd::Host
+        } else {
+            mapped.link_end()
+        };
         let key = (peer, end.clone(), transport);
         if let Some(staging) = self.stagings.get(&key).and_then(Weak::upgrade) {
             return Ok(staging);
         }
         self.stagings.retain(|_, weak| weak.strong_count() > 0);
-        let device = if mapped.is_device() {
+        let device = if mapped.is_device() && !tcp_host_stage {
             Some((mapped.device()?, mapped.readers().to_vec()))
         } else {
             None

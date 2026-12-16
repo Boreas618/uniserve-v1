@@ -17,6 +17,8 @@ use crate::Error;
 use super::mooncake;
 use super::network::Network;
 use super::nixl;
+use super::tcp;
+pub(crate) use super::tcp::TcpEndpoint;
 
 /// How a copy from another host's storage reaches this host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -540,12 +542,18 @@ impl<T: Transport> LoopbackPair<T> {
             destination_pitch: 0,
         })
     }
+
+    #[cfg(test)]
+    pub(crate) fn reader_for_test(&self) -> &T {
+        &self.reader
+    }
 }
 
-/// Owned local RDMA registration, deregistered on drop.
+/// Owned local cross-host registration, deregistered on drop.
 pub(crate) enum RegisteredRange {
     Nixl(nixl::Registration),
     Mooncake(mooncake::Registration),
+    Tcp(tcp::Registration),
 }
 
 impl RegisteredRange {
@@ -554,15 +562,17 @@ impl RegisteredRange {
         match self {
             Self::Nixl(registration) => RegionHandle::Nixl(registration.region()),
             Self::Mooncake(registration) => RegionHandle::Mooncake(registration.address()),
+            Self::Tcp(registration) => RegionHandle::Tcp(registration.region()),
         }
     }
 }
 
-/// Copyable handle to a locally registered RDMA range.
+/// Copyable handle to a locally registered cross-host range.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum RegionHandle {
     Nixl(nixl::Region),
     Mooncake(u64),
+    Tcp(tcp::Region),
 }
 
 impl RegionHandle {
@@ -576,6 +586,9 @@ impl RegionHandle {
                 <mooncake::Engine as Transport>::slice_region(address, offset, bytes)
                     .map(Self::Mooncake)
             }
+            Self::Tcp(region) => {
+                <tcp::Engine as Transport>::slice_region(region, offset, bytes).map(Self::Tcp)
+            }
         }
     }
 
@@ -588,11 +601,14 @@ impl RegionHandle {
             Self::Mooncake(address) => {
                 <mooncake::Engine as Transport>::protocol_registration(address, end, bytes)
             }
+            Self::Tcp(region) => {
+                <tcp::Engine as Transport>::protocol_registration(region, end, bytes)
+            }
         }
     }
 }
 
-/// Stable identity of one registered remote buffer used to coalesce strided RDMA READs that
+/// Stable identity of one registered remote buffer used to coalesce strided READs that
 /// target the same peer registration.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum RemoteSourceKey {
@@ -606,20 +622,26 @@ pub(super) enum RemoteSourceKey {
         segment: mooncake::SegmentId,
         address: u64,
     },
+    Tcp {
+        addr: String,
+        token: [u8; 32],
+        key: u64,
+    },
 }
 
-/// Remote RDMA target endpoint (or a fabric-only handle exposure with no RDMA staging).
+/// Remote transfer target endpoint (RDMA, TCP data plane, or fabric-only handle exposure).
 #[derive(Clone, Debug)]
 pub(super) enum RemoteTarget {
     Nixl(NixlEndpoint),
     Mooncake(MooncakeEndpoint),
-    /// The peer exported NVLink fabric handles directly without registering RDMA staging.
+    Tcp(TcpEndpoint),
+    /// The peer exported NVLink fabric handles directly without registering staging.
     FabricOnly,
 }
 
 impl RemoteTarget {
-    /// Returns the registered remote buffer identity for coalescing RDMA READs, or `None` for
-    /// fabric-only exposures that carry no RDMA registration.
+    /// Returns the registered remote buffer identity for coalescing READs, or `None` for
+    /// fabric-only exposures that carry no remote buffer registration.
     pub(super) fn source_key(&self) -> Option<RemoteSourceKey> {
         match self {
             Self::Nixl(ep) => Some(RemoteSourceKey::Nixl {
@@ -635,6 +657,11 @@ impl RemoteTarget {
                 segment: ep.segment,
                 address: ep.address,
             }),
+            Self::Tcp(ep) => Some(RemoteSourceKey::Tcp {
+                addr: ep.addr.clone(),
+                token: ep.token,
+                key: ep.key,
+            }),
             Self::FabricOnly => None,
         }
     }
@@ -642,24 +669,30 @@ impl RemoteTarget {
     /// The transport that carries transfers against this remote target.
     pub(super) fn transport(&self) -> TransportKind {
         match self {
-            Self::Nixl(_) | Self::FabricOnly => TransportKind::Nixl,
+            Self::Nixl(_) | Self::Tcp(_) | Self::FabricOnly => TransportKind::Nixl,
             Self::Mooncake(_) => TransportKind::Mooncake,
         }
     }
 
+    /// Whether this target uses the built-in TCP data-plane transport.
+    pub(super) fn is_tcp(&self) -> bool {
+        matches!(self, Self::Tcp(_))
+    }
+
     /// Whether `other` shares the same transport, peer/segment, and memory kind as `self` so both
-    /// can be submitted in one batched RDMA request.
+    /// can be submitted in one batched READ request.
     pub(super) fn same_target(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Nixl(a), Self::Nixl(b)) => <nixl::Agent as Transport>::same_target(a, b),
             (Self::Mooncake(a), Self::Mooncake(b)) => {
                 <mooncake::Engine as Transport>::same_target(a, b)
             }
+            (Self::Tcp(a), Self::Tcp(b)) => <tcp::Engine as Transport>::same_target(a, b),
             _ => false,
         }
     }
 
-    /// Posts a batch of 2D row-strided RDMA READs sharing compatible remote source targets.
+    /// Posts a batch of 2D row-strided READs sharing compatible remote source targets.
     pub(super) fn post_reads(
         &self,
         network: &Network,
@@ -708,14 +741,34 @@ impl RemoteTarget {
                     .map(ActiveTransfer::Mooncake)
                     .map_err(|error| format!("posting a READ from {endpoint}: {error}"))
             }
+            Self::Tcp(_) => {
+                let mut typed = Vec::with_capacity(items.len());
+                for item in items {
+                    let (Self::Tcp(remote_ep), RegionHandle::Tcp(local_region)) =
+                        (item.source, item.destination)
+                    else {
+                        return Err(format!(
+                            "transport mismatch posting a READ from {endpoint}: batched targets \
+                             belong to different transports"
+                        ));
+                    };
+                    typed.push(item.with_ends(remote_ep, local_region));
+                }
+                network
+                    .tcp_engine()?
+                    .post_reads(&typed)
+                    .map(ActiveTransfer::Tcp)
+                    .map_err(|error| format!("posting a TCP READ from {endpoint}: {error}"))
+            }
         }
     }
 }
 
-/// In-flight RDMA transfer.
+/// In-flight cross-host transfer.
 pub(crate) enum ActiveTransfer {
     Nixl(nixl::Transfer),
     Mooncake(mooncake::Batch),
+    Tcp(tcp::Transfer),
 }
 
 impl ActiveTransfer {
@@ -731,6 +784,7 @@ impl ActiveTransfer {
         match self {
             Self::Nixl(transfer) => transfer.wait_cancellable(expected, timeout, wait_slice),
             Self::Mooncake(batch) => batch.wait_cancellable(expected, timeout, wait_slice),
+            Self::Tcp(transfer) => transfer.wait_cancellable(expected, timeout, wait_slice),
         }
     }
 
@@ -739,6 +793,7 @@ impl ActiveTransfer {
         match self {
             Self::Nixl(transfer) => matches!(transfer.poll(), Ok(true)),
             Self::Mooncake(batch) => batch.settle(),
+            Self::Tcp(transfer) => transfer.settle(),
         }
     }
 }

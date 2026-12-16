@@ -34,7 +34,7 @@ use ::storage::protocol::LinkEnd;
 use hlse::kv::Transport;
 use platform::{Background, CopyBatch, DeviceId, DeviceRange, Event, Lease, Recording, Stream};
 
-use super::contexts::{Hold, StagingReservation};
+use super::contexts::{Contexts, Hold, StagingReservation};
 use super::storage::Mapping;
 use super::transport::RegionHandle;
 
@@ -487,53 +487,188 @@ pub(super) struct Range<'a> {
     pub(super) offset: u64,
 }
 
+/// Reusable pool of per-GPU transient copy streams for [`place`], eliminating per-exposure
+/// `cuStreamCreate` / `cuStreamDestroy` churn while still releasing every cached stream and GPU
+/// [`Hold`] immediately on `Event::Reclaim` (`release_device`) or server shutdown (`clear`).
+#[derive(Default)]
+pub(super) struct StagingStreams {
+    state: Mutex<StagingStreamsState>,
+}
+
+#[derive(Default)]
+struct StagingStreamsState {
+    /// Idle streams per GPU; tuple drop order drops `Stream` before `Hold`.
+    idle: HashMap<DeviceId, Vec<(Stream, Hold, u64)>>,
+    /// Per-device reclaim generation bumped on `release_device` so in-flight streams returned
+    /// after a reclaim drop instead of re-entering `idle`.
+    reclaim_gen: HashMap<DeviceId, u64>,
+    /// Set on `clear` during shutdown so returned streams drop immediately.
+    clearing: bool,
+}
+
+impl StagingStreams {
+    /// Checks out a cached stream for `device`, or creates a fresh `(Stream, Hold)` outside the
+    /// pool lock if none is idle.
+    fn acquire(
+        self: &Arc<Self>,
+        background: &Background,
+        contexts: &Contexts,
+        device: DeviceId,
+    ) -> Result<PooledStagingStream, String> {
+        let gen_now = {
+            let mut state = ::service::lock(&self.state);
+            let gen_now = state.reclaim_gen.get(&device).copied().unwrap_or(0);
+            while let Some((stream, hold, gen_stream)) =
+                state.idle.get_mut(&device).and_then(Vec::pop)
+            {
+                if !state.clearing && gen_stream == gen_now {
+                    return Ok(PooledStagingStream {
+                        pool: Arc::clone(self),
+                        device,
+                        entry: Some((stream, hold, gen_stream)),
+                    });
+                }
+                // Stale generation from before a reclaim: drop outside the lock below.
+                drop(state);
+                drop((stream, hold));
+                state = ::service::lock(&self.state);
+            }
+            gen_now
+        };
+        let hold = contexts.hold(device)?;
+        hold.session(background)?;
+        let stream = Stream::transient(device).map_err(|error| {
+            format!("creating a stream for a staging copy on {device}: {error}")
+        })?;
+        Ok(PooledStagingStream {
+            pool: Arc::clone(self),
+            device,
+            entry: Some((stream, hold, gen_now)),
+        })
+    }
+
+    /// Drops every cached stream and GPU [`Hold`] for `device` outside the pool lock and advances
+    /// `device`'s reclaim generation so in-flight streams drop on return instead of re-caching.
+    pub(super) fn release_device(&self, device: DeviceId) {
+        let dropped = {
+            let mut state = ::service::lock(&self.state);
+            let entry = state.reclaim_gen.entry(device).or_insert(0);
+            *entry = entry.wrapping_add(1);
+            state.idle.remove(&device).unwrap_or_default()
+        };
+        drop(dropped);
+    }
+
+    /// Drops every cached stream and GPU [`Hold`] across all GPUs during shutdown.
+    pub(super) fn clear(&self) {
+        let dropped: Vec<_> = {
+            let mut state = ::service::lock(&self.state);
+            state.clearing = true;
+            state
+                .idle
+                .drain()
+                .flat_map(|(_, streams)| streams)
+                .collect()
+        };
+        drop(dropped);
+    }
+}
+
+struct PooledStagingStream {
+    pool: Arc<StagingStreams>,
+    device: DeviceId,
+    entry: Option<(Stream, Hold, u64)>,
+}
+
+impl PooledStagingStream {
+    fn stream(&self) -> &Stream {
+        #[expect(
+            clippy::expect_used,
+            reason = "PooledStagingStream owns its Stream until Drop returns or drops it"
+        )]
+        &self
+            .entry
+            .as_ref()
+            .expect("pooled staging stream present")
+            .0
+    }
+}
+
+impl Drop for PooledStagingStream {
+    fn drop(&mut self) {
+        let Some((stream, hold, gen_stream)) = self.entry.take() else {
+            return;
+        };
+        let mut state = ::service::lock(&self.pool.state);
+        let current_gen = state.reclaim_gen.get(&self.device).copied().unwrap_or(0);
+        if !state.clearing && gen_stream == current_gen {
+            state
+                .idle
+                .entry(self.device)
+                .or_default()
+                .push((stream, hold, gen_stream));
+            return;
+        }
+        drop(state);
+        drop((stream, hold));
+    }
+}
+
 struct DeviceStagingStream {
     device: DeviceId,
-    stream: Stream,
+    stream: PooledStagingStream,
     batch: CopyBatch,
 }
 
 impl DeviceStagingStream {
-    fn flush(&mut self, issued: &mut Vec<Event<Recording>>) -> Result<(), String> {
+    fn flush(&mut self, issued: &mut Vec<(DeviceId, Event<Recording>)>) -> Result<(), String> {
         if self.batch.is_empty() {
             return Ok(());
         }
         let batch = std::mem::replace(&mut self.batch, CopyBatch::new());
         let submitted = batch
-            .submit(&self.stream)
+            .submit(self.stream.stream())
             .map_err(|error| format!("submitting a staging copy batch: {error}"))?;
-        issued.push(submitted);
+        issued.push((self.device, submitted));
         Ok(())
     }
 }
 
 /// Copies each range of `ranges` into its place of `places`, and returns once every copy
-/// completed: device ranges batched onto one stream per GPU via [`CopyBatch`], host ranges by
-/// the CPU. Each range and its place lie at the same end, and the place holds the range's bytes.
+/// completed: device-to-device ranges batched onto reusable per-GPU streams via [`CopyBatch`] and
+/// awaited via blocking CUDA events (`Event::record().wait()`), device-to-host TCP staging ranges
+/// via `platform::copy_to_host`, and host-to-host ranges by the CPU.
 pub(super) fn place(
     background: &Background,
+    contexts: &Contexts,
+    stream_pool: &Arc<StagingStreams>,
     ranges: &[Range<'_>],
     places: &[Place],
 ) -> Result<(), String> {
     let mut streams: Vec<DeviceStagingStream> = Vec::new();
-    let mut issued: Vec<Event<Recording>> = Vec::new();
-    let copied = issue(background, ranges, places, &mut streams, &mut issued);
+    let mut issued: Vec<(DeviceId, Event<Recording>)> = Vec::new();
+    let copied = issue(
+        background,
+        contexts,
+        stream_pool,
+        ranges,
+        places,
+        &mut streams,
+        &mut issued,
+    );
 
-    // Every copy issued completes before this returns, whether or not an earlier copy or stream
-    // synchronization failed: `ranges` are borrowed for this call alone, so no stream may remain
-    // active after returning.
+    // Every copy issued completes via blocking CUDA event wait before returning, whether or not an
+    // earlier copy failed: `ranges` are borrowed for this call alone, so no copy may remain active
+    // after returning.
     let mut sync_error = None;
-    for entry in &streams {
-        if let Err(error) = entry.stream.synchronize()
+    for (device, event) in issued {
+        if let Err(error) = event.wait()
             && sync_error.is_none()
         {
-            sync_error = Some(format!(
-                "waiting for a staging copy on {}: {error}",
-                entry.device
-            ));
+            sync_error = Some(format!("waiting for a staging copy on {device}: {error}"));
         }
     }
-    drop(issued);
+    drop(streams);
     if let Some(error) = sync_error {
         return Err(error);
     }
@@ -544,10 +679,12 @@ pub(super) fn place(
 /// device copies per GPU into [`CopyBatch`] submissions whose events live in `issued`.
 fn issue(
     background: &Background,
+    contexts: &Contexts,
+    stream_pool: &Arc<StagingStreams>,
     ranges: &[Range<'_>],
     places: &[Place],
     streams: &mut Vec<DeviceStagingStream>,
-    issued: &mut Vec<Event<Recording>>,
+    issued: &mut Vec<(DeviceId, Event<Recording>)>,
 ) -> Result<(), String> {
     let mut range_cache: HashMap<(DeviceId, u64), DeviceRange> = HashMap::new();
     let range_owner: Arc<()> = Arc::new(());
@@ -577,13 +714,10 @@ fn issue(
                 // which `hold` keeps open; the caller keeps the allocation for the call, and
                 // `place` waits for every copy it issued before it returns.
                 let source = unsafe { Lease::new(Arc::clone(&range_owner), span) };
-                let destination = place.lease(bytes)?;
                 let entry = match streams.iter().position(|entry| entry.device == device) {
                     Some(index) => &mut streams[index],
                     None => {
-                        let stream = Stream::transient(device).map_err(|error| {
-                            format!("creating a stream for a staging copy on {device}: {error}")
-                        })?;
+                        let stream = stream_pool.acquire(background, contexts, device)?;
                         streams.push(DeviceStagingStream {
                             device,
                             stream,
@@ -593,10 +727,35 @@ fn issue(
                         &mut streams[last]
                     }
                 };
-                entry
-                    .batch
-                    .push(destination, source)
-                    .map_err(|error| format!("staging a copy into batch: {error}"))?;
+                match place.storage.reach {
+                    Reach::Device(_) => {
+                        let destination = place.lease(bytes)?;
+                        entry
+                            .batch
+                            .push(destination, source)
+                            .map_err(|error| format!("staging a copy into batch: {error}"))?;
+                    }
+                    Reach::Host => {
+                        // Device-to-host staging (TCP cross-host data plane on non-RDMA hosts):
+                        // flush any pending D2D batch on this stream, then copy device bytes into
+                        // the host staging place via the GPU copy engine.
+                        entry.flush(issued)?;
+                        let dst_ptr = place.host_ptr(place.bytes, true)?;
+                        // SAFETY: `host_ptr` validated writable bounds `[offset, offset + bytes)`
+                        // inside the host staging mapping owned by `place`, disjoint from live
+                        // storage and not accessed concurrently before `register` reports it.
+                        let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr, bytes) };
+                        platform::copy_to_host(
+                            background,
+                            dst_slice,
+                            &source,
+                            entry.stream.stream(),
+                        )
+                        .map_err(|error| {
+                            format!("copying a device range to host staging on {device}: {error}")
+                        })?;
+                    }
+                }
             }
             None => {
                 let destination = place.host_ptr(place.bytes, true)?;
@@ -1090,5 +1249,29 @@ mod tests {
         }
 
         drop(contexts);
+    }
+
+    #[test]
+    fn staging_streams_release_device_advances_generation_and_clear_marks_clearing() {
+        let pool = StagingStreams::default();
+        let dev0 = DeviceId(0);
+        let dev1 = DeviceId(1);
+        assert_eq!(
+            ::service::lock(&pool.state)
+                .reclaim_gen
+                .get(&dev0)
+                .copied()
+                .unwrap_or(0),
+            0
+        );
+        pool.release_device(dev0);
+        {
+            let state = ::service::lock(&pool.state);
+            assert_eq!(state.reclaim_gen.get(&dev0).copied(), Some(1));
+            assert_eq!(state.reclaim_gen.get(&dev1).copied().unwrap_or(0), 0);
+            assert!(!state.clearing);
+        }
+        pool.clear();
+        assert!(::service::lock(&pool.state).clearing);
     }
 }

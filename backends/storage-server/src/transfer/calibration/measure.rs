@@ -95,7 +95,7 @@ use crate::Error;
 use crate::transfer::devices::{Gpu, Gpus};
 use crate::transfer::storage::HostMap;
 use crate::transfer::transport::{LoopbackPair, MemoryKind, Transport};
-use crate::transfer::{mooncake, nixl};
+use crate::transfer::{mooncake, nixl, ports, tcp};
 
 /// Upper bound on any single calibration RDMA transfer wait so a wedged link fails promptly.
 const CALIBRATION_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -442,7 +442,11 @@ pub fn calibrate(
             }
         }
         if arguments.reads {
-            remote.extend(timing.remote_reads::<nixl::Agent>(&gpus, &scratch)?);
+            if ports::has_usable_fabric() {
+                remote.extend(timing.remote_reads::<nixl::Agent>(&gpus, &scratch)?);
+            } else {
+                remote.extend(timing.remote_reads_tcp(background, &gpus, &scratch)?);
+            }
         }
         if arguments.mooncake_reads {
             remote.extend(timing.remote_reads::<mooncake::Engine>(&gpus, &scratch)?);
@@ -529,7 +533,11 @@ fn probe(background: &Background, arguments: &Arguments) -> Result<Vec<RemoteCos
             }
         }
         if arguments.reads {
-            remote.extend(timing.remote_reads::<nixl::Agent>(&gpus, &scratch)?);
+            if ports::has_usable_fabric() {
+                remote.extend(timing.remote_reads::<nixl::Agent>(&gpus, &scratch)?);
+            } else {
+                remote.extend(timing.remote_reads_tcp(background, &gpus, &scratch)?);
+            }
         }
         if arguments.mooncake_reads {
             remote.extend(timing.remote_reads::<mooncake::Engine>(&gpus, &scratch)?);
@@ -1437,6 +1445,91 @@ impl Timing {
             });
         }
         slowest.ok_or_else(|| Error::Calibration("step timed no fabric copy".into()).into())
+    }
+
+    /// Measures cross-host READ bandwidth over the built-in TCP data plane on hosts without
+    /// usable RDMA ports: host-to-host directly via [`LoopbackPair<tcp::Engine>`], and host-to-GPU
+    /// via TCP READ into host bounce followed by H2D copy into each GPU's scratch.
+    fn remote_reads_tcp(
+        &self,
+        background: &Background,
+        gpus: &Gpus,
+        scratch: &[Scratch],
+    ) -> Result<Vec<RemoteCost>, Stop> {
+        let (host_source, host_destination) = self.preparing(|| -> Result<_, Stop> {
+            Ok((
+                HostMap::new(&host_buffer(None, self.sample)?, self.sample, true)?,
+                HostMap::new(&host_buffer(None, self.sample)?, self.sample, true)?,
+            ))
+        })?;
+        let mut pair = self.preparing(LoopbackPair::<tcp::Engine>::new)?;
+        let source_endpoints = self.preparing(|| -> Result<Vec<tcp::TcpEndpoint>, Stop> {
+            // SAFETY: `host_source` stays mapped until after `pair` drops.
+            let src = unsafe {
+                pair.register_source(MemoryKind::Host, host_source.address(), self.sample)
+            }?;
+            Ok(pair.connect(&[src])?)
+        })?;
+        // SAFETY: `host_destination` stays mapped writable until after `registration` drops.
+        let registration = self.preparing(|| unsafe {
+            pair.register_reader(MemoryKind::Host, host_destination.address(), self.sample)
+        })?;
+        let destination_region = tcp::Engine::region(&registration);
+        let source_endpoint = &source_endpoints[0];
+
+        let read_host = |len: usize| -> Result<Duration, Stop> {
+            self.due()?;
+            let started = Instant::now();
+            let mut transfer = pair.read(source_endpoint, destination_region, len)?;
+            tcp::Engine::wait(&mut transfer, started, CALIBRATION_WAIT_TIMEOUT)?;
+            Ok(started.elapsed())
+        };
+        self.preparing(|| read_host(self.sample))?;
+        let mut host_elapsed = Duration::ZERO;
+        for _ in 0..self.method.samples {
+            host_elapsed += read_host(self.sample)?;
+        }
+        let host_bytes_per_second = self.rate(host_elapsed.as_secs_f64(), self.sample)?;
+        let host_overhead = self.least(|| read_host(self.page))?;
+        let mut costs = Vec::with_capacity(1 + scratch.len());
+        costs.push(RemoteCost {
+            path: RemotePath::Read,
+            destination: LinkEnd::Host,
+            cost: cost(host_bytes_per_second, host_overhead),
+        });
+
+        for (gpu, own) in gpus.iter().zip(scratch) {
+            let stream = self.preparing(|| Stream::transient(gpu.device))?;
+            let read_gpu = |len: usize| -> Result<Duration, Stop> {
+                self.due()?;
+                let started = Instant::now();
+                let mut transfer = pair.read(source_endpoint, destination_region, len)?;
+                tcp::Engine::wait(&mut transfer, started, CALIBRATION_WAIT_TIMEOUT)?;
+                // SAFETY: `host_destination` is mapped readable for `[0, len)` and no concurrent
+                // write runs after `tcp::Engine::wait` returned.
+                let host_slice = unsafe {
+                    std::slice::from_raw_parts(host_destination.address() as *const u8, len)
+                };
+                let dst_lease = own.destination.lease().slice(0, len as u64)?;
+                platform::copy_from_host(background, &dst_lease, host_slice, &stream)?
+                    .record()?
+                    .wait()?;
+                Ok(started.elapsed())
+            };
+            self.preparing(|| read_gpu(self.sample))?;
+            let mut elapsed = Duration::ZERO;
+            for _ in 0..self.method.samples {
+                elapsed += read_gpu(self.sample)?;
+            }
+            let bytes_per_second = self.rate(elapsed.as_secs_f64(), self.sample)?;
+            let overhead = self.least(|| read_gpu(self.page))?;
+            costs.push(RemoteCost {
+                path: RemotePath::Read,
+                destination: LinkEnd::Device { gpu: gpu.uuid },
+                cost: cost(bytes_per_second, overhead),
+            });
+        }
+        Ok(costs)
     }
 
     /// The cost of RDMA READs over transport `T` (NIXL or Mooncake Transfer Engine, statically
