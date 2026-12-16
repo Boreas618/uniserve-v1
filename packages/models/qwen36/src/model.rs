@@ -252,25 +252,34 @@ impl Model for Qwen36 {
         let (cos, sin) = self.rope.forward(&positions)?;
         let normalized = self.decode(hidden, (&cos, &sin), batch.contexts)?;
 
-        let chosen = if layers::step::greedy(batch.sampling) {
-            self.lm_head.greedy_argmax(&normalized, batch.logits)?
+        let is_verify = batch.function() == layers::step::VERIFY;
+        let reads_logits = is_verify
+            && self
+                .mtp
+                .as_ref()
+                .is_some_and(|mtp| mtp.chain().reads_distributions());
+        let (chosen, target_logits) = if !reads_logits && layers::step::greedy(batch.sampling) {
+            (self.lm_head.greedy_argmax(&normalized, batch.logits)?, None)
         } else {
             let logits = self.lm_head.forward(&normalized, batch.logits)?;
-            sample(&logits, batch.sampling)?
+            let chosen = sample(&logits, batch.sampling)?;
+            (chosen, Some(logits))
         };
 
         let Some(mtp) = &self.mtp else {
-            drop((cos, sin));
+            drop((cos, sin, target_logits));
             return Ok(Outputs::tokens(chosen).hidden(normalized));
         };
-        let is_verify = batch.function() == layers::step::VERIFY;
         let ids = batch.ids;
         let following = batch.following;
         let logits = batch.logits;
         let parents = batch.parents;
         let positions = batch.positions;
         let offsets = batch.offsets;
+        let sampling = batch.sampling;
         let draws = batch.draws;
+        let draft = batch.draft;
+        let draft_rows = batch.draft_rows;
         let mtp_ctx = batch
             .contexts
             .mtp
@@ -292,11 +301,18 @@ impl Model for Qwen36 {
             positions,
             entry_rope: (&cos, &sin),
             offsets,
+            sampling,
             draws,
+            draft,
+            draft_rows,
         };
-        let outputs = mtp
-            .chain()
-            .finish_step(&drafter, &inputs, normalized, chosen, mtp_ctx)?;
+        let outputs = mtp.chain().finish_step(
+            &drafter,
+            &inputs,
+            normalized,
+            (chosen, target_logits),
+            mtp_ctx,
+        )?;
         drop((cos, sin));
         Ok(outputs)
     }

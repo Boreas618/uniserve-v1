@@ -332,6 +332,12 @@ impl<'c> MtpStep<DraftContexts<'c>> for SharedDrafter<'_> {
         self.head.greedy_argmax_rows(&mixed)
     }
 
+    fn logits(&self, hidden: &Tensor) -> Result<Tensor> {
+        let mixed = self.mtp.read_out(hidden)?;
+
+        self.head.project(&mixed)
+    }
+
     fn rope(&self, positions: &Tensor) -> Result<(Tensor, Tensor)> {
         self.rope.forward(positions)
     }

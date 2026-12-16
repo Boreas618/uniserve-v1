@@ -228,6 +228,10 @@ impl MtpStep<Context> for SharedDrafter<'_> {
         self.head.greedy_argmax_rows(hidden)
     }
 
+    fn logits(&self, hidden: &Tensor) -> Result<Tensor> {
+        self.head.project(hidden)
+    }
+
     fn rope(&self, positions: &Tensor) -> Result<(Tensor, Tensor)> {
         self.rope.forward(positions)
     }

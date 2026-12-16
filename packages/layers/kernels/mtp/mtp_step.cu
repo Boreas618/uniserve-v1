@@ -27,6 +27,11 @@ namespace {
 
 constexpr uint32_t kNone = 0xFFFFFFFFu;
 constexpr int64_t kNoSlot = -1;
+// Sampling parameter column indices (`hlse::sampling::parameters`) and temperature floor matching
+// `dspark.py::draft_block`.
+constexpr int32_t kTemperatureCol = 0;
+constexpr int32_t kTopKCol = 1;
+constexpr float kLeastTemperature = 1e-5f;
 
 // Compiler barrier on step-produced pointers after `griddepcontrol.wait` so no coherent load can
 // hoist above `ACQBULK`.
@@ -132,6 +137,8 @@ extern "C" __global__ void __launch_bounds__(128) hlse_mtp_prepare(
     const uint32_t* logits,
     const uint32_t* commit,
     const uint32_t* following,
+    const float* parameters,
+    const float* draws,
     uint32_t* __restrict__ next_ids,
     int64_t* __restrict__ entry_slots,
     uint32_t* __restrict__ last_idx,
@@ -140,6 +147,8 @@ extern "C" __global__ void __launch_bounds__(128) hlse_mtp_prepare(
     int32_t* __restrict__ chain_pos,
     uint32_t* __restrict__ chain_lens,
     int64_t* __restrict__ chain_slots,
+    float* __restrict__ temperatures,
+    float* __restrict__ uniforms,
     int32_t rows,
     int32_t tokens,
     int32_t max_pages,
@@ -148,7 +157,9 @@ extern "C" __global__ void __launch_bounds__(128) hlse_mtp_prepare(
     int32_t pos_axes,
     int32_t drafts,
     int32_t is_verify,
-    int32_t logits_count) {
+    int32_t logits_count,
+    int32_t param_cols,
+    int32_t sampled) {
   const uint32_t vocab_cap = static_cast<uint32_t>(vocab_cap_i32);
   const int32_t row = static_cast<int32_t>(blockIdx.x);
   if (row >= rows) {
@@ -177,6 +188,8 @@ extern "C" __global__ void __launch_bounds__(128) hlse_mtp_prepare(
   logits = launder_ptr(logits);
   commit = launder_ptr(commit);
   following = launder_ptr(following);
+  parameters = launder_ptr(parameters);
+  draws = launder_ptr(draws);
 
   // The chained steps carry one query per row, so their offsets are the identity prefix sum.
   if (tid == 0) {
@@ -294,6 +307,28 @@ extern "C" __global__ void __launch_bounds__(128) hlse_mtp_prepare(
         chain_pos[dst] = is_real ? (base + step) : 0;
       }
     }
+
+    if (sampled != 0 && drafts > 0) {
+      const int32_t found =
+          is_real ? logits_row(logits, logits_count, static_cast<uint32_t>(last_tok)) : -1;
+      float temperature = 0.0f;
+      if (found >= 0 && param_cols > kTemperatureCol) {
+        const int64_t param_base = static_cast<int64_t>(found) * param_cols;
+        const float stated = parameters[param_base + kTemperatureCol];
+        const float top_k =
+            (param_cols > kTopKCol) ? parameters[param_base + kTopKCol] : 0.0f;
+        if (stated > 0.0f && top_k != 1.0f) {
+          temperature = (stated < kLeastTemperature) ? kLeastTemperature : stated;
+        }
+      }
+      temperatures[row] = temperature;
+      for (int32_t d = 0; d < drafts; ++d) {
+        const float drawn = is_real
+            ? draws[static_cast<int64_t>(2 + d) * tokens + last_tok]
+            : 0.0f;
+        uniforms[static_cast<int64_t>(d) * rows + row] = drawn;
+      }
+    }
   }
 
   // Zero trailing padding tokens past `offsets[rows]`.
@@ -347,7 +382,7 @@ extern "C" __global__ void __launch_bounds__(64) hlse_mtp_pack_proposal(
 
   for (int32_t i = 0; i < batch_count; ++i) {
     const uint32_t* src = (i == 0) ? d0 : (i == 1) ? d1 : (i == 2) ? d2 : d3;
-    uint32_t tok = kNoSlot;
+    uint32_t tok = kNone;
     int32_t parent = -1;
     if (active) {
       const uint32_t raw = src[r];

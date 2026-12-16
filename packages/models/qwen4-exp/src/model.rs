@@ -341,24 +341,30 @@ impl Model for Qwen4Exp {
             batch.contexts,
         )?;
 
+        let verify = batch.function() == VERIFY;
+        let reads_logits = verify
+            && self
+                .mtp
+                .as_ref()
+                .is_some_and(|mtp| mtp.chain().reads_distributions());
         // The read-out is row-wise, so it runs on the rows whose tokens are chosen.
         let rows = streams.take(batch.logits, 0)?;
-        let chosen = if greedy(batch.sampling) {
+        let (chosen, target_logits) = if !reads_logits && greedy(batch.sampling) {
             let mixed = self.hyper_connection_mixer.norm_mix(&rows)?;
-            self.lm_head.greedy_argmax_rows(&mixed)?
+            (self.lm_head.greedy_argmax_rows(&mixed)?, None)
         } else {
             let logits = self.compute_logits(&rows)?;
-            sample(&logits, batch.sampling)?
+            let chosen = sample(&logits, batch.sampling)?;
+            (chosen, Some(logits))
         };
         drop(rows);
 
         let Some(mtp) = &self.mtp else {
-            drop(entry_rope);
+            drop((entry_rope, target_logits));
             return Ok(Outputs::tokens(chosen).hidden(streams));
         };
 
         // The drafter reads the streams the stack leaves, at the step's own rotation.
-        let verify = batch.function() == VERIFY;
         let symmetric = entry_fused || collective::symmetric_ranks(Axis::Tensor)?.is_some();
         let (cache, ring) = batch
             .contexts
@@ -383,11 +389,18 @@ impl Model for Qwen4Exp {
             positions: batch.positions,
             entry_rope: rope_refs,
             offsets: batch.offsets,
+            sampling: batch.sampling,
             draws: batch.draws,
+            draft: batch.draft,
+            draft_rows: batch.draft_rows,
         };
-        let outputs = mtp
-            .chain()
-            .finish_step(&drafter, &inputs, streams, chosen, &mut contexts)?;
+        let outputs = mtp.chain().finish_step(
+            &drafter,
+            &inputs,
+            streams,
+            (chosen, target_logits),
+            &mut contexts,
+        )?;
         drop(entry_rope);
         Ok(outputs)
     }

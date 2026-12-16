@@ -18,11 +18,14 @@
 use hlse::compute::{self, Arg, Grid, Source, Value};
 use hlse::context;
 use hlse::model::{Outputs, Proposal};
-use hlse::progress::Rule;
+use hlse::progress::{Drafting, Rule};
 use serde::Deserialize;
 
-use crate::nn::attention_context;
-use crate::ops::{Accept, AcceptArgs, DEFAULT_SPAN, IndexSelect, IndexSelectArgs, KEYS};
+use crate::nn::{attention_context, distribution};
+use crate::ops::{
+    Accept, AcceptArgs, DEFAULT_SPAN, IndexSelect, IndexSelectArgs, KEYS, MarkovSample,
+    MarkovSampleArgs,
+};
 use crate::prelude::*;
 
 const MTP_STEP_CUDA: Source = Source::Cuda {
@@ -119,6 +122,10 @@ pub trait MtpStep<C: ?Sized> {
     /// The greedy draft after every row of `hidden`, `[rows]` U32.
     fn greedy(&self, hidden: &Tensor) -> Result<Tensor>;
 
+    /// The whole-vocabulary logits after every row of `hidden`, `[rows, vocab_size]` F32, used by
+    /// sampled drafting (`Drafting::Sampled`) to draw drafts and record their distributions.
+    fn logits(&self, hidden: &Tensor) -> Result<Tensor>;
+
     /// The rotation factors of `positions` (`[tokens]`, or `[axes, tokens]`).
     fn rope(&self, positions: &Tensor) -> Result<(Tensor, Tensor)>;
 
@@ -172,8 +179,15 @@ pub struct MtpStepInputs<'a> {
     pub entry_rope: (&'a Tensor, &'a Tensor),
     /// `[rows + 1]` U32: row token offsets (`Batch::offsets`).
     pub offsets: &'a Tensor,
-    /// `[stages, tokens]` F32: acceptance draws (`Batch::draws`).
+    /// `[logits, columns]` F32: per-logits-row sampling parameters (`Batch::sampling`).
+    pub sampling: &'a Tensor,
+    /// `[stages, tokens]` F32: acceptance and draft draws (`Batch::draws`).
     pub draws: &'a Tensor,
+    /// `[kept, vocabulary]` F32: draft distributions carried from the proposing step
+    /// (`Batch::draft`), read when verification judges against draft distributions.
+    pub draft: &'a Tensor,
+    /// `[tokens]` I32: row index into `draft` for each token (`Batch::draft_rows`), `-1` for none.
+    pub draft_rows: &'a Tensor,
 }
 
 /// The target step's borrowed tensors that [`MtpChain::propose`] drafts after.
@@ -196,6 +210,10 @@ pub struct DraftStep<'a> {
     pub chosen: &'a Tensor,
     /// `[tokens]` U32: a verification's commit flags; `None` outside verification.
     pub commit: Option<&'a Tensor>,
+    /// `[logits, columns]` F32: per-logits-row sampling parameters (`Batch::sampling`).
+    pub sampling: &'a Tensor,
+    /// `[stages, tokens]` F32: acceptance and draft draws (`Batch::draws`).
+    pub draws: &'a Tensor,
 }
 
 /// The chain of a one-layer MTP drafter proposing `drafts` tokens a step.
@@ -205,14 +223,20 @@ pub struct MtpChain {
     /// `[depths]` F32 on the device: the rates a verification accepts the drafts by
     /// (`Checkpoint::acceptance`), read when the drafter opens.
     rates: Tensor,
-    /// The rule a verification judges the drafts by: the target's choices, or the synthetic
-    /// rates.
+    /// The rule a verification judges the drafts by (`Rule::Standard`, `Rule::Block`, or
+    /// `Rule::Synthetic`).
     rule: Rule,
+    /// How each draft depth selects its token (`Drafting::Argmax` or `Drafting::Sampled`).
+    drafting: Drafting,
+    /// Whether verifications read target distributions (`Rule::reads_distributions`).
+    reads: bool,
+    /// Whether proposals keep draft distributions (`Acceptance::keeps_distributions`).
+    keeps: bool,
 }
 
 impl MtpChain {
     /// The chain of `drafts` proposals over a vocabulary of `vocab_size` tokens, with the
-    /// acceptance rates `checkpoint` states, placed on the device of `like`.
+    /// acceptance policy `checkpoint` states, placed on the device of `like`.
     pub fn open(
         checkpoint: &Checkpoint,
         drafts: usize,
@@ -220,14 +244,19 @@ impl MtpChain {
         like: &Tensor,
     ) -> Result<Self> {
         let acceptance = checkpoint.acceptance();
-        let rule = acceptance.by_choices()?;
+        let drafted = acceptance.drafting == Drafting::Sampled;
+        let reads = acceptance.rule.reads_distributions(drafted);
+        let keeps = acceptance.keeps_distributions();
         let rates = Tensor::host(&acceptance.rates, &[acceptance.rates.len()])?.to_device(like)?;
 
         Ok(Self {
             drafts,
             vocab_size,
             rates,
-            rule,
+            rule: acceptance.rule,
+            drafting: acceptance.drafting,
+            reads,
+            keeps,
         })
     }
 
@@ -242,6 +271,16 @@ impl MtpChain {
         &self.rates
     }
 
+    /// Whether verifications read target probability distributions (`Rule::reads_distributions`).
+    pub fn reads_distributions(&self) -> bool {
+        self.reads
+    }
+
+    /// Whether proposals retain draft probability distributions (`Acceptance::keeps_distributions`).
+    pub fn keeps_distributions(&self) -> bool {
+        self.keeps
+    }
+
     /// The draft cache over `context`, the appended context the drafter's layer keeps
     /// ([`draft_cache`]).
     pub fn context(&self, context: Context) -> Context {
@@ -249,30 +288,48 @@ impl MtpChain {
     }
 
     /// The acceptance of a verification: `(commit, committed)`, `[tokens]` U32 each, whether each
-    /// token's choice stands and the committed token after each position, of the target's
-    /// `chosen` tokens over the step's `ids` and their proposal `parents`.
+    /// token's choice stands and the committed token after each position, judged over the target's
+    /// `chosen` tokens (or its `target_logits`, converted in place to target distributions when
+    /// [`Self::reads_distributions`] is true) and optional draft distributions (`draft`,
+    /// `draft_rows`).
+    #[allow(clippy::too_many_arguments)]
     pub fn accept(
         &self,
         chosen: &Tensor,
+        mut target_logits: Option<Tensor>,
         ids: &Tensor,
         parents: &Tensor,
         offsets: &Tensor,
         draws: &Tensor,
+        draft: &Tensor,
+        draft_rows: &Tensor,
     ) -> Result<(Tensor, Tensor)> {
+        if self.reads {
+            let target = target_logits.as_mut().ok_or_else(|| {
+                Error::new("verification reads target distributions without target logits")
+            })?;
+            distribution(target)?;
+        }
+
         let tokens = ids.len();
+        let unbound = Tensor::unbound();
         let mut commit = Tensor::temporary(&[tokens], DType::U32);
         let mut committed = Tensor::temporary(&[tokens], DType::U32);
         call::<Accept>(AcceptArgs {
-            chosen,
+            chosen: if self.reads { &unbound } else { chosen },
             ids,
             parents,
             offsets,
             rule: self.rule,
             rates: &self.rates,
             draws,
-            target: &Tensor::unbound(),
-            draft: &Tensor::unbound(),
-            draft_rows: &Tensor::unbound(),
+            target: if self.reads {
+                target_logits.as_ref().unwrap_or(&unbound)
+            } else {
+                &unbound
+            },
+            draft: if self.keeps { draft } else { &unbound },
+            draft_rows: if self.keeps { draft_rows } else { &unbound },
             commit: &mut commit,
             committed: &mut committed,
         })?;
@@ -288,22 +345,28 @@ impl MtpChain {
         drafter: &impl MtpStep<C>,
         inputs: &MtpStepInputs<'_>,
         hidden: Tensor,
-        chosen: Tensor,
+        (chosen, target_logits): (Tensor, Option<Tensor>),
         contexts: &mut C,
     ) -> Result<Outputs> {
         let (tokens, commit) = match inputs.is_verify {
             true => {
                 let (commit, committed) = self.accept(
                     &chosen,
+                    target_logits,
                     inputs.ids,
                     inputs.parents,
                     inputs.offsets,
                     inputs.draws,
+                    inputs.draft,
+                    inputs.draft_rows,
                 )?;
                 drop(chosen);
                 (committed, Some(commit))
             }
-            false => (chosen, None),
+            false => {
+                drop(target_logits);
+                (chosen, None)
+            }
         };
         let proposal = self.propose(
             drafter,
@@ -316,6 +379,8 @@ impl MtpChain {
                 hidden: &hidden,
                 chosen: &tokens,
                 commit: commit.as_ref(),
+                sampling: inputs.sampling,
+                draws: inputs.draws,
             },
             contexts,
         )?;
@@ -370,7 +435,26 @@ impl MtpChain {
             hidden,
             chosen: chosen_or_committed,
             commit,
+            sampling,
+            draws,
         } = *step;
+        let sampled = self.drafting == Drafting::Sampled && steps > 0;
+        if sampled {
+            let draft_draws = if draws.is_bound() {
+                draws
+                    .shape()
+                    .first()
+                    .map_or(0, |held| held.saturating_sub(2))
+            } else {
+                0
+            };
+            if draft_draws < steps {
+                return Err(Error::new(format!(
+                    "MtpChain sampled drafting of {steps} drafts requires at least {steps} draft \
+                     draws per token, got {draft_draws}"
+                )));
+            }
+        }
         let tokens = following.len();
         let rows = offsets.len().saturating_sub(1);
         let pos_shape = positions.shape();
@@ -397,8 +481,9 @@ impl MtpChain {
         let vocab_cap = self.vocab_size.saturating_sub(1);
         let chain_steps = steps.saturating_sub(1);
 
-        // 1. The entry pass's inputs, each row's last standing token, and every chained pass's
-        //    coordinates, in one PDL launch.
+        // 1. The entry pass's inputs, each row's last standing token, every chained pass's
+        //    coordinates, and (when drafting by sampling) each row's temperature and draft draws,
+        //    all in one PDL launch.
         let mut next_ids = Tensor::temporary(&[tokens], DType::U32);
         let mut entry_slots = Tensor::temporary(&[tokens], DType::I64);
         let mut last_idx = Tensor::temporary(&[rows], DType::U32);
@@ -413,10 +498,24 @@ impl MtpChain {
         let mut chain_pos = Tensor::temporary(&chain_pos_shape, DType::I32);
         let mut chain_lens = Tensor::temporary(&[chain_steps.max(1), rows], DType::U32);
         let mut chain_slots = Tensor::temporary(&[chain_steps.max(1), rows], DType::I64);
+        let mut temperatures =
+            Tensor::temporary(&[if sampled { rows.max(1) } else { 1 }], DType::F32);
+        let mut uniforms = Tensor::temporary(
+            &[
+                if sampled { steps } else { 1 },
+                if sampled { rows.max(1) } else { 1 },
+            ],
+            DType::F32,
+        );
 
-        // A forward reads no commit flags: the kernel reads the operand only in a verification.
+        // A forward reads no commit flags, and argmax drafting reads no sampling parameters or
+        // draws: substitute bound dummy operands when the kernel's guard skips reading them.
         let is_verify = commit.is_some();
         let commit_arg = commit.unwrap_or(following);
+        let param_cols = if sampled { sampling.width() } else { 0 };
+        let dummy_f32 = Tensor::temporary(&[1], DType::F32);
+        let parameters_arg = if param_cols > 0 { sampling } else { &dummy_f32 };
+        let draws_arg = if sampled { draws } else { &dummy_f32 };
         let prep_module = compute::module(
             MTP_STEP_CUDA,
             &[("KERNEL", Value::Text("hlse_mtp_prepare"))],
@@ -435,6 +534,8 @@ impl MtpChain {
                 Arg::Read(logits),
                 Arg::Read(commit_arg),
                 Arg::Read(following),
+                Arg::Read(parameters_arg),
+                Arg::Read(draws_arg),
                 Arg::Write(&mut next_ids),
                 Arg::Write(&mut entry_slots),
                 Arg::Write(&mut last_idx),
@@ -443,6 +544,8 @@ impl MtpChain {
                 Arg::Write(&mut chain_pos),
                 Arg::Write(&mut chain_lens),
                 Arg::Write(&mut chain_slots),
+                Arg::Write(&mut temperatures),
+                Arg::Write(&mut uniforms),
                 Arg::from(rows),
                 Arg::from(tokens),
                 Arg::from(max_pages),
@@ -452,9 +555,11 @@ impl MtpChain {
                 Arg::from(steps),
                 Arg::from(usize::from(is_verify)),
                 Arg::from(logits.len()),
+                Arg::from(param_cols),
+                Arg::from(usize::from(sampled)),
             ],
         )?;
-        drop((lengths, queries, tables, writable));
+        drop((lengths, queries, tables, writable, dummy_f32));
 
         // 2. The entry pass over every token of the step, at the target's rotation.
         let unbound = Tensor::unbound();
@@ -484,6 +589,8 @@ impl MtpChain {
                 chain_slots,
                 chain_offsets,
                 chain_queries,
+                temperatures,
+                uniforms,
             ));
             let prop_tokens = Tensor::temporary(&[rows, 0], DType::U32);
             let prop_parents = Tensor::temporary(&[rows, 0], DType::I32);
@@ -499,8 +606,47 @@ impl MtpChain {
         })?;
         drop(entry_hidden);
 
+        // When verifications read draft distributions (`self.keeps`), record each depth's FP32
+        // distribution in `[rows, steps, vocab_size]` and draw from it via `MarkovSample`. When
+        // drafting is greedy (or sampled on an all-greedy batch without kept distributions), stay on
+        // the fused argmax path.
+        let all_greedy = crate::step::greedy(sampling);
+        let mut distributions = self
+            .keeps
+            .then(|| Tensor::temporary(&[rows, steps, self.vocab_size], DType::F32));
+        let draw_depth =
+            |hidden: &Tensor, depth: usize, distributions: &mut Option<Tensor>| -> Result<Tensor> {
+                if !sampled || (!self.keeps && all_greedy) {
+                    return drafter.greedy(hidden);
+                }
+                let logits = drafter.logits(hidden)?;
+                let uniform = uniforms.narrow(0, depth, 1)?.reshape(&[rows])?;
+                let (mut written, keeps) = match distributions.as_ref() {
+                    Some(kept) => (
+                        kept.reshape(&[rows, steps * self.vocab_size])?.narrow(
+                            1,
+                            depth * self.vocab_size,
+                            self.vocab_size,
+                        )?,
+                        1,
+                    ),
+                    None => (Tensor::temporary(&[1], DType::F32), 0),
+                };
+                let mut tokens = Tensor::temporary(&[rows], DType::U32);
+                call::<MarkovSample>(MarkovSampleArgs {
+                    logits: &logits,
+                    temperatures: &temperatures,
+                    uniforms: &uniform,
+                    distributions: &mut written,
+                    tokens: &mut tokens,
+                    keeps,
+                })?;
+                drop(logits);
+                Ok(tokens)
+            };
+
         let mut draft_cols: Vec<Tensor> = Vec::with_capacity(steps);
-        draft_cols.push(drafter.greedy(&current_hidden)?);
+        draft_cols.push(draw_depth(&current_hidden, 0, &mut distributions)?);
 
         // 3. The chained passes `1..drafts`, one token a row (`span = 1`). The rotation of every
         //    chained pass is evaluated once in one launch when the drafter consumes `(cos, sin)`.
@@ -543,7 +689,7 @@ impl MtpChain {
                 )?;
                 drop((step_rope, step_pos, step_lens, step_slots, current_hidden));
 
-                draft_cols.push(drafter.greedy(&next_hidden)?);
+                draft_cols.push(draw_depth(&next_hidden, s + 1, &mut distributions)?);
                 current_hidden = next_hidden;
             }
             drop(chained_rope);
@@ -555,6 +701,8 @@ impl MtpChain {
             chain_lens,
             chain_slots,
             chain_offsets,
+            temperatures,
+            uniforms,
         ));
 
         // 4. The draft columns packed into `Proposal { tokens: [R, S] U32, parents: [R, S] I32 }`,
@@ -593,7 +741,11 @@ impl MtpChain {
         }
         drop((draft_cols, chain_queries));
 
-        Ok(Proposal::new(prop_tokens, prop_parents))
+        let proposal = Proposal::new(prop_tokens, prop_parents);
+        Ok(match distributions {
+            Some(distributions) => proposal.drawn_from(distributions),
+            None => proposal,
+        })
     }
 }
 
@@ -622,19 +774,31 @@ mod tests {
             unreachable!("greedy must not run when requested draft count exceeds capacity")
         }
 
+        fn logits(&self, _hidden: &Tensor) -> Result<Tensor> {
+            unreachable!("logits must not run in noop drafter")
+        }
+
         fn rope(&self, _positions: &Tensor) -> Result<(Tensor, Tensor)> {
             unreachable!("rope must not run when requested draft count exceeds capacity")
         }
     }
 
-    #[test]
-    fn propose_steps_rejects_count_exceeding_configured_draft_capacity() {
-        let chain = MtpChain {
-            drafts: 3,
+    fn test_chain(drafts: usize, rule: Rule, drafting: Drafting) -> MtpChain {
+        let drafted = drafting == Drafting::Sampled;
+        MtpChain {
+            drafts,
             vocab_size: 128,
             rates: Tensor::unbound(),
-            rule: Rule::Standard,
-        };
+            rule,
+            drafting,
+            reads: rule.reads_distributions(drafted),
+            keeps: drafted && rule.reads_distributions(true),
+        }
+    }
+
+    #[test]
+    fn propose_steps_rejects_count_exceeding_configured_draft_capacity() {
+        let chain = test_chain(3, Rule::Standard, Drafting::Argmax);
         let unbound = Tensor::unbound();
         let step = DraftStep {
             following: &unbound,
@@ -645,6 +809,8 @@ mod tests {
             hidden: &unbound,
             chosen: &unbound,
             commit: None,
+            sampling: &unbound,
+            draws: &unbound,
         };
         let mut ctx = draft_cache(Context::append(1, &[("k", DType::Bf16, &[1, 1])]), 3);
         let err = chain
@@ -654,6 +820,62 @@ mod tests {
             err.to_string().contains("exceeding configured capacity 3"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn propose_steps_rejects_sampled_drafting_without_draws() {
+        let chain = test_chain(3, Rule::Standard, Drafting::Sampled);
+        assert!(chain.reads_distributions());
+        assert!(chain.keeps_distributions());
+
+        let unbound = Tensor::unbound();
+        let step = DraftStep {
+            following: &unbound,
+            logits: &unbound,
+            positions: &unbound,
+            entry_rope: (&unbound, &unbound),
+            offsets: &unbound,
+            hidden: &unbound,
+            chosen: &unbound,
+            commit: None,
+            sampling: &unbound,
+            draws: &unbound,
+        };
+        let mut ctx = draft_cache(Context::append(1, &[("k", DType::Bf16, &[1, 1])]), 3);
+        let err = chain
+            .propose_steps(&NoopDrafter, &step, &mut ctx, 3)
+            .expect_err("sampled drafting without draft draws must fail");
+        assert!(
+            err.to_string().contains("requires at least 3 draft draws"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn accept_requires_target_logits_when_rule_reads_distributions() {
+        let unbound = Tensor::unbound();
+        for (rule, drafting, expect_reads, expect_keeps) in [
+            (Rule::Standard, Drafting::Argmax, false, false),
+            (Rule::Standard, Drafting::Sampled, true, true),
+            (Rule::Block, Drafting::Argmax, true, false),
+            (Rule::Block, Drafting::Sampled, true, true),
+            (Rule::Synthetic, Drafting::Argmax, false, false),
+            (Rule::Synthetic, Drafting::Sampled, false, false),
+        ] {
+            let chain = test_chain(3, rule, drafting);
+            assert_eq!(chain.reads_distributions(), expect_reads);
+            assert_eq!(chain.keeps_distributions(), expect_keeps);
+            if expect_reads {
+                let err = chain
+                    .accept(
+                        &unbound, None, &unbound, &unbound, &unbound, &unbound, &unbound, &unbound,
+                    )
+                    .expect_err(
+                        "distribution-reading verification without target logits must fail",
+                    );
+                assert!(err.to_string().contains("without target logits"), "{err}");
+            }
+        }
     }
 
     #[test]

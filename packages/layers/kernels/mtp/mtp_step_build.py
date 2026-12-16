@@ -21,6 +21,8 @@ def compile(request):
             "logits": "*u32",
             "commit": "*u32",
             "following": "*u32",
+            "parameters": "*f32",
+            "draws": "*f32",
             "next_ids": "*u32",
             "entry_slots": "*i64",
             "last_idx": "*u32",
@@ -29,6 +31,8 @@ def compile(request):
             "chain_pos": "*i32",
             "chain_lens": "*u32",
             "chain_slots": "*i64",
+            "temperatures": "*f32",
+            "uniforms": "*f32",
             "rows": "i32",
             "tokens": "i32",
             "max_pages": "i32",
@@ -38,6 +42,8 @@ def compile(request):
             "drafts": "i32",
             "is_verify": "i32",
             "logits_count": "i32",
+            "param_cols": "i32",
+            "sampled": "i32",
         }
         warps = 4
     elif kernel_name == "hlse_mtp_pack_proposal":
