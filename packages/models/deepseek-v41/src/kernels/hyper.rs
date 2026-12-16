@@ -15,8 +15,8 @@ use super::{
     LAMPORT_DATA_IN_BYTES, LAMPORT_DATA_SLOT_BYTES, LAMPORT_EMPTY, LAMPORT_FLAG_INPUT_F32,
     LAMPORT_FLAG_SKIP_PUBLISH, LAMPORT_FLAG_SWIZZLE_SCALES, LAMPORT_MAX_ROUTES,
     LAMPORT_RINGS_BYTES, LAMPORT_RINGS_LOCAL_BYTES, LAMPORT_ROW_WIDTH, LAMPORT_TWO_SHOT_BYTES,
-    LAMPORT_TWO_SHOT_LOCAL_BYTES, LAMPORT_TWO_SHOT_WINDOW_BYTES, Param, device_sms, is_sm10x,
-    launch, warps,
+    LAMPORT_TWO_SHOT_LOCAL_BYTES, LAMPORT_TWO_SHOT_WINDOW_BYTES, Param, capability_at_least,
+    device_sms, launch, supports_tcgen05_sm10x, warps,
 };
 
 /// The Lamport rings' symmetric buffer name (layout constants in `super`).
@@ -30,7 +30,7 @@ const LAMPORT_TWO_SHOT: &str = "deepseek-v41/lamport_two_shot";
 /// module's kernels are instantiated for. A producer that stores its output straight into the
 /// data ring (BlockLinear `op = 6`) reserves it as the Lamport module does.
 pub(crate) fn lamport_rings(axis: Axis) -> Result<Option<collective::Symmetric>> {
-    if !is_sm10x()? {
+    if !capability_at_least(10, 0)? {
         return Ok(None);
     }
     let rings = collective::symmetric(
@@ -299,9 +299,10 @@ impl Kernel<HcMix> for HcMixKernel {
         }
 
         let sms = device_sms()?;
-        let sm100 = is_sm10x()?;
+        let tcgen05 = supports_tcgen05_sm10x()?;
+        let sm100_plus = capability_at_least(10, 0)?;
         let padded = mixes.next_power_of_two().max(16);
-        let sm100_hc_shape = sm100
+        let sm100_hc_shape = tcgen05
             && hc == 4
             && mixes == 24
             && padded == 32
@@ -321,7 +322,7 @@ impl Kernel<HcMix> for HcMixKernel {
             &mut partial,
             (tokens, width, hc, mixes, padded),
             runs,
-            sm100,
+            sm100_plus,
         )
     }
 }
@@ -542,7 +543,7 @@ impl Kernel<HcPost> for HcPostKernel {
             return Ok(());
         }
 
-        let sm100 = is_sm10x()?;
+        let sm100 = capability_at_least(10, 0)?;
         if sm100
             && a.f.dtype() == DType::Bf16
             && hc == 4
@@ -773,7 +774,7 @@ impl Kernel<HcEmbed> for HcEmbedKernel {
             return Ok(());
         }
 
-        if is_sm10x()?
+        if capability_at_least(10, 0)?
             && hc == 4
             && dim.is_multiple_of(8)
             && a.ids.dtype() == DType::U32
@@ -872,7 +873,7 @@ impl Kernel<AllReduceHcPostReduceNormQuant> for AllReduceHcPostReduceNormQuantKe
             }
         }
         let bytes = tokens.saturating_mul(width * 2);
-        let shape_ok = is_sm10x()?
+        let shape_ok = capability_at_least(10, 0)?
             && width == 5120
             && bytes <= LAMPORT_TWO_SHOT_WINDOW_BYTES
             && matches!(a.f.dtype(), DType::Bf16 | DType::F32)
@@ -992,7 +993,7 @@ impl Kernel<AllReduceHcPostReduceNorm> for AllReduceHcPostReduceNormKernel {
         })?;
         let f_is_f32 = a.f.dtype() == DType::F32;
         let bytes = tokens.saturating_mul(width * 2);
-        let shape_ok = is_sm10x()?
+        let shape_ok = capability_at_least(10, 0)?
             && width == 5120
             && bytes <= LAMPORT_TWO_SHOT_WINDOW_BYTES
             && matches!(a.f.dtype(), DType::Bf16 | DType::F32)
@@ -1092,7 +1093,7 @@ impl Kernel<AllReduceHcPost> for AllReduceHcPostKernel {
             .ok_or_else(|| Error::new(format!("all_reduce_hc_post: unknown axis {}", a.axis)))?;
         let f_is_f32 = a.f.dtype() == DType::F32;
         let bytes = tokens.saturating_mul(width * 2);
-        let shape_ok = is_sm10x()?
+        let shape_ok = capability_at_least(10, 0)?
             && width == 5120
             && bytes <= LAMPORT_TWO_SHOT_WINDOW_BYTES
             && matches!(a.f.dtype(), DType::Bf16 | DType::F32)
@@ -1168,7 +1169,8 @@ impl Kernel<LamportAllReduce> for LamportAllReduceKernel {
         let axis = Axis::of(a.axis as u32)
             .ok_or_else(|| Error::new(format!("lamport_all_reduce: unknown axis {}", a.axis)))?;
         let bytes = count.saturating_mul(2);
-        let shape_ok = is_sm10x()? && a.x.dtype() == DType::Bf16 && count.is_multiple_of(8);
+        let shape_ok =
+            capability_at_least(10, 0)? && a.x.dtype() == DType::Bf16 && count.is_multiple_of(8);
 
         let buffers = LamportBuffers::reserve(axis)?;
         if shape_ok
@@ -1229,8 +1231,9 @@ impl Kernel<LamportReduceArgmax> for LamportReduceArgmaxKernel {
         }
         let axis = Axis::of(a.axis as u32)
             .ok_or_else(|| Error::new(format!("lamport_reduce_argmax: unknown axis {}", a.axis)))?;
-        let shape_ok =
-            is_sm10x()? && a.local_best.dtype() == DType::I32 && a.out_tok.dtype() == DType::U32;
+        let shape_ok = capability_at_least(10, 0)?
+            && a.local_best.dtype() == DType::I32
+            && a.out_tok.dtype() == DType::U32;
 
         let buffers = LamportBuffers::reserve(axis)?;
         if shape_ok
@@ -1306,7 +1309,7 @@ impl Kernel<LamportAllGatherI32> for LamportAllGatherI32Kernel {
         })?;
         let out_elems: usize = a.out.shape().iter().product();
         let shard_bytes = local_elems.saturating_mul(4);
-        let shape_ok = is_sm10x()?
+        let shape_ok = capability_at_least(10, 0)?
             && a.local.dtype() == DType::I32
             && a.out.dtype() == DType::I32
             && local_elems.is_multiple_of(4);
@@ -1351,7 +1354,11 @@ impl Kernel<LamportAllGatherI32> for LamportAllGatherI32Kernel {
 /// up to 24 MiB / `2457` rows) on `axis`.
 pub(crate) fn lamport_hc_fits(axis: Axis, tokens: usize, width: usize) -> Result<bool> {
     let bytes = tokens.saturating_mul(width * 2);
-    if tokens == 0 || width != 5120 || bytes > LAMPORT_TWO_SHOT_WINDOW_BYTES || !is_sm10x()? {
+    if tokens == 0
+        || width != 5120
+        || bytes > LAMPORT_TWO_SHOT_WINDOW_BYTES
+        || !capability_at_least(10, 0)?
+    {
         return Ok(false);
     }
     Ok(LamportBuffers::reserve(axis)?.is_some())
@@ -1374,7 +1381,7 @@ pub(crate) fn lamport_publish_rows_fit(rows: usize, ranks: usize, sms: usize) ->
 }
 
 pub(crate) fn lamport_publish_fits(axis: Axis, rows: usize) -> Result<bool> {
-    if rows == 0 || !is_sm10x()? {
+    if rows == 0 || !capability_at_least(10, 0)? {
         return Ok(false);
     }
     let Some(buffers) = LamportBuffers::reserve(axis)? else {
@@ -1438,7 +1445,7 @@ pub(crate) fn spread_is_overlapped(
         return Ok(false);
     }
     let hc = HyperStreams::from_sinkhorn_mixes(mixes);
-    Ok(is_sm10x()?
+    Ok(capability_at_least(10, 0)?
         && hc == 4
         && mixes == 24
         && width.is_multiple_of(128)

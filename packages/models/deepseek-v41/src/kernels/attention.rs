@@ -7,7 +7,7 @@ use hlse::{Result, register};
 
 use super::kv::{KvPlacement, SourceRows, shared_stride};
 use super::rope::{RopeHeadsInvQuantArgs, RopeHeadsInvQuantKernel, Rotation};
-use super::{ATTEND_SM100, Param, device_sms, is_sm10x, launch, warps};
+use super::{ATTEND_SM100, Param, device_sms, launch, supports_tcgen05_sm10x, warps};
 
 /// The arguments of [`SparseAttention`].
 pub struct SparseAttentionArgs<'a> {
@@ -348,7 +348,7 @@ impl Kernel<SparseAttention> for SparseAttentionKernel {
             None => (0, 1, 0),
         };
         let sms = device_sms()?;
-        if is_sm10x()?
+        if supports_tcgen05_sm10x()?
             && dim == 512
             && heads.is_multiple_of(16)
             && (sparse.0 == 0 || sparse.0.is_multiple_of(64))
@@ -658,7 +658,7 @@ fn launch_attend_inv_quant(
     };
     let rope_dim = 2 * a.rotation.freq.len();
 
-    if is_sm10x()?
+    if supports_tcgen05_sm10x()?
         && dim == 512
         && heads.is_multiple_of(16)
         && rope_dim == 64

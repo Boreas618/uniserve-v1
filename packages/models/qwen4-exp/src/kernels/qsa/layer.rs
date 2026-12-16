@@ -14,7 +14,7 @@ use crate::fused::ops::{
     SparseLayerAttentionArgs, SparseShape,
 };
 
-use super::super::{expect_contiguous, require_sm10x};
+use super::super::{expect_contiguous, require_tcgen05_sm10x};
 
 use super::{
     BUFFER, COMPRESS, EXPERTS, Extents, FOUR, Field, HEAD, HISTOGRAM_COLUMNS, Hyper, HyperWeights,
@@ -256,7 +256,7 @@ fn reserve_axis_runtime(
     axis_id: usize,
     weights: &AttentionWeights<'_>,
 ) -> Result<(usize, Axis, SparseShape, collective::Symmetric)> {
-    let properties = require_sm10x(operator)?;
+    let properties = require_tcgen05_sm10x(operator)?;
     let axis = Axis::of(axis_id as u32)
         .ok_or_else(|| Error::new(format!("{operator}: unknown axis {axis_id}")))?;
     let no_buffers = || {

@@ -15,7 +15,7 @@ use layers::nn::{Columns, Nvfp4Stacks};
 
 use super::common::{
     check_expert_placement, check_nvfp4_columns, load_hyper_projections, load_router_and_shared,
-    serves_eps, serves_experts, serves_placement, serves_streams, supports_sm10x,
+    serves_eps, serves_experts, serves_placement, serves_streams, supports_tcgen05_sm10x,
 };
 use super::gated_delta_moe::{ExpertShape, StreamShape};
 use super::ops::{
@@ -83,7 +83,7 @@ impl IndexedAttentionBlock {
         let heads = SparseShape::of_ranks(ranks)
             .is_some_and(|shape| shape.heads * shape.ranks == attention.heads);
         let index = (attention.index_heads, attention.index_dim, attention.ratio);
-        Ok(supports_sm10x()
+        Ok(supports_tcgen05_sm10x()
             && heads
             && serves_streams(streams)
             && (attention.kv_heads, attention.head_dim) == (2, 256)

@@ -38,7 +38,7 @@ use crate::kernels::{
     DsparkPrepareEntries, DsparkPrepareEntriesArgs, DsparkWriteContextAll,
     DsparkWriteContextAllArgs, RopeHeads, RopeHeadsArgs, RopeHeadsInvQuant, RopeHeadsInvQuantArgs,
     SplitQKvNorm, SplitQKvNormArgs, StreamMeanCat, StreamMeanCatArgs, StreamMeanQuantArgs,
-    is_sm10x, launch_stream_mean_quant, start_stream_mean_quant,
+    capability_at_least, launch_stream_mean_quant, start_stream_mean_quant, supports_tcgen05_sm10x,
 };
 use crate::linear::{BlockScaled, Head, quantize_swizzled};
 use crate::moe::Experts;
@@ -187,7 +187,7 @@ impl DraftAttention {
             .forward_quantized(x_codes, x_scales, 1, DType::Bf16)?;
         let mut qr_codes = Tensor::temporary(&[tokens, self.q_lora_rank], DType::Fp8);
         let swizzle_qr_scales = tokens > 16
-            && is_sm10x()?
+            && capability_at_least(10, 0)?
             && self.q_lora_rank == 1280
             && dim == 512
             && rotation.freq.len() == 32
@@ -224,7 +224,8 @@ impl DraftAttention {
 
         let mut att_codes = Tensor::temporary(&[tokens, heads * dim], DType::Fp8);
         let mut att_scales = Tensor::temporary(&[tokens, heads * dim / 32], DType::E8m0);
-        if heads.is_multiple_of(16) && dim == 512 && DRAFT_TOKENS <= 64 {
+        if supports_tcgen05_sm10x()? && heads.is_multiple_of(16) && dim == 512 && DRAFT_TOKENS <= 64
+        {
             // `dspark_attend_inv_quant_sm100` fuses forward partial Q-RoPE into its Q load,
             // eliminating standalone `RopeHeads` launches across all 3 DSpark stages.
             call::<DsparkAttentionQuant>(DsparkAttentionQuantArgs {
@@ -368,7 +369,7 @@ impl DraftBlock {
         step: &DraftStep<'_>,
     ) -> Result<DraftOut> {
         let (pre_spread, pre_input) = pre;
-        let sm100 = is_sm10x()?;
+        let sm100 = capability_at_least(10, 0)?;
         let swizzle_wq_kv =
             sm100 && h.len() > 16 && h.width().is_multiple_of(32) && self.attn.wq_kv.is_fp8();
         let mut attn_spread = streams.spread(&self.attn_connection, &h)?;
@@ -756,7 +757,7 @@ impl Dspark {
         if !self.main_proj.is_fp8()
             || self.hc_mult != 4
             || !hidden.is_multiple_of(1024)
-            || !is_sm10x()?
+            || !capability_at_least(10, 0)?
         {
             return Ok(None);
         }

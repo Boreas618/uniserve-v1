@@ -31,7 +31,7 @@ use crate::kernels::{
     RoutedExperts, RoutedExpertsArgs, RouterOverlap, RouterOverlapArgs, RouterPhase,
     SHARED_OVERLAP_MAX_TOKENS, SharedDownCombine, SharedDownCombineArgs, SharedOverlapArgs,
     SharedOverlapCombine, SharedOverlapCombineArgs, SharedUpSwigluQuant, SharedUpSwigluQuantArgs,
-    SwigluQuant, SwigluQuantArgs, device_sms, expert_down_joins_before, is_sm10x,
+    SwigluQuant, SwigluQuantArgs, capability_at_least, device_sms, expert_down_joins_before,
     launch_add_bf16_f32, launch_combine_masked, launch_pack_dispatched_routes,
     launch_pack_quantize_dispatched, launch_remap_routes, launch_unpack_routes, routed_record_len,
     router_is_overlapped, router_records, router_route_align_is_overlapped, router_scratch,
@@ -1141,7 +1141,7 @@ impl Experts {
             } else {
                 self.shared(x_codes, x_scales)?
             };
-            if is_sm10x()?
+            if capability_at_least(10, 0)?
                 && matches!(top, 3 | 6)
                 && hidden.is_multiple_of(8)
                 && matches!(out.dtype(), DType::Bf16 | DType::F32)
@@ -1355,7 +1355,7 @@ impl Experts {
         // the quantized pair directly (`collective::dispatch_quantized`): this halves NVLink
         // dispatch bytes (`5,280 B/tok` vs `10,240 B/tok`) and skips post-dispatch quantization.
         let mut routed_out = x.like();
-        if is_sm10x()?
+        if capability_at_least(10, 0)?
             && x_codes.dtype() == DType::Fp8
             && x_scales.dtype() == DType::E8m0
             && hidden.is_multiple_of(32)
@@ -1402,7 +1402,7 @@ impl Experts {
                 let live_opt = dispatched.live.is_bound().then_some(&dispatched.live);
                 let mut d_routes = Tensor::temporary(&[received, 2 * top], DType::I32);
                 let mut work_ctr = Tensor::temporary(&[64], DType::U32);
-                let (d_codes, d_scales) = if is_sm10x()?
+                let (d_codes, d_scales) = if capability_at_least(10, 0)?
                     && dispatched.hidden.dtype() == DType::Bf16
                     && hidden.is_multiple_of(32)
                     && (hidden / 8) >= top

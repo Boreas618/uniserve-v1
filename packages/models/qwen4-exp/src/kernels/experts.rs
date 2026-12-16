@@ -8,7 +8,7 @@ use hlse::kernel::Kernel;
 use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, kernel_file, register};
 
-use super::{expect_contiguous, require_sm10x};
+use super::{expect_contiguous, require_tcgen05_sm10x};
 use crate::fused::ops::{DeltaShape, PackedExperts, PackedExpertsArgs, SPARSE_HIDDEN as HIDDEN};
 
 const EXPERTS: usize = 512;
@@ -71,7 +71,7 @@ struct Products;
 impl Kernel<PackedExperts> for Products {
     fn launch(&self, a: PackedExpertsArgs<'_>) -> Result<()> {
         const NAME: &str = "packed_experts";
-        let sms = require_sm10x(NAME)?.multiprocessors as usize;
+        let sms = require_tcgen05_sm10x(NAME)?.multiprocessors as usize;
         let rows = a.hidden.len();
         let Some(delta) = DeltaShape::of_ranks(a.ranks) else {
             return Err(Error::new(format!(

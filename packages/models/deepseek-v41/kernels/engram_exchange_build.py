@@ -7,11 +7,6 @@ from hlse_compile import cuda
 
 def compile(request):
     """Compile engram_exchange_sm100.cu into module.so."""
-    if not request.target.tensor_memory:
-        raise SystemExit(
-            "engram_exchange_sm100 requires a Blackwell target with tcgen05 "
-            f"tensor memory, not {request.target.name}"
-        )
     unit = cuda.Unit(
         source=request.package / "engram_exchange_sm100.cu",
         standard="c++20",

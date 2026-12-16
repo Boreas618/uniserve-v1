@@ -422,7 +422,6 @@ constexpr int64_t kLocalTwoShotOffset = 256;
 constexpr int64_t kLocalBytes = 768;
 constexpr unsigned kThreads = 512;
 constexpr unsigned kBtThreads = 256;
-constexpr int kMaxCtas = 128;
 
 // Pooled `Fill::Bits16(0x8000)` 3-ring zero-barrier buffer (`COLLECTIVE_RING_BUFFER` in
 // `core/collective.rs`, 3 x 20 MiB = 60 MiB region, 256 B local state):
@@ -912,10 +911,7 @@ hlse::SmCountCache& sm_cache() {
 
 int sms_count() {
   const int multiprocessors = sm_cache().current();
-  if (multiprocessors <= 0) {
-    return 0;
-  }
-  return multiprocessors < 256 ? multiprocessors : 256;
+  return multiprocessors > 0 ? multiprocessors : 0;
 }
 
 template <typename... Args>
@@ -942,11 +938,7 @@ int32_t refuse(hlse_all_reduce_call* call, const char* message) {
 bool aligned(const void* pointer) { return reinterpret_cast<uintptr_t>(pointer) % 16 == 0; }
 
 int ctas() {
-  const int multiprocessors = sm_cache().current();
-  if (multiprocessors <= 0) {
-    return 0;
-  }
-  return multiprocessors < kMaxCtas ? multiprocessors : kMaxCtas;
+  return sms_count();
 }
 
 template <typename... Args>

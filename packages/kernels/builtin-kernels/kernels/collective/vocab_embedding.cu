@@ -39,7 +39,6 @@ constexpr int64_t kRegionBytes = kFlagBaseOffset + 384;
 constexpr int64_t kLocalTwoShotOffset = 256;
 constexpr int64_t kLocalBytes = 768;
 constexpr int kThreads = 512;
-constexpr int kMaxCtas = 128;
 
 // Pooled 3-ring zero-barrier buffer (`builtin-kernels/collective_ring`, `Fill::Bits16(0x8000)`):
 // three 20 MiB slots (payload `[0, 20 MiB - 1024)` + per-rank 16-byte acks `[20 MiB - 1024, 20 MiB)`)
@@ -658,10 +657,7 @@ bool aligned(const void* pointer) { return reinterpret_cast<uintptr_t>(pointer) 
 int ctas() {
   static hlse::SmCountCache cache;
   const int multiprocessors = cache.current();
-  if (multiprocessors <= 0) {
-    return 0;
-  }
-  return multiprocessors < kMaxCtas ? multiprocessors : kMaxCtas;
+  return multiprocessors > 0 ? multiprocessors : 0;
 }
 
 template <typename... Args>

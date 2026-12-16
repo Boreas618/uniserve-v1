@@ -41,8 +41,9 @@ use crate::kernels::{
     SelectTopkAndBlocks, SelectTopkAndBlocksArgs, SelectTopkCandidates, SelectTopkCandidatesArgs,
     SelectTopkFull, SelectTopkFullArgs, SelectTopkFullBlockMax, SelectTopkFullBlockMaxArgs,
     SelectionUnion, SelectionUnionArgs, SourceRows, SplitQKvNormCommit, SplitQKvNormCommitArgs,
-    is_sm10x, start_compress, start_select_candidate_blocks_blkmax, start_select_topk_candidates,
-    start_select_topk_full_blkmax, start_weights_proj,
+    capability_at_least, start_compress, start_select_candidate_blocks_blkmax,
+    start_select_topk_candidates, start_select_topk_full_blkmax, start_weights_proj,
+    supports_tcgen05_sm10x,
 };
 use crate::linear::BlockScaled;
 
@@ -472,7 +473,8 @@ impl Attention {
         let tokens = x_codes.len();
         let (heads, dim) = (self.heads, self.head_dim);
         let rotation = batch.rope.of(self.rows.ratio > 0);
-        let sm100 = is_sm10x()?;
+        let sm100_plus = capability_at_least(10, 0)?;
+        let tcgen05 = supports_tcgen05_sm10x()?;
 
         // Fused `wq_a` + `wkv` projection using pre-quantized activations, plus optional
         // compressor pool projections, followed by a single fused `SplitQKvNormCommit` kernel
@@ -484,7 +486,7 @@ impl Attention {
         // first read them. The launch writes a view of `head_weights`, which the indexer reads
         // once it waited for the launch.
         let head_weights = match (&self.indexer, self.source) {
-            (Some(indexer), Some(_)) if sm100 && indexer.starts_weights_early(x) => {
+            (Some(indexer), Some(_)) if sm100_plus && indexer.starts_weights_early(x) => {
                 Some(Tensor::temporary(&[tokens, indexer.heads], DType::Bf16))
             }
             _ => None,
@@ -515,7 +517,7 @@ impl Attention {
         // releases the attention. Each kernel's wait still waits for its predecessor's
         // completion, so the attention reads the split's KV row and, through the split's wait,
         // `wq_b`'s query.
-        let q_norm_in_wq_b = sm100
+        let q_norm_in_wq_b = tcgen05
             && self.indexer.is_none()
             && compressor.is_none()
             && tokens <= 8
@@ -541,7 +543,7 @@ impl Attention {
         // Emit 1D 128x4 pre-swizzled `VEC32_UE8M0` scales when `tokens > 16` on `sm_100+` so both
         // `wq_b` (40 layers) and `indexer.wq_b` (8 layers) skip `swizzle_a_scale` (`-48`/step).
         let swizzle_qr_scales = tokens > 16
-            && sm100
+            && sm100_plus
             && self.q_lora_rank == 1280
             && q_kv.width().saturating_sub(self.q_lora_rank) == 512
             && rotation.freq.len() == 32
@@ -629,7 +631,7 @@ impl Attention {
             drop(projections);
             let g4_heads = heads >= 16 && heads.is_multiple_of(16);
             let g4_sparse_tokens = if heads > 16 { 32 } else { 128 };
-            if sm100
+            if tcgen05
                 && dim == 512
                 && tokens >= g4_sparse_tokens
                 && g4_heads
@@ -673,7 +675,7 @@ impl Attention {
             (Some(source), Some(list)) => (list, Some(source)),
             _ => (batch.positions, None),
         };
-        let fuse_rope_q = sm100
+        let fuse_rope_q = tcgen05
             && dim == 512
             && heads.is_multiple_of(16)
             && rotation.freq.len() == 32
@@ -894,7 +896,7 @@ impl Indexer {
             let src_plane = &planes[source.src_plane];
             (src_plane.shape()[1], src_plane.width())
         };
-        let sm100 = is_sm10x()?;
+        let sm100 = supports_tcgen05_sm10x()?;
         let use_blkmax = sm100
             && self.heads == 32
             && self.dim == 128

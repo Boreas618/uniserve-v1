@@ -8,7 +8,7 @@ use hlse::{Error, Result, register};
 use super::{
     Param, ROUTED_EXPERT_ALIGN, ROUTED_HIDDEN, ROUTED_MAX_EXPERTS, ROUTED_MAX_TOKENS,
     ROUTED_MAX_TOP, ROUTED_SLICE, ROUTER_RECORD_TOKENS, SHARED_OVERLAP_TCGEN05_BM,
-    SHARED_OVERLAP_TCGEN05_CTA_BUDGET, device_sms, is_sm10x, launch, warps,
+    SHARED_OVERLAP_TCGEN05_CTA_BUDGET, device_sms, launch, supports_tcgen05_sm10x, warps,
 };
 
 /// Self-authored Blackwell `sm_100a` CUDA C++ / `tcgen05` MXFP4 MoE cubins.
@@ -87,7 +87,7 @@ fn launch_moe_cuda(
 
 /// Whether the self-authored Blackwell `sm_100a` `tcgen05` MoE kernels serve this expert layout.
 pub fn supports_sm100_moe(held: usize, hidden: usize, intermediate: usize, tile: usize) -> bool {
-    is_sm10x().unwrap_or(false)
+    supports_tcgen05_sm10x().unwrap_or(false)
         && held <= 512
         && hidden.is_multiple_of(256)
         && intermediate >= 128
@@ -255,7 +255,10 @@ impl Kernel<Align> for AlignKernel {
             return Ok(());
         }
         let grouping = Grouping::from_aligned(a.out.len(), routes, a.held);
-        if is_sm10x()? && a.held <= 512 && matches!(grouping.tile, SMALL_TILE | LARGE_TILE) {
+        if supports_tcgen05_sm10x()?
+            && a.held <= 512
+            && matches!(grouping.tile, SMALL_TILE | LARGE_TILE)
+        {
             return launch_moe_cuda(
                 &[
                     ("kernel", Value::Text("align_sm100")),
@@ -709,7 +712,7 @@ pub fn supports_routed_experts(
     intermediate: usize,
     packed_scales: bool,
 ) -> bool {
-    is_sm10x().unwrap_or(false)
+    supports_tcgen05_sm10x().unwrap_or(false)
         && (1..=ROUTED_MAX_TOKENS).contains(&tokens)
         && (1..=ROUTED_MAX_TOP).contains(&top)
         && hidden == ROUTED_HIDDEN

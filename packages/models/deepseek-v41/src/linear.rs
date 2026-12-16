@@ -15,7 +15,7 @@ use layers::prelude::*;
 use crate::kernels::{
     BlockLinear, BlockLinearArgs, BlockLinearPublish, BlockLinearPublishArgs, BlockLinearQuant,
     BlockLinearQuantArgs, DsparkReduceArgmax, DsparkReduceArgmaxArgs, LocalArgmax, LocalArgmaxArgs,
-    Quantize, QuantizeArgs, is_sm10x, lamport_publish_fits,
+    Quantize, QuantizeArgs, capability_at_least, lamport_publish_fits, supports_tcgen05_sm10x,
 };
 
 /// Quantizes `x` `[rows, width]` BF16 to E4M3 codes `[rows, width]` and E8M0 exponent scales
@@ -42,7 +42,7 @@ pub fn quantize_swizzled(x: &Tensor) -> Result<(Tensor, Tensor)> {
     let use_swz = rows > 16
         && width.is_multiple_of(32)
         && x.dtype() == DType::Bf16
-        && is_sm10x().unwrap_or(false);
+        && capability_at_least(10, 0).unwrap_or(false);
     let mut scales = if use_swz {
         Tensor::temporary(
             &[rows.next_multiple_of(128) * (width / 32).next_multiple_of(4)],
@@ -162,8 +162,9 @@ impl BlockScaled {
             // When `rows > 16`, downstream `wo_b` dispatches to cuBLASLt `Mxfp8Gemm`; emit 1D
             // 128x4 pre-swizzled `VEC32_UE8M0` scales directly on sm_100+ to eliminate 43
             // `swizzle_a_scale` launches per step while preserving 2D scales for `rows <= 16`.
-            let swizzle_scales =
-                rows > 16 && self.features().is_multiple_of(32) && is_sm10x().unwrap_or(false);
+            let swizzle_scales = rows > 16
+                && self.features().is_multiple_of(32)
+                && supports_tcgen05_sm10x().unwrap_or(false);
             let mut out_scales = if swizzle_scales {
                 Tensor::temporary(
                     &[rows.next_multiple_of(128) * (self.features() / 32).next_multiple_of(4)],
@@ -237,7 +238,7 @@ impl BlockScaled {
             && codes.dtype() == DType::Fp8
             && a_scale.dtype() == DType::E8m0
             && scale.len() == self.features() / 32
-            && is_sm10x()?
+            && supports_tcgen05_sm10x()?
             && lamport_publish_fits(axis, rows)?
         {
             let mut out = Tensor::temporary(&[rows, self.features()], DType::Bf16);
@@ -363,7 +364,7 @@ impl BlockScaled {
         // `features >= 1024`, `depth % 512 == 0`: `wq_kv`, `engram.wkv_quarter`, `dspark.main_proj`),
         // keeping `rows <= 64` for narrow deep shapes (`indexer.wk`) and reserving 2SM cuBLASLt
         // `Mxfp8Gemm` for prefill.
-        let max_block_linear_rows = if is_sm10x().unwrap_or(false) {
+        let max_block_linear_rows = if supports_tcgen05_sm10x().unwrap_or(false) {
             let shallow = depth <= 2048;
             let wide_deep = self.features() >= 1024 && depth.is_multiple_of(512);
             if shallow || wide_deep {

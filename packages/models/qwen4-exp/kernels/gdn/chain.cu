@@ -2255,9 +2255,38 @@ namespace {
 enum { S_COMBINE1, S_DOWN1, S_LOW1, S_UP1, S_INPROJ, S_DELTA, S_OUTPROJ, S_AR1, S_COMBINE2, S_DOWN2, S_LOW2, S_UP2, S_ROUTER,
        S_ROUTE, S_EXPERT, S_SHARED, S_AR2, S_SNAP };
 
-// Consecutive kernels share an SM, 224 KB between them: inproj/router use 92 KB beside k_up (132 KB),
-// outproj uses 128 KB beside k_gdn (92.6 KB), and down1/2 use up to 192 KB beside k_combine (<= 21 KB).
-constexpr int CHAIN_SMEM_MAX = 192 * 1024, CHAIN_SMEM_DEF = 92 * 1024, UP_SMEM_MAX = 132 * 1024;
+// Per-device dynamic shared-memory budgets derived from `cudaDevAttrMaxSharedMemoryPerBlockOptin`.
+// Consecutive stages co-reside on an SM when their combined dynamic SMEM fits within the device's
+// 4 KiB-aligned opt-in capacity (`usable`):
+// - `down1/2` (`chain_max`) beside `k_combine<4>` (`4 * 322 * 16` bytes)
+// - `outproj` (`outproj_cap`) beside `k_gdn` (`GD_SMEM` bytes)
+// - `k_up` (`up_max`, sized to the 3-slot `nkb=4, Mu=128` tile layout) beside `inproj`/`router`
+//   (`chain_def = usable - up_max`).
+struct SmemBudget {
+  int chain_max = 0;
+  int chain_def = 0;
+  int up_max = 0;
+  int outproj_cap = 0;
+};
+
+constexpr int align_down_4k(int bytes) { return bytes > 0 ? (bytes & ~4095) : 0; }
+constexpr int align_up_4k(int bytes) { return bytes > 0 ? ((bytes + 4095) & ~4095) : 0; }
+
+SmemBudget compute_smem_budget(int optin_bytes) {
+  constexpr int kCombineMaxSmem = align_up_4k(4 * 322 * 16);
+  constexpr int kGdnSmemAligned = align_up_4k(GD_SMEM);
+  // Tile layout of `k_up` (`nkb=4, Mu=128`, `UP_MAXSLOT=3` slots of 4 K-steps + x buffer):
+  // `128 + 3 * 4 * (4*1024 + 128*32) + 4 * 4 * 128 * 16 = 131,200 B` -> 132 KiB aligned.
+  constexpr int kUpTileSmem =
+      align_up_4k(128 + UP_MAXSLOT * 4 * (4 * 1024 + 128 * 32) + 4 * 4 * 128 * 16);
+  const int usable = align_down_4k(optin_bytes);
+  const int up_cap = align_down_4k((usable * 3) / 4);
+  const int up_max = min(kUpTileSmem, up_cap);
+  const int chain_def = max(0, usable - up_max);
+  const int chain_max = max(0, usable - kCombineMaxSmem);
+  const int outproj_cap = max(0, usable - kGdnSmemAligned);
+  return SmemBudget{chain_max, chain_def, up_max, outproj_cap};
+}
 // The chain's two all-reduces each take [RANKS][T_MAX][2560] bf16 of the symmetric buffer.
 constexpr int64_t AR_BYTES = 2 * RANKS * (int64_t)AR_SLOT;
 
@@ -2298,18 +2327,18 @@ cudaError_t launch(void (*kernel)(P), const P& p, int grid, int threads, int sme
 // on that rank's thread; it also takes a driver lock that a stream capture open in the process meanwhile can deadlock
 // against. So they are set once per device before any capture of a launch (`attributes_on_device`, which the plan
 // entry calls).
-cudaError_t set_attributes() {
+cudaError_t set_attributes(const SmemBudget& budget) {
   const std::pair<const void*, int> kernels[] = {{(const void*)k_combine<1, false>, 0},
                                                  {(const void*)k_combine<1, true>, 0},
                                                  {(const void*)k_combine<2, false>, 2 * 321 * 16},
                                                  {(const void*)k_combine<2, true>, 2 * 321 * 16},
                                                  {(const void*)k_combine<4, false>, 4 * 322 * 16},
                                                  {(const void*)k_combine<4, true>, 4 * 322 * 16},
-                                                 {(const void*)k_gemm, CHAIN_SMEM_MAX},
+                                                 {(const void*)k_gemm, budget.chain_max},
                                                  {(const void*)k_down_low, DL_SMEM},
                                                  {(const void*)k_gemm_reduce_v4, 0}, {(const void*)k_gemm_reduce_coop, 0},
                                                  {(const void*)k_lowop<false>, 0}, {(const void*)k_lowop<true>, 0},
-                                                 {(const void*)k_up_unfused, UP_SMEM_MAX}, {(const void*)k_up_fused, UP_SMEM_MAX},
+                                                 {(const void*)k_up_unfused, budget.up_max}, {(const void*)k_up_fused, budget.up_max},
                                                  {(const void*)k_gdn<false>, GD_SMEM}, {(const void*)k_gdn<true>, GD_SMEM},
                                                  {(const void*)k_snap, 0}, {(const void*)k_allreduce, 0}, {(const void*)k_allreduce_wide, 0},
                                                  {(const void*)k_route<false>, 0}, {(const void*)k_route<true>, 0},
@@ -2333,17 +2362,29 @@ cudaError_t set_attributes() {
   return cudaSuccess;
 }
 
-// Sets the kernels' attributes on the current device once (`set_attributes`). The attributes are constants of the
-// kernels, which nothing else in the process changes, so a device whose attributes are set keeps them and a launch on
-// it sets and reads none. The record is atomic per device: plan entries for different devices run on different
-// threads at once.
-cudaError_t attributes_on_device() {
-  static hlse::OncePerDevice done;
+// Sets the kernels' attributes on the current device once (`set_attributes`) and caches the
+// device's `cudaDevAttrMaxSharedMemoryPerBlockOptin` so launches derive their SMEM budgets without
+// hot-path driver queries. The record is atomic per device: plan entries for different devices run
+// on different threads at once.
+cudaError_t attributes_on_device(SmemBudget* budget_out = nullptr) {
+  static hlse::PerDevice<std::atomic<int>> ready_optin;
   int device = 0;
   if (cudaError_t e = cudaGetDevice(&device)) return e;
-  if (done.is_set(device)) return cudaSuccess;
-  if (cudaError_t e = set_attributes()) return e;
-  done.mark_set(device);
+  std::atomic<int>* slot = ready_optin.of(device);
+  if (slot != nullptr) {
+    const int cached = slot->load(std::memory_order_acquire);
+    if (cached > 0) {
+      if (budget_out != nullptr) *budget_out = compute_smem_budget(cached);
+      return cudaSuccess;
+    }
+  }
+  int optin = 0;
+  if (cudaError_t e = cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device)) return e;
+  if (optin <= 0) return cudaErrorInvalidValue;
+  const SmemBudget budget = compute_smem_budget(optin);
+  if (cudaError_t e = set_attributes(budget)) return e;
+  if (slot != nullptr) slot->store(optin, std::memory_order_release);
+  if (budget_out != nullptr) *budget_out = budget;
   return cudaSuccess;
 }
 
@@ -2356,6 +2397,7 @@ struct Runner {
   uint8_t* scr;          // main-chain scratch (common.cuh's kL)
   uint8_t* snap_scr;     // snapshot handoff scratch (common.cuh's kS)
   States st;
+  SmemBudget budget;
   int T, B, span, N, nsm, NWd, Mu, NWs, NW2;
   bool fuse_low;   // no k_lowop: the up projection works out its own operand
   bool down_whole; // 9 to 32 tokens: down_low, the down projection's sums complete and the low-rank activation in one kernel
@@ -2397,7 +2439,7 @@ struct Runner {
     for (int t = (p.ngroup - 1) * TG; t < ntile; t++) last += ((min(128, rows - 128 * t) + 7) / 8) * 256;
     p.a_step_last = last;
     const uint32_t step = max(p.a_step, p.a_step_last) + NW * 32;
-    const int cap = smem_cap ? smem_cap : CHAIN_SMEM_DEF;
+    const int cap = smem_cap ? smem_cap : budget.chain_def;
     const int nk_max = (KS + grid / ncell - 1) / max(1, grid / ncell);   // K-steps of the largest unit
     // the whole unit in one chunk if it fits (a chunk's setup is scalar code on one thread), else a ring of three
     const bool whole = 128 + nk_max * (int)step + G_PAD <= cap;
@@ -2406,7 +2448,7 @@ struct Runner {
     p.touch = 1;
     p.tr = Trace{nullptr, id};
     const int smem = 128 + (whole ? 1 : G_NSLOT) * (p.sps * step + G_PAD);
-    if (smem > CHAIN_SMEM_MAX || ncell > grid) return fail("a GEMM stage of the layer does not fit the device's multiprocessors");
+    if (smem > budget.chain_max || ncell > grid) return fail("a GEMM stage of the layer does not fit the device's multiprocessors");
     if (go(k_gemm, p, grid, G_THREADS, smem, s)) return 1;
     if (grid > ncell && run_reduce) {
       GemmRedP rp{};
@@ -2487,7 +2529,7 @@ struct Runner {
     return gemm(
         w<uint8_t>(tg == 1 ? kW.down_t[which] : kW.down_k[which]),
         xop, acc(a), ACC_STRIDE, DOWN_ROWS, tg, HC * HIDDEN / 16, NWd, N / NWd, id, nullptr,
-        192 * 1024, true, fuse_low);
+        budget.chain_max, true, fuse_low);
   }
   int lowop(int which) {
     LowP p{};
@@ -2558,10 +2600,10 @@ struct Runner {
     const int xbytes = 4 * p.nkb * xtok * 16, step = p.nkb * 1024 + Mu * 32;
     // as many K-steps per slot as fit, the whole tile in one slot if possible
     int sps = UP_KS, nslot = 1;
-    while (128 + nslot * sps * step + xbytes > UP_SMEM_MAX && sps > 1) {
+    while (128 + nslot * sps * step + xbytes > budget.up_max && sps > 1) {
       sps = sps == 20 ? 10 : sps == 10 ? 5 : sps == 5 ? 4 : sps == 4 ? 2 : 1;
       nslot = min(UP_MAXSLOT, UP_KS / sps);
-      while (nslot > 2 && 128 + nslot * sps * step + xbytes > UP_SMEM_MAX) nslot--;
+      while (nslot > 2 && 128 + nslot * sps * step + xbytes > budget.up_max) nslot--;
     }
     p.sps = sps; p.nslot = nslot;
     p.touch = 1;
@@ -2648,7 +2690,7 @@ struct Runner {
     // When 2 * ncell > nsm (e.g. T=256, NW2=64 -> 80 cells), run 1 CTA/cell directly into A_OUT
     // (avoiding split-K partials); otherwise k_allreduce(0) reduces split-K partials directly.
     const bool split_k = (HIDDEN / 128) * (N / NW2) * 2 <= nsm;
-    return gemm(w<uint8_t>(kW.outproj), scr + kL.oop, acc(A_OUT), ACC_STRIDE, HIDDEN, 1, Z_DIM / 16, NW2, N / NW2, S_OUTPROJ, nullptr, 128 * 1024, split_k, false);
+    return gemm(w<uint8_t>(kW.outproj), scr + kL.oop, acc(A_OUT), ACC_STRIDE, HIDDEN, 1, Z_DIM / 16, NW2, N / NW2, S_OUTPROJ, nullptr, budget.outproj_cap, split_k, false);
   }
   int router() {
     // At T <= 4 (`fuse_sh`), all CTAs of `k_route<true>` read the shared-expert rows, so reduce once
@@ -2798,10 +2840,12 @@ int32_t run(hlse_gdn_layer_call* call, cudaStream_t stream) {
   if ((call->part == 0 || call->part == 3)
       && (call->output_out == nullptr || call->logits_out == nullptr))
     return refuse(call, "the tail outputs are null");
-  if (cudaError_t e = attributes_on_device()) return refuse(call, cudaGetErrorString(e));
+  SmemBudget budget{};
+  if (cudaError_t e = attributes_on_device(&budget)) return refuse(call, cudaGetErrorString(e));
 
   Runner r{};
   r.call = call; r.s = stream;
+  r.budget = budget;
   r.W = static_cast<const uint8_t*>(call->weights);
   r.scr = static_cast<uint8_t*>(call->scratch);
   r.snap_scr = static_cast<uint8_t*>(call->snap_scratch);

@@ -7,11 +7,6 @@ from hlse_compile import cuda
 
 def compile(request):
     """Compile attn_overlap_sm100.cu into module.so."""
-    if not request.target.tensor_memory:
-        raise SystemExit(
-            "attn_overlap_sm100 requires a Blackwell sm_100+ target, "
-            f"not {request.target.name}"
-        )
     unit = cuda.Unit(
         source=request.package / "attn_overlap_sm100.cu",
         standard="c++20",

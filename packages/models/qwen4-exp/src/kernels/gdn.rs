@@ -27,7 +27,7 @@ use crate::fused::ops::{
     DeltaShape, GatedDeltaMoe, GatedDeltaMoeArgs, GatedDeltaMoePack, GatedDeltaMoePackArgs,
 };
 
-use super::{expect_contiguous, require_sm10x};
+use super::{expect_contiguous, require_tcgen05_sm10x};
 
 /// Compiled residual-stream shape of `kernels/gdn/weights.cuh` (`HC`, `HIDDEN`, `HC_RANK`,
 /// `DOWN_ROWS`).
@@ -311,7 +311,7 @@ impl Kernel<GatedDeltaMoe> for ChainLayer {
         expect_made(NAME, "streams_out", a.streams_out, &[tokens, width])?;
         expect_made(NAME, "output_out", a.output_out, &[tokens, HIDDEN])?;
         expect_made(NAME, "logits_out", a.logits_out, &[tokens, STREAMS])?;
-        let properties = require_sm10x(NAME)?;
+        let properties = require_tcgen05_sm10x(NAME)?;
 
         // The buffer is reserved on every call, whatever its shape, so the profile run reserves
         // it before any capture.

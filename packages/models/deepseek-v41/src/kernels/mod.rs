@@ -248,10 +248,17 @@ pub(crate) fn device_sms() -> Result<usize> {
         .max(1))
 }
 
-/// Whether the active device is Blackwell SM10x (compute capability `10.x`), the architecture family
-/// targeted by the `sm_100a` / `tcgen05` native modules.
-pub(crate) fn is_sm10x() -> Result<bool> {
+/// Whether the active device is Blackwell SM10x (`major == 10`), the architecture family required
+/// by modules that emit architecture-pinned `tcgen05` (`sm_100a`) instructions.
+pub(crate) fn supports_tcgen05_sm10x() -> Result<bool> {
     Ok(compute::properties()?.capability.0 == 10)
+}
+
+/// Whether the active device meets at least `(major, minor)` compute capability. Used by portable
+/// CUDA / PDL / Lamport paths that do not emit architecture-pinned `tcgen05` instructions, so
+/// newer architectures (e.g. SM110/SM120+) stay on the fast native paths.
+pub(crate) fn capability_at_least(major: u32, minor: u32) -> Result<bool> {
+    Ok(compute::properties()?.capability >= (major, minor))
 }
 
 /// The programs, each the function of its operator's name in a module of that name: one source,
@@ -820,7 +827,7 @@ mod tests {
     }
 
     #[test]
-    fn is_sm10x_accepts_sm10x_and_rejects_other_majors() -> Result<()> {
+    fn capability_predicates_distinguish_tcgen05_sm10x_from_portable_sm100_plus() -> Result<()> {
         use hlse::base::test_objects::{self, Dispatcher};
         use hlse::compute::Properties;
         use hlse::interface::{Interface, output};
@@ -860,14 +867,23 @@ mod tests {
             }
         }
 
-        for (major, minor, sms, expected) in [
-            (10, 0, 148, true),
-            (10, 3, 160, true),
-            (9, 0, 132, false),
-            (11, 0, 192, false),
+        for (major, minor, sms, expected_tcgen05, expected_at_least_10) in [
+            (9, 0, 132, false, false),
+            (10, 0, 148, true, true),
+            (10, 3, 160, true, true),
+            (11, 0, 192, false, true),
+            (12, 0, 224, false, true),
         ] {
-            let (_, res) = test_objects::scope(Box::new(CapDevice(major, minor, sms)), is_sm10x);
-            assert_eq!(res?, expected);
+            let (_, tcgen05) = test_objects::scope(
+                Box::new(CapDevice(major, minor, sms)),
+                supports_tcgen05_sm10x,
+            );
+            assert_eq!(tcgen05?, expected_tcgen05);
+
+            let (_, portable) = test_objects::scope(Box::new(CapDevice(major, minor, sms)), || {
+                capability_at_least(10, 0)
+            });
+            assert_eq!(portable?, expected_at_least_10);
         }
         Ok(())
     }

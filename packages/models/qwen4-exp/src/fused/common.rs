@@ -17,10 +17,17 @@ const FUSED_EXPERTS: usize = 512;
 const FUSED_TOP_K: usize = 10;
 const FUSED_NORM_EPS: f32 = 1e-6;
 
-/// Whether the active device is an SM10x (`major == 10`) GPU that supports the fused SM10x
-/// decoder layer modules. Returns `false` when no GPU device is attached (e.g. CPU-only runs).
-pub(crate) fn supports_sm10x() -> bool {
+/// Whether the active device is an SM10x (`major == 10`) GPU that supports the `tcgen05`
+/// (`sm_100a`) fused decoder layer modules. Returns `false` when no GPU device is attached (e.g.
+/// CPU-only runs).
+pub(crate) fn supports_tcgen05_sm10x() -> bool {
     compute::properties().is_ok_and(|properties| properties.capability.0 == 10)
+}
+
+/// Whether the active device meets at least `(major, minor)` compute capability. Returns `false`
+/// when no GPU device is attached.
+pub(crate) fn supports_capability_at_least(major: u32, minor: u32) -> bool {
+    compute::properties().is_ok_and(|properties| properties.capability >= (major, minor))
 }
 
 /// Whether each rank of the tensor axis holds a block of every routed expert's columns (no expert
@@ -34,7 +41,7 @@ fn has_tensor_expert_placement(mesh: &DeviceMesh) -> bool {
 /// Whether the device and the rank's place in `mesh` serve a fused decoder layer: SM10x device
 /// and each rank of the tensor axis holding a block of every routed expert's columns.
 pub(super) fn serves_placement(mesh: &DeviceMesh) -> bool {
-    supports_sm10x() && has_tensor_expert_placement(mesh)
+    supports_tcgen05_sm10x() && has_tensor_expert_placement(mesh)
 }
 
 /// Validates that `mesh` places a block of every routed expert's columns on each tensor rank.

@@ -2992,8 +2992,6 @@ constexpr unsigned kThreads = 256;
 constexpr int64_t kMaxHidden = 8192;
 // The width up to which the low-register kernels apply: one vector of 8 elements a thread.
 constexpr int64_t kNarrowHidden = 2048;
-// The most CTAs a launch takes, at most one a multiprocessor.
-constexpr int kMaxCtas = 128;
 
 int32_t refuse(hlse_all_reduce_add_rms_norm_call* call, const char* message) {
   std::snprintf(call->error, sizeof(call->error), "%s", message);
@@ -3007,25 +3005,14 @@ hlse::SmCountCache& sm_cache() {
   return cache;
 }
 
-// The CTAs of a launch on the current device: its multiprocessors, at most `kMaxCtas`, so every
-// CTA of the arrival barrier is resident at once. Read once per device.
+// The CTAs of a launch on the current device: its live multiprocessor count, so every CTA of the
+// arrival barrier is resident at once without an artificial SM cap. Read once per device.
 int ctas() {
   const int multiprocessors = sm_cache().current();
-  if (multiprocessors <= 0) {
-    return 0;
-  }
-  return multiprocessors < kMaxCtas ? multiprocessors : kMaxCtas;
+  return multiprocessors > 0 ? multiprocessors : 0;
 }
 
-// Full device multiprocessor count (up to 256) for zero-barrier BT launches whose own `bt_local`
-// state has no `kMaxCtas = 128` arrival-stride coupling.
-int sms_count() {
-  const int multiprocessors = sm_cache().current();
-  if (multiprocessors <= 0) {
-    return 0;
-  }
-  return multiprocessors < 256 ? multiprocessors : 256;
-}
+int sms_count() { return ctas(); }
 
 template <typename... Args>
 cudaError_t launch_pdl_block(

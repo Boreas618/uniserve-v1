@@ -98,7 +98,6 @@ constexpr uint32_t kNegZero2 = 0x80008000u;
 constexpr int kWideThreads = 1024;
 constexpr int kWideWarps = kWideThreads / 32;  // 32 warps (1 CTA/SM = 1024 threads/SM)
 constexpr int64_t kMaxHidden = 8192;
-constexpr int kMaxSms = 256;
 
 // GPU-wide + NVSwitch single-packet barrier (all arriving CTAs participate in `local_arrive`).
 __device__ __forceinline__ void gpu_mc_barrier(
@@ -1774,10 +1773,7 @@ bool aligned(const void* pointer) { return reinterpret_cast<uintptr_t>(pointer) 
 int sms_count() {
   static hlse::SmCountCache cache;
   const int multiprocessors = cache.current();
-  if (multiprocessors <= 0) {
-    return 0;
-  }
-  return multiprocessors < kMaxSms ? multiprocessors : kMaxSms;
+  return multiprocessors > 0 ? multiprocessors : 0;
 }
 
 template <typename... Args>

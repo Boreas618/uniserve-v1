@@ -18,13 +18,21 @@ const COPY_PAGES: Source = Source::Cuda {
     module: "build",
 };
 
-/// Target active CTAs across the GPU so large recurrent-state pages spread across multiple SMs
-/// (hiding load-balance tails against shorter convolution-window fields).
-const TARGET_CTAS: usize = 4096;
+/// Target concurrent CTA waves per SM for `copy_pages` so large recurrent-state pages spread
+/// across the active device's SMs without hardcoding an SM count.
+const TARGET_CTAS_PER_SM: usize = 28;
 
 /// Upper bound on slice lanes per `(row, field)` page so single-request decode does not spawn
 /// excessive empty CTAs on short fields (e.g. 12 KiB convolution windows).
 const MAX_LANES: usize = 12;
+
+/// Computes the number of parallel copy lanes per `(row, field)` page from the active device's
+/// multiprocessor count `sms`.
+fn copy_pages_lanes(rows: usize, fields: usize, sms: usize) -> usize {
+    let pairs = rows.saturating_mul(fields).max(1);
+    let target_ctas = sms.max(1).saturating_mul(TARGET_CTAS_PER_SM);
+    target_ctas.div_ceil(pairs).clamp(1, MAX_LANES)
+}
 
 fn refused(reason: String) -> Error {
     Error::new(format!("copy_pages: {reason}"))
@@ -80,11 +88,11 @@ impl Kernel<CopyPages> for CopyPagesCuda {
             return Ok(());
         }
 
-        // Size `lanes` to saturate all SMs on small batches (`rows * fields < TARGET_CTAS`) while
-        // launching 1 CTA per `(row, field)` once `rows * fields` already fills the GPU, avoiding
-        // tens of thousands of empty CTAs on small fields.
-        let pairs = rows.saturating_mul(fields);
-        let lanes = TARGET_CTAS.div_ceil(pairs).clamp(1, MAX_LANES);
+        // Size `lanes` to saturate the active device's SMs on small batches while launching 1 CTA
+        // per `(row, field)` once `rows * fields` already fills the GPU, avoiding tens of
+        // thousands of empty CTAs on small fields.
+        let sms = crate::triton::multiprocessors().unwrap_or(1);
+        let lanes = copy_pages_lanes(rows, fields, sms);
 
         let module = compute::module(COPY_PAGES, &[])?;
         compute::launch(
@@ -106,4 +114,18 @@ impl Kernel<CopyPages> for CopyPagesCuda {
 /// Registers the copies of a context's pages.
 pub(crate) fn register() {
     register::kernel::<CopyPages>("", CopyPagesCuda);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_pages_lanes_scales_with_device_multiprocessors() {
+        assert_eq!(copy_pages_lanes(1, 1, 64), MAX_LANES);
+        assert_eq!(copy_pages_lanes(64, 16, 64), 2);
+        assert_eq!(copy_pages_lanes(64, 16, 148), 5);
+        assert_eq!(copy_pages_lanes(64, 16, 256), 7);
+        assert_eq!(copy_pages_lanes(256, 64, 148), 1);
+    }
 }

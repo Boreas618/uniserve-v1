@@ -51,7 +51,7 @@ use crate::fused::ops::{
     PrefillIndexExpand, PrefillIndexExpandArgs, PrefillIndexPrepare, PrefillIndexPrepareArgs,
     PrefillIndexTopK, PrefillIndexTopKArgs,
 };
-use crate::fused::supports_sm10x;
+use crate::fused::supports_capability_at_least;
 
 /// Where an attention pass writes and reads beside the step's own columns. The decoder stack's
 /// layers take the step's ([`AttentionMetadata::step`]); a drafter's chained pass, one token a row past
@@ -123,8 +123,8 @@ pub struct Attention {
     mrope_sections: [usize; 4],
     /// Whether M-RoPE interleaves axes (`!rope_parameters.mrope_section.is_empty()`).
     mrope_interleaved: bool,
-    /// Cached SM10x device capability check for the fused prefill indexer/selector kernels.
-    sm10x: bool,
+    /// Cached SM100+ device capability check for the fused prefill indexer/selector kernels.
+    fused_prefill_capable: bool,
 }
 
 impl Attention {
@@ -222,7 +222,7 @@ impl Attention {
             tensor,
             mrope_sections,
             mrope_interleaved,
-            sm10x: supports_sm10x(),
+            fused_prefill_capable: supports_capability_at_least(10, 0),
         })
     }
 
@@ -370,7 +370,7 @@ impl Attention {
         };
         let chained = per_token && placement.ring.is_bound();
 
-        let fused_shape_ok = self.sm10x
+        let fused_shape_ok = self.fused_prefill_capable
             && dtype == DType::Bf16
             && index_heads == 4
             && width == 128

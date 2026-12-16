@@ -13,7 +13,7 @@ use crate::fused::ops::{
     PrefillIndexTopK, PrefillIndexTopKArgs,
 };
 
-use super::{expect_contiguous, require_sm10x};
+use super::{expect_contiguous, require_capability_at_least};
 
 const SOURCE: Source = Source::Cuda {
     files: &[
@@ -265,7 +265,7 @@ struct NativePrefillIndexPrepare;
 impl Kernel<PrefillIndexPrepare> for NativePrefillIndexPrepare {
     fn launch(&self, a: PrefillIndexPrepareArgs<'_>) -> Result<()> {
         const OP: &str = "qwen4_prefill_index_prepare";
-        let sms = require_sm10x(OP)?.multiprocessors as usize;
+        let sms = require_capability_at_least(OP, 10, 0)?.multiprocessors as usize;
         let tokens = a.projected.len();
         let mut index_query = Tensor::temporary(&[tokens, INDEX_HEADS, INDEX_DIM], DType::Bf16);
         if tokens == 0 {
@@ -408,7 +408,7 @@ struct NativePrefillIndexTopK;
 impl Kernel<PrefillIndexTopK> for NativePrefillIndexTopK {
     fn launch(&self, a: PrefillIndexTopKArgs<'_>) -> Result<()> {
         const OP: &str = "qwen4_prefill_index_topk";
-        let sms = require_sm10x(OP)?.multiprocessors as usize;
+        let sms = require_capability_at_least(OP, 10, 0)?.multiprocessors as usize;
         let tokens = a.index_query.len();
         let local_rows = a.local_rows;
         if a.row_start > a.row_end || a.row_end > tokens || a.row_end - a.row_start > local_rows {
@@ -532,7 +532,7 @@ struct NativePrefillIndexExpand;
 impl Kernel<PrefillIndexExpand> for NativePrefillIndexExpand {
     fn launch(&self, a: PrefillIndexExpandArgs<'_>) -> Result<()> {
         const OP: &str = "qwen4_prefill_index_expand";
-        let sms = require_sm10x(OP)?.multiprocessors as usize;
+        let sms = require_capability_at_least(OP, 10, 0)?.multiprocessors as usize;
         let tokens = a.best.len();
         let mut selection = Tensor::temporary(&[tokens, SELECTION], DType::I32);
         if tokens == 0 {

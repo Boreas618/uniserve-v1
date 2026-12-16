@@ -26,13 +26,31 @@ pub fn register() {
     qsa::register();
 }
 
-/// Verifies that the active device has compute capability SM10x (Blackwell) and returns its
-/// properties.
-pub(crate) fn require_sm10x(operator: &str) -> Result<Properties> {
+/// Verifies that the active device has compute capability SM10x (`10.x`) required by `tcgen05`
+/// (`sm_100a`) modules and returns its properties.
+pub(crate) fn require_tcgen05_sm10x(operator: &str) -> Result<Properties> {
     let properties = compute::properties()?;
     if properties.capability.0 != 10 {
         return Err(Error::new(format!(
-            "{operator}: the module is compiled for SM10x (compute capability 10.x), not {:?}",
+            "{operator}: the tcgen05 module requires SM10x (compute capability 10.x), not {:?}",
+            properties.capability
+        )));
+    }
+    Ok(properties)
+}
+
+/// Verifies that the active device meets at least `(major, minor)` compute capability and returns
+/// its properties. Used by portable CUDA modules that do not emit architecture-pinned `tcgen05`
+/// instructions.
+pub(crate) fn require_capability_at_least(
+    operator: &str,
+    major: u32,
+    minor: u32,
+) -> Result<Properties> {
+    let properties = compute::properties()?;
+    if properties.capability < (major, minor) {
+        return Err(Error::new(format!(
+            "{operator}: requires compute capability >= {major}.{minor}, not {:?}",
             properties.capability
         )));
     }
@@ -115,7 +133,7 @@ mod tests {
     }
 
     #[test]
-    fn require_sm10x_accepts_sm10x_steppings_and_rejects_other_majors() -> Result<()> {
+    fn require_tcgen05_sm10x_accepts_sm10x_steppings_and_rejects_other_majors() -> Result<()> {
         for (major, minor, sms, expected_ok) in [
             (10, 0, 128, true),
             (10, 3, 160, true),
@@ -123,7 +141,27 @@ mod tests {
             (11, 0, 192, false),
         ] {
             let (_, res) = test_objects::scope(Box::new(CapDevice(major, minor, sms)), || {
-                require_sm10x("test")
+                require_tcgen05_sm10x("test")
+            });
+            assert_eq!(res.is_ok(), expected_ok);
+            if let Ok(props) = res {
+                assert_eq!(props.multiprocessors, sms);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn require_capability_at_least_accepts_target_and_newer_architectures() -> Result<()> {
+        for (major, minor, sms, expected_ok) in [
+            (8, 0, 108, false),
+            (9, 0, 132, false),
+            (10, 0, 148, true),
+            (10, 3, 160, true),
+            (11, 0, 192, true),
+        ] {
+            let (_, res) = test_objects::scope(Box::new(CapDevice(major, minor, sms)), || {
+                require_capability_at_least("test", 10, 0)
             });
             assert_eq!(res.is_ok(), expected_ok);
             if let Ok(props) = res {

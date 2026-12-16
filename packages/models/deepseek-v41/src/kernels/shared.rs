@@ -8,7 +8,7 @@ use hlse::kernel::Kernel;
 use hlse::tensor::{DType, Tensor};
 use hlse::{Result, register};
 
-use super::{SHARED_OVERLAP_TCGEN05_BM, is_sm10x};
+use super::{SHARED_OVERLAP_TCGEN05_BM, supports_tcgen05_sm10x};
 
 /// Maximum tokens served by the full auxiliary shared-expert path (`phase = 0`: `SharedUp` +
 /// `SharedDown`): up to two `kTcgen05BM` M-tiles so the auxiliary `<= 20`-CTA launch completes
@@ -150,7 +150,7 @@ pub(crate) fn shared_is_overlapped(
     if tokens == 0 || tokens > SHARED_OVERLAP_MAX_TOKENS {
         return Ok(false);
     }
-    Ok(is_sm10x()?
+    Ok(supports_tcgen05_sm10x()?
         && hidden > 0
         && hidden.is_multiple_of(128)
         && inter >= 64
@@ -190,7 +190,7 @@ pub(crate) fn shared_down_is_overlapped(
     if tokens <= SHARED_OVERLAP_MAX_TOKENS || tokens > SHARED_DOWN_OVERLAP_MAX_TOKENS {
         return Ok(false);
     }
-    Ok(is_sm10x()?
+    Ok(supports_tcgen05_sm10x()?
         && hidden > 0
         && hidden.is_multiple_of(128)
         && inter >= 64
