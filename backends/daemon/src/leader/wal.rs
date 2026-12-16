@@ -727,6 +727,24 @@ impl Wal {
         }
     }
 
+    /// Counts active requests whose pre-assigned disaggregated `decode` destination is
+    /// `(replica, scheduler)` and that have not yet migrated onto that decode replica.
+    ///
+    /// Adding these pending decode reservations into [`super::replicas::Replicas`] slot loads
+    /// prevents concurrent arrival waves from seeing `running = 0` across decode DP ranks while
+    /// earlier requests are still prefilling.
+    pub(super) fn pending_decode_counts(&self) -> BTreeMap<(u32, u32), usize> {
+        let state = self.lock();
+        let mut counts = BTreeMap::new();
+        for entry in state.entries.values() {
+            let guard = lock_entry(entry);
+            if let Some(dest) = guard.decode {
+                *counts.entry(dest).or_insert(0) += 1;
+            }
+        }
+        counts
+    }
+
     /// Terminates and wakes every live stream that emitted at least one untrusted token on
     /// `scope.epoch()`, returning the terminated WAL request IDs.
     ///

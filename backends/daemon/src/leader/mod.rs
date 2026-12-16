@@ -894,15 +894,16 @@ impl Leader {
         let epoch_before = self.replicas.program_epoch();
         let trace = request.trace();
         let route = (trace != 0).then(|| enter(Stage::Route, trace));
-        let (replica, target) = self
+        let (replica, target, route_reservation) = self
             .replicas
-            .route(&request, prefill_slot, decode_slot, None)
+            .route_reserved(&request, prefill_slot, decode_slot, None)
             .await?;
         drop(route);
         let submit = (trace != 0).then(|| enter(Stage::Submit, trace));
         let (events, scheduler) = replica
             .submit(request, Some(target.first.scheduler), target.decode)
             .await?;
+        drop(route_reservation);
         drop(submit);
         // If a program swap committed between routing and WAL registration, clear any stale
         // pre-swap decode target and re-evaluate this request under the committed schedule.

@@ -24,6 +24,47 @@ use crate::observation::record::Recorder;
 use crate::updates::UpdateError;
 use crate::updates::observe::Observer;
 
+/// RAII reservation of one newly routed request's `(prefill, decode)` scheduler slots until
+/// `replica.submit()` registers the request in the engine client and WAL.
+pub(super) struct RouteReservation {
+    pending: Arc<std::sync::Mutex<BTreeMap<(u32, u32), usize>>>,
+    slots: [Option<(u32, u32)>; 2],
+}
+
+impl RouteReservation {
+    fn acquire(
+        pending: &Arc<std::sync::Mutex<BTreeMap<(u32, u32), usize>>>,
+        first: (u32, u32),
+        decode: Option<(u32, u32)>,
+    ) -> Self {
+        let second = decode.filter(|&slot| slot != first);
+        let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
+        *map.entry(first).or_insert(0) += 1;
+        if let Some(slot) = second {
+            *map.entry(slot).or_insert(0) += 1;
+        }
+        Self {
+            pending: Arc::clone(pending),
+            slots: [Some(first), second],
+        }
+    }
+}
+
+impl Drop for RouteReservation {
+    fn drop(&mut self) {
+        let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in self.slots.into_iter().flatten() {
+            if let Some(count) = map.get_mut(&slot) {
+                if *count <= 1 {
+                    map.remove(&slot);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+}
+
 /// Keeps deployment updates and replica recovery out of a daemon handoff.
 pub(crate) struct QuiesceGuard<'a> {
     _deployment: tokio::sync::MutexGuard<'a, ()>,
@@ -559,6 +600,13 @@ pub(crate) struct Replicas {
     /// Monotonic round-robin cursor distributing tie-breaks and `EngineOp::Route` / `RouteBatch`
     /// RPCs evenly across all serving replicas instead of pinning to replica 0.
     route_cursor: AtomicUsize,
+    /// Serializes slot selection across concurrent arrivals on multi-scheduler deployments so each
+    /// request observes the previous request's [`Self::pending_routes`] reservation instead of a
+    /// burst stamping identical stale loads onto one DP rank. Never held across deferral waits.
+    route_gate: tokio::sync::Mutex<()>,
+    /// In-flight `(replica, scheduler)` slot reservations held between route selection and
+    /// `replica.submit()` registration in `EngineClient` / `Wal`.
+    pending_routes: Arc<std::sync::Mutex<BTreeMap<(u32, u32), usize>>>,
     /// Monotonic counter incremented before each committed program swap re-evaluation so in-flight
     /// submissions detect racing swaps with a single lock-free atomic read and stale swaps abort.
     program_epoch: Arc<AtomicU64>,
@@ -668,6 +716,8 @@ impl Replicas {
                 held: AtomicUsize::new(0),
                 waiters: AtomicU64::new(1),
                 route_cursor: AtomicUsize::new(0),
+                route_gate: tokio::sync::Mutex::new(()),
+                pending_routes: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
                 program_epoch: Arc::new(AtomicU64::new(0)),
                 program_epoch_notify: Arc::new(tokio::sync::Notify::new()),
                 handoff_gate: Arc::new(tokio::sync::Mutex::new(HandoffGate::default())),
@@ -687,6 +737,28 @@ impl Replicas {
         }
         replicas.sync_cache_topology(None);
         replicas
+    }
+
+    /// Builds routing candidates with each scheduler's effective running load: live engine
+    /// in-flight requests + pending disaggregated decode handoffs in [`Self::wal`] + in-flight
+    /// route-to-submit reservations in [`Self::pending_routes`].
+    fn candidates_with_reservations(&self, serving: &[Arc<Replica>]) -> Vec<Candidate> {
+        let mut candidates = candidates_of(serving);
+        let pending_decodes = self.wal.pending_decode_counts();
+        let pending_routes = self
+            .pending_routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for candidate in &mut candidates {
+            let key = (candidate.slot.replica, candidate.slot.scheduler);
+            if let Some(&count) = pending_decodes.get(&key) {
+                candidate.slot.running = candidate.slot.running.saturating_add(count);
+            }
+            if let Some(&count) = pending_routes.get(&key) {
+                candidate.slot.running = candidate.slot.running.saturating_add(count);
+            }
+        }
+        candidates
     }
 
     /// Attaches the leader's `CacheView` delta sink onto `client` for `replica`.
@@ -1100,10 +1172,26 @@ impl Replicas {
     pub(super) async fn route(
         &self,
         request: &Request,
+        prefill_slot: Option<(u32, u32)>,
+        decode_slot: Option<(u32, u32)>,
+        lender: Option<&proto::request::Lend>,
+    ) -> Result<(Arc<Replica>, Target), SubmitError> {
+        let (replica, target, _reservation) = self
+            .route_reserved(request, prefill_slot, decode_slot, lender)
+            .await?;
+        Ok((replica, target))
+    }
+
+    /// Routes a request and returns an RAII [`RouteReservation`] keeping its chosen `(prefill,
+    /// decode)` slots reflected in candidate loads until `replica.submit()` registers the request
+    /// in the engine client and WAL.
+    pub(super) async fn route_reserved(
+        &self,
+        request: &Request,
         mut prefill_slot: Option<(u32, u32)>,
         mut decode_slot: Option<(u32, u32)>,
         lender: Option<&proto::request::Lend>,
-    ) -> Result<(Arc<Replica>, Target), SubmitError> {
+    ) -> Result<(Arc<Replica>, Target, RouteReservation), SubmitError> {
         // While an epoch update's targets take a part of the new requests, this request goes to
         // one side ([`Replicas::excluded`]): a route the schedule chose on the other side is
         // decided again by the schedule over this side's schedulers.
@@ -1119,6 +1207,11 @@ impl Replicas {
         let mut encoded_route_request: Option<Vec<u8>> = None;
         loop {
             self.wait_ready().await?;
+            // Hold `route_gate` across serving-snapshot -> route -> reserve so concurrent arrival
+            // bursts observe each prior placement's `+1` load immediately instead of piling onto
+            // one rank whose `free` report is stale by `report_period`. Always dropped before any
+            // deferral wait below.
+            let route_guard = self.route_gate.lock().await;
             let mut serving = self.serving_now();
             if serving.iter().any(&on_side) {
                 serving.retain(&on_side);
@@ -1133,7 +1226,24 @@ impl Replicas {
                 .filter_map(|replica| replica.client())
                 .map(|client| client.completions())
                 .collect();
-            let candidates = candidates_of(&serving);
+
+            let reserve_and_return =
+                |candidates: &[Candidate], (prefill, decode): (usize, usize)| {
+                    let first_key = (
+                        candidates[prefill].slot.replica,
+                        candidates[prefill].slot.scheduler,
+                    );
+                    let decode_key = (decode != prefill).then_some((
+                        candidates[decode].slot.replica,
+                        candidates[decode].slot.scheduler,
+                    ));
+                    let reservation =
+                        RouteReservation::acquire(&self.pending_routes, first_key, decode_key);
+                    let (replica, resolved) = target(candidates, (prefill, decode));
+                    (replica, resolved, reservation)
+                };
+
+            let candidates = self.candidates_with_reservations(&serving);
             let find = |pair: (u32, u32)| {
                 candidates
                     .iter()
@@ -1145,7 +1255,9 @@ impl Replicas {
                     None => Some(prefill),
                 };
                 if let Some(decode) = resolved_decode {
-                    return Ok(target(&candidates, (prefill, decode)));
+                    let out = reserve_and_return(&candidates, (prefill, decode));
+                    drop(route_guard);
+                    return Ok(out);
                 }
                 // A named disaggregated decode target is no longer serving (or lies on the
                 // excluded side of an epoch update): fall through to re-route through the
@@ -1162,7 +1274,9 @@ impl Replicas {
                     ));
                 }
                 if let Some(chosen) = pick_least_loaded(&candidates, &self.route_cursor, |_| true) {
-                    return Ok(target(&candidates, (chosen, chosen)));
+                    let out = reserve_and_return(&candidates, (chosen, chosen));
+                    drop(route_guard);
+                    return Ok(out);
                 }
             }
 
@@ -1172,7 +1286,9 @@ impl Replicas {
             if let Some((prefill, decode)) =
                 self.route_local_heterogeneous(request, &candidates, lender)
             {
-                return Ok(target(&candidates, (prefill, decode)));
+                let out = reserve_and_return(&candidates, (prefill, decode));
+                drop(route_guard);
+                return Ok(out);
             }
 
             let waiter =
@@ -1220,6 +1336,24 @@ impl Replicas {
             (prefill_slot, decode_slot) = self
                 .routed(&serving, encoded, &candidates, waiter, held)
                 .await?;
+            if let Some(prefill) = prefill_slot.and_then(find) {
+                let resolved_decode = match decode_slot {
+                    Some(pair) => find(pair),
+                    None => Some(prefill),
+                };
+                // Re-verify both chosen replicas are still serving after the `EngineOp::Route`
+                // RPC so a replica that transitioned to `Draining`/`Lost` mid-RPC triggers a
+                // clean refresh & re-route instead of handing back a non-serving replica.
+                if let Some(decode) = resolved_decode
+                    && candidates[prefill].replica.is_serving()
+                    && candidates[decode].replica.is_serving()
+                {
+                    let out = reserve_and_return(&candidates, (prefill, decode));
+                    drop(route_guard);
+                    return Ok(out);
+                }
+            }
+            drop(route_guard);
             if prefill_slot.is_none() {
                 // Wait event-driven for any scheduler stats report (free KV positions), request
                 // completion, replica/engine status change, or the configured `starvation_timeout`
@@ -2068,4 +2202,27 @@ fn replica_roles_of(config: &Config) -> Option<Vec<proto::config::ReplicaRole>> 
             .map(|replica| replica.parallel.role)
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod reservation_tests {
+    use super::*;
+
+    #[test]
+    fn route_reservation_tracks_prefill_and_decode_without_double_counting_same_slot() {
+        let pending = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        {
+            let _same = RouteReservation::acquire(&pending, (0, 1), Some((0, 1)));
+            let map = pending.lock().unwrap();
+            assert_eq!(map.get(&(0, 1)), Some(&1));
+            assert_eq!(map.len(), 1);
+            drop(map);
+
+            let _split = RouteReservation::acquire(&pending, (0, 1), Some((1, 2)));
+            let map = pending.lock().unwrap();
+            assert_eq!(map.get(&(0, 1)), Some(&2));
+            assert_eq!(map.get(&(1, 2)), Some(&1));
+        }
+        assert!(pending.lock().unwrap().is_empty());
+    }
 }

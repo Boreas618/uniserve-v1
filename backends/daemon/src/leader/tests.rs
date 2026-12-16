@@ -1639,3 +1639,115 @@ async fn any_client_fails_over_past_non_serving_replica_zero() {
     assert!(selected.is_serving());
     engine.shutdown().await.expect("shutdown replicas");
 }
+
+/// Concurrent arrival waves on a 2-replica disaggregated DEP4 deployment (`4` prefill schedulers +
+/// `4` decode schedulers) must observe each prior route's `(prefill, decode)` reservation rather
+/// than reading identical `running = 0` snapshots and piling onto one stale-`free` rank.
+#[tokio::test]
+async fn concurrent_disaggregated_dep4_burst_balances_both_prefill_and_decode_ranks() {
+    use std::time::Duration;
+
+    use crate::engine::client::{EngineClient, EngineProcess};
+    use proto::request::wire::{self, engine_command, from_engine, to_engine};
+
+    let supervision = crate::test_support::Supervision::serve(|_| Ok(()));
+    let mut clients = Vec::new();
+    let mut threads = Vec::new();
+
+    for engine_id in [231u64, 232u64] {
+        let (daemon, link) = std::os::unix::net::UnixStream::pair().unwrap();
+        let reader = service::Connection::new(daemon).unwrap();
+        let writer = reader.writer().unwrap();
+        let mut info = crate::test_support::engine_info();
+        info.schedulers = 4;
+        clients.push(Arc::new(
+            EngineClient::new(
+                reader,
+                writer,
+                1,
+                info,
+                EngineState::Serving,
+                Box::new(|_| {}),
+                EngineProcess {
+                    engine: engine_id,
+                    processes: supervision.processes.clone(),
+                    control: None,
+                },
+            )
+            .unwrap(),
+        ));
+        let mut engine_conn = service::Connection::new(link).unwrap();
+        threads.push(std::thread::spawn(move || {
+            while let Ok(Some(msg)) = engine_conn.recv::<wire::ToEngine>(Duration::from_secs(5)) {
+                if let Some(to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(engine_command::Kind::Route(route)),
+                })) = msg.kind
+                {
+                    // Pick least-loaded prefill (replica 0) and least-loaded decode (replica 1),
+                    // deliberately breaking equal-load ties toward scheduler 2 (reproducing a
+                    // 250ms-stale `Reverse(free)` bias toward one DP rank).
+                    let pick = |replica: u32| -> Option<u32> {
+                        route
+                            .slots
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, s)| s.replica == replica)
+                            .min_by_key(|(_, s)| {
+                                let stale_free_bias = if s.scheduler == 2 { 0u8 } else { 1u8 };
+                                (s.running, stale_free_bias, s.scheduler)
+                            })
+                            .map(|(idx, _)| idx as u32)
+                    };
+                    let operated = wire::Operated {
+                        id: route.id,
+                        error: String::new(),
+                        reports: Some(wire::operated::Reports::Routed(wire::Routed {
+                            prefill_slot: pick(0),
+                            decode_slot: pick(1),
+                        })),
+                    };
+                    engine_conn
+                        .deliver(&wire::FromEngine {
+                            kind: Some(from_engine::Kind::Operated(operated)),
+                        })
+                        .unwrap();
+                }
+            }
+        }));
+    }
+
+    let leader = Arc::new(leader_over("dep4-burst-balance".into(), clients));
+    let mut handles = Vec::new();
+    for _ in 0..16 {
+        let leader = Arc::clone(&leader);
+        handles.push(tokio::spawn(async move {
+            leader
+                .replicas
+                .route_reserved(&text_request(), None, None, None)
+                .await
+                .expect("route succeeds")
+        }));
+    }
+
+    let mut prefill_counts = [0usize; 4];
+    let mut decode_counts = [0usize; 4];
+    let mut held_reservations = Vec::new();
+    for handle in handles {
+        let (replica, target, reservation) = handle.await.unwrap();
+        assert_eq!(replica.ordinal(), 0);
+        prefill_counts[target.first.scheduler as usize] += 1;
+        let decode = target.decode.expect("disaggregated decode target");
+        assert_eq!(decode.replica, 1);
+        decode_counts[decode.scheduler as usize] += 1;
+        held_reservations.push(reservation);
+    }
+
+    assert_eq!(prefill_counts, [4, 4, 4, 4]);
+    assert_eq!(decode_counts, [4, 4, 4, 4]);
+
+    drop(held_reservations);
+    drop(leader);
+    for t in threads {
+        let _ = t.join();
+    }
+}
