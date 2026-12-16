@@ -280,6 +280,15 @@ pub(crate) fn controller_options(
         extra.insert("update_config.in_flight".to_owned(), in_flight);
     }
     extra.insert("update_config.share".to_owned(), update.share.to_string());
+    if let Some(endpoint) = config
+        .diagnostics
+        .kv_events
+        .endpoint
+        .as_deref()
+        .filter(|ep| !ep.is_empty())
+    {
+        extra.insert("kv_events_config.endpoint".to_owned(), endpoint.to_owned());
+    }
     if let Some(side) = side {
         extra.insert("trial.side".to_owned(), side.to_owned());
     }
@@ -800,5 +809,30 @@ mod tests {
 
         config.engine.kv_cache.lease = Some(Duration::from_secs(45));
         assert_eq!(span(&config), Duration::from_secs(65));
+    }
+
+    #[test]
+    fn controller_options_exposes_kv_events_endpoint_as_read_only_extra() {
+        let mut config = crate::config::Config::default();
+        let without = controller_options(&config, None);
+        assert!(!without.extra.contains_key("kv_events_config.endpoint"));
+
+        config.diagnostics.kv_events.endpoint = Some("tcp://127.0.0.1:5557".to_owned());
+        let with = controller_options(&config, None);
+        assert_eq!(
+            with.extra
+                .get("kv_events_config.endpoint")
+                .map(String::as_str),
+            Some("tcp://127.0.0.1:5557")
+        );
+        // Unchanged read-only extra round-trips through `tuned_config`; mutating it is refused.
+        assert_eq!(tuned_config(&config, &with, &with).unwrap(), config);
+        let mut mutated = with.clone();
+        mutated.extra.insert(
+            "kv_events_config.endpoint".to_owned(),
+            "tcp://127.0.0.1:9999".to_owned(),
+        );
+        let err = tuned_config(&config, &with, &mutated).unwrap_err();
+        assert!(err.contains("kv_events_config.endpoint"), "{err}");
     }
 }

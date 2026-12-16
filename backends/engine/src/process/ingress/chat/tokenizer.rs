@@ -166,7 +166,10 @@ impl LoadedTokenizer {
     /// Builds a [`crate::grammar::VocabIndex`] byte trie over this tokenizer's vocabulary for
     /// constrained decoding, exposing normal tokens and `kept_delimiters` while excluding
     /// non-delimiter special tokens and registering `eos_token_ids` as grammar terminators.
-    #[cfg_attr(not(test), allow(dead_code))]
+    ///
+    /// When `kept_delimiters` is empty, well-known chat structural delimiter tokens (`<think>`,
+    /// `</think>`, `<tool_call>`, `</tool_call>`, `<ctrl3>`, `<ctrl4>`, `<｜DSML｜...`) are still
+    /// kept so reasoning-prefixed and tool-call grammars work without a processor roundtrip.
     pub(super) fn vocab_index(
         &self,
         eos_token_ids: &[u32],
@@ -180,7 +183,10 @@ impl LoadedTokenizer {
         for (id_usize, slot) in pieces.iter_mut().enumerate() {
             let id = id_usize as u32;
             if let Some(tok) = added.get(&id) {
-                if !tok.special || kept_delimiters.contains(&id) {
+                let keep_special = !tok.special
+                    || kept_delimiters.contains(&id)
+                    || (kept_delimiters.is_empty() && is_chat_structural_delimiter(&tok.content));
+                if keep_special {
                     *slot = tok.content.as_bytes().to_vec();
                 }
                 continue;
@@ -196,9 +202,28 @@ impl LoadedTokenizer {
     }
 }
 
+/// Loads `tokenizer.json` (+ optional `tokenizer_config.json`) from `checkpoint_dir` and builds a
+/// [`crate::grammar::VocabIndex`] for scheduler-side constrained decoding; returns `None` when the
+/// checkpoint has no readable tokenizer.
+pub(crate) fn load_vocab_index(
+    checkpoint_dir: &Path,
+    eos_token_ids: &[u32],
+) -> Option<crate::grammar::VocabIndex> {
+    let config_text = std::fs::read_to_string(checkpoint_dir.join("tokenizer_config.json")).ok();
+    let tok = LoadedTokenizer::load(checkpoint_dir, config_text.as_deref()).ok()?;
+    Some(tok.vocab_index(eos_token_ids, &[]))
+}
+
+fn is_chat_structural_delimiter(content: &str) -> bool {
+    matches!(
+        content,
+        "<think>" | "</think>" | "<tool_call>" | "</tool_call>" | "<ctrl3>" | "<ctrl4>"
+    ) || content.starts_with("<｜DSML｜")
+        || content.starts_with("</｜DSML｜")
+}
+
 /// Recovers the raw UTF-8/byte piece emitted by a single vocabulary token id, handling
 /// SentencePiece `<0xXX>` byte fallbacks and GPT-2 byte-level BPE partial UTF-8 pieces.
-#[cfg_attr(not(test), allow(dead_code))]
 fn decode_vocab_token_bytes(tokenizer: &Tokenizer, id: u32) -> Option<Vec<u8>> {
     if let Some(raw_piece) = tokenizer.id_to_token(id)
         && let Some(hex) = raw_piece
@@ -224,7 +249,6 @@ fn decode_vocab_token_bytes(tokenizer: &Tokenizer, id: u32) -> Option<Vec<u8>> {
 }
 
 /// Inverse of Hugging Face / GPT-2 byte-level BPE unicode mapping (`bytes_to_unicode`).
-#[cfg_attr(not(test), allow(dead_code))]
 fn gpt2_unicode_to_byte(ch: char) -> Option<u8> {
     let cp = ch as u32;
     match cp {

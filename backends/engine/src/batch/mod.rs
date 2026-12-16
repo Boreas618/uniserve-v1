@@ -516,6 +516,11 @@ pub struct Columns {
     /// whose prefix the generated tokens end with. They move with a row's history, so they are
     /// stated per batch; empty when no row bans any.
     pub banned: Vec<Vec<u32>>,
+    /// `[rows]` pre-packed vocabulary ban bitmasks (`[ceil(vocabulary / 32)]` U32, bit `t == 1`
+    /// bans token `t`) produced by constrained decoding (`crate::grammar::GrammarMatcher`); empty
+    /// when no row carries a grammar constraint.
+    #[serde(default)]
+    pub ban_masks: Vec<Vec<u32>>,
     /// `[rows]` the token after each staged row's last token where its request already holds it,
     /// `-1` where the token the row chooses comes next: a chunk of a prompt that does not end it
     /// states the prompt token after it (`hlse::progress::PrepareArgs::staged_following`),
@@ -1261,6 +1266,7 @@ impl Columns {
             ("penalties", self.penalties.len(), rows),
             ("biased", self.biased.len(), rows),
             ("banned", self.banned.len(), rows),
+            ("ban_masks", self.ban_masks.len(), rows),
         ] {
             ensure_valid!(
                 actual == 0 || actual == expected,

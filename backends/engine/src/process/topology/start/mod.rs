@@ -335,6 +335,22 @@ impl Engine {
         );
         let mut features = GenerationFeatures::empty();
         let mut max_running_requests = scheduling.max_running_requests;
+        let lazy_vocab = model
+            .as_ref()
+            .filter(|checkpoint| checkpoint.root().join("tokenizer.json").is_file())
+            .map(|checkpoint| {
+                let mut eos_token_ids: Vec<u32> = capacities
+                    .iter()
+                    .flat_map(|(_, cap)| cap.eos_token_ids.iter().copied())
+                    .collect();
+                eos_token_ids.sort_unstable();
+                eos_token_ids.dedup();
+                (
+                    checkpoint.root().to_path_buf(),
+                    eos_token_ids,
+                    Arc::new(std::sync::OnceLock::new()),
+                )
+            });
         for (index, (listed, pair)) in open.schedulers.iter().zip(pairs).enumerate() {
             // The scheduler's groups, each with its configuration and what its ranks serve.
             let mut groups: Vec<(WorkerGroupConfig, Capacity)> = Vec::with_capacity(listed.len());
@@ -385,6 +401,9 @@ impl Engine {
                     .map_or(&[], |source| source.precopy_targets.as_slice()),
             );
             scheduler.hash_prompts_on(hashing);
+            if let Some((dir, eos_ids, cell)) = &lazy_vocab {
+                scheduler.set_lazy_vocab(dir.clone(), eos_ids.clone(), Arc::clone(cell));
+            }
             // The scheduler asks the model its executors compute what each request computes next:
             // a token request's next call, a video request's functions.
             if let Some(model) = &model {

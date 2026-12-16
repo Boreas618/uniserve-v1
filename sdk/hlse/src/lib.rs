@@ -652,30 +652,6 @@ mod boundary {
         pub fn keeps_distributions(&self) -> bool {
             self.drafting == Drafting::Sampled && self.rule.reads_distributions(true)
         }
-
-        /// The rule of a model whose drafter proposes its argmax and whose verification reads the
-        /// target's choices alone, no distribution: the standard or the synthetic rule.
-        ///
-        /// # Errors
-        ///
-        /// The deployment drafts by sampling (`draft_sample_method = "probabilistic"`) or verifies
-        /// by block verification (`rejection_sample_method = "block"`), which read the distributions
-        /// such a model does not compute.
-        pub fn by_choices(&self) -> Result<Rule> {
-            if self.drafting == Drafting::Sampled {
-                return Err(crate::Error::new(
-                    "this model's drafter proposes its argmax: speculative_config.draft_sample_method \
-                     = \"probabilistic\" is not served",
-                ));
-            }
-            match self.rule {
-                Rule::Block => Err(crate::Error::new(
-                    "this model's verification reads the target's choices, not its distribution: \
-                     speculative_config.rejection_sample_method = \"block\" is not served",
-                )),
-                rule => Ok(rule),
-            }
-        }
     }
 
     impl Default for Acceptance {

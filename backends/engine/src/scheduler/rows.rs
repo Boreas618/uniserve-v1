@@ -232,8 +232,21 @@ impl Scheduler {
     }
 
     /// Appends `row` to `batch`; `None`, with the batch unchanged, when the row cannot be stated.
-    fn append_row(&self, batch: &mut ScheduleOutput, row: &LaunchRow) -> Option<()> {
+    fn append_row(&mut self, batch: &mut ScheduleOutput, row: &LaunchRow) -> Option<()> {
         let id = row.request;
+        let ban_mask = if row.samples {
+            let vocab = self.vocab_index();
+            if let (Some(entry), Some(vocab)) = (self.requests.get_mut(&id), vocab.as_deref()) {
+                entry
+                    .grammar
+                    .as_mut()
+                    .map_or_else(Vec::new, |matcher| matcher.ban_mask(vocab))
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
         let capacity = &self.group(batch.group)?.capacity;
         let entry = self.requests.get(&id)?;
         let (owner, _) = entry.owner?;
@@ -484,6 +497,7 @@ impl Scheduler {
         put_one(&mut columns.penalties, calls, penalties, false);
         put_one(&mut columns.biased, calls, biased, false);
         put_one(&mut columns.banned, calls, banned, Vec::new());
+        put_one(&mut columns.ban_masks, calls, ban_mask, Vec::new());
         // A row that continues a cached prefix of overwritten contexts first restores the
         // checkpoint the prefix ends at into the request's live page.
         if let Some(position) = restore {
@@ -539,6 +553,7 @@ impl Scheduler {
                 && parameter(LOGPROBS, 0.0) == 0.0
                 && !columns.biased.get(row).copied().unwrap_or(false)
                 && columns.banned.get(row).is_none_or(Vec::is_empty)
+                && columns.ban_masks.get(row).is_none_or(Vec::is_empty)
         };
         let mut any_sampling = false;
         let mut all_sampling_greedy = true;
@@ -616,7 +631,10 @@ pub(super) fn banned_tokens(
 ) -> Vec<u32> {
     let mut banned = Vec::new();
     if count < sampling.min_tokens {
-        banned.extend_from_slice(eos);
+        if !sampling.ignore_eos {
+            banned.extend_from_slice(eos);
+        }
+        banned.extend_from_slice(&sampling.stop_token_ids);
     }
     for word in &sampling.bad_words_ids {
         let Some((&last, prefix)) = word.split_last() else {

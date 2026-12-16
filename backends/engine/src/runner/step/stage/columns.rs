@@ -896,11 +896,13 @@ fn write_logits_columns(
     let mut parameters = Vec::with_capacity(logits * width);
     let mut biased = Vec::with_capacity(logits);
     let mut banned = Vec::with_capacity(logits);
+    let mut ban_masks = Vec::with_capacity(logits);
     for logit in 0..logits {
         let Some(row) = owner(logit) else {
             parameters.extend([0.0; PARAMETER_COLUMNS as usize]);
             biased.push(false);
             banned.push(Vec::new());
+            ban_masks.push(Vec::new());
             continue;
         };
         let stated = columns
@@ -914,6 +916,7 @@ fn write_logits_columns(
         parameters.extend_from_slice(stated);
         biased.push(columns.biased.get(row).copied().unwrap_or(false));
         banned.push(columns.banned.get(row).cloned().unwrap_or_default());
+        ban_masks.push(columns.ban_masks.get(row).cloned().unwrap_or_default());
     }
     {
         let encoded = layout.slice_mut::<f32>(block, Column::Parameters, logits * width)?;
@@ -923,6 +926,7 @@ fn write_logits_columns(
     Ok(columns::write_adjustments(
         &biased,
         &banned,
+        &ban_masks,
         vocabulary,
         adjustments,
     )?)

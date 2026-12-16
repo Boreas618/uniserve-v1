@@ -394,6 +394,15 @@ impl Scheduler {
                 unsent_eos = 1;
                 entry.delivery.unsent.pop();
             } else if let Some(last) = last
+                && entry.input.sampling.stop_token_ids.contains(&last)
+            {
+                reason = FinishReason::Stop;
+                stop_reason = Some(StopReason::Token(last));
+                if !entry.input.sampling.include_stop_str_in_output {
+                    unsent_eos = 1;
+                    entry.delivery.unsent.pop();
+                }
+            } else if let Some(last) = last
                 && entry.input.generated_token_ids.len()
                     + entry.delivery.sent as usize
                     + entry.delivery.unsent.len()
@@ -672,6 +681,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingExecutor {
         submitted: Arc<Mutex<Vec<ScheduleOutput>>>,
+        stamped: Arc<Mutex<Vec<PoolRequest>>>,
     }
 
     impl Executor for RecordingExecutor {
@@ -681,7 +691,9 @@ mod tests {
 
         fn map(&self, _: GroupId, _: Vec<crate::scheduler::Mapping>) {}
 
-        fn stamp(&self, _: GroupId, _: Vec<PoolRequest>) {}
+        fn stamp(&self, _: GroupId, requests: Vec<PoolRequest>) {
+            self.stamped.lock().unwrap().extend(requests);
+        }
     }
 
     type SchedulerHarness = (
@@ -1986,5 +1998,260 @@ mod tests {
         assert_eq!(batch.columns.rows.positions, vec![8, 9, 10, 11]);
         assert_eq!(batch.columns.rows.seq_lens, vec![12]);
         assert_eq!(batch.columns.draws[0].position, 12);
+    }
+
+    fn answer_pool(pool: &mut QueuePair) {
+        use storage::runtime::{Completion, Request as PoolReq, RequestId as PoolReqId};
+        let mut raw = Vec::new();
+        let mut reply = Vec::new();
+        let mut respond = |pool: &mut QueuePair, id: PoolReqId, comp: Completion| {
+            reply.clear();
+            comp.encode(id, &mut reply);
+            assert!(pool.complete(&reply).unwrap());
+        };
+        while pool.next_request(&mut raw).unwrap() {
+            let (id, req) = PoolReq::decode(&raw).unwrap();
+            match req {
+                PoolReq::Attach { .. } => {
+                    respond(pool, id, Completion::Attached { slot: 0 });
+                }
+                PoolReq::Take { .. } => {
+                    respond(pool, id, Completion::Taken { blocks: Vec::new() });
+                }
+                PoolReq::Grow { items, .. } => {
+                    for (owner, reaches) in items {
+                        let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                        respond(
+                            pool,
+                            id,
+                            Completion::Place {
+                                owner,
+                                through,
+                                blocks: Vec::new(),
+                            },
+                        );
+                    }
+                }
+                PoolReq::Commit { .. } => {
+                    respond(pool, id, Completion::Committed);
+                }
+                PoolReq::List => {
+                    respond(pool, id, Completion::Listing { keys: Vec::new() });
+                }
+                PoolReq::Release { .. } | PoolReq::Detach { .. } | PoolReq::Evict { .. } => {
+                    respond(pool, id, Completion::Done);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn step_until_batch(
+        sched: &mut Scheduler,
+        pool: &mut QueuePair,
+        submitted: &Arc<Mutex<Vec<ScheduleOutput>>>,
+    ) -> ScheduleOutput {
+        for _ in 0..16 {
+            answer_pool(pool);
+            sched.step();
+            answer_pool(pool);
+            if !submitted.lock().unwrap().is_empty() {
+                return submitted.lock().unwrap().remove(0);
+            }
+        }
+        panic!("scheduler did not submit a batch");
+    }
+
+    fn ok_token_output(token: u32) -> BatchOutput {
+        BatchOutput {
+            calls: vec![CallOutput {
+                status: CallStatus::Ok,
+                tokens: vec![token],
+                committed: 1,
+                token_logprobs: Vec::new(),
+                prompt_logprobs: Vec::new(),
+                error_code: None,
+                error_message: None,
+                media_output: None,
+            }],
+            timing: TimingCounters::default(),
+            ..BatchOutput::default()
+        }
+    }
+
+    fn make_sampled_scheduler() -> SchedulerHarness {
+        let (mut sched, pool, submitted, out_rx) = make_scheduler();
+        sched.groups[0].capacity.eos_token_ids = vec![0];
+        sched.groups[0].capacity.buckets = CapturedShapes::from(vec![
+            Shape::prefill(16, 64, StepMode::PREFILL_GREEDY),
+            Shape::prefill(16, 64, StepMode::PREFILL_OUTPUT),
+            Shape::decode(16, true),
+            Shape::decode(16, false),
+        ]);
+        sched.served_shapes = Scheduler::compute_served_shapes(&sched.groups);
+        (sched, pool, submitted, out_rx)
+    }
+
+    /// End-to-end constrained decoding in `Scheduler`: compiled `json_schema` grammar produces
+    /// per-step packed `columns.ban_masks` (forcing sampled step mode even at `temperature = 0.0`),
+    /// advances strictly on committed tokens, bans EOS until the schema is satisfied, and unbans
+    /// EOS once accepting.
+    #[test]
+    fn constrained_decoding_grammar_masks_every_step_and_advances_on_committed_tokens() {
+        use proto::request::{Event, FinishReason, RequestId, SamplingParams};
+
+        let (mut sched, mut pool, submitted, out_rx) = make_sampled_scheduler();
+        let vocab = Arc::new(crate::grammar::VocabIndex::new(
+            vec![
+                b"<eos>".to_vec(),      // 0: EOS
+                b"{\"ok\":".to_vec(),   // 1
+                b" true}".to_vec(),     // 2
+                b" false}".to_vec(),    // 3
+                b" \"bad\"}".to_vec(),  // 4
+                b"plain text".to_vec(), // 5
+            ],
+            vec![0],
+        ));
+        sched.set_vocab_index(vocab);
+
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}},
+            "required": ["ok"],
+            "additionalProperties": false
+        });
+        let grammar = crate::grammar::compile_json_schema(&schema).unwrap();
+        let grammar_bytes = rmp_serde::to_vec(&grammar).unwrap();
+
+        let id = RequestId(701);
+        let mut req = test_generation_request(id, vec![5], 8);
+        req.sampling = SamplingParams {
+            temperature: 0.0,
+            grammar: Some(grammar_bytes),
+            ..Default::default()
+        };
+        sched.arrive(
+            proto::request::Request::Generation(Box::new(req)),
+            std::num::NonZeroU32::new(64).unwrap(),
+            false,
+            Vec::new(),
+        );
+
+        let is_banned =
+            |mask: &[u32], tok: u32| (mask[(tok / 32) as usize] & (1u32 << (tok % 32))) != 0;
+
+        // Step 0 (prefill): only token 1 (`{"ok":`) is unbanned; EOS (0) and others are banned.
+        let b0 = step_until_batch(&mut sched, &mut pool, &submitted);
+        assert_eq!(b0.shape.mode, StepMode::PREFILL_OUTPUT);
+        assert_eq!(b0.columns.ban_masks.len(), 1);
+        assert!(is_banned(&b0.columns.ban_masks[0], 0));
+        assert!(!is_banned(&b0.columns.ban_masks[0], 1));
+        assert!(is_banned(&b0.columns.ban_masks[0], 2));
+        assert!(is_banned(&b0.columns.ban_masks[0], 5));
+        sched.update(b0, Ok(ok_token_output(1)));
+
+        // Step 1 (decode): only ` true}` (2) and ` false}` (3) are unbanned; `"bad"}` (4) and EOS banned.
+        let b1 = step_until_batch(&mut sched, &mut pool, &submitted);
+        assert_eq!(b1.shape.mode, StepMode::DECODE_SAMPLED);
+        assert!(is_banned(&b1.columns.ban_masks[0], 0));
+        assert!(!is_banned(&b1.columns.ban_masks[0], 2));
+        assert!(!is_banned(&b1.columns.ban_masks[0], 3));
+        assert!(is_banned(&b1.columns.ban_masks[0], 4));
+        sched.update(b1, Ok(ok_token_output(2)));
+
+        // Step 2 (decode): grammar is now accepting -> EOS (0) is unbanned and all non-EOS banned.
+        let b2 = step_until_batch(&mut sched, &mut pool, &submitted);
+        assert!(!is_banned(&b2.columns.ban_masks[0], 0));
+        assert!(is_banned(&b2.columns.ban_masks[0], 1));
+        assert!(is_banned(&b2.columns.ban_masks[0], 2));
+        sched.update(b2, Ok(ok_token_output(0)));
+
+        // Drain client events: emitted tokens [1, 2] then FinishReason::Eos (completion_tokens=3).
+        let mut emitted = Vec::new();
+        let mut finish = None;
+        while let Ok(out) = out_rx.try_recv() {
+            if let crate::scheduler::Output::Events(events) = out {
+                for (req_id, ev) in events {
+                    if req_id != id {
+                        continue;
+                    }
+                    match ev {
+                        Event::TextToken { id: tok, .. } => emitted.push(tok),
+                        Event::Finished {
+                            reason,
+                            completion_tokens,
+                            ..
+                        } => finish = Some((reason, completion_tokens)),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert_eq!(emitted, vec![1, 2]);
+        assert_eq!(finish, Some((FinishReason::Eos, 3)));
+    }
+
+    /// End-to-end `stop_token_ids` enforcement in `Scheduler`: stops natively via `End::Stopped`
+    /// even when `ignore_eos = true`, suppresses the stop token when `include_stop_str_in_output`
+    /// is false, and preserves it when `include_stop_str_in_output` is true.
+    #[test]
+    fn stop_token_ids_stops_natively_and_honors_include_stop_str_in_output() {
+        use proto::request::{Event, FinishReason, RequestId, SamplingParams, StopReason};
+
+        for include_stop in [false, true] {
+            let (mut sched, mut pool, submitted, out_rx) = make_sampled_scheduler();
+            let id = RequestId(if include_stop { 712 } else { 711 });
+            let mut req = test_generation_request(id, vec![5], 8);
+            req.sampling = SamplingParams {
+                temperature: 0.0,
+                ignore_eos: true,
+                stop_token_ids: vec![42],
+                include_stop_str_in_output: include_stop,
+                ..Default::default()
+            };
+            sched.arrive(
+                proto::request::Request::Generation(Box::new(req)),
+                std::num::NonZeroU32::new(64).unwrap(),
+                false,
+                Vec::new(),
+            );
+
+            // Step 0 emits model EOS (0), which MUST be ignored because `ignore_eos = true`.
+            let b0 = step_until_batch(&mut sched, &mut pool, &submitted);
+            sched.update(b0, Ok(ok_token_output(0)));
+
+            // Step 1 emits stop token 42 -> stops natively with FinishReason::Stop + StopReason::Token(42).
+            let b1 = step_until_batch(&mut sched, &mut pool, &submitted);
+            sched.update(b1, Ok(ok_token_output(42)));
+
+            let mut emitted = Vec::new();
+            let mut finish = None;
+            while let Ok(out) = out_rx.try_recv() {
+                if let crate::scheduler::Output::Events(events) = out {
+                    for (req_id, ev) in events {
+                        if req_id != id {
+                            continue;
+                        }
+                        match ev {
+                            Event::TextToken { id: tok, .. } => emitted.push(tok),
+                            Event::Finished {
+                                reason,
+                                stop_reason,
+                                completion_tokens,
+                                ..
+                            } => finish = Some((reason, stop_reason, completion_tokens)),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            let expected_tokens = if include_stop { vec![0, 42] } else { vec![0] };
+            assert_eq!(emitted, expected_tokens, "include_stop={include_stop}");
+            assert_eq!(
+                finish,
+                Some((FinishReason::Stop, Some(StopReason::Token(42)), 2)),
+                "include_stop={include_stop}"
+            );
+        }
     }
 }

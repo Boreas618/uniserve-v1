@@ -107,23 +107,27 @@ pub(crate) fn write_parameters(columns: &[f32], encoded: &mut [f32]) -> Validati
 }
 
 /// Writes adjustment flags/mask indices into `rows` (`[bucket_rows, 2]` U32) and returns packed
-/// ban bitmasks (`[masks, ceil(vocabulary / 32)]` U32).
+/// ban bitmasks (`[masks, ceil(vocabulary / 32)]` U32), merging per-row token ban lists (`banned`)
+/// with pre-packed grammar ban masks (`ban_masks`).
 ///
 /// # Errors
 ///
-/// [`ValidationError`] when `biased` or `banned` exceeds `bucket_rows`.
+/// [`ValidationError`] when `biased`, `banned`, or `ban_masks` exceeds `bucket_rows`.
 pub(crate) fn write_adjustments(
     biased: &[bool],
     banned: &[Vec<u32>],
+    ban_masks: &[Vec<u32>],
     vocabulary: u32,
     rows: &mut [u32],
 ) -> ValidationResult<Vec<u32>> {
     let bucket_rows = rows.len() / 2;
-    if biased.len() > bucket_rows || banned.len() > bucket_rows {
+    if biased.len() > bucket_rows || banned.len() > bucket_rows || ban_masks.len() > bucket_rows {
         return Err(ValidationError::message(format!(
-            "adjustments of {} flagged and {} banning rows for a bucket of {bucket_rows} rows",
+            "adjustments of {} flagged, {} banning, and {} masked rows for a bucket of \
+             {bucket_rows} rows",
             biased.len(),
-            banned.len()
+            banned.len(),
+            ban_masks.len(),
         )));
     }
     let words = ban_words(vocabulary) as usize;
@@ -134,7 +138,8 @@ pub(crate) fn write_adjustments(
         rows[2 * row] = u32::from(flagged);
 
         let tokens = banned.get(row).map_or(&[][..], Vec::as_slice);
-        if tokens.is_empty() {
+        let packed = ban_masks.get(row).map_or(&[][..], Vec::as_slice);
+        if tokens.is_empty() && packed.is_empty() {
             rows[2 * row + 1] = NO_SLOT;
             continue;
         }
@@ -148,6 +153,8 @@ pub(crate) fn write_adjustments(
         rows[2 * row + 1] = index as u32;
         masks.resize(masks.len() + words, 0_u32);
         let mask = &mut masks[index * words..];
+        let copy_words = words.min(packed.len());
+        mask[..copy_words].copy_from_slice(&packed[..copy_words]);
         for &token in tokens.iter().filter(|token| **token < vocabulary) {
             mask[(token / 32) as usize] |= 1 << (token % 32);
         }
@@ -197,13 +204,30 @@ mod tests {
     #[test]
     fn write_adjustments_handles_zero_vocabulary_without_panicking() {
         let mut rows = vec![0_u32; 4];
-        let masks = write_adjustments(&[false, true], &[vec![], vec![]], 0, &mut rows)
+        let masks = write_adjustments(&[false, true], &[vec![], vec![]], &[], 0, &mut rows)
             .expect("empty ban lists succeed when vocabulary is zero");
         assert!(masks.is_empty());
         assert_eq!(rows, vec![0, NO_SLOT, 1, NO_SLOT]);
 
-        let err = write_adjustments(&[false], &[vec![1]], 0, &mut rows[..2])
+        let err = write_adjustments(&[false], &[vec![1]], &[], 0, &mut rows[..2])
             .expect_err("non-empty banned tokens must be refused when vocabulary is zero");
         assert!(err.to_string().contains("non-zero vocabulary"));
+    }
+
+    #[test]
+    fn write_adjustments_merges_banned_tokens_and_packed_grammar_ban_masks() {
+        let mut rows = vec![0_u32; 4];
+        // Row 0 has a packed grammar ban mask (bits 0 and 2 banned) plus banned token 5;
+        // Row 1 has no bans.
+        let masks = write_adjustments(
+            &[false, true],
+            &[vec![5], vec![]],
+            &[vec![0b101], vec![]],
+            32,
+            &mut rows,
+        )
+        .expect("merged bans encode cleanly");
+        assert_eq!(rows, vec![0, 0, 1, NO_SLOT]);
+        assert_eq!(masks, vec![0b101 | (1 << 5)]);
     }
 }

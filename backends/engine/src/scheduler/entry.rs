@@ -411,6 +411,9 @@ pub(super) struct Entry {
     pub(super) handoff: RequestHandoff,
     /// A media request's record and calls ([`MediaWork`]); `None` for a token request.
     pub(super) media: Option<Box<MediaWork>>,
+    /// Incremental byte-level grammar matcher for constrained decoding (`SamplingParams::grammar`);
+    /// advanced on every committed token and queried for packed vocabulary ban masks.
+    pub(super) grammar: Option<crate::grammar::GrammarMatcher>,
 }
 
 impl Entry {
@@ -452,6 +455,7 @@ impl Entry {
             binding: CacheBinding::new(writes),
             handoff: RequestHandoff::default(),
             media: None,
+            grammar: None,
         }
     }
 

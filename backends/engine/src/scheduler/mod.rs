@@ -581,6 +581,39 @@ pub struct Scheduler {
     executor: Box<dyn Executor>,
     /// The time the scheduler's bounds are read on ([`Clock`]).
     clock: Clock,
+    /// Shared vocabulary byte trie for constrained decoding (`SamplingParams::grammar`), built
+    /// lazily on first constrained request or injected directly in tests.
+    vocab: Option<VocabSource>,
+}
+
+/// Vocabulary byte-trie provider shared across DP schedulers for constrained decoding.
+enum VocabSource {
+    /// Pre-built vocabulary index (used directly by tests and pre-warmed callers).
+    Loaded(Arc<crate::grammar::VocabIndex>),
+    /// Lazy checkpoint-backed vocabulary index built once across all DP schedulers on first use.
+    Lazy {
+        checkpoint_dir: std::path::PathBuf,
+        eos_token_ids: Vec<u32>,
+        cell: Arc<std::sync::OnceLock<Option<Arc<crate::grammar::VocabIndex>>>>,
+    },
+}
+
+impl VocabSource {
+    fn get(&self) -> Option<Arc<crate::grammar::VocabIndex>> {
+        match self {
+            Self::Loaded(vocab) => Some(Arc::clone(vocab)),
+            Self::Lazy {
+                checkpoint_dir,
+                eos_token_ids,
+                cell,
+            } => cell
+                .get_or_init(|| {
+                    crate::process::ingress::chat::load_vocab_index(checkpoint_dir, eos_token_ids)
+                        .map(Arc::new)
+                })
+                .clone(),
+        }
+    }
 }
 
 impl Scheduler {
@@ -904,9 +937,34 @@ impl Scheduler {
             served_shapes,
             executor,
             clock,
+            vocab: None,
         };
         scheduler.list_catalogue(false);
         Ok(scheduler)
+    }
+
+    /// Attaches a pre-built vocabulary byte trie for constrained decoding.
+    pub fn set_vocab_index(&mut self, vocab: Arc<crate::grammar::VocabIndex>) {
+        self.vocab = Some(VocabSource::Loaded(vocab));
+    }
+
+    /// Attaches a lazy checkpoint-backed vocabulary byte trie shared across DP schedulers.
+    pub(crate) fn set_lazy_vocab(
+        &mut self,
+        checkpoint_dir: std::path::PathBuf,
+        eos_token_ids: Vec<u32>,
+        cell: Arc<std::sync::OnceLock<Option<Arc<crate::grammar::VocabIndex>>>>,
+    ) {
+        self.vocab = Some(VocabSource::Lazy {
+            checkpoint_dir,
+            eos_token_ids,
+            cell,
+        });
+    }
+
+    /// Resolves the shared vocabulary byte trie when available.
+    pub(super) fn vocab_index(&self) -> Option<Arc<crate::grammar::VocabIndex>> {
+        self.vocab.as_ref().and_then(VocabSource::get)
     }
 
     /// Allocates the next unique [`OwnerId`] within this scheduler's rank namespace.

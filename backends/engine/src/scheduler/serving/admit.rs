@@ -78,6 +78,33 @@ impl Scheduler {
             warm_up,
         );
         let laid = self.lay_out_images(&mut entry);
+        let grammar_init = if let Some(raw_grammar) = &entry.input.sampling.grammar {
+            if let Some(vocab) = self.vocab_index() {
+                match rmp_serde::from_slice::<crate::grammar::Grammar>(raw_grammar) {
+                    Ok(grammar) => {
+                        let mut matcher = crate::grammar::GrammarMatcher::new(grammar);
+                        let mut valid = true;
+                        for &token in &entry.input.generated_token_ids {
+                            if !matcher.advance_token(&vocab, token) {
+                                valid = false;
+                                break;
+                            }
+                        }
+                        if valid {
+                            entry.grammar = Some(matcher);
+                            Ok(())
+                        } else {
+                            Err("resumed tokens do not match the request grammar".to_owned())
+                        }
+                    }
+                    Err(err) => Err(format!("invalid serialized grammar: {err}")),
+                }
+            } else {
+                Err("constrained decoding requires a checkpoint tokenizer".to_owned())
+            }
+        } else {
+            Ok(())
+        };
         let refusal = if self.control.is_draining() {
             // A drain admits nothing: the request continues elsewhere, having computed nothing.
             let cause = self
@@ -86,7 +113,7 @@ impl Scheduler {
                 .as_ref()
                 .map_or(proto::request::MigrationCause::Drain, |drain| drain.cause);
             Some(super::super::types::migratable(cause))
-        } else if let Err(message) = laid.and_then(|()| self.validate(&entry)) {
+        } else if let Err(message) = laid.and(grammar_init).and_then(|()| self.validate(&entry)) {
             Some(Event::Rejected {
                 kind: RejectionKind::Invalid,
                 message,
@@ -1068,7 +1095,16 @@ impl Scheduler {
         let Some(entry) = self.requests.get(&id) else {
             return Entering::Ended;
         };
-        let eos = self.groups[home].capacity.eos_token_ids.clone();
+        let mut eos = if entry.input.sampling.ignore_eos {
+            Vec::new()
+        } else {
+            self.groups[home].capacity.eos_token_ids.clone()
+        };
+        for &stop_id in &entry.input.sampling.stop_token_ids {
+            if !eos.contains(&stop_id) {
+                eos.push(stop_id);
+            }
+        }
         let prompt = entry.prompt.clone();
         let input = &entry.input;
         let resumed = input.generated_token_ids.len();
@@ -1084,7 +1120,10 @@ impl Scheduler {
         let min_tokens =
             u32::try_from(input.sampling.min_tokens.saturating_sub(resumed)).unwrap_or(u32::MAX);
         let seed = input.sampling.seed.unwrap_or(0);
-        let ignore_eos = input.sampling.ignore_eos;
+        // `hlse_core::requests::Stop` skips `eos` checking whenever `ignore_eos` is true; since
+        // model EOS tokens were already excluded above when `sampling.ignore_eos` is true, keep
+        // `Stop::ignore_eos` false whenever explicit `stop_token_ids` are active.
+        let ignore_eos = eos.is_empty();
         let cache_read = input.cache.read;
         let is_migrated = input.is_migrated();
         let prompt_logprobs = input.sampling.prompt_logprobs_requested();

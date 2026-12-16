@@ -38,6 +38,7 @@ use self::tokenizer::LoadedTokenizer;
 use crate::package::processor::{Modules, Processors};
 
 pub(super) use self::format::ChatFormatSession;
+pub(crate) use self::tokenizer::load_vocab_index;
 
 /// Monotonic counter used for request seeds and OpenAI tool-call identifiers (`call_...`).
 static COUNTER: AtomicU64 = AtomicU64::new(1);

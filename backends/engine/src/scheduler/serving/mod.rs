@@ -227,7 +227,15 @@ impl Scheduler {
                     match emit.into_event() {
                         Emitted::Tokens(tokens) => {
                             self.count_committed(id, tokens.len());
+                            let vocab = self.vocab_index();
                             if let Some(entry) = self.requests.get_mut(&id) {
+                                if let (Some(matcher), Some(vocab)) =
+                                    (&mut entry.grammar, vocab.as_deref())
+                                {
+                                    for &token in &tokens {
+                                        matcher.advance_token(vocab, token);
+                                    }
+                                }
                                 if entry.delivery.unsent.is_empty() && !tokens.is_empty() {
                                     emitted.push(id);
                                 }
