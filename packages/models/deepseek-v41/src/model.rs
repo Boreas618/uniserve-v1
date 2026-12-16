@@ -261,8 +261,8 @@ impl Block {
                         swizzle,
                     )?
                 } else {
-                    streams.write_and_read_norm_quant_opts(
-                        &f.into_rows()?,
+                    streams.write_partial_and_read_norm_quant_opts(
+                        f,
                         &h_mid,
                         &ffn_spread,
                         next_norm,

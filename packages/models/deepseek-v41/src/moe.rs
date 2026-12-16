@@ -1457,6 +1457,16 @@ impl Experts {
             collective::all_reduce(Axis::Tensor, &mut shared_out)?;
         }
 
+        if !self.reduces
+            && hidden == 5120
+            && routed_out.dtype() == DType::Bf16
+            && shared_out.dtype() == DType::F32
+        {
+            return Ok(Partial::Added {
+                rows: routed_out,
+                add_f32: shared_out,
+            });
+        }
         let mut out = x.like();
         launch_add_bf16_f32(&routed_out, &shared_out, &mut out)?;
         drop((routed_out, shared_out));

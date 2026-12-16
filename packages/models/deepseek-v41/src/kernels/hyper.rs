@@ -640,59 +640,120 @@ operator! {
     }
 }
 
+operator! {
+    /// Fused `add_bf16_f32 + hc_post(BF16) + hc_reduce + rms_norm + quantize` for `hc = 4`,
+    /// `dim = 5120`: sums FP32 `add_f32` into BF16 `f` with a single BF16 rounding before
+    /// `hc_post` (DEP routed BF16 + shared FP32 without a standalone `add_bf16_f32` launch).
+    HcPostAddReduceNormQuant, HcPostAddReduceNormQuantArgs = "hc_post_add_reduce_norm_quant" {
+        f: read,
+        add_f32: read,
+        residual: read,
+        weights: read,
+        gamma: read,
+        eps: float,
+        h_out: write,
+        x_out: write,
+        codes: write,
+        scales: write,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_hc_post_reduce_norm_quant(
+    f: &Tensor,
+    add_f32: Option<&Tensor>,
+    residual: &Tensor,
+    weights: &Tensor,
+    gamma: &Tensor,
+    eps: f32,
+    h_out: &mut Tensor,
+    x_out: &mut Tensor,
+    codes: &mut Tensor,
+    scales: &mut Tensor,
+) -> Result<()> {
+    let tokens = f.len();
+    let width = f.width();
+    if tokens == 0 {
+        return Ok(());
+    }
+    let has_add = add_f32.is_some();
+    let skip_x_out = x_out.shape().len() == 1 && x_out.len() == 1;
+    let swizzle_scales = scales.shape().len() == 1;
+    if swizzle_scales {
+        let expected = tokens
+            .next_multiple_of(128)
+            .saturating_mul((width / 32).next_multiple_of(4));
+        if scales.len() != expected || scales.dtype() != DType::E8m0 {
+            return Err(Error::new(format!(
+                "hc_post_reduce_norm_quant: 1D swizzled scales shape {:?} ({:?}), expected [{expected}] E8M0",
+                scales.shape(),
+                scales.dtype()
+            )));
+        }
+    }
+    // For large batches (`tokens >= 256`), the 160-thread streaming kernel fits 8 CTAs/SM
+    // (1,216 resident CTAs -> 1 wave at M=512) with `ld/st.global.cs` (+0.40 ms across 82L);
+    // below 256 tokens, keep the 320-thread 4-CTA/SM low-latency kernel. The bound is fitted
+    // on the 128K Pareto points (it splits 64 requests of 4 tokens from 32); no general rule
+    // is derived.
+    let kernel = if tokens >= 256 {
+        "hc_post_reduce_norm_quant_stream_sm100"
+    } else {
+        "hc_post_reduce_norm_quant_sm100"
+    };
+    let module = compute::module(
+        HC_ROPE_QUANT_SM100,
+        &[
+            ("kernel", Value::Text(kernel)),
+            ("swizzle_scales", Value::Bool(swizzle_scales)),
+            ("skip_x_out", Value::Bool(skip_x_out)),
+            ("add_f32", Value::Bool(has_add)),
+        ],
+    )?;
+    let mut args = Vec::with_capacity(if has_add { 10 } else { 9 });
+    args.push(Arg::Read(f));
+    if let Some(add) = add_f32 {
+        args.push(Arg::Read(add));
+    }
+    args.extend([
+        Arg::Read(residual),
+        Arg::Read(weights),
+        Arg::Read(gamma),
+        Arg::Write(h_out),
+        Arg::Write(x_out),
+        Arg::Write(codes),
+        Arg::Write(scales),
+        Arg::from(eps),
+    ]);
+    compute::launch(&module, Grid::linear(tokens), &mut args)
+}
+
 struct HcPostReduceNormQuantKernel;
 
 impl Kernel<HcPostReduceNormQuant> for HcPostReduceNormQuantKernel {
     fn launch(&self, a: HcPostReduceNormQuantArgs<'_>) -> Result<()> {
-        let tokens = a.f.len();
-        let width = a.f.width();
-        if tokens == 0 {
-            return Ok(());
-        }
-        let skip_x_out = a.x_out.shape().len() == 1 && a.x_out.len() == 1;
-        let swizzle_scales = a.scales.shape().len() == 1;
-        if swizzle_scales {
-            let expected = tokens
-                .next_multiple_of(128)
-                .saturating_mul((width / 32).next_multiple_of(4));
-            if a.scales.len() != expected || a.scales.dtype() != DType::E8m0 {
-                return Err(Error::new(format!(
-                    "hc_post_reduce_norm_quant: 1D swizzled scales shape {:?} ({:?}), expected [{expected}] E8M0",
-                    a.scales.shape(),
-                    a.scales.dtype()
-                )));
-            }
-        }
-        // For large batches (`tokens >= 256`), the 160-thread streaming kernel fits 8 CTAs/SM
-        // (1,216 resident CTAs -> 1 wave at M=512) with `ld/st.global.cs` (+0.40 ms across 82L);
-        // below 256 tokens, keep the 320-thread 4-CTA/SM low-latency kernel. The bound is fitted
-        // on the 128K Pareto points (it splits 64 requests of 4 tokens from 32); no general rule
-        // is derived.
-        let kernel = if tokens >= 256 {
-            "hc_post_reduce_norm_quant_stream_sm100"
-        } else {
-            "hc_post_reduce_norm_quant_sm100"
-        };
-        let module = compute::module(
-            HC_ROPE_QUANT_SM100,
-            &[
-                ("kernel", Value::Text(kernel)),
-                ("swizzle_scales", Value::Bool(swizzle_scales)),
-                ("skip_x_out", Value::Bool(skip_x_out)),
-            ],
-        )?;
-        let mut args = vec![
-            Arg::Read(a.f),
-            Arg::Read(a.residual),
-            Arg::Read(a.weights),
-            Arg::Read(a.gamma),
-            Arg::Write(a.h_out),
-            Arg::Write(a.x_out),
-            Arg::Write(a.codes),
-            Arg::Write(a.scales),
-            Arg::from(a.eps),
-        ];
-        compute::launch(&module, Grid::linear(tokens), &mut args)
+        launch_hc_post_reduce_norm_quant(
+            a.f, None, a.residual, a.weights, a.gamma, a.eps, a.h_out, a.x_out, a.codes, a.scales,
+        )
+    }
+}
+
+struct HcPostAddReduceNormQuantKernel;
+
+impl Kernel<HcPostAddReduceNormQuant> for HcPostAddReduceNormQuantKernel {
+    fn launch(&self, a: HcPostAddReduceNormQuantArgs<'_>) -> Result<()> {
+        launch_hc_post_reduce_norm_quant(
+            a.f,
+            Some(a.add_f32),
+            a.residual,
+            a.weights,
+            a.gamma,
+            a.eps,
+            a.h_out,
+            a.x_out,
+            a.codes,
+            a.scales,
+        )
     }
 }
 
@@ -1328,6 +1389,7 @@ pub(super) fn register() {
     register::kernel::<HcReduce>("", HcReduceKernel);
     register::kernel::<HcReduceNormQuant>("", HcReduceNormQuantKernel);
     register::kernel::<HcPostReduceNormQuant>("", HcPostReduceNormQuantKernel);
+    register::kernel::<HcPostAddReduceNormQuant>("", HcPostAddReduceNormQuantKernel);
     register::kernel::<AllReduceHcPostReduceNormQuant>("", AllReduceHcPostReduceNormQuantKernel);
     register::kernel::<AllReduceHcPostReduceNorm>("", AllReduceHcPostReduceNormKernel);
     register::kernel::<AllReduceHcPost>("", AllReduceHcPostKernel);

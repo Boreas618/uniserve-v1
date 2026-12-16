@@ -205,6 +205,14 @@ __device__ __forceinline__ uint2 dsv41_ld_u2(const void* p) {
     return v;
 }
 
+__device__ __forceinline__ float4 dsv41_ld_f4(const void* p) {
+    float4 v;
+    asm volatile("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                 : "l"(p));
+    return v;
+}
+
 __device__ __forceinline__ uint4 dsv41_ld_u4(const void* p) {
     uint4 v;
     asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];"
@@ -994,6 +1002,9 @@ extern "C" __global__ void __launch_bounds__(128) hc_post_bf16_sm100(
 // Preserves exact BF16 rounding boundaries between h_out, hc_reduce, rms_norm, and quantize.
 extern "C" __global__ void __launch_bounds__(320, 4) hc_post_reduce_norm_quant_sm100(
     const __nv_bfloat16* __restrict__ f_ptr,
+#if HLSE_ADD_F32
+    const float* __restrict__ add_f32_ptr,
+#endif
     const __nv_bfloat16* __restrict__ residual_ptr,
     const float* __restrict__ weights_ptr,
     const __nv_bfloat16* __restrict__ gamma_ptr,
@@ -1016,6 +1027,9 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_post_reduce_norm_quant_s
     {
         const int64_t branch = tok * 5120 + tid * 16;
         asm volatile("prefetch.global.L2 [%0];" : : "l"(f_ptr + branch));
+#if HLSE_ADD_F32
+        asm volatile("prefetch.global.L2 [%0];" : : "l"(add_f32_ptr + branch));
+#endif
         #pragma unroll
         for (int s = 0; s < 4; ++s) {
             asm volatile("prefetch.global.L2 [%0];"
@@ -1048,7 +1062,25 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_post_reduce_norm_quant_s
     #pragma unroll
     for (int p = 0; p < 2; ++p) {
         const int c8 = tid * 16 + p * 8;
-        const uint4 rf = dsv41_ld_u4(f_ptr + tok * 5120 + c8);
+        uint4 rf = dsv41_ld_u4(f_ptr + tok * 5120 + c8);
+#if HLSE_ADD_F32
+        {
+            const float4 s0 = dsv41_ld_f4(add_f32_ptr + tok * 5120 + c8);
+            const float4 s1 = dsv41_ld_f4(add_f32_ptr + tok * 5120 + c8 + 4);
+            const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&rf);
+            const float2 f0 = __bfloat1622float2(b2[0]);
+            const float2 f1 = __bfloat1622float2(b2[1]);
+            const float2 f2 = __bfloat1622float2(b2[2]);
+            const float2 f3 = __bfloat1622float2(b2[3]);
+            __nv_bfloat162 sum2[4] = {
+                __floats2bfloat162_rn(f0.x + s0.x, f0.y + s0.y),
+                __floats2bfloat162_rn(f1.x + s0.z, f1.y + s0.w),
+                __floats2bfloat162_rn(f2.x + s1.x, f2.y + s1.y),
+                __floats2bfloat162_rn(f3.x + s1.z, f3.y + s1.w),
+            };
+            rf = *reinterpret_cast<const uint4*>(sum2);
+        }
+#endif
         const uint4 rh0 = dsv41_ld_u4(residual_ptr + (tok * 4 + 0) * 5120 + c8);
         const uint4 rh1 = dsv41_ld_u4(residual_ptr + (tok * 4 + 1) * 5120 + c8);
         const uint4 rh2 = dsv41_ld_u4(residual_ptr + (tok * 4 + 2) * 5120 + c8);
@@ -1174,6 +1206,14 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_post_reduce_norm_quant_s
 // and uses `ld/st.global.cs` streaming hints on dead `f`/`residual` and bulk outputs (+0.40 ms @ BS=128).
 namespace {
 
+__device__ __forceinline__ float4 dsv41_ld_cs_f4(const void* p) {
+    float4 v;
+    asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                 : "l"(p));
+    return v;
+}
+
 __device__ __forceinline__ uint4 dsv41_ld_cs_u4(const void* p) {
     uint4 v;
     asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
@@ -1198,6 +1238,9 @@ __device__ __forceinline__ void dsv41_st_cs_u2(void* p, uint2 v) {
 
 extern "C" __global__ void __launch_bounds__(160, 6) hc_post_reduce_norm_quant_stream_sm100(
     const __nv_bfloat16* __restrict__ f_ptr,
+#if HLSE_ADD_F32
+    const float* __restrict__ add_f32_ptr,
+#endif
     const __nv_bfloat16* __restrict__ residual_ptr,
     const float* __restrict__ weights_ptr,
     const __nv_bfloat16* __restrict__ gamma_ptr,
@@ -1222,6 +1265,9 @@ extern "C" __global__ void __launch_bounds__(160, 6) hc_post_reduce_norm_quant_s
     {
         const int c8_0 = tid * 8;
         asm volatile("prefetch.global.L2 [%0];" : : "l"(f_ptr + tok * 5120 + c8_0));
+#if HLSE_ADD_F32
+        asm volatile("prefetch.global.L2 [%0];" : : "l"(add_f32_ptr + tok * 5120 + c8_0));
+#endif
         asm volatile("prefetch.global.L2 [%0];" : : "l"(gamma_ptr + c8_0));
         #pragma unroll
         for (int s = 0; s < 4; ++s) {
@@ -1247,7 +1293,25 @@ extern "C" __global__ void __launch_bounds__(160, 6) hc_post_reduce_norm_quant_s
 #pragma unroll 1
     for (int v = 0; v < VECS; ++v) {
         const int c8 = (v * THR + tid) * 8;
-        const uint4 rf = dsv41_ld_cs_u4(f_ptr + tok * 5120 + c8);
+        uint4 rf = dsv41_ld_cs_u4(f_ptr + tok * 5120 + c8);
+#if HLSE_ADD_F32
+        {
+            const float4 s0 = dsv41_ld_cs_f4(add_f32_ptr + tok * 5120 + c8);
+            const float4 s1 = dsv41_ld_cs_f4(add_f32_ptr + tok * 5120 + c8 + 4);
+            const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&rf);
+            const float2 f0 = __bfloat1622float2(b2[0]);
+            const float2 f1 = __bfloat1622float2(b2[1]);
+            const float2 f2 = __bfloat1622float2(b2[2]);
+            const float2 f3 = __bfloat1622float2(b2[3]);
+            __nv_bfloat162 sum2[4] = {
+                __floats2bfloat162_rn(f0.x + s0.x, f0.y + s0.y),
+                __floats2bfloat162_rn(f1.x + s0.z, f1.y + s0.w),
+                __floats2bfloat162_rn(f2.x + s1.x, f2.y + s1.y),
+                __floats2bfloat162_rn(f3.x + s1.z, f3.y + s1.w),
+            };
+            rf = *reinterpret_cast<const uint4*>(sum2);
+        }
+#endif
         const uint4 rh0 = dsv41_ld_cs_u4(residual_ptr + (tok * 4 + 0) * 5120 + c8);
         const uint4 rh1 = dsv41_ld_cs_u4(residual_ptr + (tok * 4 + 1) * 5120 + c8);
         const uint4 rh2 = dsv41_ld_cs_u4(residual_ptr + (tok * 4 + 2) * 5120 + c8);

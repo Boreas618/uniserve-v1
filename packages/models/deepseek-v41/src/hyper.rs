@@ -22,11 +22,11 @@ use crate::kernels::{
     AllReduceHcPost, AllReduceHcPostArgs, AllReduceHcPostReduceNorm, AllReduceHcPostReduceNormArgs,
     AllReduceHcPostReduceNormQuant, AllReduceHcPostReduceNormQuantArgs, CombineRoutes,
     CombineRoutesArgs, DsparkReduceArgmax, DsparkReduceArgmaxArgs, HcEmbed, HcEmbedArgs, HcMix,
-    HcMixArgs, HcMixOverlapArgs, HcPost, HcPostArgs, HcPostReduceNormQuant,
-    HcPostReduceNormQuantArgs, HcReduce, HcReduceArgs, HcReduceNormQuant, HcReduceNormQuantArgs,
-    LamportAllGatherI32, LamportAllGatherI32Args, LamportAllReduce, LamportAllReduceArgs,
-    LamportReduceArgmax, LamportReduceArgmaxArgs, lamport_hc_fits, narrow_spread_split,
-    spread_is_overlapped, start_hc_mix,
+    HcMixArgs, HcMixOverlapArgs, HcPost, HcPostAddReduceNormQuant, HcPostAddReduceNormQuantArgs,
+    HcPostArgs, HcPostReduceNormQuant, HcPostReduceNormQuantArgs, HcReduce, HcReduceArgs,
+    HcReduceNormQuant, HcReduceNormQuantArgs, LamportAllGatherI32, LamportAllGatherI32Args,
+    LamportAllReduce, LamportAllReduceArgs, LamportReduceArgmax, LamportReduceArgmaxArgs,
+    lamport_hc_fits, launch_add_bf16_f32, narrow_spread_split, spread_is_overlapped, start_hc_mix,
 };
 use crate::linear::quantize;
 
@@ -115,12 +115,16 @@ pub enum Partial {
     /// them in route order at its FP32 input load, every other consumer sums them first
     /// ([`Partial::into_rows`]), and both give the same bits.
     Routed(RoutedSum),
+    /// A DEP MoE block's BF16 routed rows beside its FP32 shared-expert output: fused into
+    /// `hc_post_reduce_norm_quant` with a single BF16 rounding before `hc_post`, or summed by
+    /// [`Partial::into_rows`] when a non-fused consumer reads it.
+    Added { rows: Tensor, add_f32: Tensor },
 }
 
 impl Partial {
-    /// The summed `[tokens, hidden]` rows: the rows themselves, or a routed sum's BF16 rows
-    /// ([`RoutedSum::sum`]). Fails for [`Partial::Published`] because only the fused Lamport HC
-    /// all-reduce consumes rows already stored into the Lamport data ring.
+    /// The summed `[tokens, hidden]` rows: the rows themselves, or a routed/added sum's BF16 rows.
+    /// Fails for [`Partial::Published`] because only the fused Lamport HC all-reduce consumes
+    /// rows already stored into the Lamport data ring.
     pub fn into_rows(self) -> Result<Tensor> {
         match self {
             Self::Rows(rows) => Ok(rows),
@@ -129,6 +133,11 @@ impl Partial {
                  HC all-reduce consumes it, which this batch cannot take",
             )),
             Self::Routed(sum) => sum.sum(),
+            Self::Added { rows, add_f32 } => {
+                let mut out = rows.like();
+                launch_add_bf16_f32(&rows, &add_f32, &mut out)?;
+                Ok(out)
+            }
         }
     }
 
@@ -141,7 +150,7 @@ impl Partial {
     /// their count per row, or `none` (an unbound tensor) and 0 for plain or published rows.
     fn operands<'a>(&'a self, none: &'a Tensor) -> (&'a Tensor, &'a Tensor, usize) {
         match self {
-            Self::Rows(rows) | Self::Published(rows) => (rows, none, 0),
+            Self::Rows(rows) | Self::Published(rows) | Self::Added { rows, .. } => (rows, none, 0),
             Self::Routed(sum) => (&sum.accum, &sum.routes, sum.top),
         }
     }
@@ -319,6 +328,106 @@ impl Streams {
         Ok(out)
     }
 
+    /// Fused `hc_post + hc_reduce + rms_norm + quantize` over a rank-local [`Partial`] with no
+    /// tensor-parallel reduction: fuses `Partial::Added { rows, add_f32 }` (DEP routed BF16 +
+    /// shared FP32) directly into `HcPostReduceNormQuant` when `hc == 4` and `hidden == 5120`.
+    pub fn write_partial_and_read_norm_quant_opts(
+        &self,
+        f: Partial,
+        h: &Tensor,
+        spread: &HcMixes,
+        norm: &RmsNorm,
+        skip_x_out: bool,
+        swizzle_scales: bool,
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
+        if let Partial::Added { rows, add_f32 } = f {
+            let width = h.width();
+            if self.config.streams.streams == 4
+                && width == 5120
+                && rows.dtype() == DType::Bf16
+                && add_f32.dtype() == DType::F32
+                && h.dtype() == DType::Bf16
+            {
+                return self.launch_write_and_read_norm_quant(
+                    &rows,
+                    Some(&add_f32),
+                    h,
+                    spread,
+                    norm,
+                    skip_x_out,
+                    swizzle_scales,
+                );
+            }
+            let summed = Partial::Added { rows, add_f32 }.into_rows()?;
+            return self.write_and_read_norm_quant_opts(
+                &summed,
+                h,
+                spread,
+                norm,
+                skip_x_out,
+                swizzle_scales,
+            );
+        }
+        let rows = f.into_rows()?;
+        self.write_and_read_norm_quant_opts(&rows, h, spread, norm, skip_x_out, swizzle_scales)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_write_and_read_norm_quant(
+        &self,
+        f_bf16: &Tensor,
+        add_f32: Option<&Tensor>,
+        h: &Tensor,
+        spread: &HcMixes,
+        norm: &RmsNorm,
+        skip_x_out: bool,
+        swizzle_scales: bool,
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
+        let (tokens, width) = (h.len(), h.width());
+        let mut h_out = h.like();
+        let mut x_out = if skip_x_out {
+            Tensor::temporary(&[1], DType::Bf16)
+        } else {
+            Tensor::temporary(&[tokens, width], DType::Bf16)
+        };
+        let mut codes = Tensor::temporary(&[tokens, width], DType::Fp8);
+        let mut scales = if swizzle_scales {
+            Tensor::temporary(
+                &[tokens.next_multiple_of(128) * (width / 32).next_multiple_of(4)],
+                DType::E8m0,
+            )
+        } else {
+            Tensor::temporary(&[tokens, width / 32], DType::E8m0)
+        };
+        if let Some(add_f32) = add_f32 {
+            call::<HcPostAddReduceNormQuant>(HcPostAddReduceNormQuantArgs {
+                f: f_bf16,
+                add_f32,
+                residual: h,
+                weights: &spread.weights,
+                gamma: norm.weight(),
+                eps: norm.eps(),
+                h_out: &mut h_out,
+                x_out: &mut x_out,
+                codes: &mut codes,
+                scales: &mut scales,
+            })?;
+        } else {
+            call::<HcPostReduceNormQuant>(HcPostReduceNormQuantArgs {
+                f: f_bf16,
+                residual: h,
+                weights: &spread.weights,
+                gamma: norm.weight(),
+                eps: norm.eps(),
+                h_out: &mut h_out,
+                x_out: &mut x_out,
+                codes: &mut codes,
+                scales: &mut scales,
+            })?;
+        }
+        Ok((h_out, x_out, codes, scales))
+    }
+
     /// Fused `hc_post + hc_reduce + rms_norm + quantize`: updates the hyper-connection streams
     /// `h_out` from `(f, h, spread)` and computes the next sublayer's BF16 normalized input `x`
     /// and MXFP8 `(codes, scales)` in one Blackwell `sm_100a` kernel when `hc == 4` and
@@ -334,7 +443,7 @@ impl Streams {
         skip_x_out: bool,
         swizzle_scales: bool,
     ) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
-        let (tokens, width) = (h.len(), h.width());
+        let width = h.width();
         if self.config.streams.streams == 4
             && width == 5120
             && matches!(f.dtype(), DType::Bf16 | DType::F32)
@@ -346,33 +455,15 @@ impl Streams {
                 None
             };
             let f_bf16 = cast_f.as_ref().unwrap_or(f);
-            let mut h_out = h.like();
-            let mut x_out = if skip_x_out {
-                Tensor::temporary(&[1], DType::Bf16)
-            } else {
-                Tensor::temporary(&[tokens, width], DType::Bf16)
-            };
-            let mut codes = Tensor::temporary(&[tokens, width], DType::Fp8);
-            let mut scales = if swizzle_scales {
-                Tensor::temporary(
-                    &[tokens.next_multiple_of(128) * (width / 32).next_multiple_of(4)],
-                    DType::E8m0,
-                )
-            } else {
-                Tensor::temporary(&[tokens, width / 32], DType::E8m0)
-            };
-            call::<HcPostReduceNormQuant>(HcPostReduceNormQuantArgs {
-                f: f_bf16,
-                residual: h,
-                weights: &spread.weights,
-                gamma: norm.weight(),
-                eps: norm.eps(),
-                h_out: &mut h_out,
-                x_out: &mut x_out,
-                codes: &mut codes,
-                scales: &mut scales,
-            })?;
-            return Ok((h_out, x_out, codes, scales));
+            return self.launch_write_and_read_norm_quant(
+                f_bf16,
+                None,
+                h,
+                spread,
+                norm,
+                skip_x_out,
+                swizzle_scales,
+            );
         }
 
         let h_out = self.write(f, h, spread)?;
