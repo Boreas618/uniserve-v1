@@ -406,16 +406,15 @@ pub(crate) async fn run(leader: Arc<Leader>, stats: Stats, stop: CancellationTok
                 "eplb triggering zero-downtime expert rebalance"
             );
             last_rebalance.insert(replica.ordinal, Instant::now());
-            let applied = target_order.clone();
             match experts::reorder(
                 replica.ordinal,
                 &client,
                 &current_order,
                 &target_order,
                 redundant,
-                || {
+                |applied| {
                     if let Some(served) = service::lock(&replica.serving).0.as_mut() {
-                        served.engine_config.moe.expert_order = applied;
+                        served.engine_config.moe.expert_order = applied.clone();
                     }
                 },
             )

@@ -158,10 +158,9 @@ impl Replica {
                 &current.engine.moe.expert_order,
                 &target.engine.moe.expert_order,
                 target.engine.moe.redundant_experts,
-                || {
+                |applied| {
                     if let Some(served) = service::lock(&self.serving).0.as_mut() {
-                        served.engine_config.moe.expert_order =
-                            target.engine.moe.expert_order.clone();
+                        served.engine_config.moe.expert_order = applied.clone();
                     }
                 },
             )
