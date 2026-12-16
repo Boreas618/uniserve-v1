@@ -21,6 +21,7 @@ pub struct IndexScoreFullBlockMaxArgs<'a> {
     pub q_count: usize,
     pub topk: usize,
     pub scale: f32,
+    pub is_prefill: bool,
     pub scores: &'a mut Tensor,
     pub blk_max: &'a mut Tensor,
 }
@@ -48,6 +49,7 @@ impl Op for IndexScoreFullBlockMax {
             Arg::from(a.q_count),
             Arg::from(a.topk),
             Arg::from(a.scale),
+            Arg::from(usize::from(a.is_prefill)),
             Arg::Write(a.scores),
             Arg::Write(a.blk_max),
         ]);
@@ -75,6 +77,7 @@ impl Op for IndexScoreFullBlockMax {
             q_count,
             topk,
             scale,
+            is_prefill,
             scores,
             blk_max,
         ] = listed(Self::NAME, arguments)?;
@@ -97,6 +100,7 @@ impl Op for IndexScoreFullBlockMax {
             q_count: q_count.integer()?,
             topk: topk.integer()?,
             scale: scale.float()?,
+            is_prefill: is_prefill.integer::<usize>()? != 0,
             scores: scores.write()?,
             blk_max: blk_max.write()?,
         })
@@ -106,16 +110,24 @@ impl Op for IndexScoreFullBlockMax {
 /// Decide whether `dsv41_index_score_full_blkmax_mc_sm100` should split `[q_offset, q_offset + q_count)`
 /// into 4-token chunks instead of request-aligned groups.
 ///
-/// Request-aligned groups avoid straggler chunks that straddle two requests (e.g., `K=5` speculative
-/// verify with 6 tokens/request) and preserve full split-K parallelism whenever the active requests
-/// can saturate the `2 * sms` wave at `max_splits = 64`. Few-request prefill chunks fall back to
-/// 4-token chunked groups so they still saturate all SMs.
+/// Prefill CUDA graph buckets pad `requests` to `max_decode_rows` (e.g., `128`) even when a single
+/// request owns all tokens (`offsets = [0, 4096, 4096, ...]`), so request-aligned grouping would
+/// under-utilize the GPU (only `2 * sms / active_groups` CTAs for request 0 while empty groups
+/// exit immediately). Prefill therefore always uses 4-token chunked groups to saturate all SMs.
+///
+/// Decode/verify batches carry uniform per-request strides and use request-aligned groups whenever
+/// active requests saturate the `2 * sms` wave at `max_splits = 64` (preserving `K=5` verify
+/// alignment and 1.5x split-K parallelism).
 pub(crate) fn blkmax_use_chunked(
+    is_prefill: bool,
     requests: usize,
     tokens: usize,
     q_count: usize,
     sms: usize,
 ) -> bool {
+    if is_prefill {
+        return true;
+    }
     if tokens <= 4 * requests {
         return false;
     }
@@ -135,13 +147,14 @@ pub(crate) fn blkmax_use_chunked(
 /// Compute `(splits, grid_blocks)` for `dsv41_index_score_full_blkmax_mc_sm100` targeting a
 /// `2 * sms` wave (`2 CTAs/SM`).
 pub(crate) fn blkmax_launch_grid(
+    is_prefill: bool,
     requests: usize,
     tokens: usize,
     q_count: usize,
     sms: usize,
 ) -> (usize, usize) {
     let wave = (2 * sms).max(1);
-    if blkmax_use_chunked(requests, tokens, q_count, sms) {
+    if blkmax_use_chunked(is_prefill, requests, tokens, q_count, sms) {
         let active_groups = q_count.div_ceil(4).max(1);
         let splits = (wave / active_groups).clamp(1, 64);
         let grid_blocks = (active_groups * splits).clamp(1, wave);
@@ -180,6 +193,7 @@ fn launch_index_score_full_blkmax(a: IndexScoreFullBlockMaxShardedArgs<'_>) -> R
         q_in_base,
         topk,
         scale,
+        is_prefill,
         scores,
         blk_max,
     } = a;
@@ -200,8 +214,8 @@ fn launch_index_score_full_blkmax(a: IndexScoreFullBlockMaxShardedArgs<'_>) -> R
     // `2 * sms` split-K parallelism) beats 22-warp 1-CTA/SM across all BS=1..64 (-37% at BS=64,
     // -36% at BS=32 on GB200).
     let cons_warps = 8usize;
-    let chunked = blkmax_use_chunked(requests, tokens, q_count, sms);
-    let (splits, grid_blocks) = blkmax_launch_grid(requests, tokens, q_count, sms);
+    let chunked = blkmax_use_chunked(is_prefill, requests, tokens, q_count, sms);
+    let (splits, grid_blocks) = blkmax_launch_grid(is_prefill, requests, tokens, q_count, sms);
     let total_pages = src_plane.len();
     let mut tmap_ws = Tensor::temporary(&[(grid_blocks + 1) * 128], DType::U8);
     let module = compute::module(
@@ -269,6 +283,7 @@ impl Kernel<IndexScoreFullBlockMax> for IndexScoreFullBlockMaxKernel {
             q_in_base: 0,
             topk: a.topk,
             scale: a.scale,
+            is_prefill: a.is_prefill,
             scores: a.scores,
             blk_max: a.blk_max,
         })
@@ -546,6 +561,7 @@ pub struct IndexScoreFullBlockMaxShardedArgs<'a> {
     pub q_in_base: usize,
     pub topk: usize,
     pub scale: f32,
+    pub is_prefill: bool,
     pub scores: &'a mut Tensor,
     pub blk_max: &'a mut Tensor,
 }
@@ -573,6 +589,7 @@ impl Op for IndexScoreFullBlockMaxSharded {
             Arg::from(a.q_in_base),
             Arg::from(a.topk),
             Arg::from(a.scale),
+            Arg::from(usize::from(a.is_prefill)),
             Arg::Write(a.scores),
             Arg::Write(a.blk_max),
         ]);
@@ -603,6 +620,7 @@ impl Op for IndexScoreFullBlockMaxSharded {
             q_in_base,
             topk,
             scale,
+            is_prefill,
             scores,
             blk_max,
         ] = listed(Self::NAME, arguments)?;
@@ -626,6 +644,7 @@ impl Op for IndexScoreFullBlockMaxSharded {
             q_in_base: q_in_base.integer()?,
             topk: topk.integer()?,
             scale: scale.float()?,
+            is_prefill: is_prefill.integer::<usize>()? != 0,
             scores: scores.write()?,
             blk_max: blk_max.write()?,
         })
@@ -821,38 +840,43 @@ pub(super) fn register() {
 
 #[cfg(test)]
 mod tests {
-    use super::blkmax_launch_grid;
+    use super::{blkmax_launch_grid, blkmax_use_chunked};
 
     #[test]
     fn blkmax_grid_preserves_decode_and_saturates_prefill() {
         let sms = 148;
-        // Decode / 4-token verify (`tokens <= 4 * requests`): exact match with prior schedule.
-        // c64 verify on TP4 (`requests=64, tokens=256, q_count=64`): active_groups=16, splits=18.
-        assert_eq!(blkmax_launch_grid(64, 256, 64, sms), (18, 296));
-        // c1 verify unsharded (`requests=1, tokens=4, q_count=4`): active_groups=1, splits=64.
-        assert_eq!(blkmax_launch_grid(1, 4, 4, sms), (64, 64));
-        // Plain decode or prefill CUDA graph bucket with `requests == tokens`: always uses
-        // `requests` request-aligned groups (`offsets_ptr`) rather than assuming 1 token/request.
-        assert_eq!(blkmax_launch_grid(32, 32, 32, sms), (9, 288));
-        assert_eq!(blkmax_launch_grid(128, 128, 128, sms), (2, 256));
-        assert_eq!(blkmax_launch_grid(256, 256, 256, sms), (1, 256));
+        // Decode / 4-token verify (`is_prefill = false`, `tokens <= 4 * requests`): exact match
+        // with prior request-aligned schedule.
+        assert_eq!(blkmax_launch_grid(false, 64, 256, 64, sms), (18, 296));
+        assert_eq!(blkmax_launch_grid(false, 1, 4, 4, sms), (64, 64));
+        assert_eq!(blkmax_launch_grid(false, 32, 32, 32, sms), (9, 288));
+        assert_eq!(blkmax_launch_grid(false, 128, 128, 128, sms), (2, 256));
+        assert_eq!(blkmax_launch_grid(false, 256, 256, 256, sms), (1, 256));
 
-        // Prefill (`tokens > 4 * requests`): uses `q_count.div_ceil(4)` chunked 4-token groups.
-        // 4K prefill on TP4 at 128K (`q_chunk=512`, `requests=4`): active_groups=128, splits=2, 256 CTAs.
-        assert_eq!(blkmax_launch_grid(4, 4096, 512, sms), (2, 256));
-        // 4K prefill on TP4 at 4K (`q_count=1024`, `requests=1`): active_groups=256, splits=1, 256 CTAs.
-        assert_eq!(blkmax_launch_grid(1, 4096, 1024, sms), (1, 256));
-        // 512-token prefill on TP4 (`q_count=128`, `requests=1`): active_groups=32, splits=9, 288 CTAs.
-        assert_eq!(blkmax_launch_grid(1, 512, 128, sms), (9, 288));
-        // Tiny 64-token single-request prefill: active_groups=16, splits=18, 288 CTAs.
-        assert_eq!(blkmax_launch_grid(1, 64, 64, sms), (18, 288));
+        // Prefill (`is_prefill = true`): ALWAYS uses `q_count.div_ceil(4)` chunked 4-token groups,
+        // including padded CUDA graph buckets with `requests = 128` where 1 request may own all
+        // tokens and the remaining 127 rows are empty.
+        assert!(blkmax_use_chunked(true, 128, 4096, 256, sms));
+        assert_eq!(blkmax_launch_grid(true, 128, 4096, 256, sms), (4, 256));
+        assert!(blkmax_use_chunked(true, 128, 2048, 256, sms));
+        assert_eq!(blkmax_launch_grid(true, 128, 2048, 256, sms), (4, 256));
+        assert!(blkmax_use_chunked(true, 128, 512, 256, sms));
+        assert_eq!(blkmax_launch_grid(true, 128, 512, 256, sms), (4, 256));
+        assert!(blkmax_use_chunked(true, 128, 128, 128, sms));
+        assert_eq!(blkmax_launch_grid(true, 128, 128, 128, sms), (9, 288));
+        assert_eq!(blkmax_launch_grid(true, 4, 4096, 512, sms), (2, 256));
+        assert_eq!(blkmax_launch_grid(true, 1, 4096, 1024, sms), (1, 256));
+        assert_eq!(blkmax_launch_grid(true, 1, 512, 128, sms), (9, 288));
+        assert_eq!(blkmax_launch_grid(true, 1, 64, 64, sms), (18, 288));
 
-        // K=5 speculative verify (`6` tokens/req): request-aligned when requests saturate the wave,
-        // avoiding cross-request straggler chunks and raising split-K parallelism by 1.5x.
-        assert_eq!(blkmax_launch_grid(16, 96, 96, sms), (18, 288));
-        assert_eq!(blkmax_launch_grid(32, 192, 192, sms), (9, 288));
-        assert_eq!(blkmax_launch_grid(48, 288, 288, sms), (6, 288));
+        // K=5 speculative verify (`is_prefill = false`, `6` tokens/req): request-aligned when
+        // requests saturate the wave, preserving 1.5x split-K parallelism.
+        assert!(!blkmax_use_chunked(false, 16, 96, 96, sms));
+        assert_eq!(blkmax_launch_grid(false, 16, 96, 96, sms), (18, 288));
+        assert_eq!(blkmax_launch_grid(false, 32, 192, 192, sms), (9, 288));
+        assert_eq!(blkmax_launch_grid(false, 48, 288, 288, sms), (6, 288));
         // Single-request K=5 still chunks to saturate beyond 64 splits.
-        assert_eq!(blkmax_launch_grid(1, 6, 6, sms), (64, 128));
+        assert!(blkmax_use_chunked(false, 1, 6, 6, sms));
+        assert_eq!(blkmax_launch_grid(false, 1, 6, 6, sms), (64, 128));
     }
 }

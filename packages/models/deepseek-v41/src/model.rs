@@ -601,7 +601,19 @@ impl DeepseekV41 {
 
         let lookup_started =
             plan.start_hash_lookup(engram_layers, hashing, ids, positions, offsets)?;
-        let (streams, mut lent) = self.begin(ids, positions, offsets, &mut batch.contexts.rows)?;
+        let is_prefill = is_prefill_step(
+            batch.function(),
+            self.dspark.is_some(),
+            offsets.len().saturating_sub(1),
+            ids.len(),
+        );
+        let (streams, mut lent) = self.begin(
+            ids,
+            positions,
+            offsets,
+            is_prefill,
+            &mut batch.contexts.rows,
+        )?;
         let mut carry = StreamCarry::new(streams);
 
         // Phase 0: started hash + lookup runs beside layers `0..reduce_at` and `reduce_at` Attn.
@@ -703,7 +715,19 @@ impl DeepseekV41 {
     ) -> Result<StreamCarry> {
         let (ids, positions, offsets) = (batch.ids, batch.positions, batch.offsets);
         let tokens = ids.len();
-        let (streams, mut lent) = self.begin(ids, positions, offsets, &mut batch.contexts.rows)?;
+        let is_prefill = is_prefill_step(
+            batch.function(),
+            self.dspark.is_some(),
+            offsets.len().saturating_sub(1),
+            tokens,
+        );
+        let (streams, mut lent) = self.begin(
+            ids,
+            positions,
+            offsets,
+            is_prefill,
+            &mut batch.contexts.rows,
+        )?;
         let mut carry = StreamCarry::new(streams);
 
         let hashes = hashing.hash(ids, positions, offsets)?;
@@ -739,7 +763,19 @@ impl DeepseekV41 {
         captured: &mut Captures<'_>,
     ) -> Result<StreamCarry> {
         let (ids, positions, offsets) = (batch.ids, batch.positions, batch.offsets);
-        let (streams, mut lent) = self.begin(ids, positions, offsets, &mut batch.contexts.rows)?;
+        let is_prefill = is_prefill_step(
+            batch.function(),
+            self.dspark.is_some(),
+            offsets.len().saturating_sub(1),
+            ids.len(),
+        );
+        let (streams, mut lent) = self.begin(
+            ids,
+            positions,
+            offsets,
+            is_prefill,
+            &mut batch.contexts.rows,
+        )?;
         let mut carry = StreamCarry::new(streams);
         let hashes = self
             .hashing
@@ -851,6 +887,7 @@ impl DeepseekV41 {
         ids: &Tensor,
         positions: &'s Tensor,
         offsets: &'s Tensor,
+        is_prefill: bool,
         rows: &mut Context,
     ) -> Result<(Tensor, AttentionMetadata<'s>)> {
         let streams = self.streams.embed(&self.embed, ids)?;
@@ -863,6 +900,7 @@ impl DeepseekV41 {
             slots,
             planes: RefCell::new(planes),
             rope: &self.rope,
+            is_prefill,
             selection: None,
             candidates: None,
             dedup: None,
@@ -995,6 +1033,18 @@ fn replicated_planes_context(planes: usize, plane_width: usize) -> Context {
         ctx = ctx.shard(name, 0, &[AxisRange::whole(plane_width)]);
     }
     ctx
+}
+
+/// Whether a step is prefill (where padded CUDA graph buckets carry `requests = max_decode_rows`
+/// with up to `requests - 1` empty rows) rather than a uniform-stride decode/verify batch.
+///
+/// `DeepseekV41::next` delegates to `layers::step::next_step`:
+/// - Speculative decode always runs `VERIFY` (`"verify"`), with uniform stride `1 + drafts`.
+/// - When DSpark is enabled (`has_dspark`), every non-`VERIFY` step (`"forward"`) is prefill.
+/// - Without DSpark, 1-token decode runs `"forward"` with `tokens == requests`, while every
+///   multi-token `"forward"` step (`tokens > requests`) is prefill.
+fn is_prefill_step(function: &str, has_dspark: bool, requests: usize, tokens: usize) -> bool {
+    function != VERIFY && (has_dspark || tokens > requests)
 }
 
 #[cfg(test)]
@@ -1178,5 +1228,31 @@ mod tests {
         // `AxisRange::whole` (no panics on bounds/extent checks).
         assert_eq!(rows.layers(), 1);
         assert_eq!(drafter.layers(), 1);
+    }
+
+    #[test]
+    fn is_prefill_step_distinguishes_prefill_from_decode_and_verify() {
+        use layers::step::FORWARD;
+
+        // DSpark enabled: every non-VERIFY (`"forward"`) step is prefill, including padded graph
+        // buckets where `requests == 128` (`tokens == 128/512/2048/4096`).
+        assert!(is_prefill_step(FORWARD, true, 128, 4096));
+        assert!(is_prefill_step(FORWARD, true, 128, 2048));
+        assert!(is_prefill_step(FORWARD, true, 128, 512));
+        assert!(is_prefill_step(FORWARD, true, 128, 128));
+        assert!(is_prefill_step(FORWARD, true, 1, 4096));
+
+        // DSpark speculative verify (`"verify"`): uniform-stride decode, never prefill.
+        assert!(!is_prefill_step(VERIFY, true, 16, 96));
+        assert!(!is_prefill_step(VERIFY, true, 32, 192));
+        assert!(!is_prefill_step(VERIFY, true, 48, 288));
+
+        // Without DSpark: `"forward"` with `tokens > requests` is prefill; `tokens == requests`
+        // is 1-token decode.
+        assert!(is_prefill_step(FORWARD, false, 128, 4096));
+        assert!(is_prefill_step(FORWARD, false, 128, 512));
+        assert!(is_prefill_step(FORWARD, false, 1, 4096));
+        assert!(!is_prefill_step(FORWARD, false, 64, 64));
+        assert!(!is_prefill_step(FORWARD, false, 128, 128));
     }
 }

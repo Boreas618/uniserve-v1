@@ -1243,6 +1243,7 @@ impl Indexer {
                         topk: self.topk,
                         block_size: self.candidate_block_size,
                         scale,
+                        is_prefill: batch.is_prefill,
                         scores: &mut scores,
                     })?;
                 } else {
@@ -1257,6 +1258,7 @@ impl Indexer {
                         topk: self.topk,
                         block_size: self.candidate_block_size,
                         scale,
+                        is_prefill: batch.is_prefill,
                         scores: &mut scores,
                     })?;
                 }
@@ -1375,6 +1377,7 @@ impl Indexer {
                         q_in_base: shard_off,
                         topk: self.topk,
                         scale,
+                        is_prefill: batch.is_prefill,
                         scores: &mut scores,
                         blk_max,
                     })?;
@@ -1390,6 +1393,7 @@ impl Indexer {
                         q_count: shard_len,
                         topk: self.topk,
                         scale,
+                        is_prefill: batch.is_prefill,
                         scores: &mut scores,
                         blk_max,
                     })?;
@@ -1505,6 +1509,7 @@ impl Indexer {
                         q_in_base: shard_off,
                         topk: self.topk,
                         scale,
+                        is_prefill: batch.is_prefill,
                         scores: &mut scores,
                         blk_max,
                     })?;
@@ -1544,6 +1549,7 @@ impl Indexer {
                         q_count,
                         topk: self.topk,
                         scale,
+                        is_prefill: batch.is_prefill,
                         scores: &mut scores,
                         blk_max,
                     })?;
@@ -1648,6 +1654,10 @@ pub struct AttentionMetadata<'a> {
     pub slots: Tensor,
     pub planes: RefCell<Vec<Tensor>>,
     pub rope: &'a Rope,
+    /// True when executing a prefill step (as opposed to uniform-stride decode or speculative
+    /// `"verify"`), where padded CUDA graph buckets carry `requests = max_decode_rows` even when
+    /// a single request owns all tokens.
+    pub is_prefill: bool,
     pub selection: Option<Tensor>,
     pub candidates: Option<Tensor>,
     pub dedup: Option<(usize, usize, Tensor, Tensor)>,

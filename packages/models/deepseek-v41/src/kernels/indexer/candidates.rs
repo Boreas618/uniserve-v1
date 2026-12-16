@@ -21,6 +21,7 @@ pub struct IndexScoreCandidatesArgs<'a> {
     pub topk: usize,
     pub block_size: usize,
     pub scale: f32,
+    pub is_prefill: bool,
     pub scores: &'a mut Tensor,
 }
 
@@ -45,6 +46,7 @@ impl Op for IndexScoreCandidates {
             Arg::from(a.topk),
             Arg::from(a.block_size),
             Arg::from(a.scale),
+            Arg::from(usize::from(a.is_prefill)),
             Arg::Write(a.scores),
         ]);
         arguments
@@ -71,6 +73,7 @@ impl Op for IndexScoreCandidates {
             topk,
             block_size,
             scale,
+            is_prefill,
             scores,
         ] = listed(Self::NAME, arguments)?;
         Ok(IndexScoreCandidatesArgs {
@@ -92,9 +95,34 @@ impl Op for IndexScoreCandidates {
             topk: topk.integer()?,
             block_size: block_size.integer()?,
             scale: scale.float()?,
+            is_prefill: is_prefill.integer::<usize>()? != 0,
             scores: scores.write()?,
         })
     }
+}
+
+/// Decides whether Level-2 candidate scoring should use request-grouped
+/// `dsv41_index_score_cand_g4_sm100` rather than token-parallel `dsv41_index_score_cand_sm100`.
+///
+/// Prefill CUDA graph buckets pad `requests` to `max_decode_rows` (e.g., `128`) even when one
+/// request owns all tokens (`offsets = [0, 4096, 4096, ...]`), so request-grouped scheduling
+/// would assign only `2 * sms / 128 = 2` CTAs (1 SM) to all 4096 tokens while 127 empty groups
+/// exit immediately. Prefill therefore always stays on token-parallel `index_score_cand_sm100`.
+pub(crate) fn candidates_use_g4(
+    is_prefill: bool,
+    sharded: bool,
+    requests: usize,
+    total_tokens: usize,
+    q_count: usize,
+    sms: usize,
+) -> bool {
+    if is_prefill {
+        return false;
+    }
+    let min_g4_q = if sharded { 8usize } else { 48usize };
+    let max_g4_splits = if sharded { 64usize } else { 16usize };
+    q_count >= min_g4_q
+        && (total_tokens <= 4 * requests || requests.saturating_mul(max_g4_splits) >= 2 * sms)
 }
 
 fn launch_index_score_candidates(
@@ -114,6 +142,7 @@ fn launch_index_score_candidates(
         topk,
         block_size,
         scale,
+        is_prefill,
         scores,
     } = a;
     let shape = q_codes.shape();
@@ -138,7 +167,6 @@ fn launch_index_score_candidates(
     // Targeting `wave = 2 * sms` doubles TMA/scale issue rate and page-strided split-K parallelism.
     // The query-count bounds (8 sharded, 48 unsharded) are fitted on the 128K Pareto points (1,
     // 8, 16, 32 and 64 requests of 4 tokens); no general rule is derived.
-    let min_g4_q = if sharded { 8usize } else { 48usize };
     let max_g4_splits = if sharded { 64usize } else { 16usize };
     if sm100
         && heads == 32
@@ -148,8 +176,7 @@ fn launch_index_score_candidates(
         && page_size == 64
         && (source.key_off * 2).is_multiple_of(16)
         && (width * 2).is_multiple_of(16)
-        && q_count >= min_g4_q
-        && (total_tokens <= 4 * requests || requests.saturating_mul(max_g4_splits) >= 2 * sms)
+        && candidates_use_g4(is_prefill, sharded, requests, total_tokens, q_count, sms)
     {
         let total_groups = requests.max(1);
         let active_groups = if q_count >= total_tokens {
@@ -337,6 +364,7 @@ impl Kernel<IndexScoreCandidates> for IndexScoreCandidatesKernel {
                 topk: a.topk,
                 block_size: a.block_size,
                 scale: a.scale,
+                is_prefill: a.is_prefill,
                 scores: a.scores,
             },
             false,
@@ -478,6 +506,7 @@ pub struct IndexScoreCandidatesShardedArgs<'a> {
     pub topk: usize,
     pub block_size: usize,
     pub scale: f32,
+    pub is_prefill: bool,
     pub scores: &'a mut Tensor,
 }
 
@@ -505,6 +534,7 @@ impl Op for IndexScoreCandidatesSharded {
             Arg::from(a.topk),
             Arg::from(a.block_size),
             Arg::from(a.scale),
+            Arg::from(usize::from(a.is_prefill)),
             Arg::Write(a.scores),
         ]);
         arguments
@@ -533,6 +563,7 @@ impl Op for IndexScoreCandidatesSharded {
             topk,
             block_size,
             scale,
+            is_prefill,
             scores,
         ] = listed(Self::NAME, arguments)?;
         Ok(IndexScoreCandidatesShardedArgs {
@@ -556,6 +587,7 @@ impl Op for IndexScoreCandidatesSharded {
             topk: topk.integer()?,
             block_size: block_size.integer()?,
             scale: scale.float()?,
+            is_prefill: is_prefill.integer::<usize>()? != 0,
             scores: scores.write()?,
         })
     }
@@ -660,4 +692,27 @@ pub(super) fn register() {
     register::kernel::<SelectTopkCandidates>("", SelectTopkCandidatesKernel);
     register::kernel::<IndexScoreCandidatesSharded>("", IndexScoreCandidatesShardedKernel);
     register::kernel::<SelectTopkCandidatesSharded>("", SelectTopkCandidatesShardedKernel);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::candidates_use_g4;
+
+    #[test]
+    fn candidates_g4_skips_padded_prefill_buckets_and_keeps_k5_verify() {
+        let sms = 148;
+        // Prefill CUDA graph buckets pad `requests = 128` even for a single prompt; must NEVER
+        // route into request-grouped `cand_g4` (which would give request 0 only 2 CTAs / 1 SM).
+        assert!(!candidates_use_g4(true, false, 128, 4096, 4096, sms));
+        assert!(!candidates_use_g4(true, false, 128, 2048, 2048, sms));
+        assert!(!candidates_use_g4(true, false, 128, 512, 512, sms));
+        assert!(!candidates_use_g4(true, true, 128, 4096, 1024, sms));
+
+        // K=5 speculative verify (`is_prefill = false`, `6` tokens/req) stays on `cand_g4`
+        // once `requests * 16 >= 2 * sms` (c=128/192: `requests = 32/48`).
+        assert!(candidates_use_g4(false, false, 32, 192, 192, sms));
+        assert!(candidates_use_g4(false, false, 48, 288, 288, sms));
+        // 4-token verify (`c=64`, `requests = 16`, `tokens = 64`) stays on `cand_g4`.
+        assert!(candidates_use_g4(false, false, 16, 64, 64, sms));
+    }
 }
