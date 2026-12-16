@@ -54,8 +54,8 @@ static_assert(offsetof(hlse_dspark_markov_bf16_call, error) == 112,
 
 namespace {
 
-// 4 BM choices ({8,16,32,64}) x 2 tile modes (single, multi) x 2 L2 policies (keep, evict).
-static constexpr int kNumKernelSlots = 16;
+// 5 BM choices ({8,16,32,64,128}) x 2 tile modes (single, multi) x 2 L2 policies (keep, evict).
+static constexpr int kNumKernelSlots = 20;
 
 struct DeviceState {
   std::mutex init_mu;
@@ -149,10 +149,23 @@ __device__ __forceinline__ bool better_pair(float av, uint32_t ai, float bv, uin
 }
 
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
-__device__ __forceinline__ float ld_global_bf16_as_f32(const __nv_bfloat16* ptr) {
+static constexpr uint64_t L2_EVICT_FIRST = 0x12F0000000000000ULL;
+static constexpr uint64_t L2_EVICT_LAST = 0x14F0000000000000ULL;
+
+__device__ __forceinline__ float ld_global_stream_bf16_as_f32(const __nv_bfloat16* ptr) {
   uint16_t raw;
-  asm volatile("ld.global.u16 %0, [%1];" : "=h"(raw) : "l"(ptr));
+  asm volatile("ld.global.L1::no_allocate.L2::cache_hint.u16 %0, [%1], %2;"
+               : "=h"(raw)
+               : "l"(ptr), "l"(L2_EVICT_FIRST));
   return __bfloat162float(__ushort_as_bfloat16(raw));
+}
+
+__device__ __forceinline__ uint4 ld_global_stream_u4(const void* ptr) {
+  uint4 v;
+  asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(ptr), "l"(L2_EVICT_FIRST));
+  return v;
 }
 
 __device__ __forceinline__ uint32_t ld_global_u32(const void* ptr) {
@@ -164,9 +177,6 @@ __device__ __forceinline__ uint32_t ld_global_u32(const void* ptr) {
 __device__ __forceinline__ uint4 ld_global_nc_u4(const void* ptr) {
   return __ldg(reinterpret_cast<const uint4*>(ptr));
 }
-
-static constexpr uint64_t L2_EVICT_FIRST = 0x12F0000000000000ULL;
-static constexpr uint64_t L2_EVICT_LAST = 0x14F0000000000000ULL;
 
 __device__ __forceinline__ uint32_t smem_u32(const void* ptr) {
   uint32_t addr;
@@ -226,22 +236,25 @@ __device__ __forceinline__ void tcgen05_commit(uint32_t mbar_smem) {
 
 template <int BM>
 constexpr size_t markov_smem_bytes() {
-  constexpr size_t kWBytes = 4u * 128u * 128u;      // 65,536 B (1024 B aligned)
-  constexpr size_t kEBytes = 4u * BM * 128u;        // 4,096..32,768 B (1024 B aligned)
-  constexpr size_t kBestBytes = 8u * BM * 4u;       // 256..2,048 B
-  constexpr size_t kMetaBytes = 256u + 128u + 16u;  // s_prev[64] + s_mbars[12] + s_tmem
-  constexpr size_t kRaw = kWBytes + kEBytes + kBestBytes + kMetaBytes;
+  constexpr size_t kWBytes = 4u * 128u * 128u;       // 65,536 B (1024 B aligned)
+  constexpr size_t kEBytes = 4u * BM * 128u;         // 4,096..65,536 B (1024 B aligned)
+  constexpr size_t kBaseBytes = 4u * 8u * 32u * 2u;  // 2,048 B (16 B aligned, 0-conflict transpose)
+  constexpr size_t kBestBytes = 8u * BM * 4u;        // 256..4,096 B
+  constexpr size_t kMetaBytes = 512u + 128u + 16u;   // s_prev[128] + s_mbars[12] + s_tmem
+  constexpr size_t kRaw = kWBytes + kEBytes + kBaseBytes + kBestBytes + kMetaBytes;
   return (kRaw + 1023u) & ~static_cast<size_t>(1023u);
 }
 
 // Grid: (parts, 1, 1).
-// Evaluates one depth `step` over `chunk_rows` (`<= BM <= 64`) starting at `row_offset`:
+// Evaluates one depth `step` over `chunk_rows` (`<= BM <= 128`) starting at `row_offset`:
 // reads `prev_ids` from `anchors_ptr[row_offset + r]` when `step == 0` or
 // `prop_tokens_ptr[(row_offset + r) * drafts + (step - 1)]` when `step > 0`, streams
-// `markov_weight` via 2D TMA with `EVICT_WEIGHT ? L2_EVICT_FIRST : L2_EVICT_LAST`, adds BF16
-// `local_base`, and writes per-CTA partial `(max_val_bits, global_idx)` into `partial_ptr`.
+// `markov_weight` via 2D TMA with `EVICT_WEIGHT ? L2_EVICT_FIRST : L2_EVICT_LAST`, streams BF16
+// `local_base` via coalesced `L1::no_allocate.L2::evict_first` 128-bit loads so `markov_weight`
+// stays L2-resident across depths, and writes per-CTA partial `(max_val_bits, global_idx)` into
+// `partial_ptr`.
 template <int BM, bool SINGLE_TILE, bool EVICT_WEIGHT>
-__global__ void __launch_bounds__(SINGLE_TILE ? 160 : 192, (BM <= 16) ? 3 : 2)
+__global__ void __launch_bounds__(SINGLE_TILE ? 160 : 192, (BM <= 16) ? 3 : ((BM <= 64) ? 2 : 1))
 dspark_markov_bf16_tma_kernel(
     const __grid_constant__ CUtensorMap w_tmap,
     const __nv_bfloat16* __restrict__ markov_embed_ptr,
@@ -260,7 +273,9 @@ dspark_markov_bf16_tma_kernel(
     int64_t parts) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
   HLSE_PDL_CONSTANT(markov_embed_ptr);
-  static_assert(BM == 8 || BM == 16 || BM == 32 || BM == 64, "BM must be 8, 16, 32, or 64");
+  static_assert(
+      BM == 8 || BM == 16 || BM == 32 || BM == 64 || BM == 128,
+      "BM must be 8, 16, 32, 64, or 128");
   static constexpr int kThreads = SINGLE_TILE ? 160 : 192;
   static constexpr int STAGES = 4;
   static constexpr int ACC_BUFS = SINGLE_TILE ? 1 : 2;
@@ -275,11 +290,13 @@ dspark_markov_bf16_tma_kernel(
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   uint8_t (*s_w)[W_BYTES] = reinterpret_cast<uint8_t (*)[W_BYTES]>(smem_raw);
   uint8_t (*s_e)[E_BYTES] = reinterpret_cast<uint8_t (*)[E_BYTES]>(smem_raw + STAGES * W_BYTES);
-  uint8_t* tail_ptr = smem_raw + STAGES * W_BYTES + 4 * E_BYTES;
+  __nv_bfloat16 (*s_base)[8][32] =
+      reinterpret_cast<__nv_bfloat16 (*)[8][32]>(smem_raw + STAGES * W_BYTES + 4 * E_BYTES);
+  uint8_t* tail_ptr = smem_raw + STAGES * W_BYTES + 4 * E_BYTES + 4u * 8u * 32u * 2u;
   float (*s_best_v)[BM] = reinterpret_cast<float (*)[BM]>(tail_ptr);
   uint32_t (*s_best_i)[BM] = reinterpret_cast<uint32_t (*)[BM]>(tail_ptr + 4 * BM * sizeof(float));
   uint32_t* s_prev = reinterpret_cast<uint32_t*>(tail_ptr + 8 * BM * sizeof(uint32_t));
-  uint64_t* s_mbars = reinterpret_cast<uint64_t*>(s_prev + 64);
+  uint64_t* s_mbars = reinterpret_cast<uint64_t*>(s_prev + 128);
   uint32_t* s_tmem = reinterpret_cast<uint32_t*>(s_mbars + 12);
 
   const int tid = threadIdx.x;
@@ -447,11 +464,17 @@ dspark_markov_bf16_tma_kernel(
     const int64_t row_stride = drafts * shard_stride;
     const __nv_bfloat16* base_step_ptr =
         local_base_ptr + (row_offset * drafts + step) * shard_stride;
+    const bool base_aligned =
+        ((reinterpret_cast<uintptr_t>(base_step_ptr) & 15u) == 0u) && ((row_stride & 7) == 0);
+    const int r_ld = lane >> 2;
+    const int c_ld = (lane & 3) << 3;
     const float neg_inf = -__int_as_float(0x7F800000);
 
     auto run_epilogue_tile = [&](int nt, int tile_idx) {
-      const int col = nt * 128 + warp * 32 + lane;
+      const int col_base = nt * 128 + warp * 32;
+      const int col = col_base + lane;
       const bool valid_col = (col < valid_cols_i32);
+      const bool vec_tile = base_aligned && (col_base + 32 <= valid_cols_i32);
       const uint32_t gcol = static_cast<uint32_t>(rank_base + col);
       const uint32_t acc_buf = SINGLE_TILE ? 0u : static_cast<uint32_t>(tile_idx & 1);
       const uint32_t acc_full_ph = SINGLE_TILE ? 0u : static_cast<uint32_t>((tile_idx >> 1) & 1);
@@ -461,18 +484,24 @@ dspark_markov_bf16_tma_kernel(
 
       float v[8];
       float b[8];
+      uint4 b4 = make_uint4(0u, 0u, 0u, 0u);
       asm volatile(
           "tcgen05.ld.sync.aligned.32x32b.x8.b32 "
           "{%0,%1,%2,%3,%4,%5,%6,%7}, [%8];\n"
           : "=f"(v[0]), "=f"(v[1]), "=f"(v[2]), "=f"(v[3]), "=f"(v[4]), "=f"(v[5]), "=f"(v[6]),
             "=f"(v[7])
           : "r"(td));
-      {
+      if (vec_tile) {
+        if (r_ld < rows_i32) {
+          b4 = ld_global_stream_u4(
+              base_step_ptr + static_cast<int64_t>(r_ld) * row_stride + col_base + c_ld);
+        }
+      } else {
         const __nv_bfloat16* bp0 = base_step_ptr + col;
 #pragma unroll
         for (int m = 0; m < 8; ++m) {
           b[m] = (valid_col && (m < rows_i32))
-                     ? ld_global_bf16_as_f32(bp0 + static_cast<int64_t>(m) * row_stride)
+                     ? ld_global_stream_bf16_as_f32(bp0 + static_cast<int64_t>(m) * row_stride)
                      : 0.0f;
         }
       }
@@ -480,6 +509,15 @@ dspark_markov_bf16_tma_kernel(
 #pragma unroll 1
       for (int mc = 0; mc < BM; mc += 8) {
         if (mc >= rows_i32) break;
+        if (vec_tile) {
+          *reinterpret_cast<uint4*>(&s_base[warp][r_ld][c_ld]) = b4;
+          __syncwarp();
+#pragma unroll
+          for (int m = 0; m < 8; ++m) {
+            b[m] = __bfloat162float(s_base[warp][m][lane]);
+          }
+          __syncwarp();
+        }
         asm volatile("tcgen05.wait::ld.sync.aligned;\n" ::: "memory");
 
         float bv[8];
@@ -499,13 +537,22 @@ dspark_markov_bf16_tma_kernel(
               : "=f"(v[0]), "=f"(v[1]), "=f"(v[2]), "=f"(v[3]), "=f"(v[4]), "=f"(v[5]), "=f"(v[6]),
                 "=f"(v[7])
               : "r"(td + static_cast<uint32_t>(next_mc)));
-          const __nv_bfloat16* bp_next =
-              base_step_ptr + static_cast<int64_t>(next_mc) * row_stride + col;
+          if (vec_tile) {
+            b4 = (next_mc + r_ld < rows_i32)
+                     ? ld_global_stream_u4(
+                           base_step_ptr + static_cast<int64_t>(next_mc + r_ld) * row_stride +
+                           col_base + c_ld)
+                     : make_uint4(0u, 0u, 0u, 0u);
+          } else {
+            const __nv_bfloat16* bp_next =
+                base_step_ptr + static_cast<int64_t>(next_mc) * row_stride + col;
 #pragma unroll
-          for (int m = 0; m < 8; ++m) {
-            b[m] = (valid_col && (next_mc + m < rows_i32))
-                       ? ld_global_bf16_as_f32(bp_next + static_cast<int64_t>(m) * row_stride)
-                       : 0.0f;
+            for (int m = 0; m < 8; ++m) {
+              b[m] = (valid_col && (next_mc + m < rows_i32))
+                         ? ld_global_stream_bf16_as_f32(
+                               bp_next + static_cast<int64_t>(m) * row_stride)
+                         : 0.0f;
+            }
           }
         }
 
@@ -794,8 +841,12 @@ cudaError_t dispatch_bm(
     return use_markov_step_bm<U, 32, SINGLE_TILE, EVICT_WEIGHT>(
         state, base_kid + 2, call, w_tmap, row_offset, chunk_rows, step, stream);
   }
-  return use_markov_step_bm<U, 64, SINGLE_TILE, EVICT_WEIGHT>(
-      state, base_kid + 3, call, w_tmap, row_offset, chunk_rows, step, stream);
+  if (chunk_rows <= 64) {
+    return use_markov_step_bm<U, 64, SINGLE_TILE, EVICT_WEIGHT>(
+        state, base_kid + 3, call, w_tmap, row_offset, chunk_rows, step, stream);
+  }
+  return use_markov_step_bm<U, 128, SINGLE_TILE, EVICT_WEIGHT>(
+      state, base_kid + 4, call, w_tmap, row_offset, chunk_rows, step, stream);
 }
 
 template <Use U>
@@ -841,15 +892,15 @@ int32_t use_markov_chain(hlse_dspark_markov_bf16_call* call, cudaStream_t stream
   const bool single_tile = (call->parts >= n_tiles);
 
   for (int64_t step = 0; step < call->drafts; ++step) {
-    for (int64_t row_offset = 0; row_offset < call->rows; row_offset += 64) {
+    for (int64_t row_offset = 0; row_offset < call->rows; row_offset += 128) {
       const int64_t chunk_rows =
-          (call->rows - row_offset > 64) ? 64 : (call->rows - row_offset);
+          (call->rows - row_offset > 128) ? 128 : (call->rows - row_offset);
       const bool evict = (step + 1 == call->drafts) && (row_offset + chunk_rows >= call->rows);
       cudaError_t err = cudaSuccess;
       if (single_tile) {
         if (evict) {
           err = dispatch_bm<U, true, true>(
-              state, 4, call, w_tmap, row_offset, chunk_rows, step, stream);
+              state, 5, call, w_tmap, row_offset, chunk_rows, step, stream);
         } else {
           err = dispatch_bm<U, true, false>(
               state, 0, call, w_tmap, row_offset, chunk_rows, step, stream);
@@ -857,10 +908,10 @@ int32_t use_markov_chain(hlse_dspark_markov_bf16_call* call, cudaStream_t stream
       } else {
         if (evict) {
           err = dispatch_bm<U, false, true>(
-              state, 12, call, w_tmap, row_offset, chunk_rows, step, stream);
+              state, 15, call, w_tmap, row_offset, chunk_rows, step, stream);
         } else {
           err = dispatch_bm<U, false, false>(
-              state, 8, call, w_tmap, row_offset, chunk_rows, step, stream);
+              state, 10, call, w_tmap, row_offset, chunk_rows, step, stream);
         }
       }
       if (err != cudaSuccess) {

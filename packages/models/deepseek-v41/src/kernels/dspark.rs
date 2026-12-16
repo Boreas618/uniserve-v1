@@ -1028,7 +1028,7 @@ impl Kernel<DsparkMarkovChainBf16> for DsparkMarkovChainBf16Kernel {
         }
         let tiles = a.columns.div_ceil(128);
         let parts = tiles.min(device_sms()?.saturating_mul(2)).max(1);
-        let partial_rows = rows.min(64);
+        let partial_rows = rows.min(128);
         let mut partial = Tensor::temporary(&[partial_rows, parts, 2], DType::I32);
         let module = compute::module(DSPARK_MARKOV_BF16_SM100, &[])?;
         compute::launch(
