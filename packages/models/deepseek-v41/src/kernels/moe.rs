@@ -570,10 +570,14 @@ fn launch_sm100_expert_up(a: ExpertUpArgs<'_>, grouping: Grouping, top: usize) -
     compute::launch(&module, Grid::linear(1), &mut args)
 }
 
-/// Split-K factor for native `sm_100a` `ExpertUp`: when `SMALL_TILE` expert M-tiles fit within
-/// 2 CTAs/SM (`grouping.tiles <= 2 * sms`), K-splitting eliminates wave-tail idle time while live
-/// partial writes stay L2-resident (empty padding slots are skipped), picking `8` while
-/// `base_ctas_128 * 8 <= max_ctas`, else `4` or `2` when `depth / 128` divides evenly.
+/// Split-K factor for native `sm_100a` `ExpertUp`: when `SMALL_TILE` total 128-column tiles
+/// (`base_ctas_128`) are not already saturating the device with multi-wave work
+/// (`grouping.tiles <= 2 * sms && base_ctas_128 <= 10 * sms`), K-splitting eliminates wave-tail
+/// idle time while live partial writes stay L2-resident (empty padding slots are skipped), picking
+/// `8` while `base_ctas_128 * 8 <= max_ctas`, else `4` or `2` when `depth / 128` divides evenly.
+/// Wide whole-expert slices (`width = 2304`, 18 128-column tiles/expert) already generate
+/// multi-wave CTA grids at mid/high batch and stay at `split_k = 1` (`mode = 0`, single fused
+/// kernel, zero FP32 partial round-trips).
 pub(crate) const fn select_expert_up_split_k(
     grouping: Grouping,
     width: usize,
@@ -583,7 +587,11 @@ pub(crate) const fn select_expert_up_split_k(
 ) -> usize {
     let k_slabs = depth / 128;
     let base_ctas_128 = grouping.tiles * width.div_ceil(128);
-    if grouping.tile == SMALL_TILE && grouping.tiles <= 2 * sms && k_slabs >= 2 {
+    if grouping.tile == SMALL_TILE
+        && grouping.tiles <= 2 * sms
+        && base_ctas_128 <= 10 * sms
+        && k_slabs >= 2
+    {
         if base_ctas_128 * 8 <= max_ctas && k_slabs.is_multiple_of(8) {
             8
         } else if k_slabs.is_multiple_of(4) {

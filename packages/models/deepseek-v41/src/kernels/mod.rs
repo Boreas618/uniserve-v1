@@ -730,6 +730,33 @@ mod tests {
             select_expert_up_split_k(Grouping::new(64 * 6, 384), width, depth, 3 * 192, 192),
             4
         );
+        // Whole-expert DEP4 (`width = 2304`, 18 128-col tiles/expert, `held = 96`): mid/high batch
+        // already saturates 148 SMs (`base_ctas_128 > 10 * sms`), so skip split-K (`mode = 0`);
+        // tiny batch (`c = 1`, 24 tiles -> 432 128-col tiles) keeps `split_k = 4`.
+        assert_eq!(
+            select_expert_up_split_k(
+                Grouping::for_sharded(256 * 6, 96, 4),
+                2304,
+                depth,
+                3 * 148,
+                148
+            ),
+            1
+        );
+        assert_eq!(
+            select_expert_up_split_k(Grouping::new(48 * 3, 128), 2304, depth, 3 * 148, 148),
+            1
+        );
+        assert_eq!(
+            select_expert_up_split_k(
+                Grouping::for_sharded(4 * 6, 96, 4),
+                2304,
+                depth,
+                3 * 148,
+                148
+            ),
+            4
+        );
     }
 
     #[test]
