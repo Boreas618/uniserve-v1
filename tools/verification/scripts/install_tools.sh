@@ -55,7 +55,7 @@ install_verus() {
     dest="$TOOLS_BASE/verus/verus-${verus_arch}-linux"
     mkdir -p "$(dirname "$dest")"
     tmp=$(mktemp -d)
-    trap 'rm -rf "$tmp"' RETURN
+    trap "rm -rf $(printf '%q' "$tmp"); trap - RETURN" RETURN
     zip_file="$tmp/verus.zip"
     url="https://github.com/verus-lang/verus/releases/download/release/${VERUS_VERSION}/verus-${VERUS_VERSION}-${verus_arch}-linux.zip"
     curl -fsSL "$url" -o "$zip_file"
@@ -82,7 +82,7 @@ install_tlaps() {
     fi
     mkdir -p "$tla_dir/tlaps"
     tmp=$(mktemp -d)
-    trap 'rm -rf "$tmp"' RETURN
+    trap "rm -rf $(printf '%q' "$tmp"); trap - RETURN" RETURN
     archive="$tmp/tlaps.tar.gz"
     curl -fsSL "$TLAPS_URL_X86_64" -o "$archive"
     tar -xzf "$archive" -C "$tla_dir/tlaps" --strip-components=1
