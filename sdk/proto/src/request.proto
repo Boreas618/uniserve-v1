@@ -2041,6 +2041,10 @@ message SamplingParams {
   TokenSequence allowed_token_ids = 17;
   float typical_p = 18;
   repeated uint32 forced_token_ids = 19;
+  repeated uint32 stop_token_ids = 20;
+  bool include_stop_str_in_output = 21;
+  // Compiled byte-level CFG (`chat::grammar::Grammar`) encoded via postcard for constrained decoding.
+  optional bytes grammar = 22;
 }
 
 message LogitBias {

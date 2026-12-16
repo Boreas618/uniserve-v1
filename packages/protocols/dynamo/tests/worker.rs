@@ -481,3 +481,42 @@ fn a_decision_for_prefill_workers_is_not_applied_by_an_aggregated_worker() {
         base.logged()
     );
 }
+
+#[test]
+fn card_honestly_reports_kv_event_publishing_enabled_only_when_both_configured() {
+    let cluster = Arc::new(Mutex::new(Cluster::default()));
+    let mut base = base(&cluster);
+    let mut settings = Settings::new(
+        ETCD,
+        ADDRESS,
+        16,
+        hlse::time::Duration::from_secs(30),
+        hlse::time::Duration::from_secs(5),
+        hlse::time::Duration::from_millis(500),
+        (hlse::time::Duration::from_secs(1), 4),
+    );
+    settings.events = Some(5557);
+    let mut worker = Worker::new(settings);
+    let mut options = base.options_mut().clone();
+
+    // Even with `Settings::events = Some(5557)`, without `kv_events_config.endpoint` the card
+    // must explicitly report `kv_event_publishing_enabled: false`.
+    base.run(|| worker.tune(&options));
+    let (_, record) = instance(&cluster.lock().unwrap());
+    let id = record["instance_id"].as_u64().unwrap();
+    let card_key = format!("v1/mdc/dynamo/backend/generate/{id:x}");
+    let published = |cluster: &Arc<Mutex<Cluster>>| {
+        cluster.lock().unwrap().record(&card_key).unwrap()["card_json"]["runtime_config"]
+            ["kv_event_publishing_enabled"]
+            .clone()
+    };
+    assert_eq!(published(&cluster), json!(false));
+
+    // Once the deployment enables `kv_events_config.endpoint`, the card updates to `true`.
+    options.extra.insert(
+        "kv_events_config.endpoint".to_owned(),
+        "tcp://0.0.0.0:5557".to_owned(),
+    );
+    base.run(|| worker.tune(&options));
+    assert_eq!(published(&cluster), json!(true));
+}

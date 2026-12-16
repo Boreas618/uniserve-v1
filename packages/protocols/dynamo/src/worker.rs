@@ -141,6 +141,8 @@ struct Lease {
     /// The data-parallel ranks the registered card states; 0 for a card this worker did not
     /// write (an adopted registration), which it writes again.
     ranks: u32,
+    /// Whether the registered card advertised `kv_event_publishing_enabled: true`.
+    events: bool,
 }
 
 /// The planner's decision the worker took up and has not seen served.
@@ -204,6 +206,7 @@ impl Worker {
                     id,
                     instance,
                     ranks: 0,
+                    events: false,
                 }));
             }
         }
@@ -251,7 +254,18 @@ impl Worker {
             id,
             instance,
             ranks: options.data_parallel_size,
+            events: self.kv_events_active(options),
         })
+    }
+
+    /// Whether the deployment actually publishes KV events on Dynamo's event plane: requires BOTH
+    /// a configured Dynamo event-plane port (`Settings::events`) AND a non-empty deployment
+    /// `kv_events_config.endpoint` (without which the schedulers emit no `kv.block_event` spans).
+    fn kv_events_active(&self, options: &Options) -> bool {
+        self.settings.events.is_some()
+            && options
+                .extra("kv_events_config.endpoint")
+                .is_some_and(|endpoint| !endpoint.trim().is_empty())
     }
 
     /// The model card of the worker's instance `instance` serving `options`.
@@ -277,19 +291,23 @@ impl Worker {
             ranks: options.data_parallel_size,
             bootstrap: None,
             files: self.settings.files.clone(),
-            events: self.settings.events.is_some(),
+            events: self.kv_events_active(options),
         }
         .record()
     }
 
     /// Writes the card again, under the worker's lease, when the serving options state other
-    /// data-parallel ranks than it does: a router that addresses the worker's ranks reads them
-    /// there. Options read on an update's trial may still roll back, so they are not stated.
+    /// data-parallel ranks or KV-event publishing status than it does: a router that addresses
+    /// the worker's ranks reads them there. Options read on an update's trial may still roll back,
+    /// so they are not stated.
     fn restate(&mut self, options: &Options) -> Result<()> {
         let Some(lease) = self.lease else {
             return Ok(());
         };
-        if lease.ranks == options.data_parallel_size || controller::trial().is_some() {
+        let events = self.kv_events_active(options);
+        if (lease.ranks == options.data_parallel_size && lease.events == events)
+            || controller::trial().is_some()
+        {
             return Ok(());
         }
         let key = wire::card_key(
@@ -302,6 +320,7 @@ impl Worker {
             .put_leased(&key, card.to_string().as_bytes(), lease.id)?;
         self.lease = Some(Lease {
             ranks: options.data_parallel_size,
+            events,
             ..lease
         });
         Self::log(
@@ -517,12 +536,12 @@ fn stated(count: u32) -> Option<u64> {
 
 /// Magic header and version tag for [`Worker`] checkpoint snapshots.
 const CHECKPOINT_MAGIC: [u8; 4] = *b"DYNW";
-const CHECKPOINT_VERSION: u8 = 2;
+const CHECKPOINT_VERSION: u8 = 3;
 
 /// Wire payload stored by [`Worker`] through [`hlse::encode_checkpoint`].
 type WorkerCheckpoint = (
     bool,
-    Option<(i64, u64, u32)>,
+    Option<(i64, u64, u32, bool)>,
     Option<(i64, Option<u64>, bool)>,
 );
 
@@ -530,7 +549,7 @@ impl hlse::Checkpointable for Worker {
     fn save(&mut self) -> Vec<u8> {
         let lease = self
             .lease
-            .map(|lease| (lease.id, lease.instance, lease.ranks));
+            .map(|lease| (lease.id, lease.instance, lease.ranks, lease.events));
         let applying = self.applying.map(|applying| {
             (
                 applying.decision,
@@ -551,10 +570,11 @@ impl hlse::Checkpointable for Worker {
             return;
         };
         self.retired = retired;
-        self.lease = lease.map(|(id, instance, ranks)| Lease {
+        self.lease = lease.map(|(id, instance, ranks, events)| Lease {
             id,
             instance,
             ranks,
+            events,
         });
         self.applying = applying.map(|(decision, proposed, refused)| Applying {
             decision,
@@ -655,6 +675,7 @@ mod tests {
             id: 42,
             instance: 0x2a,
             ranks: 4,
+            events: true,
         });
         worker.applying = Some(Applying {
             decision: 99,

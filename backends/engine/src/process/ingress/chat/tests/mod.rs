@@ -566,11 +566,28 @@ fn build_outputs_formats_logprobs_reasoning_tool_calls_and_stop_reason() {
             .iter()
             .any(|o| matches!(o, Output::Arguments { index: 0, text } if text.contains("SF")))
     );
-    assert!(outputs.iter().any(|o| matches!(
-        o,
-        Output::Tokens { ids, logprobs: Some(lp), reasoning: true, .. }
-            if ids.len() == gen_ids.len() && lp.len() == gen_ids.len()
-    )));
+    // Reasoning tokens and visible content/tool tokens are tagged separately so
+    // `include_reasoning: false` preserves visible logprobs and token_ids.
+    let mut reasoning_tokens = 0usize;
+    let mut visible_tokens = 0usize;
+    for o in &outputs {
+        if let Output::Tokens {
+            ids,
+            logprobs: Some(lp),
+            reasoning,
+            ..
+        } = o
+        {
+            assert_eq!(ids.len(), lp.len());
+            if *reasoning {
+                reasoning_tokens += ids.len();
+            } else {
+                visible_tokens += ids.len();
+            }
+        }
+    }
+    assert!(reasoning_tokens > 0 && visible_tokens > 0);
+    assert_eq!(reasoning_tokens + visible_tokens, gen_ids.len());
     assert!(outputs.iter().any(|o| matches!(
         o,
         Output::Finished {
@@ -753,12 +770,15 @@ fn outputs_round_trip_through_openai_wasm_handler_non_stream_and_stream() {
     assert_eq!(plp.len(), prompt_ids.len());
     assert!(plp[0].is_null());
     assert!(plp[1].is_object());
+    // Stop-string `" wor"` truncates `"hello world"` to `"hello"`, so logprobs match the
+    // visible prefix rather than leaking post-stop tokens.
+    let visible_ids = tok.encode("hello", false).unwrap();
     assert_eq!(
         json_body["choices"][0]["logprobs"]["content"]
             .as_array()
             .unwrap()
             .len(),
-        gen_ids.len()
+        visible_ids.len()
     );
 
     // 2. Streaming (`stream: true`) concatenating head (`&[]`) + chunked SSE (`&outputs`).

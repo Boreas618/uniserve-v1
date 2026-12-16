@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use hlse::interface::Interface;
 use hlse::objects::{Checkpoint, Media};
 use hlse::processor::{
-    ChatOptions, Completion, Decoded, Messages, Muxing, ProcessorLimits, Prompt, RenderError,
-    Video, methods as processor_methods,
+    ChatOptions, Completion, Decoded, MessageFormats, Messages, Muxing, ProcessorLimits, Prompt,
+    RenderError, Video, methods as processor_methods,
 };
 use hlse::request::Media as Record;
 use registry::{
@@ -362,6 +362,25 @@ impl Processors {
         Ok(Arc::clone(pool.delimiters.get_or_init(|| kept.into())))
     }
 
+    /// Reasoning delimiters and tool-call format declared by the processor `modules` register
+    /// (`Processor::formats`), cached once per generation. Older modules that do not declare the
+    /// method answer with an application error (`registry::Error::Call`), which maps to `None`.
+    pub(crate) fn formats(&self, modules: &Modules) -> Result<Option<MessageFormats>, String> {
+        let pool = self.pool(modules)?;
+        if let Some(cached) = pool.formats.get() {
+            return Ok(cached.clone());
+        }
+
+        let declared: Option<MessageFormats> =
+            match pool.outcome(processor_methods::FORMATS, &())? {
+                Ok(formats) => formats,
+                Err(registry::Error::Call(_)) => None,
+                Err(fault) => return Err(fault.to_string()),
+            };
+
+        Ok(pool.formats.get_or_init(|| declared).clone())
+    }
+
     /// The records of the largest requests the deployment `served` admits, as the processor
     /// `modules` register states them (`Processor::dummy_requests`): what a media model's profile
     /// run computes over.
@@ -495,6 +514,7 @@ impl Processors {
             egress: Arc::clone(&self.egress),
             idle: Mutex::new(Vec::new()),
             delimiters: OnceLock::new(),
+            formats: OnceLock::new(),
         }))
     }
 }
@@ -516,6 +536,8 @@ struct Pool {
     /// The identifiers of the processor's delimiter tokens, once a caller resolved them
     /// ([`Processors::delimiters`]).
     delimiters: OnceLock<Arc<[u32]>>,
+    /// Reasoning and tool-call format metadata declared by `Processor::formats`, cached once.
+    formats: OnceLock<Option<MessageFormats>>,
 }
 
 struct Instance {

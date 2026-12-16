@@ -47,7 +47,9 @@ use std::mem::take;
 use crate::conversation::Tool;
 use serde_json::Value;
 
-use super::{ToolCallDelta, ToolParser, ToolParserOutput, partial_prefix_len, text_before};
+use super::{
+    ToolCallDelta, ToolParser, ToolParserOutput, ToolParserState, partial_prefix_len, text_before,
+};
 use crate::output::ToolCallFormat;
 use crate::output::{BoxError, Error, Result};
 
@@ -379,6 +381,54 @@ impl ToolParser for XmlToolParser {
         }
         output.push_text(&take(&mut self.buffer));
         Ok(output)
+    }
+
+    fn save_state(&self) -> ToolParserState {
+        ToolParserState::Xml {
+            buffer: self.buffer.clone(),
+            in_region: self.in_region,
+            function: self.function.clone(),
+            parameters: self.parameters,
+            started: self.started,
+        }
+    }
+
+    fn restore_state(&mut self, state: ToolParserState) -> Result<()> {
+        let ToolParserState::Xml {
+            buffer,
+            in_region,
+            function,
+            parameters,
+            started,
+        } = state
+        else {
+            return Err(Error::ToolCallStream {
+                message: "tool parser state does not match xml format".to_owned(),
+            });
+        };
+        self.buffer = buffer;
+        self.in_region = in_region;
+        self.function = function;
+        self.parameters = parameters;
+        self.started = started;
+        Ok(())
+    }
+
+    fn recover_malformed(&mut self, output: &mut ToolParserOutput) {
+        let was_in_region = self.in_region;
+        self.in_region = false;
+        if let Some(_function) = self.function.take() {
+            let closing = if self.parameters == 0 { "{}" } else { "}" };
+            output.push_call(ToolCallDelta {
+                tool_index: self.started.saturating_sub(1),
+                name: None,
+                arguments: closing.to_owned(),
+            });
+            self.parameters = 0;
+        } else if was_in_region && self.started == 0 {
+            output.push_text(FORMAT.delimiters().0);
+        }
+        output.push_text(&take(&mut self.buffer));
     }
 }
 

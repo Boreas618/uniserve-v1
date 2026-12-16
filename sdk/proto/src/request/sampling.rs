@@ -61,6 +61,15 @@ pub struct SamplingParams {
     /// Forced-decoding schedule: point `i` of a call's span is forced to
     /// `forced_token_ids[i]` when present, overriding stochastic selection.
     pub forced_token_ids: Vec<u32>,
+    /// Additional per-request stop token IDs checked after `min_tokens`.
+    #[serde(default)]
+    pub stop_token_ids: Vec<u32>,
+    /// Whether a matched stop token stays in the emitted output.
+    #[serde(default)]
+    pub include_stop_str_in_output: bool,
+    /// Compiled byte-level CFG (`chat::grammar::Grammar`) serialized for per-step logit masking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grammar: Option<Vec<u8>>,
 }
 
 /// Validation failure returned by [`SamplingParams::validate`].
@@ -143,6 +152,7 @@ impl SamplingParams {
             || self.allowed_token_ids.is_some()
             || !self.bad_words_ids.is_empty()
             || self.min_tokens > 0
+            || self.grammar.is_some()
     }
 
     /// Validates sampling math inputs before they reach a worker or simulator.
@@ -243,6 +253,9 @@ impl Default for SamplingParams {
             allowed_token_ids: None,
             typical_p: 1.0,
             forced_token_ids: Vec::new(),
+            stop_token_ids: Vec::new(),
+            include_stop_str_in_output: false,
+            grammar: None,
         }
     }
 }

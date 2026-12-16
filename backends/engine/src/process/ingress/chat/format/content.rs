@@ -141,6 +141,27 @@ impl MessageConfig {
         )
     }
 
+    fn parse_incremental(
+        &self,
+        engine: &ChatEngine,
+        fallback: Option<&Modules>,
+        delta: &str,
+        finished: bool,
+        state: Option<&[u8]>,
+    ) -> Result<IncrementalParsedMessage, String> {
+        engine.parse_incremental_message(
+            self.processor.modules(),
+            fallback,
+            (
+                self.initial_region.starts_in_reasoning(),
+                self.tools.as_deref(),
+            ),
+            delta,
+            finished,
+            state,
+        )
+    }
+
     #[cfg(test)]
     pub(super) fn processor(&self) -> &ProcessorBinding {
         &self.processor
@@ -193,24 +214,49 @@ impl ContentKind {
 }
 
 /// Incremental structured-message formatting state for an active streamed chat choice.
+///
+/// Processors that support O(1) incremental parsing (`packages/chat::Chat`) return an opaque
+/// `state` token on each step so this struct holds zero accumulated text and runs in O(1) per
+/// token. Legacy/custom processors that omit `state` transparently fall back to full-prefix diff.
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct ChatMessageStream {
     spec: MessageConfig,
+    /// Opaque incremental parser state returned by `Processor::parse` (`incremental: true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parser_state: Option<Vec<u8>>,
+    /// Whether the bound processor supports O(1) incremental delta parsing.
+    #[serde(default = "default_true")]
+    incremental: bool,
+    /// Whether the parser is currently inside a reasoning block (used to tag `Output::Tokens`).
+    #[serde(default)]
+    in_reasoning: bool,
+    /// Total distinct tool calls emitted so far (for `Output::Finished.tool_calls`).
+    #[serde(default)]
+    emitted_tools: u32,
+    /// Retained full decoded text used only when falling back for a non-incremental processor.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     decoded_text: String,
     #[serde(default)]
     emitted_reasoning_len: usize,
     #[serde(default)]
     emitted_content_len: usize,
-    /// Emitted argument byte length per discovered tool call, in tool-call index order.
+    /// Emitted argument byte length per discovered tool call, in tool-call index order (fallback).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     emitted_tool_args: Vec<usize>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl ChatMessageStream {
     fn from_lowered(lowered: &LoweredChatRequest) -> Self {
         Self {
             spec: MessageConfig::from_lowered(lowered),
+            parser_state: None,
+            incremental: true,
+            in_reasoning: lowered.reasoning,
+            emitted_tools: 0,
             decoded_text: String::new(),
             emitted_reasoning_len: 0,
             emitted_content_len: 0,
@@ -225,6 +271,112 @@ impl ChatMessageStream {
         step: DecodeStep,
         finished: bool,
     ) -> Result<(Vec<Output>, bool), String> {
+        // Fast O(1) incremental path: feed only the newly decoded delta and saved parser state.
+        if self.incremental {
+            let delta = match &step {
+                DecodeStep::Unchanged => Some(""),
+                DecodeStep::Delta(d) => Some(d.as_str()),
+                DecodeStep::ResyncFull(full)
+                    if self.parser_state.is_none()
+                        && self.emitted_reasoning_len == 0
+                        && self.emitted_content_len == 0
+                        && self.emitted_tools == 0 =>
+                {
+                    Some(full.as_str())
+                }
+                DecodeStep::ResyncFull(_) => None,
+            };
+
+            if let Some(delta) = delta {
+                if delta.is_empty() && !finished {
+                    return Ok((Vec::new(), self.in_reasoning));
+                }
+                let was_in_reasoning = self.in_reasoning;
+                let parsed = self.spec.parse_incremental(
+                    engine,
+                    fallback,
+                    delta,
+                    finished,
+                    self.parser_state.as_deref(),
+                )?;
+                if let Some(in_reasoning) = parsed.in_reasoning {
+                    self.parser_state = parsed.state;
+                    let mut out = Vec::new();
+                    let mut added_reasoning = false;
+                    let mut added_visible = false;
+                    if let Some(reasoning) = parsed.reasoning
+                        && !reasoning.is_empty()
+                    {
+                        self.emitted_reasoning_len += reasoning.len();
+                        out.push(Output::Reasoning(reasoning));
+                        added_reasoning = true;
+                    }
+                    if let Some(content) = parsed.content
+                        && !content.is_empty()
+                    {
+                        self.emitted_content_len += content.len();
+                        out.push(Output::Text(content));
+                        added_visible = true;
+                    }
+                    for call in parsed.tool_calls {
+                        added_visible = true;
+                        let index = if let Some(name) = call.name {
+                            let idx = self.emitted_tools;
+                            self.emitted_tools = self.emitted_tools.saturating_add(1);
+                            out.push(Output::ToolCall {
+                                index: idx,
+                                id: next_tool_call_id(),
+                                name,
+                            });
+                            idx
+                        } else {
+                            self.emitted_tools.saturating_sub(1)
+                        };
+                        if !call.arguments.is_empty() {
+                            out.push(Output::Arguments {
+                                index,
+                                text: call.arguments,
+                            });
+                        }
+                    }
+                    self.in_reasoning = in_reasoning;
+                    // Tag this step's tokens as reasoning if reasoning text was emitted, if we
+                    // are still inside a reasoning block without visible text, or if this step
+                    // solely closed the reasoning delimiter without emitting visible output.
+                    let step_is_reasoning = added_reasoning
+                        || (!added_visible && (self.in_reasoning || was_in_reasoning));
+                    return Ok((out, step_is_reasoning));
+                }
+
+                // Processor ignored `incremental: true` (omitted `state`): fall back to full-text
+                // diff for this choice without losing the delta we just parsed.
+                self.incremental = false;
+                self.decoded_text.push_str(delta);
+                let full_parsed = ParsedMessage {
+                    reasoning: parsed.reasoning.unwrap_or_default(),
+                    content: parsed.content.unwrap_or_default(),
+                    tool_calls: parsed
+                        .tool_calls
+                        .into_iter()
+                        .map(|c| (c.name.unwrap_or_default(), c.arguments))
+                        .collect(),
+                };
+                let (out, added_reasoning) = diff_parsed_message(
+                    full_parsed,
+                    &mut self.emitted_reasoning_len,
+                    &mut self.emitted_content_len,
+                    &mut self.emitted_tool_args,
+                );
+                self.emitted_tools =
+                    u32::try_from(self.emitted_tool_args.len()).unwrap_or(u32::MAX);
+                return Ok((out, added_reasoning));
+            }
+
+            // `DecodeStep::ResyncFull` after partial output was already emitted: switch cleanly
+            // to full-prefix diff using the resynced text.
+            self.incremental = false;
+        }
+
         match step {
             DecodeStep::Unchanged => {}
             DecodeStep::Delta(delta) => self.decoded_text.push_str(&delta),
@@ -233,12 +385,14 @@ impl ChatMessageStream {
         let parsed = self
             .spec
             .parse(engine, fallback, &self.decoded_text, finished)?;
-        Ok(diff_parsed_message(
+        let (out, added_reasoning) = diff_parsed_message(
             parsed,
             &mut self.emitted_reasoning_len,
             &mut self.emitted_content_len,
             &mut self.emitted_tool_args,
-        ))
+        );
+        self.emitted_tools = u32::try_from(self.emitted_tool_args.len()).unwrap_or(u32::MAX);
+        Ok((out, added_reasoning))
     }
 }
 
@@ -312,9 +466,7 @@ impl StreamContent {
     pub(super) fn emitted_tool_count(&self) -> u32 {
         match self {
             Self::PlainText { .. } => 0,
-            Self::ChatMessage(stream) => {
-                u32::try_from(stream.emitted_tool_args.len()).unwrap_or(u32::MAX)
-            }
+            Self::ChatMessage(stream) => stream.emitted_tools,
         }
     }
 
@@ -420,6 +572,86 @@ impl ChatEngine {
             Completion::new(text, finished, reasoning).with_tools(tools.map(str::to_owned));
         let json = self.processors.parse(modules, fallback, &completion)?;
         ParsedMessage::read(&json)
+    }
+
+    /// Parses one incremental text `delta` using `state` from the previous call
+    /// (`Completion::with_incremental`).
+    pub(super) fn parse_incremental_message(
+        &self,
+        modules: Option<&Modules>,
+        fallback: Option<&Modules>,
+        (reasoning, tools): (bool, Option<&str>),
+        delta: &str,
+        finished: bool,
+        state: Option<&[u8]>,
+    ) -> Result<IncrementalParsedMessage, String> {
+        let modules = modules
+            .or(fallback)
+            .ok_or("the request names no processor of its message")?;
+        let completion = Completion::new(delta, finished, reasoning)
+            .with_tools(tools.map(str::to_owned))
+            .with_incremental(state.map(<[u8]>::to_vec));
+        let json = self.processors.parse(modules, fallback, &completion)?;
+        IncrementalParsedMessage::read(&json)
+    }
+}
+
+/// Incremental delta returned by a processor supporting `Completion::with_incremental`.
+#[derive(Debug, Default)]
+pub(super) struct IncrementalParsedMessage {
+    pub(super) reasoning: Option<String>,
+    pub(super) content: Option<String>,
+    pub(super) tool_calls: Vec<IncrementalToolCall>,
+    pub(super) state: Option<Vec<u8>>,
+    pub(super) in_reasoning: Option<bool>,
+}
+
+#[derive(Debug)]
+pub(super) struct IncrementalToolCall {
+    pub(super) name: Option<String>,
+    pub(super) arguments: String,
+}
+
+impl IncrementalParsedMessage {
+    fn read(json: &[u8]) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        struct Wire {
+            content: Option<String>,
+            reasoning_content: Option<String>,
+            #[serde(default)]
+            tool_calls: Vec<WireCall>,
+            state: Option<Vec<u8>>,
+            in_reasoning: Option<bool>,
+        }
+        #[derive(Deserialize)]
+        struct WireCall {
+            function: WireFunction,
+        }
+        #[derive(Deserialize)]
+        struct WireFunction {
+            #[serde(default)]
+            name: Option<String>,
+            #[serde(default)]
+            arguments: String,
+        }
+
+        let wire: Wire = serde_json::from_slice(json)
+            .map_err(|error| format!("the processor parsed no incremental message: {error}"))?;
+        let tool_calls = wire
+            .tool_calls
+            .into_iter()
+            .map(|call| IncrementalToolCall {
+                name: call.function.name,
+                arguments: call.function.arguments,
+            })
+            .collect();
+        Ok(Self {
+            reasoning: wire.reasoning_content,
+            content: wire.content,
+            tool_calls,
+            state: wire.state,
+            in_reasoning: wire.in_reasoning,
+        })
     }
 }
 

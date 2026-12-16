@@ -19,6 +19,8 @@ mod dsml;
 mod json;
 mod xml;
 
+use serde::{Deserialize, Serialize};
+
 use crate::conversation::Tool;
 
 pub use control::ControlJsonToolParser;
@@ -28,6 +30,36 @@ pub use xml::XmlToolParser;
 
 use super::{Error, Result};
 use crate::output::ToolCallFormat;
+
+/// Compact serializable state of any [`ToolParser`] for O(1) cross-step incremental streaming.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolParserState {
+    Json {
+        buffer: String,
+        started: usize,
+        call: Option<(usize, String)>,
+    },
+    ControlJson {
+        buffer: String,
+        in_call: bool,
+        calls: usize,
+    },
+    Xml {
+        buffer: String,
+        in_region: bool,
+        function: Option<String>,
+        parameters: usize,
+        started: usize,
+    },
+    Dsml {
+        buffer: String,
+        in_region: bool,
+        stripped_separator: bool,
+        invoke_open: bool,
+        parameters: usize,
+        started: usize,
+    },
+}
 
 /// Incremental extraction of tool calls from one assistant turn's visible text.
 ///
@@ -49,6 +81,18 @@ pub trait ToolParser: Send {
     ///
     /// Fails with [`Error::ToolCall`] when the text ended inside a call.
     fn finish(&mut self) -> Result<ToolParserOutput>;
+
+    /// Captures compact state so incremental streaming can continue in O(1) without reparsing
+    /// from byte 0.
+    fn save_state(&self) -> ToolParserState;
+
+    /// Restores parser state saved by [`Self::save_state`].
+    fn restore_state(&mut self, state: ToolParserState) -> Result<()>;
+
+    /// Recovers after an [`Error::ToolCall`] by closing any open call cleanly, flushing the
+    /// malformed buffered text as plain content into `output`, and resetting to outside-region
+    /// state so streaming continues without crashing the request.
+    fn recover_malformed(&mut self, output: &mut ToolParserOutput);
 }
 
 /// The parser of `format` for a request whose callable tools are `tools`.

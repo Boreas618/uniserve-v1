@@ -203,10 +203,10 @@ impl Card<'_> {
             // The worker serves no `worker_kv_query` endpoint for a router to recover its
             // index from: Dynamo reads an unstated flag as one it does.
             "enable_local_indexer": false,
+            // Explicitly declare KV event publishing status (never omit false or claim true
+            // unless both the Dynamo event plane and deployment `kv_events_config.endpoint` are on).
+            "kv_event_publishing_enabled": self.events,
         });
-        if self.events {
-            runtime["kv_event_publishing_enabled"] = json!(true);
-        }
         if let Some((host, port)) = self.bootstrap {
             runtime["disaggregated_endpoint"] =
                 json!({"bootstrap_host": host, "bootstrap_port": port});

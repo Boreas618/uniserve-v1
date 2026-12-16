@@ -59,16 +59,24 @@ impl Processor for Encoding {
     }
 
     /// Parses a completion into reasoning, visible content, and DSML tool calls, stripping any
-    /// trailing `<｜end▁of▁sentence｜>` token while preserving `completion.tools()`.
+    /// trailing `<｜end▁of▁sentence｜>` token while preserving `completion.tools()` and incremental
+    /// parser state.
     fn parse(&self, completion: &Completion) -> hlse::Result<Vec<u8>> {
         let text = completion.text().trim_end_matches(EOS);
-        let trimmed = Completion::new(text, completion.finished(), completion.reasoning())
+        let mut trimmed = Completion::new(text, completion.finished(), completion.reasoning())
             .with_tools(completion.tools().map(str::to_owned));
+        if completion.is_delta() {
+            trimmed = trimmed.with_incremental(completion.state().map(<[u8]>::to_vec));
+        }
         self.chat.parse(&trimmed)
     }
 
     fn delimiters(&self) -> Vec<String> {
         self.chat.delimiters()
+    }
+
+    fn formats(&self) -> Option<hlse::processor::MessageFormats> {
+        self.chat.formats()
     }
 }
 

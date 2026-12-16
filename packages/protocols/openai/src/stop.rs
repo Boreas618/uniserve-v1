@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use hlse::handler::{Failure, Output, Response, Stop, Usage, http};
+use hlse::handler::{Failure, Logprob, Output, Response, Stop, Usage, http};
 use hlse::request::Request;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -264,8 +264,8 @@ impl StopCriteria {
         let mut engine_done: Option<Usage> = None;
 
         // Check accumulated text/reasoning for stop strings once all deltas and token counts for
-        // the current choice segment have been applied, so a stop string completing in this step
-        // still counts the step's tokens toward `completion_tokens` and `min_tokens`.
+        // the current choice segment have been applied, cutting both text and accumulated token
+        // metadata at the exact stop boundary so post-stop token_ids/logprobs never leak.
         let check_stop_strings = |choice: &mut ChoiceStopState| {
             if choice.stopped
                 || choice.generated_tokens <= self.min_tokens
@@ -274,82 +274,181 @@ impl StopCriteria {
                 return;
             }
             if let Some((stop, offset)) = find_stop_string(&choice.text, &self.strings) {
-                cut_at_stop(&mut choice.text, &stop, offset, self.include_stop);
+                let keep = cut_at_stop(&mut choice.text, &stop, offset, self.include_stop);
+                trim_choice_tokens(choice, false, keep);
                 choice.matched = Some(Stop::Text(stop));
                 choice.stopped = true;
             } else if let Some((stop, offset)) = find_stop_string(&choice.reasoning, &self.strings)
             {
-                cut_at_stop(&mut choice.reasoning, &stop, offset, self.include_stop);
+                let keep = cut_at_stop(&mut choice.reasoning, &stop, offset, self.include_stop);
+                trim_choice_tokens(choice, true, keep);
                 choice.matched = Some(Stop::Text(stop));
                 choice.stopped = true;
             }
         };
 
-        for output in outputs {
-            match output {
+        let mut i = 0;
+        while i < outputs.len() {
+            match &outputs[i] {
                 Output::Choice(idx) => {
                     if let Some(choice) = state.choices.get_mut(&state.current_choice) {
                         check_stop_strings(choice);
                     }
                     state.current_choice = *idx;
+                    i += 1;
                 }
                 Output::Done(usage) => {
                     if let Some(choice) = state.choices.get_mut(&state.current_choice) {
                         check_stop_strings(choice);
                     }
                     engine_done = Some(usage.clone());
+                    i += 1;
                 }
                 Output::Failed(err) => {
                     return failed(err, false);
                 }
-                other => {
+                _ => {
+                    let seg_start = i;
+                    while i < outputs.len()
+                        && !matches!(
+                            outputs[i],
+                            Output::Choice(_) | Output::Done(_) | Output::Failed(_)
+                        )
+                    {
+                        i += 1;
+                    }
+                    let segment = &outputs[seg_start..i];
                     let choice = state.choices.entry(state.current_choice).or_default();
                     if choice.stopped {
                         continue;
                     }
-                    match other {
-                        Output::Prompt {
-                            token_ids,
-                            prompt_tokens,
-                            cached_tokens,
-                            ..
-                        } => {
-                            choice.record_prompt(token_ids.len(), *prompt_tokens, *cached_tokens);
-                            choice.outputs.push(other.clone());
+                    // Look ahead for `stop_token_ids` in this segment BEFORE appending `Text` /
+                    // `Reasoning`, so a matched stop token never leaks its text or post-stop
+                    // `token_ids` / `logprobs`.
+                    let token_hit =
+                        inspect_segment_stop_token(choice.generated_tokens, segment, self);
+                    let text_start = choice.text.len();
+                    let reasoning_start = choice.reasoning.len();
+                    let mut token_step_emitted = false;
+
+                    for other in segment {
+                        if choice.stopped {
+                            break;
                         }
-                        Output::Text(delta) => {
-                            choice.text.push_str(delta);
-                            choice.outputs.push(other.clone());
-                        }
-                        Output::Reasoning(delta) => {
-                            choice.reasoning.push_str(delta);
-                            choice.outputs.push(other.clone());
-                        }
-                        Output::ToolCall { .. } => {
-                            choice.tool_calls = choice.tool_calls.saturating_add(1);
-                            choice.outputs.push(other.clone());
-                        }
-                        Output::Tokens { ids, .. } => {
-                            let before = choice.generated_tokens;
-                            if let Some((stop, count)) = match_stop_token(before, ids, self) {
-                                choice.generated_tokens =
-                                    before.saturating_add(u32::try_from(count).unwrap_or(u32::MAX));
-                                choice.matched = Some(stop);
-                                choice.stopped = true;
-                            } else {
-                                choice.generated_tokens = before
-                                    .saturating_add(u32::try_from(ids.len()).unwrap_or(u32::MAX));
-                            }
-                            choice.outputs.push(other.clone());
-                        }
-                        Output::Finished { .. } => {
-                            check_stop_strings(choice);
-                            if !choice.stopped {
-                                choice.stopped = true;
+                        match other {
+                            Output::Prompt {
+                                token_ids,
+                                prompt_tokens,
+                                cached_tokens,
+                                ..
+                            } => {
+                                choice.record_prompt(
+                                    token_ids.len(),
+                                    *prompt_tokens,
+                                    *cached_tokens,
+                                );
                                 choice.outputs.push(other.clone());
                             }
+                            Output::Text(delta) => {
+                                let slice = slice_delta_for_hit(delta, token_hit.as_ref());
+                                if !slice.is_empty() {
+                                    choice.text.push_str(slice);
+                                    choice.outputs.push(Output::Text(slice.to_owned()));
+                                }
+                            }
+                            Output::Reasoning(delta) => {
+                                let slice = slice_delta_for_hit(delta, token_hit.as_ref());
+                                if !slice.is_empty() {
+                                    choice.reasoning.push_str(slice);
+                                    choice.outputs.push(Output::Reasoning(slice.to_owned()));
+                                }
+                            }
+                            Output::ToolCall { .. } => {
+                                choice.tool_calls = choice.tool_calls.saturating_add(1);
+                                choice.outputs.push(other.clone());
+                            }
+                            Output::Tokens {
+                                ids,
+                                logprobs,
+                                reasoning,
+                                offset,
+                            } => {
+                                let before = choice.generated_tokens;
+                                if let Some((stop, count)) = match_stop_token(before, ids, self) {
+                                    choice.generated_tokens = before
+                                        .saturating_add(u32::try_from(count).unwrap_or(u32::MAX));
+                                    let kept = if self.include_stop {
+                                        count
+                                    } else {
+                                        count.saturating_sub(1)
+                                    };
+                                    if kept > 0 {
+                                        let trimmed_ids = ids[..kept.min(ids.len())].to_vec();
+                                        let trimmed_lp = logprobs
+                                            .as_ref()
+                                            .map(|rows| rows[..kept.min(rows.len())].to_vec());
+                                        let out_idx = choice.outputs.len();
+                                        choice.outputs.push(Output::Tokens {
+                                            ids: trimmed_ids,
+                                            logprobs: trimmed_lp,
+                                            reasoning: *reasoning,
+                                            offset: *offset,
+                                        });
+                                        let start_b = if *reasoning {
+                                            reasoning_start
+                                        } else {
+                                            text_start
+                                        };
+                                        let end_b = if *reasoning {
+                                            choice.reasoning.len()
+                                        } else {
+                                            choice.text.len()
+                                        };
+                                        choice
+                                            .token_spans
+                                            .push((*reasoning, out_idx, start_b, end_b));
+                                    }
+                                    // A stop string that appeared earlier inside the kept prefix
+                                    // takes precedence over the later stop token.
+                                    check_stop_strings(choice);
+                                    if !choice.stopped {
+                                        choice.matched = Some(stop);
+                                        choice.stopped = true;
+                                    }
+                                    token_step_emitted = true;
+                                } else {
+                                    choice.generated_tokens = before.saturating_add(
+                                        u32::try_from(ids.len()).unwrap_or(u32::MAX),
+                                    );
+                                    let out_idx = choice.outputs.len();
+                                    choice.outputs.push(other.clone());
+                                    let start_b = if *reasoning {
+                                        reasoning_start
+                                    } else {
+                                        text_start
+                                    };
+                                    let end_b = if *reasoning {
+                                        choice.reasoning.len()
+                                    } else {
+                                        choice.text.len()
+                                    };
+                                    choice
+                                        .token_spans
+                                        .push((*reasoning, out_idx, start_b, end_b));
+                                }
+                            }
+                            Output::Finished { .. } => {
+                                check_stop_strings(choice);
+                                if !choice.stopped {
+                                    choice.stopped = true;
+                                    choice.outputs.push(other.clone());
+                                }
+                            }
+                            _ => choice.outputs.push(other.clone()),
                         }
-                        _ => choice.outputs.push(other.clone()),
+                    }
+                    if !token_step_emitted {
+                        check_stop_strings(choice);
                     }
                 }
             }
@@ -450,22 +549,36 @@ impl StopCriteria {
             }
         };
 
-        for output in outputs {
-            match output {
+        let mut i = 0;
+        while i < outputs.len() {
+            match &outputs[i] {
                 Output::Choice(idx) => {
                     flush_newly_matched(state, &mut filtered);
                     state.current_choice = *idx;
                     filtered.push(Output::Choice(*idx));
+                    i += 1;
                 }
                 Output::Done(usage) => {
                     flush_newly_matched(state, &mut filtered);
                     engine_done = Some(usage.clone());
+                    i += 1;
                 }
                 Output::Failed(_) => {
                     saw_failure = true;
-                    filtered.push(output.clone());
+                    filtered.push(outputs[i].clone());
+                    i += 1;
                 }
-                other => {
+                _ => {
+                    let seg_start = i;
+                    while i < outputs.len()
+                        && !matches!(
+                            outputs[i],
+                            Output::Choice(_) | Output::Done(_) | Output::Failed(_)
+                        )
+                    {
+                        i += 1;
+                    }
+                    let segment = &outputs[seg_start..i];
                     let cur = state.current_choice;
                     let choice = state.choices.entry(cur).or_default();
                     if choice.stopped {
@@ -475,75 +588,153 @@ impl StopCriteria {
                         .generated_tokens
                         .saturating_add(step_tokens_by_choice.get(&cur).copied().unwrap_or(0));
 
-                    match other {
-                        Output::Prompt {
-                            token_ids,
-                            prompt_tokens,
-                            cached_tokens,
-                            ..
-                        } => {
-                            choice.record_prompt(token_ids.len(), *prompt_tokens, *cached_tokens);
-                            filtered.push(other.clone());
-                        }
-                        Output::Text(delta) => {
-                            if choice.matched.is_none() {
-                                let (safe, hit) = choice.text_buf.push(delta, projected, self);
-                                if !safe.is_empty() {
-                                    filtered.push(Output::Text(safe));
-                                }
-                                if hit.is_some() {
-                                    choice.matched = hit;
-                                }
-                            }
-                        }
-                        Output::Reasoning(delta) => {
-                            if choice.matched.is_none() {
-                                let (safe, hit) = choice.reasoning_buf.push(delta, projected, self);
-                                if !safe.is_empty() {
-                                    filtered.push(Output::Reasoning(safe));
-                                }
-                                if hit.is_some() {
-                                    choice.matched = hit;
-                                }
-                            }
-                        }
-                        Output::ToolCall { .. } => {
-                            choice.tool_calls = choice.tool_calls.saturating_add(1);
-                            filtered.push(other.clone());
-                        }
-                        Output::Tokens { ids, .. } => {
-                            let before = choice.generated_tokens;
-                            if choice.matched.is_none()
-                                && let Some((stop, count)) = match_stop_token(before, ids, self)
-                            {
-                                choice.generated_tokens =
-                                    before.saturating_add(u32::try_from(count).unwrap_or(u32::MAX));
-                                if !self.include_stop {
-                                    choice.text_buf.clear();
-                                    choice.reasoning_buf.clear();
-                                }
-                                choice.matched = Some(stop);
-                            } else {
-                                choice.generated_tokens = before
-                                    .saturating_add(u32::try_from(ids.len()).unwrap_or(u32::MAX));
-                            }
-                            filtered.push(other.clone());
-                        }
-                        Output::Finished { .. } => {
-                            if choice.matched.is_none() {
-                                let tail_r = choice.reasoning_buf.flush();
-                                if !tail_r.is_empty() {
-                                    filtered.push(Output::Reasoning(tail_r));
-                                }
-                                let tail_c = choice.text_buf.flush();
-                                if !tail_c.is_empty() {
-                                    filtered.push(Output::Text(tail_c));
-                                }
-                                choice.stopped = true;
+                    // Look ahead for `stop_token_ids` in this segment BEFORE processing
+                    // `Output::Text` / `Output::Reasoning` so stop-token text never leaks.
+                    let token_hit =
+                        inspect_segment_stop_token(choice.generated_tokens, segment, self);
+                    let mut text_stop_emitted_bytes: Option<usize> = None;
+                    let mut reasoning_stop_emitted_bytes: Option<usize> = None;
+
+                    for other in segment {
+                        match other {
+                            Output::Prompt {
+                                token_ids,
+                                prompt_tokens,
+                                cached_tokens,
+                                ..
+                            } => {
+                                choice.record_prompt(
+                                    token_ids.len(),
+                                    *prompt_tokens,
+                                    *cached_tokens,
+                                );
                                 filtered.push(other.clone());
                             }
+                            Output::Text(delta) => {
+                                if choice.matched.is_none() {
+                                    let slice = slice_delta_for_hit(delta, token_hit.as_ref());
+                                    if !slice.is_empty() {
+                                        let (safe, hit) =
+                                            choice.text_buf.push(slice, projected, self);
+                                        if !safe.is_empty() {
+                                            filtered.push(Output::Text(safe.clone()));
+                                        }
+                                        if hit.is_some() {
+                                            text_stop_emitted_bytes = Some(safe.len());
+                                            choice.matched = hit;
+                                        }
+                                    }
+                                }
+                            }
+                            Output::Reasoning(delta) => {
+                                if choice.matched.is_none() {
+                                    let slice = slice_delta_for_hit(delta, token_hit.as_ref());
+                                    if !slice.is_empty() {
+                                        let (safe, hit) =
+                                            choice.reasoning_buf.push(slice, projected, self);
+                                        if !safe.is_empty() {
+                                            filtered.push(Output::Reasoning(safe.clone()));
+                                        }
+                                        if hit.is_some() {
+                                            reasoning_stop_emitted_bytes = Some(safe.len());
+                                            choice.matched = hit;
+                                        }
+                                    }
+                                }
+                            }
+                            Output::ToolCall { .. } => {
+                                if choice.matched.is_none() {
+                                    choice.tool_calls = choice.tool_calls.saturating_add(1);
+                                    filtered.push(other.clone());
+                                }
+                            }
+                            Output::Tokens {
+                                ids,
+                                logprobs,
+                                reasoning,
+                                offset,
+                            } => {
+                                let before = choice.generated_tokens;
+                                if choice.matched.is_none()
+                                    && let Some((stop, count)) = match_stop_token(before, ids, self)
+                                {
+                                    choice.generated_tokens = before
+                                        .saturating_add(u32::try_from(count).unwrap_or(u32::MAX));
+                                    // Flush any previously held non-matching prefix before ending
+                                    // on the stop token.
+                                    let tail_r = choice.reasoning_buf.flush();
+                                    if !tail_r.is_empty() {
+                                        filtered.push(Output::Reasoning(tail_r));
+                                    }
+                                    let tail_c = choice.text_buf.flush();
+                                    if !tail_c.is_empty() {
+                                        filtered.push(Output::Text(tail_c));
+                                    }
+                                    let kept = if self.include_stop {
+                                        count
+                                    } else {
+                                        count.saturating_sub(1)
+                                    };
+                                    if kept > 0 {
+                                        filtered.push(Output::Tokens {
+                                            ids: ids[..kept.min(ids.len())].to_vec(),
+                                            logprobs: logprobs
+                                                .as_ref()
+                                                .map(|rows| rows[..kept.min(rows.len())].to_vec()),
+                                            reasoning: *reasoning,
+                                            offset: *offset,
+                                        });
+                                    }
+                                    choice.matched = Some(stop);
+                                } else {
+                                    choice.generated_tokens = before.saturating_add(
+                                        u32::try_from(ids.len()).unwrap_or(u32::MAX),
+                                    );
+                                    let stop_bytes = if *reasoning {
+                                        reasoning_stop_emitted_bytes
+                                    } else {
+                                        text_stop_emitted_bytes
+                                    };
+                                    match stop_bytes {
+                                        Some(emitted) => {
+                                            if let Some(trimmed) = trim_stream_tokens_at_stop(
+                                                ids,
+                                                logprobs.as_deref(),
+                                                *reasoning,
+                                                *offset,
+                                                emitted,
+                                                self.include_stop,
+                                            ) {
+                                                filtered.push(trimmed);
+                                            }
+                                        }
+                                        None if choice.matched.is_none() => {
+                                            filtered.push(other.clone());
+                                        }
+                                        None => {}
+                                    }
+                                }
+                            }
+                            Output::Finished { .. } => {
+                                if choice.matched.is_none() {
+                                    let tail_r = choice.reasoning_buf.flush();
+                                    if !tail_r.is_empty() {
+                                        filtered.push(Output::Reasoning(tail_r));
+                                    }
+                                    let tail_c = choice.text_buf.flush();
+                                    if !tail_c.is_empty() {
+                                        filtered.push(Output::Text(tail_c));
+                                    }
+                                    choice.stopped = true;
+                                    filtered.push(other.clone());
+                                }
+                            }
+                            _ => {
+                                if choice.matched.is_none() {
+                                    filtered.push(other.clone());
+                                }
+                            }
                         }
-                        _ => filtered.push(other.clone()),
                     }
                 }
             }
@@ -586,6 +777,10 @@ struct ChoiceStopState {
     stopped: bool,
     /// Accumulated raw outputs for non-streaming requests checked step by step.
     outputs: Vec<Output>,
+    /// Text/reasoning byte bounds `(is_reasoning, outputs_index, start_byte, end_byte)` for each
+    /// accumulated `Output::Tokens` entry, used to trim out-of-bounds token metadata on stop.
+    #[serde(default)]
+    token_spans: Vec<(bool, usize, usize, usize)>,
     /// Accumulated visible text for non-streaming stop-string matching.
     text: String,
     /// Accumulated reasoning text for non-streaming stop-string matching.
@@ -741,8 +936,9 @@ fn partial_stop_suffix(text: &str, stops: &[String]) -> usize {
     hold
 }
 
-/// Cuts `text` at `(stop, offset)`, keeping or dropping `stop` according to `include_stop`.
-fn cut_at_stop(text: &mut String, stop: &str, offset: usize, include_stop: bool) {
+/// Cuts `text` at `(stop, offset)`, keeping or dropping `stop` according to `include_stop`, and
+/// returns the retained byte length.
+fn cut_at_stop(text: &mut String, stop: &str, offset: usize, include_stop: bool) -> usize {
     let keep = if include_stop {
         offset.saturating_add(stop.len())
     } else {
@@ -750,6 +946,131 @@ fn cut_at_stop(text: &mut String, stop: &str, offset: usize, include_stop: bool)
     };
     let clamped = text.floor_char_boundary(keep.min(text.len()));
     text.truncate(clamped);
+    clamped
+}
+
+/// Lookahead result when a step's `Output::Tokens` triggers `stop_token_ids`.
+struct SegmentTokenHit {
+    /// Kept prefix byte length for the step's text delta (`None` means keep full delta).
+    kept_text_bytes: Option<usize>,
+}
+
+/// Inspects a single choice segment's `Output::Tokens` before processing its `Text`/`Reasoning`
+/// deltas so a matched stop token never leaks its text.
+fn inspect_segment_stop_token(
+    before_tokens: u32,
+    segment: &[Output],
+    criteria: &StopCriteria,
+) -> Option<SegmentTokenHit> {
+    if criteria.token_ids.is_empty() {
+        return None;
+    }
+    for output in segment {
+        if let Output::Tokens { ids, logprobs, .. } = output
+            && let Some((_, count)) = match_stop_token(before_tokens, ids, criteria)
+        {
+            let kept = if criteria.include_stop {
+                count
+            } else {
+                count.saturating_sub(1)
+            };
+            let kept_text_bytes = if kept == 0 {
+                Some(0)
+            } else if kept >= ids.len() {
+                None
+            } else {
+                logprobs.as_ref().map(|rows| {
+                    rows[..kept.min(rows.len())]
+                        .iter()
+                        .filter_map(|row| row.first())
+                        .map(|lp| lp.token.len())
+                        .sum()
+                })
+            };
+            return Some(SegmentTokenHit { kept_text_bytes });
+        }
+    }
+    None
+}
+
+/// Trims `delta` to the kept text prefix when `hit` indicates a stop token fired in this step.
+fn slice_delta_for_hit<'a>(delta: &'a str, hit: Option<&SegmentTokenHit>) -> &'a str {
+    match hit.and_then(|h| h.kept_text_bytes) {
+        None => delta,
+        Some(0) => "",
+        Some(limit) => {
+            let clamped = delta.floor_char_boundary(limit.min(delta.len()));
+            &delta[..clamped]
+        }
+    }
+}
+
+/// Trims accumulated `Output::Tokens` in a non-streaming `choice` after a stop string cut
+/// `text` or `reasoning` to `keep_bytes`, preventing out-of-bounds `token_ids` and `logprobs`.
+fn trim_choice_tokens(choice: &mut ChoiceStopState, is_reasoning: bool, keep_bytes: usize) {
+    let mut cumulative_lp_bytes = 0usize;
+    for &(span_reasoning, out_idx, start_b, _end_b) in &choice.token_spans {
+        if span_reasoning != is_reasoning {
+            continue;
+        }
+        let Some(Output::Tokens { ids, logprobs, .. }) = choice.outputs.get_mut(out_idx) else {
+            continue;
+        };
+        if let Some(rows) = logprobs.as_mut() {
+            let mut keep = 0usize;
+            for row in rows.iter() {
+                let tok_len = row.first().map_or(0, |lp| lp.token.len());
+                if cumulative_lp_bytes < keep_bytes {
+                    keep += 1;
+                }
+                cumulative_lp_bytes = cumulative_lp_bytes.saturating_add(tok_len);
+            }
+            ids.truncate(keep.min(ids.len()));
+            rows.truncate(keep.min(rows.len()));
+        } else if start_b >= keep_bytes {
+            ids.clear();
+        }
+    }
+}
+
+/// Trims a streamed step's `Output::Tokens` when a stop string matched during the same step.
+fn trim_stream_tokens_at_stop(
+    ids: &[u32],
+    logprobs: Option<&[Vec<Logprob>]>,
+    reasoning: bool,
+    offset: u32,
+    emitted_bytes: usize,
+    include_stop: bool,
+) -> Option<Output> {
+    if let Some(rows) = logprobs {
+        let mut seen = 0usize;
+        let mut keep = 0usize;
+        for row in rows {
+            let tok_len = row.first().map_or(0, |lp| lp.token.len());
+            if seen < emitted_bytes {
+                keep += 1;
+            }
+            seen = seen.saturating_add(tok_len);
+        }
+        if keep == 0 {
+            return None;
+        }
+        return Some(Output::Tokens {
+            ids: ids[..keep.min(ids.len())].to_vec(),
+            logprobs: Some(rows[..keep.min(rows.len())].to_vec()),
+            reasoning,
+            offset,
+        });
+    }
+    if emitted_bytes == 0 && !include_stop {
+        return None;
+    }
+    Some(Output::Tokens {
+        ids: ids.to_vec(),
+        logprobs: None,
+        reasoning,
+        offset,
+    })
 }
 
 /// Checks whether any token in `step_ids` (starting at `before_tokens` already generated) triggers
@@ -815,11 +1136,5 @@ impl TextStopBuffer {
     /// Flushes any held-back suffix when generation finishes without matching a stop string.
     fn flush(&mut self) -> String {
         std::mem::take(&mut self.pending)
-    }
-
-    /// Discards held-back bytes (used when a stop token ended the choice without
-    /// `include_stop_str_in_output`).
-    fn clear(&mut self) {
-        self.pending.clear();
     }
 }

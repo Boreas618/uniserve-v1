@@ -16,9 +16,9 @@
 
 use serde_json::Value;
 
-use super::{ToolCallDelta, ToolParser, ToolParserOutput, text_before};
+use super::{ToolCallDelta, ToolParser, ToolParserOutput, ToolParserState, text_before};
 use crate::json::{self, Separators};
-use crate::output::{Result, ToolCallFormat};
+use crate::output::{Error, Result, ToolCallFormat};
 
 /// The format this module parses.
 const FORMAT: ToolCallFormat = ToolCallFormat::ControlJson;
@@ -105,6 +105,36 @@ impl ToolParser for ControlJsonToolParser {
         output.push_text(&std::mem::take(&mut self.buffer));
         self.in_call = false;
         Ok(output)
+    }
+
+    fn save_state(&self) -> ToolParserState {
+        ToolParserState::ControlJson {
+            buffer: self.buffer.clone(),
+            in_call: self.in_call,
+            calls: self.calls,
+        }
+    }
+
+    fn restore_state(&mut self, state: ToolParserState) -> Result<()> {
+        let ToolParserState::ControlJson {
+            buffer,
+            in_call,
+            calls,
+        } = state
+        else {
+            return Err(Error::ToolCallStream {
+                message: "tool parser state does not match control_json format".to_owned(),
+            });
+        };
+        self.buffer = buffer;
+        self.in_call = in_call;
+        self.calls = calls;
+        Ok(())
+    }
+
+    fn recover_malformed(&mut self, output: &mut ToolParserOutput) {
+        output.push_text(&std::mem::take(&mut self.buffer));
+        self.in_call = false;
     }
 }
 

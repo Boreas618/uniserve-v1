@@ -216,6 +216,12 @@ pub(super) struct StreamedChoice {
     prompt_accounting: PromptAccounting,
     logprobs: LogprobPolicy,
     special_tokens: SpecialTokens,
+    /// Stop token identifiers that must not be coalesced with neighboring tokens in a single
+    /// decoded step so the protocol handler can drop or keep the stop token cleanly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    stop_token_ids: Vec<u32>,
+    #[serde(default)]
+    min_tokens: usize,
     timing: ProbeClock,
     state: StreamState,
 }
@@ -240,6 +246,8 @@ impl StreamedChoice {
                 lowered.skip_special_tokens,
                 &lowered.delimiters,
             ),
+            stop_token_ids: lowered.generation.sampling.stop_token_ids.clone(),
+            min_tokens: lowered.generation.sampling.min_tokens,
             timing: ProbeClock::new(probe_request_id, lowered.generation.priority, arrived_at),
             state: StreamState::Active(Box::new(ActiveStream {
                 prompt: PromptState::Pending(PendingPrompt::from_lowered(lowered)),
@@ -313,8 +321,17 @@ impl StreamedChoice {
                     while let Some((tok_ns, Event::TextToken { id: token, logprob })) =
                         events.get(i)
                     {
-                        last_tok_ns = *tok_ns;
                         let token = *token;
+                        let is_stop_token = !self.stop_token_ids.is_empty()
+                            && active.window.total_tokens() >= self.min_tokens
+                            && self.stop_token_ids.contains(&token);
+                        // Do not coalesce a stop token with preceding tokens so the handler
+                        // sees the stop token in isolation and can suppress its decoded text.
+                        if is_stop_token && !run_tokens.is_empty() {
+                            i -= 1;
+                            break;
+                        }
+                        last_tok_ns = *tok_ns;
                         active.window.push(token);
                         run_tokens.push(token);
                         if let Some(fallback_lp) = self.logprobs.fallback_entry(token, *logprob) {
@@ -343,7 +360,9 @@ impl StreamedChoice {
                             }
                         }
 
-                        if !matches!(events.get(i + 1), Some((_, Event::TextToken { .. }))) {
+                        if is_stop_token
+                            || !matches!(events.get(i + 1), Some((_, Event::TextToken { .. })))
+                        {
                             break;
                         }
                         i += 1;
@@ -586,6 +605,14 @@ pub(super) struct BufferedChoice {
     prompt_accounting: PromptAccounting,
     logprobs: LogprobPolicy,
     special_tokens: SpecialTokens,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    stop_token_ids: Vec<u32>,
+    #[serde(default)]
+    include_stop_str_in_output: bool,
+    #[serde(default)]
+    min_tokens: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stopped_by_token: Option<u32>,
     content: ContentKind,
     timing: ProbeClock,
     prompt: PendingPrompt,
@@ -613,6 +640,10 @@ impl BufferedChoice {
                 lowered.skip_special_tokens,
                 &lowered.delimiters,
             ),
+            stop_token_ids: lowered.generation.sampling.stop_token_ids.clone(),
+            include_stop_str_in_output: lowered.generation.sampling.include_stop_str_in_output,
+            min_tokens: lowered.generation.sampling.min_tokens,
+            stopped_by_token: None,
             content: ContentKind::from_lowered(lowered),
             timing: ProbeClock::new(probe_request_id, lowered.generation.priority, arrived_at),
             prompt: PendingPrompt::from_lowered(lowered),
@@ -662,12 +693,20 @@ impl BufferedChoice {
                     }
                 }
                 Event::TextToken { id: token, logprob } => {
-                    if !matches!(self.state, BufferedState::Collecting) {
+                    if !matches!(self.state, BufferedState::Collecting)
+                        || self.stopped_by_token.is_some()
+                    {
                         i += 1;
                         continue;
                     }
                     let token = *token;
-                    self.generated.push_token(token, *logprob, self.logprobs);
+                    let is_stop_token = !self.stop_token_ids.is_empty()
+                        && self.generated.len() >= self.min_tokens
+                        && self.stop_token_ids.contains(&token);
+                    let keep_token = !is_stop_token || self.include_stop_str_in_output;
+                    if keep_token {
+                        self.generated.push_token(token, *logprob, self.logprobs);
+                    }
                     // Pair immediately following `TokenLogprobs` for the same token.
                     if let Some((
                         _,
@@ -679,26 +718,35 @@ impl BufferedChoice {
                         && *lid == token
                     {
                         i += 1;
-                        self.generated
-                            .record_logprobs(token, candidates, self.logprobs);
+                        if keep_token {
+                            self.generated
+                                .record_logprobs(token, candidates, self.logprobs);
+                        }
                     }
-                    // A non-streaming choice receives its whole response in one batch once it
-                    // ended, so each token closes its own probe span at the timestamp it reached
-                    // the daemon to preserve TTFT and ITL measurements.
-                    let generated = u32::try_from(self.generated.len()).unwrap_or(u32::MAX);
-                    self.timing.close_token_span(
-                        probing,
-                        self.prompt_len,
-                        generated,
-                        at_ns,
-                        vec![token],
-                    );
+                    if is_stop_token {
+                        self.stopped_by_token = Some(token);
+                    }
+                    if keep_token {
+                        // A non-streaming choice receives its whole response in one batch once it
+                        // ended, so each token closes its own probe span at the timestamp it
+                        // reached the daemon to preserve TTFT and ITL measurements.
+                        let generated = u32::try_from(self.generated.len()).unwrap_or(u32::MAX);
+                        self.timing.close_token_span(
+                            probing,
+                            self.prompt_len,
+                            generated,
+                            at_ns,
+                            vec![token],
+                        );
+                    }
                 }
                 Event::TokenLogprobs {
                     id: token,
                     candidates,
                 } => {
-                    if matches!(self.state, BufferedState::Collecting) {
+                    if matches!(self.state, BufferedState::Collecting)
+                        && self.stopped_by_token.is_none()
+                    {
                         self.generated
                             .record_logprobs(*token, candidates, self.logprobs);
                     }
@@ -721,11 +769,21 @@ impl BufferedChoice {
                         i += 1;
                         continue;
                     }
+                    let (final_reason, final_stop, final_completion_tokens) =
+                        if let Some(stop_tok) = self.stopped_by_token {
+                            (
+                                FinishReason::Stop,
+                                Some(StopReason::Token(stop_tok)),
+                                self.generated.len(),
+                            )
+                        } else {
+                            (reason.clone(), stop_reason.clone(), *completion_tokens)
+                        };
                     let ended = Ended {
-                        reason: reason.clone(),
-                        stop_reason: stop_reason.clone(),
+                        reason: final_reason,
+                        stop_reason: final_stop,
                         prompt_tokens: *prompt_tokens,
-                        completion_tokens: *completion_tokens,
+                        completion_tokens: final_completion_tokens,
                     };
                     let end_samples = self.timing.close_finish_span(probing, &ended, at_ns);
                     batch.samples.extend(end_samples);

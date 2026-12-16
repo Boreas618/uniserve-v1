@@ -27,7 +27,7 @@ mod tests;
 use actson::feeder::PushJsonFeeder;
 use actson::{JsonEvent, JsonParser};
 
-use super::{ToolCallDelta, ToolParser, ToolParserOutput, text_before};
+use super::{ToolCallDelta, ToolParser, ToolParserOutput, ToolParserState, text_before};
 use crate::output::ToolCallFormat;
 use crate::output::{Error, Result};
 
@@ -125,6 +125,56 @@ impl ToolParser for JsonToolParser {
         let mut output = ToolParserOutput::default();
         output.push_text(&std::mem::take(&mut self.buffer));
         Ok(output)
+    }
+
+    fn save_state(&self) -> ToolParserState {
+        ToolParserState::Json {
+            buffer: self.buffer.clone(),
+            started: self.started,
+            call: self.call.as_ref().map(|c| (c.index, c.body.clone())),
+        }
+    }
+
+    fn restore_state(&mut self, state: ToolParserState) -> Result<()> {
+        let ToolParserState::Json {
+            buffer,
+            started,
+            call,
+        } = state
+        else {
+            return Err(Error::ToolCallStream {
+                message: "tool parser state does not match json format".to_owned(),
+            });
+        };
+        self.buffer = buffer;
+        self.started = started;
+        self.call = match call {
+            None => None,
+            Some((index, body)) => {
+                let mut restored = Call::new(index);
+                if !body.is_empty() {
+                    let mut discard = ToolParserOutput::default();
+                    let _ = restored.read(&body, &mut discard)?;
+                }
+                Some(restored)
+            }
+        };
+        Ok(())
+    }
+
+    fn recover_malformed(&mut self, output: &mut ToolParserOutput) {
+        if let Some(call) = self.call.take() {
+            // If the call was not yet published (`name` + `{` not emitted), emit the raw
+            // malformed region verbatim as visible content; otherwise drop only the broken tail.
+            if matches!(
+                call.step,
+                Step::Object | Step::NameKey | Step::Name | Step::ArgumentsKey | Step::Arguments
+            ) {
+                output.push_text(FORMAT.delimiters().0);
+                output.push_text(&call.body);
+            }
+        }
+        output.push_text(&std::mem::take(&mut self.buffer));
     }
 }
 

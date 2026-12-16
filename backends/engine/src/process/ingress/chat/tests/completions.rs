@@ -112,7 +112,7 @@ fn malformed_completion_requests_are_refused() {
             "use_beam_search",
         ),
         (
-            json!({"prompt": "hi", "response_format": {"type": "json_object"}}),
+            json!({"prompt": "hi", "response_format": {"type": "bogus"}}),
             "response_format",
         ),
         (
@@ -668,4 +668,192 @@ fn a_request_s_handler_stages_name_its_trace_id() {
             "tokenize"
         ]
     );
+}
+
+/// Constrained decoding (`json_object`, `json_schema`, `regex`, `choice`, `tool_choice=required`)
+/// compiles into a valid serialized byte-level grammar on `SamplingParams::grammar` and masks the
+/// checkpoint tokenizer's vocabulary cleanly; chat `truncate_prompt_tokens` truncates long chats.
+#[test]
+fn constrained_decoding_and_chat_prompt_truncation_lower_end_to_end() {
+    let dir = fixture_checkpoint(false, None);
+    let engine = engine(dir.path(), 0);
+    let tok = engine.tokenizer.as_ref().unwrap();
+
+    // 1. `/v1/completions` with `response_format: json_object` compiles into a valid grammar.
+    let lowered = lower_completion(
+        &engine,
+        &json!({"prompt": "hi", "max_tokens": 8, "response_format": {"type": "json_object"}}),
+    )
+    .expect("json_object lowers cleanly");
+    let raw_grammar = lowered[0]
+        .generation
+        .sampling
+        .grammar
+        .as_ref()
+        .expect("grammar bytes attached");
+    let grammar: crate::grammar::Grammar = rmp_serde::from_slice(raw_grammar).unwrap();
+    assert!(crate::grammar::GrammarMatcher::accepts_str(
+        &grammar,
+        r#"{"a": 1}"#
+    ));
+    assert!(!crate::grammar::GrammarMatcher::accepts_str(
+        &grammar, "[1, 2]"
+    ));
+
+    // Verify `VocabIndex` constructed from the loaded tokenizer masks valid tokens.
+    let vocab = engine.vocab_index(&[0], &[]).expect("tokenizer loaded");
+    let mut matcher = crate::grammar::GrammarMatcher::new(grammar);
+    let mask = matcher.allowed_mask(&vocab);
+    assert_eq!(mask.len(), vocab.mask_words());
+
+    // 2. `/v1/chat/completions` with `json_schema` + `truncate_prompt_tokens`.
+    let schema_body = json!({
+        "model": "qwen3-test",
+        "messages": [{"role": "user", "content": "hello world hello world hello world"}],
+        "max_completion_tokens": 8,
+        "truncate_prompt_tokens": 4,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "reply",
+                "schema": {
+                    "type": "object",
+                    "properties": {"ok": {"type": "boolean"}},
+                    "required": ["ok"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "chat_template_kwargs": {"enable_thinking": false}
+    })
+    .to_string();
+    let chat_lowered = lower_chat(&engine, schema_body.as_bytes(), RequestId(42), None, 20)
+        .expect("chat json_schema + truncation lowers cleanly");
+    assert_eq!(chat_lowered.generation.prompt_token_ids.len(), 4);
+    let chat_grammar: crate::grammar::Grammar = rmp_serde::from_slice(
+        chat_lowered
+            .generation
+            .sampling
+            .grammar
+            .as_ref()
+            .expect("chat grammar attached"),
+    )
+    .unwrap();
+    assert!(crate::grammar::GrammarMatcher::accepts_str(
+        &chat_grammar,
+        r#"{"ok": true}"#
+    ));
+    assert!(!crate::grammar::GrammarMatcher::accepts_str(
+        &chat_grammar,
+        r#"{"ok": "nope"}"#
+    ));
+
+    // 3. Unknown field on `/v1/chat/completions` is refused with 400 (never silently swallowed).
+    let mut host = openai_host();
+    let bad_body = json!({
+        "model": "qwen3-test",
+        "messages": [{"role": "user", "content": "hi"}],
+        "totally_unknown_field": true
+    })
+    .to_string();
+    let wire = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{}",
+        bad_body.len(),
+        bad_body
+    );
+    match host.accept(wire.as_bytes()).unwrap() {
+        crate::handlers::AcceptedFrame::Reply { bytes, .. }
+        | crate::handlers::AcceptedFrame::Close { bytes, .. } => {
+            let head = String::from_utf8_lossy(&bytes);
+            assert!(
+                head.starts_with("HTTP/1.1 400"),
+                "unexpected response: {head}"
+            );
+        }
+        other => panic!("expected 400 Reply/Close refusal, got {other:?}"),
+    }
+
+    // 4. Non-streaming `include_reasoning: false` with `<think>...</think>` + visible content
+    //    preserves visible content logprobs and token_ids.
+    let think_body = json!({
+        "model": "qwen3-test",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_completion_tokens": 16,
+        "logprobs": true,
+        "top_logprobs": 1,
+        "include_reasoning": false,
+        "return_token_ids": true,
+        "chat_template_kwargs": {"enable_thinking": false}
+    })
+    .to_string();
+    let wire = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{}",
+        think_body.len(),
+        think_body
+    );
+    let crate::handlers::AcceptedFrame::Compute { key, request, .. } =
+        host.accept(wire.as_bytes()).unwrap()
+    else {
+        panic!("expected Compute frame");
+    };
+    let lowered = lower_chat(&engine, think_body.as_bytes(), RequestId(43), None, 20).unwrap();
+    let prompt_len = lowered.generation.prompt_token_ids.len();
+    let mut session = ChatFormatSession::new(key, request, &lowered, 1, 1_000);
+    let ids = tok.encode("<think>plan</think>hello", false).unwrap();
+    let visible_ids = tok.encode("hello", false).unwrap();
+    let mut events = vec![(
+        0,
+        2_000,
+        Event::Scheduled {
+            cached_tokens: 1,
+            queued_at: 1_000.0,
+            scheduled_at: 2_000.0,
+        },
+    )];
+    for (idx, &id) in ids.iter().enumerate() {
+        events.push((
+            0,
+            3_000 + idx as u64,
+            Event::TextToken {
+                id,
+                logprob: Some(-0.1),
+            },
+        ));
+        events.push((
+            0,
+            3_000 + idx as u64,
+            Event::TokenLogprobs {
+                id,
+                candidates: vec![TokenLogprob {
+                    token_id: id,
+                    logprob: -0.1,
+                    rank: 1,
+                }],
+            },
+        ));
+    }
+    events.push((
+        0,
+        9_000,
+        Event::Finished {
+            reason: FinishReason::Stop,
+            stop_reason: None,
+            prompt_tokens: prompt_len,
+            completion_tokens: ids.len(),
+        },
+    ));
+    let formatted = format(&engine, &mut host, &mut session, events);
+    assert!(formatted.finished && !formatted.failed);
+    let doc = json_document(&formatted.response);
+    let choice = &doc["choices"][0];
+    assert_eq!(choice["message"]["content"], "hello");
+    assert!(choice["message"].get("reasoning_content").is_none());
+    let lp_content = choice["logprobs"]["content"]
+        .as_array()
+        .expect("visible content logprobs must be preserved");
+    assert_eq!(lp_content.len(), visible_ids.len());
+    let token_ids = choice["token_ids"]
+        .as_array()
+        .expect("visible token_ids must be preserved");
+    assert_eq!(token_ids.len(), visible_ids.len());
 }

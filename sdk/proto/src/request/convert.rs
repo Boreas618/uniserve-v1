@@ -526,6 +526,9 @@ impl From<&SamplingParams> for wire::SamplingParams {
             }),
             typical_p: sampling.typical_p,
             forced_token_ids: sampling.forced_token_ids.clone(),
+            stop_token_ids: sampling.stop_token_ids.clone(),
+            include_stop_str_in_output: sampling.include_stop_str_in_output,
+            grammar: sampling.grammar.clone(),
         }
     }
 }
@@ -562,6 +565,9 @@ impl TryFrom<wire::SamplingParams> for SamplingParams {
             allowed_token_ids: sampling.allowed_token_ids.map(|sequence| sequence.tokens),
             typical_p: sampling.typical_p,
             forced_token_ids: sampling.forced_token_ids,
+            stop_token_ids: sampling.stop_token_ids,
+            include_stop_str_in_output: sampling.include_stop_str_in_output,
+            grammar: sampling.grammar,
         })
     }
 }

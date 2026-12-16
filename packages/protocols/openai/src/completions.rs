@@ -27,7 +27,7 @@
 use hlse::handler::{
     Echo, Failure, Handler, Logprob, Output, Response, Stop, Usage, generation_config, http, models,
 };
-use hlse::request::Request;
+use hlse::request::{Generate, Request};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value, json};
@@ -89,23 +89,17 @@ struct Fields {
 }
 
 impl Fields {
-    /// The fields of the completion request `body`, named `id`, created at `created_ns`.
-    fn of(body: &Value, id: String, created_ns: u64, stream: bool, stop: StopCriteria) -> Self {
-        let flag = |name: &str| body.get(name).and_then(Value::as_bool).unwrap_or(false);
-        let prompts: u32 = match body.get("prompt") {
-            Some(Value::Array(items)) if !items.is_empty() => {
-                if items.first().is_some_and(Value::is_number) {
-                    1
-                } else {
-                    u32::try_from(items.len()).unwrap_or(u32::MAX)
-                }
-            }
-            _ => 1,
-        };
-        let n = body
-            .get("n")
-            .and_then(Value::as_u64)
-            .map_or(1, |v| u32::try_from(v).unwrap_or(u32::MAX).max(1));
+    /// The fields of the validated completion request `body` / `generate`, named `id`, created at
+    /// `created_ns`.
+    fn of(
+        body: &Value,
+        generate: &Generate,
+        id: String,
+        created_ns: u64,
+        stream: bool,
+        stop: StopCriteria,
+    ) -> Self {
+        let prompts = u32::try_from(generate.prompts.len()).unwrap_or(u32::MAX);
 
         Self {
             id,
@@ -121,14 +115,10 @@ impl Fields {
                 .pointer("/stream_options/include_usage")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-            // A count of -1 or below is the base's to refuse.
-            logprobs: body
-                .get("logprobs")
-                .and_then(Value::as_u64)
-                .map(|count| u32::try_from(count).unwrap_or(u32::MAX)),
-            echo_only: flag("echo") && body.get("max_tokens").and_then(Value::as_i64) == Some(0),
-            return_token_ids: flag("return_token_ids"),
-            total_choices: prompts.saturating_mul(n).max(1),
+            logprobs: generate.params.logprobs,
+            echo_only: generate.echo && body.get("max_tokens").and_then(Value::as_i64) == Some(0),
+            return_token_ids: generate.return_token_ids,
+            total_choices: prompts.saturating_mul(generate.params.n).max(1),
             stop,
         }
     }
@@ -264,9 +254,8 @@ impl Completions {
         let id = stated_response_id("cmpl", &stated);
         let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
         let incremental = stream || stop.is_active();
-        let fields = Fields::of(&body, id, now_ns, stream, stop);
-
         let generate = generate::completion(&body).map_err(|refused| failure(&refused))?;
+        let fields = Fields::of(&body, &generate, id, now_ns, stream, stop);
         stop::accept_generate(generate, &fields, incremental)
     }
 }

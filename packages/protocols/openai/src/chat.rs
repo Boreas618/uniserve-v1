@@ -14,10 +14,10 @@
 //! the metadata of a step whose tokens belong to the reasoning is left out with the reasoning,
 //! and a document with reasoning carries no token metadata at all.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use hlse::handler::{Failure, Handler, Logprob, Output, Response, generation_config, http, models};
-use hlse::request::Request;
+use hlse::request::{Generate, Request};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -61,15 +61,37 @@ struct Fields {
     include_reasoning: bool,
     /// Whether token identifiers are listed.
     return_token_ids: bool,
+    /// Number of choices (`n`), at least 1.
+    #[serde(default = "default_one")]
+    n: u32,
+    /// Whether multiple tool calls may be returned in one turn (`parallel_tool_calls`).
+    #[serde(default = "default_true")]
+    parallel_tool_calls: bool,
     /// Protocol-level stop criteria (`stop`, `stop_token_ids`, `include_stop_str_in_output`,
     /// `min_tokens`).
     #[serde(default)]
     stop: StopCriteria,
 }
 
+fn default_one() -> u32 {
+    1
+}
+
+fn default_true() -> bool {
+    true
+}
+
 impl Fields {
-    /// The fields of the chat completion request `body`, named `id`, created at `created_ns`.
-    fn of(body: &Value, id: String, created_ns: u64, stream: bool, stop: StopCriteria) -> Self {
+    /// The fields of the validated chat completion request `body` / `generate`, named `id`,
+    /// created at `created_ns`.
+    fn of(
+        body: &Value,
+        generate: &Generate,
+        id: String,
+        created_ns: u64,
+        stream: bool,
+        stop: StopCriteria,
+    ) -> Self {
         let flag = |name: &str| body.get(name).and_then(Value::as_bool);
 
         Self {
@@ -86,23 +108,20 @@ impl Fields {
                 .pointer("/stream_options/include_usage")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-            logprobs: flag("logprobs").unwrap_or(false),
-            top_logprobs: body
-                .get("top_logprobs")
-                .and_then(Value::as_u64)
-                .map_or(0, |count| u32::try_from(count).unwrap_or(u32::MAX)),
-            prompt_logprobs: body
-                .get("prompt_logprobs")
-                .is_some_and(|value| !value.is_null()),
+            logprobs: generate.params.logprobs.is_some(),
+            top_logprobs: generate.params.logprobs.unwrap_or(0),
+            prompt_logprobs: generate.params.prompt_logprobs.is_some(),
             include_reasoning: flag("include_reasoning").unwrap_or(true),
-            return_token_ids: flag("return_token_ids").unwrap_or(false),
+            return_token_ids: generate.return_token_ids,
+            n: generate.params.n.max(1),
+            parallel_tool_calls: flag("parallel_tool_calls").unwrap_or(true),
             stop,
         }
     }
 }
 
 impl GenerationFields for Fields {
-    const PRESERVE_CHOICE: bool = false;
+    const PRESERVE_CHOICE: bool = true;
 
     fn stream(&self) -> bool {
         self.stream
@@ -113,7 +132,7 @@ impl GenerationFields for Fields {
     }
 
     fn total_choices(&self) -> u32 {
-        1
+        self.n.max(1)
     }
 
     fn resolve_id(&mut self, request_id: u64) {
@@ -175,12 +194,17 @@ impl ChatCompletions {
         let stop = StopCriteria::parse(&body)?;
         merge_generation_defaults(&mut body, generation_defaults, true);
 
-        let id = stated_response_id("chatcmpl", &[http.header("x-request-id")]);
+        let id = stated_response_id(
+            "chatcmpl",
+            &[
+                http.header("x-request-id"),
+                body.get("request_id").and_then(Value::as_str),
+            ],
+        );
         let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
         let incremental = stream || stop.is_active();
-        let fields = Fields::of(&body, id, now_ns, stream, stop);
-
         let generate = generate::chat(&body).map_err(|refused| failure(&refused))?;
+        let fields = Fields::of(&body, &generate, id, now_ns, stream, stop);
         stop::accept_generate(generate, &fields, incremental)
     }
 }
@@ -210,7 +234,11 @@ enum Event {
 
 /// Maps a delta-producing output (`Text`, `Reasoning`, `ToolCall`, `Arguments`) into a
 /// [`ChoiceDelta`], returning `None` for empty or hidden outputs.
-fn delta_of(output: &Output, include_reasoning: bool) -> Option<ChoiceDelta> {
+fn delta_of(
+    output: &Output,
+    include_reasoning: bool,
+    parallel_tool_calls: bool,
+) -> Option<ChoiceDelta> {
     match output {
         Output::Text(text) if !text.is_empty() => Some(ChoiceDelta {
             content: Some(text.clone()),
@@ -220,14 +248,18 @@ fn delta_of(output: &Output, include_reasoning: bool) -> Option<ChoiceDelta> {
             reasoning: Some(text.clone()),
             ..ChoiceDelta::default()
         }),
-        Output::ToolCall { index, id, name } => Some(ChoiceDelta {
-            tool_calls: Some(vec![ChoiceDeltaToolCall::opened(*index, id, name)]),
-            ..ChoiceDelta::default()
-        }),
-        Output::Arguments { index, text } => Some(ChoiceDelta {
-            tool_calls: Some(vec![ChoiceDeltaToolCall::arguments(*index, text)]),
-            ..ChoiceDelta::default()
-        }),
+        Output::ToolCall { index, id, name } if parallel_tool_calls || *index == 0 => {
+            Some(ChoiceDelta {
+                tool_calls: Some(vec![ChoiceDeltaToolCall::opened(*index, id, name)]),
+                ..ChoiceDelta::default()
+            })
+        }
+        Output::Arguments { index, text } if parallel_tool_calls || *index == 0 => {
+            Some(ChoiceDelta {
+                tool_calls: Some(vec![ChoiceDeltaToolCall::arguments(*index, text)]),
+                ..ChoiceDelta::default()
+            })
+        }
         _ => None,
     }
 }
@@ -236,6 +268,7 @@ fn delta_of(output: &Output, include_reasoning: bool) -> Option<ChoiceDelta> {
 /// `merged` is enabled.
 fn tokens_chunk(
     fields: &Fields,
+    choice_index: u32,
     merged: bool,
     pending: &mut ChoiceDelta,
     ids: &[u32],
@@ -257,6 +290,7 @@ fn tokens_chunk(
         return Some(ChatCompletionChunk::new(
             fields,
             vec![ChunkChoice {
+                index: choice_index,
                 delta,
                 logprobs,
                 token_ids,
@@ -269,6 +303,7 @@ fn tokens_chunk(
         ChatCompletionChunk::new(
             fields,
             vec![ChunkChoice {
+                index: choice_index,
                 logprobs: Some(logprobs),
                 ..ChunkChoice::default()
             }],
@@ -281,13 +316,15 @@ fn chunks(fields: &Fields, outputs: &[Output]) -> Vec<Event> {
     // With token metadata asked for, a step's deltas wait for its tokens, so one chunk carries
     // both.
     let merged = fields.logprobs || fields.return_token_ids;
-    let mut pending = ChoiceDelta::default();
+    let mut current_choice: u32 = 0;
+    let mut pending: BTreeMap<u32, ChoiceDelta> = BTreeMap::new();
     let mut events = Vec::new();
 
-    let emit = |events: &mut Vec<Event>, delta: ChoiceDelta| {
+    let emit = |events: &mut Vec<Event>, index: u32, delta: ChoiceDelta| {
         events.push(Event::Chunk(ChatCompletionChunk::new(
             fields,
             vec![ChunkChoice {
+                index,
                 delta,
                 ..ChunkChoice::default()
             }],
@@ -295,19 +332,24 @@ fn chunks(fields: &Fields, outputs: &[Output]) -> Vec<Event> {
     };
 
     for output in outputs {
-        if let Some(delta) = delta_of(output, fields.include_reasoning) {
+        if let Some(delta) = delta_of(output, fields.include_reasoning, fields.parallel_tool_calls)
+        {
             if merged {
-                pending.extend(delta);
+                pending.entry(current_choice).or_default().extend(delta);
             } else {
-                emit(&mut events, delta);
+                emit(&mut events, current_choice, delta);
             }
             continue;
         }
         match output {
+            Output::Choice(idx) => {
+                current_choice = *idx;
+            }
             Output::Prompt { token_ids, .. } => {
                 let mut chunk = ChatCompletionChunk::new(
                     fields,
                     vec![ChunkChoice {
+                        index: current_choice,
                         delta: ChoiceDelta {
                             role: Some("assistant"),
                             ..ChoiceDelta::default()
@@ -326,10 +368,12 @@ fn chunks(fields: &Fields, outputs: &[Output]) -> Vec<Event> {
                 reasoning,
                 ..
             } => {
+                let entry = pending.entry(current_choice).or_default();
                 if let Some(chunk) = tokens_chunk(
                     fields,
+                    current_choice,
                     merged,
-                    &mut pending,
+                    entry,
                     ids,
                     logprobs.as_deref(),
                     *reasoning,
@@ -344,14 +388,20 @@ fn chunks(fields: &Fields, outputs: &[Output]) -> Vec<Event> {
                 ..
             } => {
                 // What the end flushed after the last tokens goes before the finish.
-                let delta = std::mem::take(&mut pending);
+                let delta = pending.remove(&current_choice).unwrap_or_default();
                 if !delta.is_empty() {
-                    emit(&mut events, delta);
+                    emit(&mut events, current_choice, delta);
                 }
+                let effective_calls = if fields.parallel_tool_calls {
+                    *tool_calls
+                } else {
+                    (*tool_calls).min(1)
+                };
                 events.push(Event::Chunk(ChatCompletionChunk::new(
                     fields,
                     vec![ChunkChoice {
-                        finish_reason: Some(finish_reason(reason, *tool_calls)),
+                        index: current_choice,
+                        finish_reason: Some(finish_reason(reason, effective_calls)),
                         stop_reason: stop.as_ref().map(stop_reason),
                         ..ChunkChoice::default()
                     }],
@@ -367,10 +417,7 @@ fn chunks(fields: &Fields, outputs: &[Output]) -> Vec<Event> {
                 events.push(Event::Done);
             }
             Output::Failed(failed) => events.push(Event::Failed(failed.clone())),
-            // A chat completion is one choice and has no record or media; text left empty adds
-            // nothing.
-            Output::Choice(_)
-            | Output::Text(_)
+            Output::Text(_)
             | Output::Reasoning(_)
             | Output::ToolCall { .. }
             | Output::Arguments { .. }
@@ -382,58 +429,96 @@ fn chunks(fields: &Fields, outputs: &[Output]) -> Vec<Event> {
     events
 }
 
-/// Accumulated fields of a non-streaming chat completion gathered across all `Output`s.
+/// Accumulated fields of one choice in a non-streaming chat completion.
 #[derive(Default)]
-struct GatheredChat<'a> {
+struct GatheredChoice<'a> {
     text: String,
     reasoning: String,
     calls: Vec<ChatCompletionMessageToolCall>,
-    prompt_token_ids: Vec<u32>,
-    prompt_logprobs: Option<Vec<Vec<Logprob>>>,
     token_ids: Vec<u32>,
     positions: Option<Vec<Vec<Logprob>>>,
+    saw_hidden_reasoning_tokens: bool,
     finished: Option<(&'a str, &'a Option<hlse::handler::Stop>, u32)>,
+}
+
+/// Accumulated non-streaming chat completion across all `n` choices.
+#[derive(Default)]
+struct GatheredChat<'a> {
+    choices: BTreeMap<u32, GatheredChoice<'a>>,
+    prompt_token_ids: Vec<u32>,
+    prompt_logprobs: Option<Vec<Vec<Logprob>>>,
     usage: Option<&'a hlse::handler::Usage>,
 }
 
 impl<'a> GatheredChat<'a> {
-    fn collect(outputs: &'a [Output]) -> Result<Self, &'a Failure> {
+    fn collect(outputs: &'a [Output], fields: &Fields) -> Result<Self, &'a Failure> {
         let mut g = Self::default();
+        let mut current: u32 = 0;
         for output in outputs {
             match output {
+                Output::Choice(idx) => current = *idx,
                 Output::Prompt {
                     token_ids,
                     logprobs,
                     ..
                 } => {
-                    g.prompt_token_ids.clone_from(token_ids);
-                    g.prompt_logprobs.clone_from(logprobs);
+                    if g.prompt_token_ids.is_empty() {
+                        g.prompt_token_ids.clone_from(token_ids);
+                    }
+                    if g.prompt_logprobs.is_none() {
+                        g.prompt_logprobs.clone_from(logprobs);
+                    }
+                    g.choices.entry(current).or_default();
                 }
-                Output::Text(delta) => g.text.push_str(delta),
-                Output::Reasoning(delta) => g.reasoning.push_str(delta),
-                Output::ToolCall { id, name, .. } => g.calls.push(ChatCompletionMessageToolCall {
-                    id: id.clone(),
-                    kind: "function",
-                    function: Function {
-                        name: name.clone(),
-                        arguments: Some(String::new()),
-                    },
-                }),
+                Output::Text(delta) => g.choices.entry(current).or_default().text.push_str(delta),
+                Output::Reasoning(delta) => g
+                    .choices
+                    .entry(current)
+                    .or_default()
+                    .reasoning
+                    .push_str(delta),
+                Output::ToolCall { index, id, name } => {
+                    if fields.parallel_tool_calls || *index == 0 {
+                        g.choices.entry(current).or_default().calls.push(
+                            ChatCompletionMessageToolCall {
+                                id: id.clone(),
+                                kind: "function",
+                                function: Function {
+                                    name: name.clone(),
+                                    arguments: Some(String::new()),
+                                },
+                            },
+                        );
+                    }
+                }
                 Output::Arguments { index, text } => {
-                    if let Some(call) = usize::try_from(*index)
-                        .ok()
-                        .and_then(|index| g.calls.get_mut(index))
+                    if (fields.parallel_tool_calls || *index == 0)
+                        && let Some(choice) = g.choices.get_mut(&current)
+                        && let Some(call) = usize::try_from(*index)
+                            .ok()
+                            .and_then(|idx| choice.calls.get_mut(idx))
                         && let Some(arguments) = call.function.arguments.as_mut()
                     {
                         arguments.push_str(text);
                     }
                 }
-                Output::Tokens { ids, logprobs, .. } => {
-                    g.token_ids.extend_from_slice(ids);
-                    if let Some(logprobs) = logprobs {
-                        g.positions
-                            .get_or_insert_with(Vec::new)
-                            .extend(logprobs.iter().cloned());
+                Output::Tokens {
+                    ids,
+                    logprobs,
+                    reasoning,
+                    ..
+                } => {
+                    let choice = g.choices.entry(current).or_default();
+                    if fields.include_reasoning || !*reasoning {
+                        choice.token_ids.extend_from_slice(ids);
+                        if let Some(logprobs) = logprobs {
+                            choice
+                                .positions
+                                .get_or_insert_with(Vec::new)
+                                .extend(logprobs.iter().cloned());
+                        }
+                    } else {
+                        choice.saw_hidden_reasoning_tokens = true;
                     }
                 }
                 Output::Finished {
@@ -441,10 +526,18 @@ impl<'a> GatheredChat<'a> {
                     stop,
                     tool_calls,
                     ..
-                } => g.finished = Some((reason, stop, *tool_calls)),
+                } => {
+                    let effective = if fields.parallel_tool_calls {
+                        *tool_calls
+                    } else {
+                        (*tool_calls).min(1)
+                    };
+                    g.choices.entry(current).or_default().finished =
+                        Some((reason, stop, effective));
+                }
                 Output::Done(total) => g.usage = Some(total),
                 Output::Failed(failed) => return Err(failed),
-                Output::Choice(_) | Output::Job(_) | Output::Media { .. } | Output::Idle => {}
+                Output::Job(_) | Output::Media { .. } | Output::Idle => {}
             }
         }
         Ok(g)
@@ -453,33 +546,26 @@ impl<'a> GatheredChat<'a> {
 
 /// The one document of a response that does not stream, from every output of its request.
 fn completion(fields: &Fields, outputs: &[Output]) -> http::Response {
-    let g = match GatheredChat::collect(outputs) {
+    let g = match GatheredChat::collect(outputs, fields) {
         Ok(gathered) => gathered,
         Err(failed) => return failure(failed),
     };
 
-    let (Some((reason, stop, tool_calls)), Some(usage)) = (g.finished, g.usage) else {
+    let Some(usage) = g.usage else {
         return failure(&refusal(
             500,
             "server_error",
             "the chat completion ended before its terminal output",
         ));
     };
+    if g.choices.is_empty() {
+        return failure(&refusal(
+            500,
+            "server_error",
+            "the chat completion ended before its terminal output",
+        ));
+    }
 
-    // Token metadata covers every generated token: with reasoning hidden, a message that has
-    // reasoning lists none of it rather than expose the reasoning's tokens.
-    let shown = fields.include_reasoning || g.reasoning.is_empty();
-    let logprobs = match (fields.logprobs && shown, g.positions) {
-        (false, _) => None,
-        (true, Some(positions)) => Some(content(&positions, fields)),
-        (true, None) => {
-            return failure(&refusal(
-                500,
-                "server_error",
-                "the chat completion asked for logprobs and generation returned none",
-            ));
-        }
-    };
     let prompt_logprobs = match (fields.prompt_logprobs, g.prompt_logprobs) {
         (false, _) => None,
         (true, Some(positions)) => Some(prompt_maps(&positions)),
@@ -492,25 +578,57 @@ fn completion(fields: &Fields, outputs: &[Output]) -> http::Response {
         }
     };
 
-    let document = ChatCompletion {
-        id: fields.id.clone(),
-        object: "chat.completion",
-        created: fields.created,
-        model: fields.model.clone(),
-        choices: vec![Choice {
-            index: 0,
+    let mut choices = Vec::with_capacity(g.choices.len());
+    for (index, ch) in g.choices {
+        let Some((reason, stop, tool_calls)) = ch.finished else {
+            return failure(&refusal(
+                500,
+                "server_error",
+                "the chat completion ended before its terminal output",
+            ));
+        };
+
+        // Visible tokens always keep their logprobs even when `include_reasoning` is false;
+        // only reasoning-tagged `Output::Tokens` are excluded.
+        let logprobs = match (fields.logprobs, ch.positions) {
+            (false, _) => None,
+            (true, Some(positions)) => Some(content(&positions, fields)),
+            (true, None) if ch.saw_hidden_reasoning_tokens || ch.token_ids.is_empty() => {
+                Some(ChoiceLogprobs {
+                    content: Some(Vec::new()),
+                })
+            }
+            (true, None) => {
+                return failure(&refusal(
+                    500,
+                    "server_error",
+                    "the chat completion asked for logprobs and generation returned none",
+                ));
+            }
+        };
+
+        choices.push(Choice {
+            index,
             message: ChatCompletionMessage {
                 role: "assistant",
-                content: Some(g.text).filter(|text| !text.is_empty()),
-                tool_calls: Some(g.calls).filter(|calls| !calls.is_empty()),
-                reasoning: Some(g.reasoning)
+                content: Some(ch.text).filter(|text| !text.is_empty()),
+                tool_calls: Some(ch.calls).filter(|calls| !calls.is_empty()),
+                reasoning: Some(ch.reasoning)
                     .filter(|text| fields.include_reasoning && !text.is_empty()),
             },
             logprobs,
             finish_reason: Some(finish_reason(reason, tool_calls)),
             stop_reason: stop.as_ref().map(stop_reason),
-            token_ids: (fields.return_token_ids && shown).then_some(g.token_ids),
-        }],
+            token_ids: fields.return_token_ids.then_some(ch.token_ids),
+        });
+    }
+
+    let document = ChatCompletion {
+        id: fields.id.clone(),
+        object: "chat.completion",
+        created: fields.created,
+        model: fields.model.clone(),
+        choices,
         usage: Some(CompletionUsage::of(usage)),
         prompt_logprobs,
         prompt_token_ids: fields.return_token_ids.then_some(g.prompt_token_ids),
@@ -743,7 +861,7 @@ struct Choice {
 #[derive(Serialize)]
 struct ChatCompletionMessage {
     role: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Required by the OpenAI schema (`string | null`): always serialized, `null` when absent.
     content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_calls: Option<Vec<ChatCompletionMessageToolCall>>,
@@ -1214,5 +1332,356 @@ mod tests {
             req.extras()
         );
         assert!(!req.state().is_empty());
+    }
+
+    #[test]
+    fn unknown_fields_and_invalid_stream_options_are_refused_with_400() {
+        let served = vec!["qwen3-test".to_owned()];
+        let post = |body: Value| {
+            ChatCompletions.accept_http_with(
+                &http::Request::new(
+                    "POST",
+                    "/v1/chat/completions",
+                    Vec::new(),
+                    body.to_string().into_bytes(),
+                ),
+                &served,
+                1_700_000_000_000_000_000,
+            )
+        };
+
+        // Unknown field is strictly rejected (never silently swallowed with 200).
+        let unknown = post(serde_json::json!({
+            "model": "qwen3-test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "unknown_bogus_field": 123,
+        }))
+        .expect_err("unknown field must be refused");
+        assert_eq!(unknown.status(), 400);
+
+        // `stream_options` without `stream: true` is rejected.
+        let bad_stream_opts = post(serde_json::json!({
+            "model": "qwen3-test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream_options": {"include_usage": true},
+        }))
+        .expect_err("stream_options without stream=true must be refused");
+        assert_eq!(bad_stream_opts.status(), 400);
+
+        // `top_logprobs` with `logprobs: false` is rejected.
+        let bad_lp = post(serde_json::json!({
+            "model": "qwen3-test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "logprobs": false,
+            "top_logprobs": 3,
+        }))
+        .expect_err("top_logprobs with logprobs=false must be refused");
+        assert_eq!(bad_lp.status(), 400);
+    }
+
+    #[test]
+    fn chat_accepts_n_constraints_truncation_and_negative_one_top_logprobs() {
+        let served = vec!["qwen3-test".to_owned()];
+        let post = |body: Value| {
+            ChatCompletions
+                .accept_http_with(
+                    &http::Request::new(
+                        "POST",
+                        "/v1/chat/completions",
+                        Vec::new(),
+                        body.to_string().into_bytes(),
+                    ),
+                    &served,
+                    1_700_000_000_000_000_000,
+                )
+                .expect("accept")
+        };
+
+        // `n: 2`, `top_logprobs: -1` (must stay u32::MAX, NOT 0), `truncate_prompt_tokens`,
+        // `response_format: json_schema`.
+        let req = post(serde_json::json!({
+            "model": "qwen3-test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "n": 2,
+            "logprobs": true,
+            "top_logprobs": -1,
+            "truncate_prompt_tokens": 512,
+            "truncation_side": "left",
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "ans",
+                    "schema": {"type": "object", "properties": {"x": {"type": "integer"}}}
+                }
+            }
+        }));
+        let Some(hlse::request::Action::Generate(generate)) = req.action() else {
+            panic!("expected Generate");
+        };
+        assert_eq!(generate.params.n, 2);
+        assert_eq!(generate.params.logprobs, Some(u32::MAX));
+        assert_eq!(
+            generate.params.truncate_prompt_tokens,
+            Some(hlse::request::Truncation::Tokens(512))
+        );
+        assert_eq!(
+            generate.params.truncation_side,
+            Some(hlse::request::TruncationSide::Left)
+        );
+        assert!(matches!(
+            generate.params.constraint,
+            Some(hlse::request::Constraint::JsonSchema(_))
+        ));
+        let fields = Fields::read(&req).unwrap();
+        assert!(fields.logprobs);
+        assert_eq!(fields.top_logprobs, u32::MAX);
+        assert_eq!(fields.n, 2);
+
+        // `tool_choice: "required"` with `parallel_tool_calls: false` lowers to ToolCall constraint.
+        let tc = post(serde_json::json!({
+            "model": "qwen3-test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}],
+            "tool_choice": "required",
+            "parallel_tool_calls": false,
+        }));
+        let Some(hlse::request::Action::Generate(generate)) = tc.action() else {
+            panic!("expected Generate");
+        };
+        assert_eq!(
+            generate.params.constraint,
+            Some(hlse::request::Constraint::ToolCall {
+                name: None,
+                parallel: false,
+            })
+        );
+    }
+
+    #[test]
+    fn chat_n_choices_include_reasoning_false_logprobs_and_explicit_null_content() {
+        let served = vec!["qwen3-test".to_owned()];
+        let body = serde_json::json!({
+            "model": "qwen3-test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "n": 2,
+            "logprobs": true,
+            "top_logprobs": 1,
+            "include_reasoning": false,
+            "return_token_ids": true,
+        });
+        let req = ChatCompletions
+            .accept_http_with(
+                &http::Request::new(
+                    "POST",
+                    "/v1/chat/completions",
+                    Vec::new(),
+                    body.to_string().into_bytes(),
+                ),
+                &served,
+                1_700_000_000_000_000_000,
+            )
+            .expect("accept");
+
+        let usage = Usage {
+            prompt_tokens: 3,
+            completion_tokens: 4,
+            cached_tokens: 0,
+        };
+        let lp = |id: u32, tok: &str| {
+            vec![Logprob {
+                token_id: id,
+                token: tok.to_owned(),
+                logprob: -0.1,
+                rank: 1,
+            }]
+        };
+        let outputs = vec![
+            Output::Choice(0),
+            Output::Reasoning("hidden thought".to_owned()),
+            Output::Tokens {
+                ids: vec![10],
+                logprobs: Some(vec![lp(10, "thought")]),
+                reasoning: true,
+                offset: 0,
+            },
+            Output::Text("visible".to_owned()),
+            Output::Tokens {
+                ids: vec![11],
+                logprobs: Some(vec![lp(11, "visible")]),
+                reasoning: false,
+                offset: 7,
+            },
+            Output::Finished {
+                reason: "stop".to_owned(),
+                stop: None,
+                tool_calls: 0,
+                usage: usage.clone(),
+            },
+            Output::Choice(1),
+            Output::ToolCall {
+                index: 0,
+                id: "call_1".to_owned(),
+                name: "ping".to_owned(),
+            },
+            Output::Arguments {
+                index: 0,
+                text: "{}".to_owned(),
+            },
+            Output::Tokens {
+                ids: vec![12],
+                logprobs: Some(vec![lp(12, "ping")]),
+                reasoning: false,
+                offset: 0,
+            },
+            Output::Finished {
+                reason: "stop".to_owned(),
+                stop: None,
+                tool_calls: 1,
+                usage: usage.clone(),
+            },
+            Output::Done(usage),
+        ];
+
+        let resp = ChatCompletions.respond(&req, &outputs);
+        let doc = http_json_body(&resp.bytes);
+        let choices = doc["choices"].as_array().unwrap();
+        assert_eq!(choices.len(), 2);
+
+        // Choice 0: reasoning hidden, visible content AND its logprobs + token_ids preserved!
+        assert_eq!(choices[0]["message"]["content"], "visible");
+        assert!(choices[0]["message"].get("reasoning").is_none());
+        let lp_content = choices[0]["logprobs"]["content"].as_array().unwrap();
+        assert_eq!(lp_content.len(), 1);
+        assert_eq!(lp_content[0]["token"], "visible");
+        assert_eq!(choices[0]["token_ids"], serde_json::json!([11]));
+
+        // Choice 1: tool-call-only message explicitly serializes `"content": null`.
+        let msg1 = choices[1]["message"].as_object().unwrap();
+        assert!(msg1.contains_key("content"), "content key must exist");
+        assert!(msg1["content"].is_null());
+        assert_eq!(choices[1]["finish_reason"], "tool_calls");
+    }
+
+    #[test]
+    fn stop_token_ids_never_leaks_stop_text_or_post_stop_tokens_and_logprobs() {
+        let served = vec!["qwen3-test".to_owned()];
+        let lp = |id: u32, tok: &str| {
+            vec![Logprob {
+                token_id: id,
+                token: tok.to_owned(),
+                logprob: -0.2,
+                rank: 1,
+            }]
+        };
+
+        // 1. Streaming: stop_token_ids=99 in a multi-token step [10("ok"), 99("<STOP>"), 11("leak")]
+        let body = serde_json::json!({
+            "model": "qwen3-test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true,
+            "stop_token_ids": [99],
+            "logprobs": true,
+            "return_token_ids": true,
+        });
+        let mut req = ChatCompletions
+            .accept_http_with(
+                &http::Request::new(
+                    "POST",
+                    "/v1/chat/completions",
+                    Vec::new(),
+                    body.to_string().into_bytes(),
+                ),
+                &served,
+                1_700_000_000_000_000_000,
+            )
+            .expect("accept");
+        step(&mut req, &[]);
+
+        let s1 = step(
+            &mut req,
+            &[
+                Output::Text("ok<STOP>leak".to_owned()),
+                Output::Tokens {
+                    ids: vec![10, 99, 11],
+                    logprobs: Some(vec![lp(10, "ok"), lp(99, "<STOP>"), lp(11, "leak")]),
+                    reasoning: false,
+                    offset: 0,
+                },
+            ],
+        );
+        assert!(s1.finished, "must stop immediately on stop_token_ids");
+        let wire = String::from_utf8(s1.bytes).unwrap();
+        assert!(wire.contains("\"content\":\"ok\""), "{wire}");
+        assert!(!wire.contains("<STOP>"), "stop token text leaked: {wire}");
+        assert!(!wire.contains("leak"), "post-stop text leaked: {wire}");
+        assert!(
+            wire.contains("\"token_ids\":[10]"),
+            "extra token_ids leaked: {wire}"
+        );
+        assert!(wire.contains("\"stop_reason\":99"), "{wire}");
+
+        // 2. Document mode: stop string trims out-of-bounds token_ids and logprobs.
+        let doc_body = serde_json::json!({
+            "model": "qwen3-test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stop": ["END"],
+            "logprobs": true,
+            "return_token_ids": true,
+        });
+        let mut doc_req = ChatCompletions
+            .accept_http_with(
+                &http::Request::new(
+                    "POST",
+                    "/v1/chat/completions",
+                    Vec::new(),
+                    doc_body.to_string().into_bytes(),
+                ),
+                &served,
+                1_700_000_000_000_000_000,
+            )
+            .expect("accept");
+        let done = step(
+            &mut doc_req,
+            &[
+                Output::Text("hi END tail".to_owned()),
+                Output::Tokens {
+                    ids: vec![1, 2, 3],
+                    logprobs: Some(vec![lp(1, "hi "), lp(2, "END"), lp(3, " tail")]),
+                    reasoning: false,
+                    offset: 0,
+                },
+            ],
+        );
+        assert!(done.finished);
+        let doc = http_json_body(&done.bytes);
+        assert_eq!(doc["choices"][0]["message"]["content"], "hi ");
+        assert_eq!(doc["choices"][0]["token_ids"], serde_json::json!([1]));
+        let lps = doc["choices"][0]["logprobs"]["content"].as_array().unwrap();
+        assert_eq!(lps.len(), 1);
+        assert_eq!(lps[0]["token"], "hi ");
+    }
+
+    #[test]
+    fn error_types_map_http_status_codes_accurately() {
+        let check = |status: u16, expected_type: &str| {
+            let resp = failure(&Failure {
+                status,
+                code: "test".to_owned(),
+                message: "msg".to_owned(),
+                param: None,
+            });
+            let body: Value = serde_json::from_slice(resp.bytes()).unwrap();
+            assert_eq!(body["error"]["type"], expected_type, "status={status}");
+        };
+        check(400, "invalid_request_error");
+        check(401, "authentication_error");
+        check(403, "permission_error");
+        check(404, "not_found_error");
+        check(405, "method_not_allowed_error");
+        check(409, "conflict_error");
+        check(429, "rate_limit_error");
+        check(500, "server_error");
+        check(503, "service_unavailable_error");
+        check(504, "timeout");
     }
 }

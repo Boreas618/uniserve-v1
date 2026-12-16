@@ -14,10 +14,16 @@ pub fn failure(failure: &Failure) -> http::Response {
 /// OpenAI's documents name them.
 pub(crate) fn document(failure: &Failure) -> Vec<u8> {
     let kind = match failure.status {
+        401 => "authentication_error",
+        403 => "permission_error",
+        404 => "not_found_error",
+        405 => "method_not_allowed_error",
         409 => "conflict_error",
-        500 => "server_error",
+        413 => "request_too_large_error",
+        429 => "rate_limit_error",
         503 => "service_unavailable_error",
         504 => "timeout",
+        status if status >= 500 => "server_error",
         _ => "invalid_request_error",
     };
     let document = json!({

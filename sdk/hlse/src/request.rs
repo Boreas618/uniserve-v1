@@ -246,6 +246,37 @@ pub struct SamplingParams {
     /// The side a prompt is cut from; `None` for the side the checkpoint's tokenizer states
     /// (`tokenizer_config.json`), else the right.
     pub truncation_side: Option<TruncationSide>,
+    /// Token identifiers whose generation stops the choice once `min_tokens` are generated.
+    #[serde(default)]
+    pub stop_token_ids: Vec<u32>,
+    /// Whether a matched stop string or stop token is kept in the returned text and token list.
+    #[serde(default)]
+    pub include_stop_str_in_output: bool,
+    /// Structured / constrained decoding constraint enforced at every sampling step.
+    #[serde(default)]
+    pub constraint: Option<Constraint>,
+}
+
+/// Constrained decoding specification enforced via per-step vocabulary logit masking.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Constraint {
+    /// Any RFC 8259 JSON object (`response_format: {"type": "json_object"}`).
+    JsonObject,
+    /// JSON value conforming to a JSON Schema (`response_format: {"type": "json_schema"}` or
+    /// `structured_outputs.json`), serialized as canonical JSON text.
+    JsonSchema(String),
+    /// Byte-level regular expression (`structured_outputs.regex`).
+    Regex(String),
+    /// Exact literal choice alternation (`structured_outputs.choice`).
+    Choice(Vec<String>),
+    /// Required tool call(s) constrained to the model's tool-call format and declared tool
+    /// schemas (`tool_choice: "required"` or a specific named function).
+    ToolCall {
+        /// Specific function name when `tool_choice` names one; `None` for `"required"`.
+        name: Option<String>,
+        /// Whether multiple tool calls may be emitted in one turn (`parallel_tool_calls`).
+        parallel: bool,
+    },
 }
 
 impl Default for SamplingParams {
@@ -273,6 +304,9 @@ impl Default for SamplingParams {
             skip_special_tokens: true,
             truncate_prompt_tokens: None,
             truncation_side: None,
+            stop_token_ids: Vec::new(),
+            include_stop_str_in_output: false,
+            constraint: None,
         }
     }
 }

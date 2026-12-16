@@ -349,6 +349,19 @@ impl ChatEngine {
                 trace,
             )?;
 
+            // Compile any structured/tool-call decoding constraint into a byte-level CFG
+            // (wrapping with the model's reasoning delimiters when chat reasoning is active).
+            let mut prompt_sampling = sampling.clone();
+            if let Some(constraint) = &params.constraint {
+                prompt_sampling.grammar = Some(self.compile_constraint(
+                    modules,
+                    constraint,
+                    tokens.tools.as_deref(),
+                    tokens.reasoning,
+                    tokens.message,
+                )?);
+            }
+
             // An image takes the rows its encoder fills, which count toward the context.
             let image_tokens: u32 = tokens
                 .multimodal_inputs
@@ -367,7 +380,7 @@ impl ChatEngine {
             for sample in 0..params.n {
                 // A stated seed seeds sample `j` with `seed + j`, as vLLM seeds the samples of
                 // one prompt; each sample of a request that states none draws its own.
-                let mut sampling = sampling.clone();
+                let mut sampling = prompt_sampling.clone();
                 if sample > 0 {
                     sampling.seed = Some(params.seed.map_or_else(next_random_seed, |seed| {
                         seed.wrapping_add(u64::from(sample))
@@ -419,6 +432,32 @@ impl ChatEngine {
             RequestPrompt::Chat(messages) => {
                 let (token_ids, multimodal_inputs, reasoning) =
                     self.build_prompt(modules, messages, isolation_key, trace)?;
+                let orig_len = token_ids.len();
+                let token_ids = if params.truncate_prompt_tokens.is_some() {
+                    let truncated = truncate_prompt(
+                        token_ids,
+                        params.truncate_prompt_tokens,
+                        params.truncation_side,
+                        self.truncation_side,
+                        max_model_len,
+                    )?;
+                    if !multimodal_inputs.images.is_empty() && truncated.len() < orig_len {
+                        return Err(invalid_request(
+                            Some("truncate_prompt_tokens"),
+                            "truncate_prompt_tokens cannot truncate multimodal prompts containing \
+                             images",
+                        ));
+                    }
+                    if truncated.is_empty() {
+                        return Err(invalid_request(
+                            Some("messages"),
+                            "truncated chat prompt is empty",
+                        ));
+                    }
+                    truncated
+                } else {
+                    token_ids
+                };
                 return Ok(PromptTokens {
                     token_ids,
                     multimodal_inputs,
@@ -693,6 +732,7 @@ impl ChatEngine {
         // 3. Parse reasoning (`<think>...</think>`) and tool calls (`<tool_call>...</tool_call>`).
         let mut tool_calls: u32 = 0;
         let mut has_reasoning = false;
+        let mut has_visible = false;
 
         let parsed = self.parse_message(
             completed.modules,
@@ -709,9 +749,11 @@ impl ChatEngine {
                     outputs.push(Output::Reasoning(message.reasoning));
                 }
                 if !message.content.is_empty() {
+                    has_visible = true;
                     outputs.push(Output::Text(message.content));
                 }
                 for (name, arguments) in message.tool_calls {
+                    has_visible = true;
                     let index = tool_calls;
                     tool_calls = tool_calls.saturating_add(1);
                     outputs.push(Output::ToolCall {
@@ -738,6 +780,9 @@ impl ChatEngine {
         }
 
         // 4. Generated tokens & per-position logprobs.
+        // When a chat completion has both reasoning and visible content/tool calls, split the
+        // reasoning prefix from the visible tail so `include_reasoning=false` keeps the visible
+        // tokens and logprobs intact instead of dropping all generated tokens.
         let token_logprobs = completed.return_logprobs.then(|| {
             completed
                 .token_logprobs
@@ -745,12 +790,58 @@ impl ChatEngine {
                 .map(|candidates| self.decode_candidates(candidates, by_id))
                 .collect::<Vec<_>>()
         });
-        outputs.push(Output::Tokens {
-            ids: completed.tokens.to_vec(),
-            logprobs: token_logprobs,
-            reasoning: has_reasoning,
-            offset,
-        });
+        let reasoning_split = if has_reasoning && has_visible {
+            self.find_reasoning_end_token(
+                completed.modules.or(fallback),
+                completed.tokens,
+                completed.skip_special_tokens,
+                completed.delimiters,
+            )
+        } else {
+            None
+        };
+        if let Some(split_at) = reasoning_split
+            && split_at > 0
+            && split_at < completed.tokens.len()
+        {
+            let (reasoning_lp, visible_lp) = match token_logprobs {
+                Some(mut all) => {
+                    let tail = if split_at < all.len() {
+                        all.split_off(split_at)
+                    } else {
+                        Vec::new()
+                    };
+                    (Some(all), Some(tail))
+                }
+                None => (None, None),
+            };
+            let reasoning_chars = reasoning_lp.as_ref().map_or(0, |rows| {
+                let names: Vec<String> = rows
+                    .iter()
+                    .filter_map(|row| row.first().map(|c| c.token.clone()))
+                    .collect();
+                chars(&names)
+            });
+            outputs.push(Output::Tokens {
+                ids: completed.tokens[..split_at].to_vec(),
+                logprobs: reasoning_lp,
+                reasoning: true,
+                offset,
+            });
+            outputs.push(Output::Tokens {
+                ids: completed.tokens[split_at..].to_vec(),
+                logprobs: visible_lp,
+                reasoning: false,
+                offset: offset.saturating_add(reasoning_chars),
+            });
+        } else {
+            outputs.push(Output::Tokens {
+                ids: completed.tokens.to_vec(),
+                logprobs: token_logprobs,
+                reasoning: has_reasoning && !has_visible,
+                offset,
+            });
+        }
 
         // 5. Terminal finish reason, stop reason, tool call count, and token usage.
         let ended = Ended {
@@ -827,6 +918,8 @@ impl ChatEngine {
             bad_words_ids.extend(extra);
         }
 
+        let stop_token_ids = self.vocabulary_ids(&params.stop_token_ids, "stop_token_ids")?;
+
         let sampling = SamplingParams {
             temperature: params.temperature,
             top_k: params.top_k,
@@ -846,6 +939,8 @@ impl ChatEngine {
             n_prompt_logprobs,
             bad_words_ids,
             allowed_token_ids: params.allowed_token_ids.clone(),
+            stop_token_ids,
+            include_stop_str_in_output: params.include_stop_str_in_output,
             ..SamplingParams::default()
         };
 
@@ -853,6 +948,162 @@ impl ChatEngine {
             .validate()
             .map_err(|err| invalid_request(None, err.to_string()))?;
         Ok(sampling)
+    }
+
+    /// Compiles a request [`hlse::request::Constraint`] into a serialized byte-level
+    /// [`crate::grammar::Grammar`] ready for `proto::request::SamplingParams::grammar`.
+    fn compile_constraint(
+        &self,
+        modules: &Modules,
+        constraint: &hlse::request::Constraint,
+        tools_json: Option<&str>,
+        starts_in_reasoning: bool,
+        is_chat_message: bool,
+    ) -> Result<Vec<u8>, Failure> {
+        use hlse::request::Constraint;
+
+        let formats = if is_chat_message {
+            self.processors
+                .formats(modules)
+                .map_err(|err| invalid_request(None, err))?
+        } else {
+            None
+        };
+
+        let (param, base_grammar) = match constraint {
+            Constraint::JsonObject => (
+                "response_format",
+                crate::grammar::compile_json_object()
+                    .map_err(|e| invalid_request(Some("response_format"), e.to_string()))?,
+            ),
+            Constraint::JsonSchema(raw) => {
+                let schema: Value = serde_json::from_str(raw).map_err(|e| {
+                    invalid_request(
+                        Some("response_format"),
+                        format!("invalid JSON Schema document: {e}"),
+                    )
+                })?;
+                (
+                    "response_format",
+                    crate::grammar::compile_json_schema(&schema)
+                        .map_err(|e| invalid_request(Some("response_format"), e.to_string()))?,
+                )
+            }
+            Constraint::Regex(pattern) => (
+                "structured_outputs",
+                crate::grammar::compile_regex(pattern)
+                    .map_err(|e| invalid_request(Some("structured_outputs"), e.to_string()))?,
+            ),
+            Constraint::Choice(choices) => (
+                "structured_outputs",
+                crate::grammar::compile_choice(choices)
+                    .map_err(|e| invalid_request(Some("structured_outputs"), e.to_string()))?,
+            ),
+            Constraint::ToolCall { name, parallel } => {
+                let raw_tools = tools_json.ok_or_else(|| {
+                    invalid_request(
+                        Some("tool_choice"),
+                        "`tool_choice` constraint requires non-empty `tools`",
+                    )
+                })?;
+                let tools = crate::grammar::parse_tools_json(raw_tools)
+                    .map_err(|e| invalid_request(Some("tools"), e.to_string()))?;
+                let fmt_name = formats
+                    .as_ref()
+                    .and_then(|f| f.tool_calls.as_deref())
+                    .ok_or_else(|| {
+                        invalid_request(
+                            Some("tool_choice"),
+                            "this model declares no tool call format for constrained tool calling",
+                        )
+                    })?;
+                let format =
+                    crate::grammar::ToolCallFormat::from_name(fmt_name).ok_or_else(|| {
+                        invalid_request(
+                            Some("tool_choice"),
+                            format!("unsupported tool call format `{fmt_name}`"),
+                        )
+                    })?;
+                let choice = match name {
+                    Some(name) => crate::grammar::ToolChoiceConstraint::Named {
+                        name: name.clone(),
+                        parallel: *parallel,
+                    },
+                    None => crate::grammar::ToolChoiceConstraint::Required {
+                        parallel: *parallel,
+                    },
+                };
+                (
+                    "tool_choice",
+                    crate::grammar::compile_tool_call(format, &tools, &choice)
+                        .map_err(|e| invalid_request(Some("tool_choice"), e.to_string()))?,
+                )
+            }
+        };
+
+        let grammar = if let Some((open, close)) = formats.and_then(|f| f.reasoning)
+            && is_chat_message
+        {
+            base_grammar
+                .with_reasoning_prefix(&open, &close, starts_in_reasoning)
+                .map_err(|e| invalid_request(Some(param), e.to_string()))?
+        } else {
+            base_grammar
+        };
+
+        rmp_serde::to_vec(&grammar).map_err(|err| {
+            invalid_request(
+                Some(param),
+                format!("failed to serialize compiled grammar: {err}"),
+            )
+        })
+    }
+
+    /// Finds the first token index immediately after the model's reasoning closing delimiter
+    /// using binary search in `O(log N)` decodes, so non-streaming `build_outputs` can tag
+    /// reasoning and visible tokens separately.
+    fn find_reasoning_end_token(
+        &self,
+        modules: Option<&Modules>,
+        tokens: &[u32],
+        skip_special_tokens: bool,
+        delimiters: &[u32],
+    ) -> Option<usize> {
+        let close = modules
+            .and_then(|m| self.processors.formats(m).ok().flatten())
+            .and_then(|f| f.reasoning.map(|(_, close)| close))
+            .unwrap_or_else(|| "</think>".to_owned());
+        if close.is_empty() || tokens.is_empty() {
+            return None;
+        }
+        let full = self.decode_tokens(tokens, skip_special_tokens, delimiters);
+        if !full.contains(&close) {
+            return None;
+        }
+        let mut lo = 1usize;
+        let mut hi = tokens.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let prefix = self.decode_tokens(&tokens[..mid], skip_special_tokens, delimiters);
+            if prefix.contains(&close) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        Some(lo)
+    }
+
+    /// Builds a [`crate::grammar::VocabIndex`] byte trie from the loaded tokenizer when present.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn vocab_index(
+        &self,
+        eos_token_ids: &[u32],
+        kept_delimiters: &[u32],
+    ) -> Option<crate::grammar::VocabIndex> {
+        self.tokenizer
+            .as_ref()
+            .map(|tok| tok.vocab_index(eos_token_ids, kept_delimiters))
     }
 
     /// The prompt of the conversation `messages`, which the processor of the generation

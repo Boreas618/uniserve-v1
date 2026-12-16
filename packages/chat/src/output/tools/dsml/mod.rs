@@ -31,7 +31,7 @@ use std::mem::take;
 
 use serde_json::Value;
 
-use super::{ToolCallDelta, ToolParser, ToolParserOutput, text_before};
+use super::{ToolCallDelta, ToolParser, ToolParserOutput, ToolParserState, text_before};
 use crate::output::{Error, Result, ToolCallFormat};
 
 /// The format this module parses.
@@ -302,6 +302,63 @@ impl ToolParser for DsmlToolParser {
         }
         output.push_text(&take(&mut self.buffer));
         Ok(output)
+    }
+
+    fn save_state(&self) -> ToolParserState {
+        ToolParserState::Dsml {
+            buffer: self.buffer.clone(),
+            in_region: self.in_region,
+            stripped_separator: self.stripped_separator,
+            invoke_open: self.invoke_open,
+            parameters: self.parameters,
+            started: self.started,
+        }
+    }
+
+    fn restore_state(&mut self, state: ToolParserState) -> Result<()> {
+        let ToolParserState::Dsml {
+            buffer,
+            in_region,
+            stripped_separator,
+            invoke_open,
+            parameters,
+            started,
+        } = state
+        else {
+            return Err(Error::ToolCallStream {
+                message: "tool parser state does not match dsml format".to_owned(),
+            });
+        };
+        self.buffer = buffer;
+        self.in_region = in_region;
+        self.stripped_separator = stripped_separator;
+        self.invoke_open = invoke_open;
+        self.parameters = parameters;
+        self.started = started;
+        Ok(())
+    }
+
+    fn recover_malformed(&mut self, output: &mut ToolParserOutput) {
+        let was_in_region = self.in_region;
+        let was_stripped = self.stripped_separator;
+        self.in_region = false;
+        self.stripped_separator = false;
+        if self.invoke_open {
+            let closing = if self.parameters == 0 { "{}" } else { "}" };
+            output.push_call(ToolCallDelta {
+                tool_index: self.started.saturating_sub(1),
+                name: None,
+                arguments: closing.to_owned(),
+            });
+            self.invoke_open = false;
+            self.parameters = 0;
+        } else if was_in_region && self.started == 0 {
+            if was_stripped {
+                output.push_text("\n\n");
+            }
+            output.push_text(FORMAT.delimiters().0);
+        }
+        output.push_text(&take(&mut self.buffer));
     }
 }
 

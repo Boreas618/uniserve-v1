@@ -17,8 +17,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::conversation::Tool;
 
-use self::reasoning::{DelimitedReasoningParser, ReasoningDelta};
+use self::reasoning::{DelimitedReasoningParser, ReasoningDelta, ReasoningState};
 use self::tool::ToolStage;
+use self::tools::ToolParserState;
 
 /// A boxed source error.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -84,6 +85,14 @@ pub struct Options {
     pub reasoning: bool,
     /// The callable tools, when tool calls are parsed.
     pub tools: Option<Vec<Tool>>,
+}
+
+/// Compact serializable state of [`Parser`] for O(1) incremental cross-step streaming.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParserState {
+    pub reasoning: Option<ReasoningState>,
+    pub tool_open_call: Option<usize>,
+    pub tool: Option<ToolParserState>,
 }
 
 /// The parsers of one response: its reasoning and tool-call parsers, either of which may be
@@ -161,6 +170,71 @@ impl Parser {
         Ok(events)
     }
 
+    /// Parses one decoded text delta into events, recovering gracefully from malformed tool-call
+    /// syntax by emitting malformed text as visible content instead of failing the request.
+    pub fn push_recovering(&mut self, delta: &str) -> Vec<Event> {
+        let parsed = match self.reasoning.as_mut() {
+            Some(reasoning) => reasoning.push(delta),
+            None => ReasoningDelta {
+                reasoning: None,
+                content: Some(delta.to_owned()),
+            },
+        };
+        self.split_recovering(parsed)
+    }
+
+    /// Releases held-back text at end of generation, recovering gracefully from any incomplete or
+    /// malformed tool call.
+    pub fn finish_recovering(&mut self) -> Vec<Event> {
+        let parsed = self
+            .reasoning
+            .as_mut()
+            .map(DelimitedReasoningParser::finish)
+            .unwrap_or_default();
+        let mut events = self.split_recovering(parsed);
+        if let Some(tools) = self.tools.as_mut() {
+            events.extend(tools.finish_recovering());
+        }
+        events
+    }
+
+    /// Whether the reasoning parser is currently inside the reasoning region.
+    pub fn in_reasoning(&self) -> bool {
+        self.reasoning
+            .as_ref()
+            .is_some_and(DelimitedReasoningParser::in_reasoning)
+    }
+
+    /// Captures compact state for O(1) incremental cross-step continuation.
+    pub fn save_state(&self) -> ParserState {
+        let (tool_open_call, tool) = match &self.tools {
+            Some(stage) => {
+                let (open, state) = stage.save_state();
+                (open, Some(state))
+            }
+            None => (None, None),
+        };
+        ParserState {
+            reasoning: self
+                .reasoning
+                .as_ref()
+                .map(DelimitedReasoningParser::save_state),
+            tool_open_call,
+            tool,
+        }
+    }
+
+    /// Restores parser state saved by [`Self::save_state`].
+    pub fn restore_state(&mut self, state: ParserState) -> Result<()> {
+        if let (Some(reasoning), Some(saved)) = (self.reasoning.as_mut(), state.reasoning) {
+            reasoning.restore_state(saved);
+        }
+        if let (Some(stage), Some(saved)) = (self.tools.as_mut(), state.tool) {
+            stage.restore_state(state.tool_open_call, saved)?;
+        }
+        Ok(())
+    }
+
     /// Emits the reasoning part of `parsed`, then its visible part through the tool stage.
     fn split(&mut self, parsed: ReasoningDelta) -> Result<Vec<Event>> {
         let mut events = Vec::new();
@@ -177,6 +251,24 @@ impl Parser {
             }
         }
         Ok(events)
+    }
+
+    /// Fault-tolerant counterpart of [`Self::split`].
+    fn split_recovering(&mut self, parsed: ReasoningDelta) -> Vec<Event> {
+        let mut events = Vec::new();
+        if let Some(text) = parsed.reasoning.filter(|text| !text.is_empty()) {
+            if let Some(tools) = self.tools.as_mut() {
+                tools.interrupt();
+            }
+            events.push(Event::Reasoning(text));
+        }
+        if let Some(text) = parsed.content.filter(|text| !text.is_empty()) {
+            match self.tools.as_mut() {
+                Some(tools) => events.extend(tools.push_recovering(&text)),
+                None => events.push(Event::Content(text)),
+            }
+        }
+        events
     }
 }
 
@@ -276,6 +368,17 @@ impl ToolCallFormat {
             Self::Xml => "xml",
             Self::ControlJson => "control_json",
             Self::Dsml => "dsml",
+        }
+    }
+
+    /// Parses a format by its canonical [`Self::name`].
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "json" => Some(Self::Json),
+            "xml" => Some(Self::Xml),
+            "control_json" => Some(Self::ControlJson),
+            "dsml" => Some(Self::Dsml),
+            _ => None,
         }
     }
 

@@ -311,3 +311,137 @@ fn a_deployment_that_parses_no_reasoning_streams_it_as_content() {
         "{message}"
     );
 }
+
+/// Incremental delta parsing (`Completion::with_incremental`) streams each chunk in O(1) without
+/// reparsing the prefix and reconstructs the exact same reasoning, content, and tool calls as
+/// whole-text parsing across JSON, XML, ControlJson, and DSML formats.
+#[test]
+fn incremental_delta_parsing_matches_whole_text_across_all_formats() {
+    let tools = json!([{"type": "function", "function": {"name": "get_weather", "parameters": {
+        "type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}}}}])
+        .to_string();
+
+    let cases = [
+        (
+            ToolCallFormat::Json,
+            "plan</think>Checking.\n<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\",\"days\":3}}\n</tool_call>",
+        ),
+        (
+            ToolCallFormat::Xml,
+            "plan</think>Checking.<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>",
+        ),
+        (
+            ToolCallFormat::Dsml,
+            "plan</think>Checking.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"days\" string=\"false\">3</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+        ),
+    ];
+
+    for (fmt, text) in cases {
+        let chat = Chat::new(
+            Formats {
+                tool_calls: Some(fmt),
+                ..FORMATS
+            },
+            Some(TEMPLATE.to_owned()),
+            Some(TOKENIZER_CONFIG.as_bytes()),
+            ChatOptions::default(),
+        )
+        .unwrap();
+
+        let whole = parsed(
+            &chat,
+            &Completion::new(text, true, true).with_tools(Some(tools.clone())),
+        );
+
+        // Stream 3 characters at a time with persisted incremental state.
+        let mut state: Option<Vec<u8>> = None;
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut calls: Vec<(String, String)> = Vec::new();
+        let chars: Vec<char> = text.chars().collect();
+        for (idx, chunk_chars) in chars.chunks(3).enumerate() {
+            let chunk: String = chunk_chars.iter().collect();
+            let finished = (idx + 1) * 3 >= chars.len();
+            let comp = Completion::new(chunk, finished, true)
+                .with_tools(Some(tools.clone()))
+                .with_incremental(state.take());
+            let delta = parsed(&chat, &comp);
+            if let Some(r) = delta["reasoning_content"].as_str() {
+                reasoning.push_str(r);
+            }
+            if let Some(c) = delta["content"].as_str() {
+                content.push_str(c);
+            }
+            for call in delta["tool_calls"].as_array().into_iter().flatten() {
+                let name = call["function"]["name"].as_str();
+                let args = call["function"]["arguments"].as_str().unwrap_or_default();
+                if let Some(name) = name {
+                    calls.push((name.to_owned(), args.to_owned()));
+                } else if let Some((_, existing)) = calls.last_mut() {
+                    existing.push_str(args);
+                }
+            }
+            state = delta["state"].as_array().map(|arr| {
+                arr.iter()
+                    .map(|v| u8::try_from(v.as_u64().unwrap()).unwrap())
+                    .collect()
+            });
+        }
+        assert!(state.is_none(), "finished step must clear state");
+        assert_eq!(reasoning, whole["reasoning_content"].as_str().unwrap());
+        assert_eq!(content, whole["content"].as_str().unwrap());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "get_weather");
+        assert_eq!(
+            calls[0].1,
+            whole["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap()
+        );
+    }
+}
+
+/// Malformed tool-call syntax from a model recovers gracefully as visible content instead of
+/// returning an error (which would crash the HTTP response with 500).
+#[test]
+fn malformed_tool_calls_recover_as_content_instead_of_failing() {
+    let tools = json!([{"type": "function", "function": {"name": "f", "parameters": {
+        "type": "object", "properties": {"x": {"type": "integer"}}}}}])
+    .to_string();
+
+    for (fmt, bad) in [
+        (
+            ToolCallFormat::Json,
+            "hi <tool_call>\n{not valid json}\n</tool_call> tail",
+        ),
+        (
+            ToolCallFormat::Json,
+            "hi <tool_call>\n{\"name\":\"f\",\"arguments\":{unclosed",
+        ),
+        (
+            ToolCallFormat::Xml,
+            "hi <tool_call>\nnot-a-tag\n</tool_call>",
+        ),
+        (
+            ToolCallFormat::Dsml,
+            "hi\n\n<｜DSML｜ calls>\nnot-a-tag\n</｜DSML｜ calls>",
+        ),
+    ] {
+        let chat = Chat::new(
+            Formats {
+                tool_calls: Some(fmt),
+                ..FORMATS
+            },
+            Some(TEMPLATE.to_owned()),
+            Some(TOKENIZER_CONFIG.as_bytes()),
+            ChatOptions::default(),
+        )
+        .unwrap();
+        let comp = Completion::new(bad, true, false).with_tools(Some(tools.clone()));
+        let msg = parsed(&chat, &comp);
+        assert!(
+            msg["content"].as_str().is_some_and(|s| s.contains("hi")),
+            "fmt={fmt:?} must preserve content without 500 crash: {msg}"
+        );
+    }
+}

@@ -162,6 +162,88 @@ impl LoadedTokenizer {
     pub(super) fn max_token_id(&self) -> Option<u32> {
         self.inner.get_vocab(true).into_values().max()
     }
+
+    /// Builds a [`crate::grammar::VocabIndex`] byte trie over this tokenizer's vocabulary for
+    /// constrained decoding, exposing normal tokens and `kept_delimiters` while excluding
+    /// non-delimiter special tokens and registering `eos_token_ids` as grammar terminators.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn vocab_index(
+        &self,
+        eos_token_ids: &[u32],
+        kept_delimiters: &[u32],
+    ) -> crate::grammar::VocabIndex {
+        let vocab_size = self
+            .max_token_id()
+            .map_or(0, |max| max.saturating_add(1) as usize);
+        let added = self.inner.get_added_tokens_decoder();
+        let mut pieces = vec![Vec::new(); vocab_size];
+        for (id_usize, slot) in pieces.iter_mut().enumerate() {
+            let id = id_usize as u32;
+            if let Some(tok) = added.get(&id) {
+                if !tok.special || kept_delimiters.contains(&id) {
+                    *slot = tok.content.as_bytes().to_vec();
+                }
+                continue;
+            }
+            if self.specials.contains(&id) && !kept_delimiters.contains(&id) {
+                continue;
+            }
+            if let Some(raw) = decode_vocab_token_bytes(&self.inner, id) {
+                *slot = raw;
+            }
+        }
+        crate::grammar::VocabIndex::new(pieces, eos_token_ids.to_vec())
+    }
+}
+
+/// Recovers the raw UTF-8/byte piece emitted by a single vocabulary token id, handling
+/// SentencePiece `<0xXX>` byte fallbacks and GPT-2 byte-level BPE partial UTF-8 pieces.
+#[cfg_attr(not(test), allow(dead_code))]
+fn decode_vocab_token_bytes(tokenizer: &Tokenizer, id: u32) -> Option<Vec<u8>> {
+    if let Some(raw_piece) = tokenizer.id_to_token(id)
+        && let Some(hex) = raw_piece
+            .strip_prefix("<0x")
+            .and_then(|s| s.strip_suffix('>'))
+        && hex.len() == 2
+        && let Ok(byte) = u8::from_str_radix(hex, 16)
+    {
+        return Some(vec![byte]);
+    }
+    if let Ok(decoded) = tokenizer.decode(&[id], false)
+        && !decoded.is_empty()
+        && !decoded.contains('\u{FFFD}')
+    {
+        return Some(decoded.into_bytes());
+    }
+    let raw_piece = tokenizer.id_to_token(id)?;
+    let mut bytes = Vec::with_capacity(raw_piece.len());
+    for ch in raw_piece.chars() {
+        bytes.push(gpt2_unicode_to_byte(ch)?);
+    }
+    (!bytes.is_empty()).then_some(bytes)
+}
+
+/// Inverse of Hugging Face / GPT-2 byte-level BPE unicode mapping (`bytes_to_unicode`).
+#[cfg_attr(not(test), allow(dead_code))]
+fn gpt2_unicode_to_byte(ch: char) -> Option<u8> {
+    let cp = ch as u32;
+    match cp {
+        0x21..=0x7E | 0xA1..=0xAC | 0xAE..=0xFF => u8::try_from(cp).ok(),
+        0x100..=0x143 => {
+            // The 68 shifted control/space bytes in ascending order:
+            // 0x00..=0x20 (33), 0x7F..=0xA0 (34), 0xAD (1).
+            let idx = cp - 0x100;
+            let byte = if idx < 33 {
+                idx
+            } else if idx < 67 {
+                0x7F + (idx - 33)
+            } else {
+                0xAD
+            };
+            u8::try_from(byte).ok()
+        }
+        _ => None,
+    }
 }
 
 /// Registers tokens declared in `tokenizer_config.json` (`added_tokens_decoder`, named special

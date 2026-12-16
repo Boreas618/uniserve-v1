@@ -7,7 +7,7 @@
 
 use crate::output::Event;
 
-use super::tools::{ToolCallDelta, ToolParser, ToolParserItem, ToolParserOutput};
+use super::tools::{ToolCallDelta, ToolParser, ToolParserItem, ToolParserOutput, ToolParserState};
 use super::{Error, Result};
 
 /// Tool-stage state for one response.
@@ -44,6 +44,53 @@ impl ToolStage {
         let mut events = Vec::new();
         self.process_parser_output(output, &mut events)?;
         Ok(events)
+    }
+
+    /// Feeds visible text through the tool parser, recovering gracefully from malformed tool-call
+    /// syntax by closing any open call and emitting malformed raw text as content rather than
+    /// crashing the response with an error.
+    pub(super) fn push_recovering(&mut self, delta: &str) -> Vec<Event> {
+        let mut output = ToolParserOutput::default();
+        if let Err(Error::ToolCall { .. }) = self.parser.parse_into(delta, &mut output) {
+            self.parser.recover_malformed(&mut output);
+        }
+        let mut events = Vec::new();
+        let _ = self.process_parser_output(output, &mut events);
+        events
+    }
+
+    /// Flushes the parser at the end of generation, recovering gracefully if the text ended inside
+    /// an incomplete or malformed call.
+    pub(super) fn finish_recovering(&mut self) -> Vec<Event> {
+        let mut output = match self.parser.finish() {
+            Ok(out) => out,
+            Err(_) => {
+                let mut recovered = ToolParserOutput::default();
+                self.parser.recover_malformed(&mut recovered);
+                recovered
+            }
+        };
+        let mut events = Vec::new();
+        if self
+            .process_parser_output(std::mem::take(&mut output), &mut events)
+            .is_err()
+        {
+            self.open_call_index = None;
+        }
+        events
+    }
+
+    pub(super) fn save_state(&self) -> (Option<usize>, ToolParserState) {
+        (self.open_call_index, self.parser.save_state())
+    }
+
+    pub(super) fn restore_state(
+        &mut self,
+        open_call_index: Option<usize>,
+        state: ToolParserState,
+    ) -> Result<()> {
+        self.open_call_index = open_call_index;
+        self.parser.restore_state(state)
     }
 
     /// Emits one parser output's items in their input order.

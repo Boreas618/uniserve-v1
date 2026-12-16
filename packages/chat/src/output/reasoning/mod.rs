@@ -8,7 +8,7 @@
 
 mod delimited;
 
-pub use self::delimited::DelimitedReasoningParser;
+pub use self::delimited::{DelimitedReasoningParser, ReasoningState};
 
 /// One parsed streaming delta split into reasoning and visible content.
 ///

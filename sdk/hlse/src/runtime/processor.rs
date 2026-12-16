@@ -96,6 +96,14 @@ pub trait Processor: Sized + 'static {
         Vec::new()
     }
 
+    /// Reasoning and tool-call format metadata for constrained decoding compilation.
+    ///
+    /// The base asks once per opened processor generation. The default returns `None`, for
+    /// processors that declare no structured output formats.
+    fn formats(&self) -> Option<MessageFormats> {
+        None
+    }
+
     /// How the base writes what a media model's decoders generated for one request into its
     /// container ([`Muxing`]): the container's media type and the rates its frames and soundtrack
     /// ([`Decoded`]) are encoded at. The base encodes and multiplexes them itself, so a
@@ -254,6 +262,16 @@ pub struct Muxing {
 
 pub use crate::boundary::{ChatOptions, ContentFormat, Messages, ReasoningParser};
 
+/// How a chat model delimits its reasoning and tool calls, exported by [`Processor::render`] so
+/// the base can compile reasoning-aware and tool-choice grammars without model-specific logic.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageFormats {
+    /// Opening and closing reasoning delimiters (e.g. `("<think>", "</think>")`).
+    pub reasoning: Option<(String, String)>,
+    /// Canonical tool-call format name (`"json"`, `"xml"`, `"control_json"`, `"dsml"`).
+    pub tool_calls: Option<String>,
+}
+
 /// A conversation lowered into the model's prompt.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Prompt {
@@ -356,6 +374,13 @@ pub struct Completion {
     finished: bool,
     reasoning: bool,
     tools: Option<String>,
+    /// Opaque incremental parser state carried across streaming steps so `Processor::parse`
+    /// processes only the newly decoded delta in O(1) instead of re-parsing the full prefix.
+    #[serde(default)]
+    state: Option<Vec<u8>>,
+    /// Whether `text` is an incremental delta (`true`) rather than the complete text from byte 0.
+    #[serde(default)]
+    delta: bool,
 }
 
 impl Completion {
@@ -368,6 +393,8 @@ impl Completion {
             finished,
             reasoning,
             tools: None,
+            state: None,
+            delta: false,
         }
     }
 
@@ -378,7 +405,16 @@ impl Completion {
         self
     }
 
-    /// The text generated so far.
+    /// Marks this completion as an incremental delta carrying opaque parser `state` from the
+    /// previous step (`None` on the first streamed step).
+    #[must_use]
+    pub fn with_incremental(mut self, state: Option<Vec<u8>>) -> Self {
+        self.state = state;
+        self.delta = true;
+        self
+    }
+
+    /// The text generated so far, or the incremental delta when [`Self::is_delta`] is true.
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -396,6 +432,16 @@ impl Completion {
     /// The tools the model may call, as a JSON array; `None` when it may call none.
     pub fn tools(&self) -> Option<&str> {
         self.tools.as_deref()
+    }
+
+    /// Opaque incremental parser state from the previous step, if any.
+    pub fn state(&self) -> Option<&[u8]> {
+        self.state.as_deref()
+    }
+
+    /// Whether [`Self::text`] is a single-step incremental delta rather than full accumulated text.
+    pub fn is_delta(&self) -> bool {
+        self.delta
     }
 }
 
@@ -416,6 +462,9 @@ pub trait Processing {
 
     /// `Processor::delimiters` of the opened processor.
     fn delimiters(&self, processor: u64) -> Result<Vec<String>>;
+
+    /// `Processor::formats` of the opened processor.
+    fn formats(&self, processor: u64) -> Result<Option<MessageFormats>>;
 
     /// `Processor::mux` of the opened processor.
     fn mux(&self, processor: u64, decoded: &Decoded) -> Result<Muxing>;
@@ -447,6 +496,7 @@ crate::interface::define_interface_methods! {
         CAPABILITIES => "capabilities" (Access::Read),
         DUMMY_REQUESTS => "dummy_requests" (Access::Read),
         DELIMITERS => "delimiters" (Access::Read),
+        FORMATS => "formats" (Access::Read),
     }
 }
 
@@ -516,6 +566,13 @@ impl Interface for dyn Processing {
                 output(&processing.delimiters(processor)?)
             }
 
+            // formats(processor) -> reasoning and tool-call format metadata for constrained decoding.
+            methods::FORMATS => {
+                let (processor, ()): (u64, ()) = abi::decode(input)?;
+
+                output(&processing.formats(processor)?)
+            }
+
             other => Err(unknown(Self::NAME, other)),
         }
     }
@@ -569,6 +626,10 @@ impl<P: Processor> Processing for ErasedProcessor<P> {
 
     fn delimiters(&self, processor: u64) -> Result<Vec<String>> {
         Ok(self.processor(processor)?.delimiters())
+    }
+
+    fn formats(&self, processor: u64) -> Result<Option<MessageFormats>> {
+        Ok(self.processor(processor)?.formats())
     }
 
     fn mux(&self, processor: u64, decoded: &Decoded) -> Result<Muxing> {

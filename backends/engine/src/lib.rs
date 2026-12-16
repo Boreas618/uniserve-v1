@@ -32,6 +32,7 @@ pub mod batch;
 pub mod command;
 mod error;
 pub mod executor;
+pub mod grammar;
 mod heap;
 pub mod modules;
 mod package;

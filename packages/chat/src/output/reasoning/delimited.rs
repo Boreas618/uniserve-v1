@@ -5,8 +5,17 @@
 //! the stream ends. The region generation starts in is the prompt's: inside reasoning when the
 //! prompt ends opening it.
 
+use serde::{Deserialize, Serialize};
+
 use super::ReasoningDelta;
 use crate::output::ReasoningFormat;
+
+/// Compact serializable state of [`DelimitedReasoningParser`] for O(1) incremental streaming.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReasoningState {
+    pub in_reasoning: bool,
+    pub buffer: String,
+}
 
 /// Shared incremental state machine for tag-delimited reasoning.
 ///
@@ -44,6 +53,25 @@ impl DelimitedReasoningParser {
     /// An unfinished delimiter is emitted as ordinary text of the current region.
     pub fn finish(&mut self) -> ReasoningDelta {
         self.parse_buffer(true)
+    }
+
+    /// Whether the parser is currently inside the reasoning region.
+    pub fn in_reasoning(&self) -> bool {
+        self.current_in_reasoning
+    }
+
+    /// Captures the parser's compact state for cross-step incremental continuation.
+    pub fn save_state(&self) -> ReasoningState {
+        ReasoningState {
+            in_reasoning: self.current_in_reasoning,
+            buffer: self.buffer.clone(),
+        }
+    }
+
+    /// Restores the parser from a previously saved [`ReasoningState`].
+    pub fn restore_state(&mut self, state: ReasoningState) {
+        self.current_in_reasoning = state.in_reasoning;
+        self.buffer = state.buffer;
     }
 
     /// Parses the buffered text, keeping back what a later delta may still change: a trailing

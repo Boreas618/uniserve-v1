@@ -27,19 +27,20 @@ mod testing;
 #[cfg(test)]
 mod tests;
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::marker::PhantomData;
 
 use hlse::checkpoint::Checkpoint;
 use hlse::processor::{
-    ChatOptions, Completion, Input, Messages, Processor, Prompt, PromptItem, ReasoningParser,
-    RenderError,
+    ChatOptions, Completion, Input, MessageFormats, Messages, Processor, Prompt, PromptItem,
+    ReasoningParser, RenderError,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use conversation::{Conversation, Tool};
-use output::{Event, Options, Parser};
+use output::{Event, Options, Parser, ParserState};
 pub use output::{ReasoningFormat, ToolCallFormat};
 use template::HfChatRenderer;
 use template::metadata::{self, TokenizerConfig};
@@ -138,6 +139,10 @@ impl<F: ChatFormat + 'static> Processor for ChatProcessor<F> {
     fn delimiters(&self) -> Vec<String> {
         self.0.delimiters()
     }
+
+    fn formats(&self) -> Option<MessageFormats> {
+        self.0.formats()
+    }
 }
 
 /// The processor of a chat model prompted through its checkpoint's Hugging Face chat template.
@@ -157,6 +162,9 @@ pub struct Chat {
     renderer: Result<HfChatRenderer, String>,
     /// The text of every special token of the tokenizer: what bounds the prompt's last turn.
     specials: BTreeSet<String>,
+    /// Single-entry parsed-tools cache keyed by raw tools JSON so streaming steps never re-parse
+    /// or re-compile JSON Schemas on every generated token.
+    cached_tools: RefCell<Option<(String, Vec<Tool>)>>,
 }
 
 impl Chat {
@@ -250,6 +258,7 @@ impl Chat {
             delimiters,
             renderer,
             specials: declared.specials(),
+            cached_tools: RefCell::new(None),
         })
     }
 
@@ -319,15 +328,34 @@ impl Chat {
     }
 
     /// Parses `completion` into the message it states, as JSON: its `content`,
-    /// `reasoning_content` and `tool_calls`. A completion still generating holds back what a
-    /// later token may still turn into a delimiter.
+    /// `reasoning_content` and `tool_calls`. When `completion.is_delta()` is true, restores the
+    /// compact incremental parser state from `completion.state()` and parses only the new delta
+    /// in O(1), returning the updated parser state alongside the incremental deltas.
+    ///
+    /// Malformed model tool calls recover cleanly as visible content rather than failing with 500.
     ///
     /// # Errors
     ///
-    /// Tools that are not a JSON array of function tools, and text that breaks the model's
-    /// tool-call format.
+    /// Tools that are not a JSON array of function tools, or corrupted parser state bytes.
     pub fn parse(&self, completion: &Completion) -> hlse::Result<Vec<u8>> {
-        parse(&self.formats, completion)
+        let tools = match (completion.tools(), self.formats.tool_calls) {
+            (Some(raw), Some(_)) => {
+                let mut cache = self.cached_tools.borrow_mut();
+                if let Some((cached_raw, cached_vec)) = cache.as_ref()
+                    && cached_raw == raw
+                {
+                    (!cached_vec.is_empty()).then(|| cached_vec.clone())
+                } else {
+                    let parsed = conversation::read_tools(raw)
+                        .map_err(|refusal| hlse::Error::new(refusal.message))?;
+                    let result = (!parsed.is_empty()).then(|| parsed.clone());
+                    *cache = Some((raw.to_owned(), parsed));
+                    result
+                }
+            }
+            _ => None,
+        };
+        parse_with_tools(&self.formats, completion, tools)
     }
 
     /// The tokens the model's formats delimit its reasoning and tool calls with
@@ -335,6 +363,17 @@ impl Chat {
     /// where they are special tokens of the checkpoint's tokenizer.
     pub fn delimiters(&self) -> Vec<String> {
         self.delimiters.clone()
+    }
+
+    /// Reasoning and tool-call format metadata for constrained decoding compilation.
+    pub fn formats(&self) -> Option<MessageFormats> {
+        Some(MessageFormats {
+            reasoning: self
+                .formats
+                .reasoning
+                .map(|r| (r.open.to_owned(), r.close.to_owned())),
+            tool_calls: self.formats.tool_calls.map(|t| t.name().to_owned()),
+        })
     }
 
     /// Whether `prompt` ends opening the model's reasoning: the last of its reasoning
@@ -374,9 +413,21 @@ pub fn parse(formats: &Formats, completion: &Completion) -> hlse::Result<Vec<u8>
         .transpose()
         .map_err(|refusal| hlse::Error::new(refusal.message))?
         .filter(|tools: &Vec<Tool>| !tools.is_empty() && formats.tool_calls.is_some());
+    parse_with_tools(formats, completion, tools)
+}
 
-    let events = if formats.reasoning.is_none() && tools.is_none() {
-        vec![Event::Content(completion.text().to_owned())]
+fn parse_with_tools(
+    formats: &Formats,
+    completion: &Completion,
+    tools: Option<Vec<Tool>>,
+) -> hlse::Result<Vec<u8>> {
+    let incremental = completion.is_delta();
+    let (events, next_state, in_reasoning) = if formats.reasoning.is_none() && tools.is_none() {
+        (
+            vec![Event::Content(completion.text().to_owned())],
+            None,
+            false,
+        )
     } else {
         let options = Options {
             reasoning: formats.reasoning.is_some(),
@@ -390,16 +441,26 @@ pub fn parse(formats: &Formats, completion: &Completion) -> hlse::Result<Vec<u8>
             completion.reasoning(),
         )
         .map_err(failed)?;
-        let mut events = parser.push(completion.text()).map_err(failed)?;
-        if completion.finished() {
-            events.extend(parser.finish().map_err(failed)?);
+        if let Some(saved) = completion.state() {
+            let state: ParserState = hlse::abi::decode(saved)
+                .map_err(|err| hlse::Error::new(format!("invalid chat parser state: {err}")))?;
+            parser.restore_state(state).map_err(failed)?;
         }
-        events
+        let mut events = parser.push_recovering(completion.text());
+        if completion.finished() {
+            events.extend(parser.finish_recovering());
+        }
+        let in_reasoning = parser.in_reasoning();
+        let next_state = (incremental && !completion.finished())
+            .then(|| hlse::abi::encode(&parser.save_state()))
+            .transpose()
+            .map_err(|err| hlse::Error::new(format!("encoding chat parser state: {err}")))?;
+        (events, next_state, in_reasoning)
     };
 
     // Control pieces left in the text are no text of the message.
     let pieces = formats.control_pieces();
-    let events = events
+    let events: Vec<Event> = events
         .into_iter()
         .map(|event| match event {
             Event::Content(text) => Event::Content(without(text, &pieces)),
@@ -408,7 +469,46 @@ pub fn parse(formats: &Formats, completion: &Completion) -> hlse::Result<Vec<u8>
         })
         .collect();
 
-    Ok(message(events).to_string().into_bytes())
+    let payload = if incremental {
+        incremental_message(events, next_state, in_reasoning)
+    } else {
+        message(events)
+    };
+    Ok(payload.to_string().into_bytes())
+}
+
+/// Incremental delta payload emitted when `Completion::is_delta()` is true: carries only the new
+/// deltas for this step plus the opaque serialized [`ParserState`] for the next step.
+fn incremental_message(events: Vec<Event>, state: Option<Vec<u8>>, in_reasoning: bool) -> Value {
+    let (mut reasoning, mut content) = (String::new(), String::new());
+    // Each entry is `(opened_name, arguments_delta)`: `name = Some(...)` opens a new tool call,
+    // `name = None` appends arguments to the currently open tool call.
+    let mut calls: Vec<(Option<String>, String)> = Vec::new();
+    for event in events {
+        match event {
+            Event::Reasoning(text) => reasoning.push_str(&text),
+            Event::Content(text) => content.push_str(&text),
+            Event::ToolCall { name } => calls.push((Some(name), String::new())),
+            Event::Arguments(text) => {
+                if let Some((_, arguments)) = calls.last_mut() {
+                    arguments.push_str(&text);
+                } else {
+                    calls.push((None, text));
+                }
+            }
+        }
+    }
+    let text = |text: String| (!text.is_empty()).then_some(text);
+    json!({
+        "content": text(content),
+        "reasoning_content": text(reasoning),
+        "tool_calls": calls
+            .into_iter()
+            .map(|(name, arguments)| json!({"function": {"name": name, "arguments": arguments}}))
+            .collect::<Vec<_>>(),
+        "state": state,
+        "in_reasoning": in_reasoning,
+    })
 }
 
 /// `text` without any of `pieces`.
