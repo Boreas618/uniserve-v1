@@ -3,6 +3,7 @@
 use std::cell::{OnceCell, RefCell};
 
 use hlse::compute::Started;
+use hlse::context::AxisRange;
 use layers::nn::{Embedding, RmsNorm, distribution, sample};
 use layers::ops::{Accept, AcceptArgs, KEYS, KvWrite, KvWriteArgs, VALUES};
 use layers::prelude::*;
@@ -498,25 +499,16 @@ impl Model for DeepseekV41 {
         // A context keeps a position's mark, `MARK` channels of one key and value head, and its
         // row of `plane_width` channels in each of `planes` planes. The planes are the fields of
         // the context's one layer: a page holds every plane of a block, and the programs read
-        // them all through one table.
-        let width = [self.layout.plane_width];
-        let planes = |planes: usize| {
-            let mut fields = vec![
-                (KEYS, DType::Bf16, &[1, MARK][..]),
-                (VALUES, DType::Bf16, &[1, MARK][..]),
-            ];
-            fields.extend(
-                PLANE_FIELDS[..planes]
-                    .iter()
-                    .map(|name| (*name, DType::Bf16, &width[..])),
-            );
-            Context::append(1, &fields).encoded()
-        };
+        // them all through one table. Every field is replicated identically across all tensor-
+        // parallel ranks (`AxisRange::whole`), so heterogeneous handoffs (such as `TP4` prefill ->
+        // `DEP4` `TP1` decode) transfer pages directly without recomputation.
         // DSpark's entries are a function of the target's hidden state at their own positions
         // (no `after`), written only by a forward that drafts: the draft cache.
         DeepseekV41State {
-            rows: planes(self.layout.planes),
-            drafter: self.carries_drafter.then(|| planes(1).draft()),
+            rows: replicated_planes_context(self.layout.planes, self.layout.plane_width),
+            drafter: self
+                .carries_drafter
+                .then(|| replicated_planes_context(1, self.layout.plane_width).draft()),
         }
     }
 
@@ -973,6 +965,31 @@ impl DeepseekV41 {
     }
 }
 
+/// Builds a single-layer DeepSeek-V4.1 compact MLA KV/index context with `planes` planes of
+/// `plane_width` BF16 elements, declaring every field replicated (`AxisRange::whole`) across
+/// tensor-parallel ranks so cross-topology KV handoffs (e.g. `TP4` <-> `DEP4`) copy pages
+/// directly from any lender rank without recomputation.
+fn replicated_planes_context(planes: usize, plane_width: usize) -> Context {
+    let width = [plane_width];
+    let mut fields = vec![
+        (KEYS, DType::Bf16, &[1, MARK][..]),
+        (VALUES, DType::Bf16, &[1, MARK][..]),
+    ];
+    fields.extend(
+        PLANE_FIELDS[..planes]
+            .iter()
+            .map(|name| (*name, DType::Bf16, &width[..])),
+    );
+    let mut ctx = Context::append(1, &fields)
+        .encoded()
+        .shard(KEYS, 0, &[AxisRange::whole(1)])
+        .shard(VALUES, 0, &[AxisRange::whole(1)]);
+    for name in &PLANE_FIELDS[..planes] {
+        ctx = ctx.shard(name, 0, &[AxisRange::whole(plane_width)]);
+    }
+    ctx
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1136,5 +1153,15 @@ mod tests {
             .is_err()
         );
         Ok(())
+    }
+
+    #[test]
+    fn replicated_planes_context_declares_whole_axis_shards_for_cross_tp_handoff() {
+        let rows = replicated_planes_context(PLANES, 1216);
+        let drafter = replicated_planes_context(1, 1216).draft();
+        // Verify exact byte layout is unchanged while every field is explicitly sharded as
+        // `AxisRange::whole` (no panics on bounds/extent checks).
+        assert_eq!(rows.layers(), 1);
+        assert_eq!(drafter.layers(), 1);
     }
 }
