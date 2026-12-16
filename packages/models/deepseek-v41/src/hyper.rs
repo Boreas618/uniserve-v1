@@ -21,15 +21,16 @@ use layers::prelude::*;
 use crate::kernels::{
     AllReduceHcPost, AllReduceHcPostArgs, AllReduceHcPostReduceNorm, AllReduceHcPostReduceNormArgs,
     AllReduceHcPostReduceNormQuant, AllReduceHcPostReduceNormQuantArgs, CombineRoutes,
-    CombineRoutesArgs, DsparkReduceArgmax, DsparkReduceArgmaxArgs, HcEmbed, HcEmbedArgs, HcMix,
-    HcMixArgs, HcMixOverlapArgs, HcPost, HcPostAddReduceNormQuant, HcPostAddReduceNormQuantArgs,
-    HcPostArgs, HcPostReduceNormQuant, HcPostReduceNormQuantArgs, HcReduce, HcReduceArgs,
-    HcReduceNormQuant, HcReduceNormQuantArgs, LamportAllGatherI32, LamportAllGatherI32Args,
-    LamportAllReduce, LamportAllReduceArgs, LamportReduceArgmax, LamportReduceArgmaxArgs,
-    MEGA_MOE_MAX_TOKENS, MegaMhcOpArgs, MegaMoeInputOffsets, capability_at_least, lamport_hc_fits,
-    launch_add_bf16_f32, launch_hc_post_reduce_norm_stage_mega, launch_mega_mhc,
-    mega_mhc_num_splits, mega_mhc_scratch_bytes, narrow_spread_split, spread_is_overlapped,
-    start_hc_mix, supports_mega_mhc,
+    CombineRoutesArgs, DsparkReduceArgmax, DsparkReduceArgmaxArgs, HcEmbed, HcEmbedArgs,
+    HcFinalNormArgs, HcMix, HcMixArgs, HcMixOverlapArgs, HcPost, HcPostAddReduceNormQuant,
+    HcPostAddReduceNormQuantArgs, HcPostArgs, HcPostReduceNormQuant, HcPostReduceNormQuantArgs,
+    HcReduce, HcReduceArgs, HcReduceNormQuant, HcReduceNormQuantArgs, HcWeights,
+    LamportAllGatherI32, LamportAllGatherI32Args, LamportAllReduce, LamportAllReduceArgs,
+    LamportReduceArgmax, LamportReduceArgmaxArgs, MEGA_MOE_MAX_TOKENS, MegaMhcOpArgs,
+    MegaMoeInputOffsets, capability_at_least, lamport_hc_fits, launch_add_bf16_f32,
+    launch_hc_post_reduce_norm_final, launch_hc_post_reduce_norm_stage_mega, launch_hc_post_split,
+    launch_mega_mhc, mega_mhc_num_splits, mega_mhc_scratch_bytes, narrow_spread_split,
+    spread_is_overlapped, start_hc_mix, supports_mega_mhc,
 };
 use crate::linear::quantize;
 
@@ -111,6 +112,22 @@ impl HcMixes {
         match &self.storage {
             HcMixStorage::Packed(weights) => (weights, weights, weights, 96, 96, 96, 16, 32),
             HcMixStorage::Split { pre, post, comb } => (pre, post, comb, 16, 16, 64, 0, 0),
+        }
+    }
+
+    /// Borrowed `pre` weight tensor (`[tokens, 4]` for `Split`, `[tokens, 24]` for `Packed`)
+    /// for `HcReduceNormQuant` without triggering `concat` (`_copy_strided`).
+    fn pre_tensor(&self) -> &Tensor {
+        match &self.storage {
+            HcMixStorage::Packed(weights) => weights,
+            HcMixStorage::Split { pre, .. } => pre,
+        }
+    }
+
+    fn as_hc_weights(&self) -> HcWeights<'_> {
+        match &self.storage {
+            HcMixStorage::Packed(weights) => HcWeights::Packed(weights),
+            HcMixStorage::Split { pre, post, comb } => HcWeights::Split { pre, post, comb },
         }
     }
 }
@@ -329,6 +346,22 @@ impl Streams {
         skip_x_out: bool,
         swizzle_scales: bool,
     ) -> Result<(Tensor, Tensor, Tensor)> {
+        self.read_norm_quant_with_layout(h, pre, norm, skip_x_out, swizzle_scales, false)
+    }
+
+    /// Like [`Self::read_norm_quant_opts`], additionally emitting DeepGEMM MN-major
+    /// `[width / 128, align128(tokens)]` U32 scales directly when `mn_major_u32_scales` is true
+    /// (eliminating standalone `deepgemm_repack_sfa` on L0/L2/L14/DSpark-0 `wq_kv`) and reading
+    /// split `pre [tokens, 4]` tensors zero-copy without `concat`.
+    pub fn read_norm_quant_with_layout(
+        &self,
+        h: &Tensor,
+        pre: Option<&HcMixes>,
+        norm: &RmsNorm,
+        skip_x_out: bool,
+        swizzle_scales: bool,
+        mn_major_u32_scales: bool,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
         let (tokens, width) = (h.len(), h.width());
         if self.config.streams.streams == 4 && width == 5120 && h.dtype() == DType::Bf16 {
             let mut x = if skip_x_out {
@@ -337,7 +370,9 @@ impl Streams {
                 Tensor::temporary(&[tokens, width], DType::Bf16)
             };
             let mut codes = Tensor::temporary(&[tokens, width], DType::Fp8);
-            let mut scales = if swizzle_scales {
+            let mut scales = if mn_major_u32_scales {
+                Tensor::temporary(&[width / 128, tokens.next_multiple_of(128)], DType::U32)
+            } else if swizzle_scales {
                 Tensor::temporary(
                     &[tokens.next_multiple_of(128) * (width / 32).next_multiple_of(4)],
                     DType::E8m0,
@@ -345,11 +380,10 @@ impl Streams {
             } else {
                 Tensor::temporary(&[tokens, width / 32], DType::E8m0)
             };
-            let packed = pre.map(HcMixes::packed_weights).transpose()?;
             // The first sublayer has no spread and reads the first stream alone.
             call::<HcReduceNormQuant>(HcReduceNormQuantArgs {
                 h,
-                weights: packed.as_ref().map(PackedWeights::as_tensor),
+                weights: pre.map(HcMixes::pre_tensor),
                 gamma: norm.weight(),
                 eps: norm.eps(),
                 x_out: &mut x,
@@ -370,6 +404,11 @@ impl Streams {
     /// (fusing `cast(F32 -> BF16) + hc_post` when `f` is FP32 from `all_reduce`).
     pub fn write(&self, f: &Tensor, h: &Tensor, spread: &HcMixes) -> Result<Tensor> {
         let mut out = h.like();
+        if let HcMixStorage::Split { post, comb, .. } = &spread.storage
+            && launch_hc_post_split(f, h, post, comb, &mut out)?
+        {
+            return Ok(out);
+        }
         let packed = spread.packed_weights()?;
 
         call::<HcPost>(HcPostArgs {
@@ -379,6 +418,56 @@ impl Streams {
             out: &mut out,
         })?;
         Ok(out)
+    }
+
+    /// Fused final-boundary `hc_post + hc_reduce + rms_norm + quantize` for unsharded (`!reduces`)
+    /// drafter final layers: reads split `(pre, post, comb)` weights zero-copy and skips writing
+    /// the dead `[tokens, 4, 5120]` `h_out` streams and BF16 `x_out`.
+    pub fn write_and_read_norm_final_quant(
+        &self,
+        f: &Tensor,
+        h: &Tensor,
+        spread: &HcMixes,
+        norm: &RmsNorm,
+        swizzle_scales: bool,
+    ) -> Result<(Tensor, Tensor)> {
+        let (tokens, width) = (h.len(), h.width());
+        if self.config.streams.streams == 4
+            && width == 5120
+            && matches!(f.dtype(), DType::Bf16 | DType::F32)
+            && h.dtype() == DType::Bf16
+            && capability_at_least(10, 0)?
+        {
+            let cast_f = if f.dtype() == DType::F32 {
+                Some(f.to_dtype(DType::Bf16)?)
+            } else {
+                None
+            };
+            let f_bf16 = cast_f.as_ref().unwrap_or(f);
+            let mut x_out = Tensor::temporary(&[1], DType::Bf16);
+            let mut codes = Tensor::temporary(&[tokens, width], DType::Fp8);
+            let mut scales = if swizzle_scales {
+                Tensor::temporary(
+                    &[tokens.next_multiple_of(128) * (width / 32).next_multiple_of(4)],
+                    DType::E8m0,
+                )
+            } else {
+                Tensor::temporary(&[tokens, width / 32], DType::E8m0)
+            };
+            launch_hc_post_reduce_norm_final(HcFinalNormArgs {
+                f: f_bf16,
+                residual: h,
+                weights: spread.as_hc_weights(),
+                gamma: norm.weight(),
+                eps: norm.eps(),
+                x_out: &mut x_out,
+                quant: Some((&mut codes, &mut scales)),
+            })?;
+            return Ok((codes, scales));
+        }
+        let (_h_next, _x, codes, scales) =
+            self.write_and_read_norm_quant_opts(f, h, spread, norm, true, swizzle_scales)?;
+        Ok((codes, scales))
     }
 
     /// Fused `hc_post + hc_reduce + rms_norm + quantize` over a rank-local [`Partial`] with no
@@ -955,7 +1044,33 @@ impl Streams {
         reduces: bool,
     ) -> Result<Tensor> {
         if !reduces {
-            let h_out = self.write(&f.into_rows()?, h, spread)?;
+            let rows = f.into_rows()?;
+            let (tokens, width) = (h.len(), h.width());
+            if self.config.streams.streams == 4
+                && width == 5120
+                && matches!(rows.dtype(), DType::Bf16 | DType::F32)
+                && h.dtype() == DType::Bf16
+                && capability_at_least(10, 0)?
+            {
+                let cast_f = if rows.dtype() == DType::F32 {
+                    Some(rows.to_dtype(DType::Bf16)?)
+                } else {
+                    None
+                };
+                let f_bf16 = cast_f.as_ref().unwrap_or(&rows);
+                let mut x_out = Tensor::temporary(&[tokens, width], DType::Bf16);
+                launch_hc_post_reduce_norm_final(HcFinalNormArgs {
+                    f: f_bf16,
+                    residual: h,
+                    weights: spread.as_hc_weights(),
+                    gamma: norm.weight(),
+                    eps: norm.eps(),
+                    x_out: &mut x_out,
+                    quant: None,
+                })?;
+                return Ok(x_out);
+            }
+            let h_out = self.write(&rows, h, spread)?;
             let x = self.read(&h_out, Some(spread))?;
             return norm.forward(&x);
         }

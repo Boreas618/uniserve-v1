@@ -265,7 +265,30 @@ impl DraftAttention {
         drop((qr_codes, qr_scales));
 
         let mut att_codes = Tensor::temporary(&[tokens, heads * dim], DType::Fp8);
-        let mut att_scales = Tensor::temporary(&[tokens, heads * dim / 32], DType::E8m0);
+        let mn_major_wo = if self.wo_b.is_fp8() && !self.wo_a.reduces() {
+            self.wo_b.uses_deepgemm_publish(Axis::Tensor, tokens)?
+        } else {
+            false
+        };
+        let use_h64_dspark = supports_tcgen05_sm10x()?
+            && heads == 64
+            && dim == 512
+            && (1..=5).contains(&step.drafts)
+            && tokens == anchor_pos.len() * step.drafts;
+        let mn_major_att_scales = use_h64_dspark
+            && self.wo_b.is_fp8()
+            && !self.wo_a.reduces()
+            && self
+                .wo_a
+                .uses_deepgemm_batched_quant(tokens, self.groups, mn_major_wo)?;
+        let mut att_scales = if mn_major_att_scales {
+            Tensor::temporary(
+                &[heads * dim / 128, tokens.next_multiple_of(128)],
+                DType::U32,
+            )
+        } else {
+            Tensor::temporary(&[tokens, heads * dim / 32], DType::E8m0)
+        };
         if supports_tcgen05_sm10x()?
             && heads.is_multiple_of(16)
             && dim == 512
@@ -326,7 +349,6 @@ impl DraftAttention {
             drop(attended);
         }
         if self.wo_b.is_fp8() && !self.wo_a.reduces() {
-            let mn_major_wo = self.wo_b.uses_deepgemm_publish(Axis::Tensor, tokens)?;
             let (grp_codes, grp_scales) = self.wo_a.forward_quantized_to_mxfp8(
                 &att_codes,
                 &att_scales,
@@ -364,7 +386,11 @@ struct DraftBlock {
 }
 
 enum DraftTail<'a> {
-    NextNormQuant(&'a RmsNorm),
+    NextNormQuant {
+        connection: &'a Connection,
+        norm: &'a RmsNorm,
+        wq_kv_uses_deepgemm: bool,
+    },
     FinalNorm(&'a RmsNorm),
     FinalNormQuant(&'a RmsNorm),
 }
@@ -373,7 +399,7 @@ enum DraftTail<'a> {
 /// input (boxed, as `BlockOut`), the final normalized BF16 rows, or the final fused MXFP8
 /// normalized codes and scales directly for the MXFP8 draft `lm_head`.
 enum DraftOut {
-    Streams(Box<(Tensor, HcMixes, NormQuant)>),
+    Streams(Box<(Tensor, HcMixes, NormQuant, Option<HcMixes>)>),
     Normalized(Tensor),
     NormalizedQuant(Tensor, Tensor),
 }
@@ -415,26 +441,40 @@ impl DraftBlock {
     fn forward(
         &self,
         h: Tensor,
-        pre: (Option<HcMixes>, Option<NormQuant>),
+        pre: (Option<HcMixes>, Option<NormQuant>, Option<HcMixes>),
         tail: DraftTail<'_>,
         streams: &Streams,
         step: &DraftStep<'_>,
     ) -> Result<DraftOut> {
-        let (pre_spread, pre_input) = pre;
+        let (pre_spread, pre_input, pre_attn_spread) = pre;
         let sm100 = capability_at_least(10, 0)?;
-        let swizzle_wq_kv =
-            sm100 && h.len() > 16 && h.width().is_multiple_of(32) && self.attn.wq_kv.is_fp8();
-        let mut attn_spread = streams.spread(&self.attn_connection, &h)?;
-        let attn_started = streams.start_spread(&self.attn_connection, &h, &mut attn_spread)?;
+        let (mut attn_spread, precomputed_attn_spread) = match pre_attn_spread {
+            Some(spread) => (spread, true),
+            None => (streams.spread(&self.attn_connection, &h)?, false),
+        };
+        let attn_started = if precomputed_attn_spread {
+            None
+        } else {
+            streams.start_spread(&self.attn_connection, &h, &mut attn_spread)?
+        };
         let (x, x_codes, x_scales) = match pre_input {
             Some(inp) => inp,
-            None => streams.read_norm_quant_opts(
-                &h,
-                pre_spread.as_ref(),
-                &self.attn_norm,
-                sm100,
-                swizzle_wq_kv,
-            )?,
+            None => {
+                let mn_major_wq_kv = sm100 && self.attn.wq_kv.uses_deepgemm(h.len())?;
+                let swizzle_wq_kv = !mn_major_wq_kv
+                    && sm100
+                    && h.len() > 16
+                    && h.width().is_multiple_of(32)
+                    && self.attn.wq_kv.is_fp8();
+                streams.read_norm_quant_with_layout(
+                    &h,
+                    pre_spread.as_ref(),
+                    &self.attn_norm,
+                    sm100,
+                    swizzle_wq_kv,
+                    mn_major_wq_kv,
+                )?
+            }
         };
         drop((pre_spread, x));
         let f = self
@@ -443,7 +483,8 @@ impl DraftBlock {
                 attn_started.map_or(Ok(()), Started::wait)
             })?;
         drop((x_codes, x_scales));
-        let (h, x, x_codes, x_scales, mega_staged) = if self.attn.reduces() {
+        let (h, x, x_codes, x_scales, mega_staged, precomputed_ffn_spread) = if self.attn.reduces()
+        {
             let (h, x, x_codes, x_scales) = streams.all_reduce_write_and_read_norm_quant(
                 f,
                 &h,
@@ -452,7 +493,7 @@ impl DraftBlock {
                 false,
                 false,
             )?;
-            (h, x, x_codes, x_scales, None)
+            (h, x, x_codes, x_scales, None, None)
         } else {
             let rows = f.into_rows()?;
             let staged = if self.ffn.is_mega_moe() {
@@ -460,31 +501,56 @@ impl DraftBlock {
                     self.ffn
                         .mega_moe_staging(h.len(), h.width(), step.mega_max_tokens)?
                 {
-                    streams
-                        .write_and_read_norm_stage_mega(
+                    if let Some((h_mid, x, next_spread)) = streams
+                        .write_and_read_norm_mega_mhc_stage_mega(
                             &rows,
                             &h,
                             &attn_spread,
-                            &self.ffn_norm,
+                            (&self.ffn_connection, &self.ffn_norm),
                             &mut sym,
-                            None,
                             offsets,
                         )?
-                        .map(|(h_mid, x)| (h_mid, x, sym, offsets))
+                    {
+                        Some((h_mid, x, sym, offsets, Some(next_spread)))
+                    } else {
+                        streams
+                            .write_and_read_norm_stage_mega(
+                                &rows,
+                                &h,
+                                &attn_spread,
+                                &self.ffn_norm,
+                                &mut sym,
+                                None,
+                                offsets,
+                            )?
+                            .map(|(h_mid, x)| (h_mid, x, sym, offsets, None))
+                    }
                 } else {
                     None
                 }
             } else {
                 None
             };
-            if let Some((h, x, sym, offsets)) = staged {
+            if let Some((h, x, sym, offsets, next_spread)) = staged {
                 (
                     h,
                     x,
                     Tensor::unbound(),
                     Tensor::unbound(),
                     Some((sym, offsets)),
+                    next_spread,
                 )
+            } else if let Some((h, (x, x_codes, x_scales), next_spread)) = streams
+                .write_and_read_norm_mega_mhc_quant(
+                    &rows,
+                    &h,
+                    &attn_spread,
+                    (&self.ffn_connection, &self.ffn_norm),
+                    false,
+                    false,
+                )?
+            {
+                (h, x, x_codes, x_scales, None, Some(next_spread))
             } else {
                 let (h, x, x_codes, x_scales) = streams.write_and_read_norm_quant_opts(
                     &rows,
@@ -494,13 +560,20 @@ impl DraftBlock {
                     false,
                     false,
                 )?;
-                (h, x, x_codes, x_scales, None)
+                (h, x, x_codes, x_scales, None, None)
             }
         };
         drop(attn_spread);
 
-        let mut ffn_spread = streams.spread(&self.ffn_connection, &h)?;
-        let ffn_started = streams.start_spread(&self.ffn_connection, &h, &mut ffn_spread)?;
+        let (mut ffn_spread, precomputed_spread) = match precomputed_ffn_spread {
+            Some(spread) => (spread, true),
+            None => (streams.spread(&self.ffn_connection, &h)?, false),
+        };
+        let ffn_started = if precomputed_spread {
+            None
+        } else {
+            streams.start_spread(&self.ffn_connection, &h, &mut ffn_spread)?
+        };
         let f = if let Some((mut sym, offsets)) = mega_staged {
             let topk_staged = self
                 .ffn
@@ -527,30 +600,64 @@ impl DraftBlock {
         };
         drop((x, x_codes, x_scales));
         match tail {
-            DraftTail::NextNormQuant(next_norm) => {
-                let (h_next, nx, nc, ns) = if self.ffn.reduces() {
-                    streams.all_reduce_write_and_read_norm_quant(
+            DraftTail::NextNormQuant {
+                connection: next_connection,
+                norm: next_norm,
+                wq_kv_uses_deepgemm,
+            } => {
+                let swizzle_wq_kv = sm100
+                    && h.len() > 16
+                    && h.width().is_multiple_of(32)
+                    && self.attn.wq_kv.is_fp8();
+                let (h_next, nx, nc, ns, next_attn_spread) = if self.ffn.reduces() {
+                    let (h_next, nx, nc, ns) = streams.all_reduce_write_and_read_norm_quant(
                         f,
                         &h,
                         &ffn_spread,
                         next_norm,
                         sm100,
                         swizzle_wq_kv,
-                    )?
+                    )?;
+                    (h_next, nx, nc, ns, None)
                 } else {
-                    streams.write_and_read_norm_quant_opts(
-                        &f.into_rows()?,
-                        &h,
-                        &ffn_spread,
-                        next_norm,
-                        sm100,
-                        swizzle_wq_kv,
-                    )?
+                    let can_mega_mhc =
+                        wq_kv_uses_deepgemm || h.len() <= crate::kernels::BLOCK_LINEAR_MAX_ROWS;
+                    let mega_res = if can_mega_mhc && let crate::hyper::Partial::Rows(ref rows) = f
+                    {
+                        streams
+                            .write_and_read_norm_mega_mhc_quant(
+                                rows,
+                                &h,
+                                &ffn_spread,
+                                (next_connection, next_norm),
+                                sm100,
+                                wq_kv_uses_deepgemm,
+                            )?
+                            .map(|(h_next, (nx, nc, ns), next_spread)| {
+                                (h_next, nx, nc, ns, Some(next_spread))
+                            })
+                    } else {
+                        None
+                    };
+                    if let Some(done) = mega_res {
+                        done
+                    } else {
+                        let (h_next, nx, nc, ns) = streams.write_and_read_norm_quant_opts(
+                            &f.into_rows()?,
+                            &h,
+                            &ffn_spread,
+                            next_norm,
+                            sm100,
+                            swizzle_wq_kv,
+                        )?;
+                        (h_next, nx, nc, ns, None)
+                    }
                 };
                 Ok(DraftOut::Streams(Box::new((
                     h_next,
                     ffn_spread,
                     (nx, nc, ns),
+                    next_attn_spread,
                 ))))
             }
             DraftTail::FinalNorm(final_norm) => {
@@ -565,22 +672,22 @@ impl DraftBlock {
             }
             DraftTail::FinalNormQuant(final_norm) => {
                 let swizzle_out = sm100 && h.len() > 16 && h.width().is_multiple_of(32);
-                let (_h_next, _x, nc, ns) = if self.ffn.reduces() {
-                    streams.all_reduce_write_and_read_norm_quant(
+                let (nc, ns) = if self.ffn.reduces() {
+                    let (_h_next, _x, nc, ns) = streams.all_reduce_write_and_read_norm_quant(
                         f,
                         &h,
                         &ffn_spread,
                         final_norm,
                         sm100,
                         swizzle_out,
-                    )?
+                    )?;
+                    (nc, ns)
                 } else {
-                    streams.write_and_read_norm_quant_opts(
+                    streams.write_and_read_norm_final_quant(
                         &f.into_rows()?,
                         &h,
                         &ffn_spread,
                         final_norm,
-                        sm100,
                         swizzle_out,
                     )?
                 };
@@ -1038,8 +1145,12 @@ impl Dspark {
         }
 
         let codes = Tensor::temporary(&[tokens, total_dim], DType::Fp8);
-        // Above 16 rows `main_proj`'s GEMM reads its scales pre-swizzled in 128x4 atoms (1-D).
-        let scales = if tokens > 16 {
+        // Emit DeepGEMM MN-major U32 scales directly when `main_proj` dispatches to
+        // `DeepGemmLinear` (eliminating `deepgemm_repack_sfa`), 128x4 swizzled E8M0 for
+        // `Mxfp8Gemm` above 16 rows, or row-major E8M0 for small batches.
+        let scales = if self.main_proj.uses_deepgemm(tokens)? {
+            Tensor::temporary(&[total_dim / 128, tokens.next_multiple_of(128)], DType::U32)
+        } else if tokens > 16 {
             Tensor::temporary(
                 &[tokens.next_multiple_of(128) * (total_dim / 32).next_multiple_of(4)],
                 DType::E8m0,
@@ -1320,32 +1431,46 @@ impl Dspark {
         };
         let mut pre = None;
         let mut pre_input = None;
+        let mut pre_attn_spread = None;
         let mut final_normalized = None;
         let mut final_quantized = None;
         for (idx, block) in self.blocks.iter().enumerate() {
-            let tail = match self.blocks.get(idx + 1) {
-                Some(next_block) => DraftTail::NextNormQuant(&next_block.attn_norm),
-                None if use_draft_head => DraftTail::FinalNormQuant(&self.norm),
-                None => DraftTail::FinalNorm(&self.norm),
-            };
             let cur_h = h
                 .take()
                 .ok_or_else(|| Error::new("missing draft block input streams"))?;
-            match block.forward(cur_h, (pre, pre_input), tail, streams, &draft_step)? {
+            let tail = match self.blocks.get(idx + 1) {
+                Some(next_block) => DraftTail::NextNormQuant {
+                    connection: &next_block.attn_connection,
+                    norm: &next_block.attn_norm,
+                    wq_kv_uses_deepgemm: next_block.attn.wq_kv.uses_deepgemm(cur_h.len())?,
+                },
+                None if use_draft_head => DraftTail::FinalNormQuant(&self.norm),
+                None => DraftTail::FinalNorm(&self.norm),
+            };
+            match block.forward(
+                cur_h,
+                (pre, pre_input, pre_attn_spread),
+                tail,
+                streams,
+                &draft_step,
+            )? {
                 DraftOut::Streams(streams) => {
-                    let (next, spread, next_input) = *streams;
+                    let (next, spread, next_input, next_attn_spread) = *streams;
                     h = Some(next);
                     pre = Some(spread);
                     pre_input = Some(next_input);
+                    pre_attn_spread = next_attn_spread;
                 }
                 DraftOut::Normalized(normed) => {
                     pre = None;
                     pre_input = None;
+                    pre_attn_spread = None;
                     final_normalized = Some(normed);
                 }
                 DraftOut::NormalizedQuant(codes, scales) => {
                     pre = None;
                     pre_input = None;
+                    pre_attn_spread = None;
                     final_quantized = Some((codes, scales));
                 }
             }

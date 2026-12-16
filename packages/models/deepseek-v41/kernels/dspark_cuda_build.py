@@ -202,9 +202,16 @@ def compile(request):
     signature = dict(base_signature)
     definitions = {}
     if name == "dsv41_stream_mean_quant_sm100":
-        definitions["HLSE_SWIZZLE_SCALES"] = (
-            1 if bool(request.fields.get("SWIZZLE_SCALES", False)) else 0
-        )
+        if "SCALE_LAYOUT" in request.fields:
+            scale_layout = int(request.field("SCALE_LAYOUT"))
+        else:
+            scale_layout = (
+                1 if bool(request.fields.get("SWIZZLE_SCALES", False)) else 0
+            )
+        definitions["HLSE_SWIZZLE_SCALES"] = 1 if scale_layout == 1 else 0
+        definitions["HLSE_SCALE_LAYOUT"] = scale_layout
+        if scale_layout == 2:
+            signature["scales_ptr"] = "*u32"
     unit = cuda.Unit(
         source=request.package / "dspark_cuda.cu",
         standard="c++20",

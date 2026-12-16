@@ -200,14 +200,16 @@ impl Block {
         let inp: NormQuant = match (engram_h.is_none(), pre_input) {
             (true, Some(inp)) => inp,
             _ => {
-                let swizzle = preswizzle_wq_kv(h_in.len(), h_in.width(), sm100);
+                let mn_major_wq_kv = sm100 && self.attn.wq_kv_uses_deepgemm(h_in.len())?;
+                let swizzle = !mn_major_wq_kv && preswizzle_wq_kv(h_in.len(), h_in.width(), sm100);
                 let skip_x_out = sm100 && !self.attn.needs_bf16_x();
-                streams.read_norm_quant_opts(
+                streams.read_norm_quant_with_layout(
                     h_in,
                     pre_spread.as_ref(),
                     &self.attn_norm,
                     skip_x_out,
                     swizzle,
+                    mn_major_wq_kv,
                 )?
             }
         };

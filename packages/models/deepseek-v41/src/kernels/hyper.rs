@@ -499,8 +499,23 @@ impl Kernel<HcReduceNormQuant> for HcReduceNormQuantKernel {
             return Ok(());
         }
         let skip_x_out = a.x_out.shape().len() == 1 && a.x_out.len() == 1;
-        let swizzle_scales = a.scales.shape().len() == 1;
-        if swizzle_scales {
+        let split_weights = a.weights.is_some_and(|w| w.width() == 4);
+        let scale_layout = if a.scales.dtype() == DType::U32 {
+            2usize
+        } else if a.scales.shape().len() == 1 {
+            1usize
+        } else {
+            0usize
+        };
+        if scale_layout == 2 {
+            let expected = [width / 128, tokens.next_multiple_of(128)];
+            if a.scales.shape() != expected {
+                return Err(Error::new(format!(
+                    "hc_reduce_norm_quant: MN-major U32 scales shape {:?}, expected {expected:?}",
+                    a.scales.shape(),
+                )));
+            }
+        } else if scale_layout == 1 {
             let expected = tokens
                 .next_multiple_of(128)
                 .saturating_mul((width / 32).next_multiple_of(4));
@@ -512,14 +527,19 @@ impl Kernel<HcReduceNormQuant> for HcReduceNormQuantKernel {
                 )));
             }
         }
-        let module = compute::module(
-            HC_ROPE_QUANT_SM100,
-            &[
-                ("kernel", Value::Text("hc_reduce_rmsnorm_quant_sm100")),
-                ("swizzle_scales", Value::Bool(swizzle_scales)),
-                ("skip_x_out", Value::Bool(skip_x_out)),
-            ],
-        )?;
+        let mut fields = vec![
+            ("kernel", Value::Text("hc_reduce_rmsnorm_quant_sm100")),
+            ("skip_x_out", Value::Bool(skip_x_out)),
+        ];
+        if scale_layout == 2 {
+            fields.push(("scale_layout", Value::from(2usize)));
+        } else {
+            fields.push(("swizzle_scales", Value::Bool(scale_layout == 1)));
+        }
+        if split_weights {
+            fields.push(("split_weights", Value::Bool(true)));
+        }
+        let module = compute::module(HC_ROPE_QUANT_SM100, &fields)?;
         // The first sublayer (`first`) reads no weights: the kernel's `*fp32` parameter is then a
         // null pointer, which it never reads.
         let first = usize::from(a.weights.is_none());
@@ -540,6 +560,61 @@ impl Kernel<HcReduceNormQuant> for HcReduceNormQuantKernel {
 operator! {
     /// `out_j = post_j · f + Σ_i comb[i, j] · residual_i`.
     HcPost, HcPostArgs = "hc_post" { f: read, residual: read, weights: read, out: write }
+}
+
+/// Launches Blackwell `hc_post_{bf16,from_f32}_sm100` directly over split `post [T, 4]` and
+/// `comb [T, 16]` tensors from `sm100_mega_mhc_impl`, eliminating `concat` (`_copy_strided`).
+/// Returns `Ok(false)` when preconditions do not hold so the caller can fall back to packed.
+pub(crate) fn launch_hc_post_split(
+    f: &Tensor,
+    residual: &Tensor,
+    post: &Tensor,
+    comb: &Tensor,
+    out: &mut Tensor,
+) -> Result<bool> {
+    let (tokens, dim) = (f.len(), f.width());
+    if tokens == 0 {
+        return Ok(true);
+    }
+    if !capability_at_least(10, 0)?
+        || !dim.is_multiple_of(1024)
+        || residual.dtype() != DType::Bf16
+        || post.dtype() != DType::F32
+        || comb.dtype() != DType::F32
+        || out.dtype() != DType::Bf16
+        || post.width() != 4
+        || comb.width() != 16
+    {
+        return Ok(false);
+    }
+    let kernel = match f.dtype() {
+        DType::Bf16 => "hc_post_bf16_sm100",
+        DType::F32 => "hc_post_from_f32_sm100",
+        _ => return Ok(false),
+    };
+    let module = compute::module(
+        HC_ROPE_QUANT_SM100,
+        &[
+            ("kernel", Value::Text(kernel)),
+            ("split_weights", Value::Bool(true)),
+        ],
+    )?;
+    let mut args = vec![
+        Arg::Read(f),
+        Arg::Read(residual),
+        Arg::Read(post),
+        Arg::Read(comb),
+        Arg::Write(out),
+        Arg::from(dim),
+    ];
+    compute::launch(
+        &module,
+        Grid {
+            blocks: [tokens, dim / 1024, 1],
+        },
+        &mut args,
+    )?;
+    Ok(true)
 }
 
 struct HcPostKernel;
@@ -754,6 +829,90 @@ fn launch_hc_post_reduce_norm_quant(
         Arg::Write(scales),
         Arg::from(eps),
     ]);
+    let grid = Grid::linear(tokens * cluster.unwrap_or(1));
+    compute::launch(&module, grid, &mut args)
+}
+
+/// Hyper-connection mix weights passed to `hc_post_reduce_norm_*` without copying split buffers.
+pub(crate) enum HcWeights<'a> {
+    Packed(&'a Tensor),
+    Split {
+        pre: &'a Tensor,
+        post: &'a Tensor,
+        comb: &'a Tensor,
+    },
+}
+
+/// Fused final-boundary `hc_post + hc_reduce + rms_norm` (and optional MXFP8 quant) that elides
+/// the dead `[tokens, 4, 5120]` `h_out` write and reads split `(pre, post, comb)` weights directly.
+pub(crate) struct HcFinalNormArgs<'a> {
+    pub f: &'a Tensor,
+    pub residual: &'a Tensor,
+    pub weights: HcWeights<'a>,
+    pub gamma: &'a Tensor,
+    pub eps: f32,
+    pub x_out: &'a mut Tensor,
+    pub quant: Option<(&'a mut Tensor, &'a mut Tensor)>,
+}
+
+/// Launches `hc_post_reduce_norm_quant_{cluster,sm100,stream}` with `skip_h_out = true` for final
+/// backbone or drafter boundaries (`hc == 4, dim == 5120`, zero `_copy_strided` and zero dead
+/// `h_out` traffic).
+pub(crate) fn launch_hc_post_reduce_norm_final(a: HcFinalNormArgs<'_>) -> Result<()> {
+    let tokens = a.f.len();
+    let width = a.f.width();
+    if tokens == 0 {
+        return Ok(());
+    }
+    let skip_x_out = a.x_out.shape().len() == 1 && a.x_out.len() == 1;
+    let skip_quant = a.quant.is_none();
+    let split_weights = matches!(a.weights, HcWeights::Split { .. });
+    let swizzle_scales = a
+        .quant
+        .as_ref()
+        .is_some_and(|(_, scales)| scales.shape().len() == 1);
+    if let Some((_, ref scales)) = a.quant
+        && swizzle_scales
+    {
+        let expected = tokens
+            .next_multiple_of(128)
+            .saturating_mul((width / 32).next_multiple_of(4));
+        if scales.len() != expected || scales.dtype() != DType::E8m0 {
+            return Err(Error::new(format!(
+                "hc_post_reduce_norm_final: 1D swizzled scales shape {:?} ({:?}), expected [{expected}] E8M0",
+                scales.shape(),
+                scales.dtype()
+            )));
+        }
+    }
+    let sms = device_sms()?;
+    let (kernel, cluster) = hc_post_reduce_norm_quant_tier(tokens, sms);
+    let mut fields = vec![
+        ("kernel", Value::Text(kernel)),
+        ("swizzle_scales", Value::Bool(swizzle_scales)),
+        ("skip_x_out", Value::Bool(skip_x_out)),
+        ("skip_h_out", Value::Bool(true)),
+        ("skip_quant", Value::Bool(skip_quant)),
+        ("split_weights", Value::Bool(split_weights)),
+        ("add_f32", Value::Bool(false)),
+        ("mega_stage", Value::Bool(false)),
+    ];
+    if let Some(c) = cluster {
+        fields.push(("cluster", Value::from(c)));
+    }
+    let module = compute::module(HC_ROPE_QUANT_SM100, &fields)?;
+    let mut args = vec![Arg::Read(a.f), Arg::Read(a.residual)];
+    match a.weights {
+        HcWeights::Packed(w) => args.push(Arg::Read(w)),
+        HcWeights::Split { pre, post, comb } => {
+            args.extend([Arg::Read(pre), Arg::Read(post), Arg::Read(comb)]);
+        }
+    }
+    args.extend([Arg::Read(a.gamma), Arg::Write(a.x_out)]);
+    if let Some((codes, scales)) = a.quant {
+        args.extend([Arg::Write(codes), Arg::Write(scales)]);
+    }
+    args.push(Arg::from(a.eps));
     let grid = Grid::linear(tokens * cluster.unwrap_or(1));
     compute::launch(&module, grid, &mut args)
 }

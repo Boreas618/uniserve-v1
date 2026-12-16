@@ -42,6 +42,15 @@
 #ifndef HLSE_MEGA_STAGE
 #define HLSE_MEGA_STAGE 0
 #endif
+#ifndef HLSE_SPLIT_WEIGHTS
+#define HLSE_SPLIT_WEIGHTS 0
+#endif
+#ifndef HLSE_SKIP_H_OUT
+#define HLSE_SKIP_H_OUT 0
+#endif
+#ifndef HLSE_SKIP_QUANT
+#define HLSE_SKIP_QUANT 0
+#endif
 
 // Programmatic dependent launch. A grid may start as soon as its predecessor releases it, while
 // that predecessor and earlier kernels of the step still run; only the wait guarantees that every
@@ -750,7 +759,7 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_reduce_rmsnorm_quant_sm1
             }
         }
     } else {
-        const float* wp = weights_ptr + tok * 24;
+        const float* wp = weights_ptr + tok * ((HLSE_SPLIT_WEIGHTS != 0) ? 4 : 24);
         float w0 = dsv41_ld_f32(wp + 0);
         float w1 = dsv41_ld_f32(wp + 1);
         float w2 = dsv41_ld_f32(wp + 2);
@@ -839,9 +848,26 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_reduce_rmsnorm_quant_sm1
     }
     *reinterpret_cast<uint4*>(codes_ptr + tok * 5120 + tid * 16) =
         *reinterpret_cast<const uint4*>(packed);
-    if ((tid & 1) == 0) {
+    if constexpr (HLSE_SCALE_LAYOUT == 2) {
+        const uint32_t e0 = exp_code;
+        const uint32_t e1 = __shfl_down_sync(0xFFFFFFFFu, e0, 2);
+        const uint32_t e2 = __shfl_down_sync(0xFFFFFFFFu, e0, 4);
+        const uint32_t e3 = __shfl_down_sync(0xFFFFFFFFu, e0, 6);
+        if ((lane & 7) == 0) {
+            const int64_t sf_k = static_cast<int64_t>(warp * 4 + (lane >> 3));
+            const int64_t aligned_m = (static_cast<int64_t>(gridDim.x) + 127) & ~127LL;
+            uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(scales_ptr);
+            dst_u32[sf_k * aligned_m + tok] =
+                e0 | (e1 << 8) | (e2 << 16) | (e3 << 24);
+            if (tok == 0) {
+                for (int64_t p = static_cast<int64_t>(gridDim.x); p < aligned_m; ++p) {
+                    dst_u32[sf_k * aligned_m + p] = 0x7F7F7F7Fu;
+                }
+            }
+        }
+    } else if ((tid & 1) == 0) {
         const int c = tid >> 1;
-        if constexpr (HLSE_SWIZZLE_SCALES != 0) {
+        if constexpr (HLSE_SCALE_LAYOUT == 1) {
             dsv41_store_sf_swizzled(
                 scales_ptr, static_cast<int>(tok), c, static_cast<int>(gridDim.x), 160, exp_code);
         } else {
@@ -858,7 +884,12 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_reduce_rmsnorm_quant_sm1
 extern "C" __global__ void __launch_bounds__(256) hc_post_from_f32_sm100(
     const float* __restrict__ f_ptr,
     const __nv_bfloat16* __restrict__ residual_ptr,
+#if HLSE_SPLIT_WEIGHTS
+    const float* __restrict__ post_ptr,
+    const float* __restrict__ comb_ptr,
+#else
     const float* __restrict__ weights_ptr,
+#endif
     __nv_bfloat16* __restrict__ out_ptr,
     int64_t dim) {
     const int64_t tok = blockIdx.x;
@@ -876,11 +907,21 @@ extern "C" __global__ void __launch_bounds__(256) hc_post_from_f32_sm100(
     // Dependency wait: read only weights/constants above; touch step-written buffers only below.
     DSV41_PDL_WAIT();
 
+#if HLSE_SPLIT_WEIGHTS
+    const float* wp_post = post_ptr + tok * 4;
+    const float* wp_comb = comb_ptr + tok * 16;
+    float p0 = dsv41_ld_f32(wp_post + 0);
+    float p1 = dsv41_ld_f32(wp_post + 1);
+    float p2 = dsv41_ld_f32(wp_post + 2);
+    float p3 = dsv41_ld_f32(wp_post + 3);
+#else
     const float* w = weights_ptr + tok * 24;
+    const float* wp_comb = w + 8;
     float p0 = dsv41_ld_f32(w + 4);
     float p1 = dsv41_ld_f32(w + 5);
     float p2 = dsv41_ld_f32(w + 6);
     float p3 = dsv41_ld_f32(w + 7);
+#endif
 
     float4 fv = dsv41_ld_f32x4(f_ptr + tok * dim + c0);
     // Match exact BF16 cast rounding of `f` before `hc_post`.
@@ -907,10 +948,10 @@ extern "C" __global__ void __launch_bounds__(256) hc_post_from_f32_sm100(
     for (int d = 0; d < 4; ++d) {
         // Note: Triton `hc_post` uses `comb[i, j]` where `i` is source stream and `j` is
         // destination stream `d` (`weights[8 + i * 4 + d]`)!
-        float c0w = dsv41_ld_f32(w + 8 + 0 * 4 + d);
-        float c1w = dsv41_ld_f32(w + 8 + 1 * 4 + d);
-        float c2w = dsv41_ld_f32(w + 8 + 2 * 4 + d);
-        float c3w = dsv41_ld_f32(w + 8 + 3 * 4 + d);
+        float c0w = dsv41_ld_f32(wp_comb + 0 * 4 + d);
+        float c1w = dsv41_ld_f32(wp_comb + 1 * 4 + d);
+        float c2w = dsv41_ld_f32(wp_comb + 2 * 4 + d);
+        float c3w = dsv41_ld_f32(wp_comb + 3 * 4 + d);
         float o0 = c0w * h[0][0] + c1w * h[1][0] + c2w * h[2][0] + c3w * h[3][0] + ps[d] * f0;
         float o1 = c0w * h[0][1] + c1w * h[1][1] + c2w * h[2][1] + c3w * h[3][1] + ps[d] * f1;
         float o2 = c0w * h[0][2] + c1w * h[1][2] + c2w * h[2][2] + c3w * h[3][2] + ps[d] * f2;
@@ -1029,7 +1070,12 @@ extern "C" __global__ void __launch_bounds__(256) rope_heads_sm100(
 extern "C" __global__ void __launch_bounds__(128) hc_post_bf16_sm100(
     const __nv_bfloat16* __restrict__ f_ptr,
     const __nv_bfloat16* __restrict__ residual_ptr,
+#if HLSE_SPLIT_WEIGHTS
+    const float* __restrict__ post_ptr,
+    const float* __restrict__ comb_ptr,
+#else
     const float* __restrict__ weights_ptr,
+#endif
     __nv_bfloat16* __restrict__ out_ptr,
     int64_t dim) {
     const int64_t tok = blockIdx.x;
@@ -1047,11 +1093,21 @@ extern "C" __global__ void __launch_bounds__(128) hc_post_bf16_sm100(
     // Dependency wait: read only weights/constants above; touch step-written buffers only below.
     DSV41_PDL_WAIT();
 
+#if HLSE_SPLIT_WEIGHTS
+    const float* wp_post = post_ptr + tok * 4;
+    const float* wp_comb = comb_ptr + tok * 16;
+    float ps[4] = {
+        dsv41_ld_f32(wp_post + 0), dsv41_ld_f32(wp_post + 1),
+        dsv41_ld_f32(wp_post + 2), dsv41_ld_f32(wp_post + 3)
+    };
+#else
     const float* w = weights_ptr + tok * 24;
+    const float* wp_comb = w + 8;
     float ps[4] = {
         dsv41_ld_f32(w + 4), dsv41_ld_f32(w + 5),
         dsv41_ld_f32(w + 6), dsv41_ld_f32(w + 7)
     };
+#endif
 
     uint4 rf = dsv41_ld_u4(f_ptr + tok * dim + c0);
     const __nv_bfloat162* bf = reinterpret_cast<const __nv_bfloat162*>(&rf);
@@ -1078,10 +1134,10 @@ extern "C" __global__ void __launch_bounds__(128) hc_post_bf16_sm100(
 
     #pragma unroll
     for (int d = 0; d < 4; ++d) {
-        float c0w = dsv41_ld_f32(w + 8 + 0 * 4 + d);
-        float c1w = dsv41_ld_f32(w + 8 + 1 * 4 + d);
-        float c2w = dsv41_ld_f32(w + 8 + 2 * 4 + d);
-        float c3w = dsv41_ld_f32(w + 8 + 3 * 4 + d);
+        float c0w = dsv41_ld_f32(wp_comb + 0 * 4 + d);
+        float c1w = dsv41_ld_f32(wp_comb + 1 * 4 + d);
+        float c2w = dsv41_ld_f32(wp_comb + 2 * 4 + d);
+        float c3w = dsv41_ld_f32(wp_comb + 3 * 4 + d);
         float pd = ps[d];
         __nv_bfloat162 out2[4];
         #pragma unroll
@@ -1176,9 +1232,17 @@ extern "C" __global__ void __launch_bounds__(320, 3) hc_post_reduce_norm_quant_s
     const float* __restrict__ add_f32_ptr,
 #endif
     const __nv_bfloat16* __restrict__ residual_ptr,
+#if HLSE_SPLIT_WEIGHTS
+    const float* __restrict__ pre_ptr,
+    const float* __restrict__ post_ptr,
+    const float* __restrict__ comb_ptr,
+#else
     const float* __restrict__ weights_ptr,
+#endif
     const __nv_bfloat16* __restrict__ gamma_ptr,
+#if !HLSE_SKIP_H_OUT
     __nv_bfloat16* __restrict__ h_out_ptr,
+#endif
     __nv_bfloat16* __restrict__ x_out_ptr,
 #if HLSE_MEGA_STAGE
     uint8_t* __restrict__ sym_unicast,
@@ -1189,7 +1253,7 @@ extern "C" __global__ void __launch_bounds__(320, 3) hc_post_reduce_norm_quant_s
     int64_t shared_sf_tokens,
     int64_t block_m,
     int64_t sf_block_m,
-#else
+#elif !HLSE_SKIP_QUANT
     uint8_t* __restrict__ codes_ptr,
     uint8_t* __restrict__ scales_ptr,
 #endif
@@ -1234,7 +1298,13 @@ extern "C" __global__ void __launch_bounds__(320, 3) hc_post_reduce_norm_quant_s
 
     __shared__ float s_w[24];
     if (tid < 24) {
+#if HLSE_SPLIT_WEIGHTS
+        s_w[tid] = (tid < 4) ? dsv41_ld_f32(pre_ptr + tok * 4 + tid)
+                 : (tid < 8) ? dsv41_ld_f32(post_ptr + tok * 4 + (tid - 4))
+                             : dsv41_ld_f32(comb_ptr + tok * 16 + (tid - 8));
+#else
         s_w[tid] = dsv41_ld_f32(weights_ptr + tok * 24 + tid);
+#endif
     }
     __syncthreads();
 
@@ -1297,8 +1367,10 @@ extern "C" __global__ void __launch_bounds__(320, 3) hc_post_reduce_norm_quant_s
                 xa[2 * j + 0] += rd * r2.x;
                 xa[2 * j + 1] += rd * r2.y;
             }
+#if !HLSE_SKIP_H_OUT
             dsv41_st_cs_u4(
                 h_out_ptr + (tok * 4 + d) * 5120 + c8, *reinterpret_cast<const uint4*>(out2));
+#endif
         }
 
         __nv_bfloat162 xb[4];
@@ -1337,23 +1409,28 @@ extern "C" __global__ void __launch_bounds__(320, 3) hc_post_reduce_norm_quant_s
         const __nv_bfloat162* bg = reinterpret_cast<const __nv_bfloat162*>(&rg);
         const __nv_bfloat162* bx = reinterpret_cast<const __nv_bfloat162*>(&xv);
         __nv_bfloat162 x2[4];
+#if !HLSE_SKIP_QUANT
         float y[8];
         float amax = 1e-4f;
+#endif
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const float2 fg = __bfloat1622float2(bg[j]);
             const float2 fx = __bfloat1622float2(bx[j]);
             x2[j] = __floats2bfloat162_rn(fx.x * rstd * fg.x, fx.y * rstd * fg.y);
+#if !HLSE_SKIP_QUANT
             const float2 fy = __bfloat1622float2(x2[j]);
             y[2 * j + 0] = fy.x;
             y[2 * j + 1] = fy.y;
             amax = fmaxf(amax, fmaxf(fabsf(fy.x), fabsf(fy.y)));
+#endif
         }
         if constexpr (HLSE_SKIP_X_OUT == 0) {
             *reinterpret_cast<uint4*>(x_out_ptr + tok * 5120 + c8) =
                 *reinterpret_cast<const uint4*>(x2);
         }
 
+#if !HLSE_SKIP_QUANT
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1, 4));
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2, 4));
         const uint8_t exp_code = dsv41_e8m0_pow2_ceil(amax * (1.0f / 448.0f));
@@ -1381,6 +1458,7 @@ extern "C" __global__ void __launch_bounds__(320, 3) hc_post_reduce_norm_quant_s
             }
         }
 #endif
+#endif
     }
     DSV41_PDL_RELEASE();
 }
@@ -1403,9 +1481,17 @@ extern "C" __global__ void __cluster_dims__(HLSE_CLUSTER, 1, 1)
             const float* __restrict__ add_f32_ptr,
 #endif
             const __nv_bfloat16* __restrict__ residual_ptr,
+#if HLSE_SPLIT_WEIGHTS
+            const float* __restrict__ pre_ptr,
+            const float* __restrict__ post_ptr,
+            const float* __restrict__ comb_ptr,
+#else
             const float* __restrict__ weights_ptr,
+#endif
             const __nv_bfloat16* __restrict__ gamma_ptr,
+#if !HLSE_SKIP_H_OUT
             __nv_bfloat16* __restrict__ h_out_ptr,
+#endif
             __nv_bfloat16* __restrict__ x_out_ptr,
 #if HLSE_MEGA_STAGE
             uint8_t* __restrict__ sym_unicast,
@@ -1416,7 +1502,7 @@ extern "C" __global__ void __cluster_dims__(HLSE_CLUSTER, 1, 1)
             int64_t shared_sf_tokens,
             int64_t block_m,
             int64_t sf_block_m,
-#else
+#elif !HLSE_SKIP_QUANT
             uint8_t* __restrict__ codes_ptr,
             uint8_t* __restrict__ scales_ptr,
 #endif
@@ -1467,7 +1553,13 @@ extern "C" __global__ void __cluster_dims__(HLSE_CLUSTER, 1, 1)
     __shared__ float s_rstd;
 
     if (tid < 24) {
+#if HLSE_SPLIT_WEIGHTS
+        s_w[tid] = (tid < 4) ? dsv41_ld_f32(pre_ptr + tok * 4 + tid)
+                 : (tid < 8) ? dsv41_ld_f32(post_ptr + tok * 4 + (tid - 4))
+                             : dsv41_ld_f32(comb_ptr + tok * 16 + (tid - 8));
+#else
         s_w[tid] = dsv41_ld_f32(weights_ptr + tok * 24 + tid);
+#endif
     }
     __syncthreads();
 
@@ -1524,8 +1616,10 @@ extern "C" __global__ void __cluster_dims__(HLSE_CLUSTER, 1, 1)
             xa[2 * j + 0] += rd * r2.x;
             xa[2 * j + 1] += rd * r2.y;
         }
+#if !HLSE_SKIP_H_OUT
         dsv41_st_cs_u4(
             h_out_ptr + (tok * 4 + d) * 5120 + c8, *reinterpret_cast<const uint4*>(out2));
+#endif
     }
 
     __nv_bfloat162 xb[4];
@@ -1582,20 +1676,25 @@ extern "C" __global__ void __cluster_dims__(HLSE_CLUSTER, 1, 1)
 
     const __nv_bfloat162* bg = reinterpret_cast<const __nv_bfloat162*>(&rg_pre);
     __nv_bfloat162 y2[4];
+#if !HLSE_SKIP_QUANT
     float amax = 1e-4f;
+#endif
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const float2 fg = __bfloat1622float2(bg[j]);
         const float2 fx = __bfloat1622float2(xb[j]);
         y2[j] = __floats2bfloat162_rn(fx.x * rstd * fg.x, fx.y * rstd * fg.y);
+#if !HLSE_SKIP_QUANT
         const float2 fy = __bfloat1622float2(y2[j]);
         amax = fmaxf(amax, fmaxf(fabsf(fy.x), fabsf(fy.y)));
+#endif
     }
     if constexpr (HLSE_SKIP_X_OUT == 0) {
         *reinterpret_cast<uint4*>(x_out_ptr + tok * 5120 + c8) =
             *reinterpret_cast<const uint4*>(y2);
     }
 
+#if !HLSE_SKIP_QUANT
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1, 4));
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2, 4));
     const uint8_t exp_code = dsv41_e8m0_pow2_ceil(amax * (1.0f / 448.0f));
@@ -1623,6 +1722,7 @@ extern "C" __global__ void __cluster_dims__(HLSE_CLUSTER, 1, 1)
         }
     }
 #endif
+#endif
     asm volatile(
         "barrier.cluster.arrive.aligned;\n"
         "barrier.cluster.wait.aligned;\n"
@@ -1642,9 +1742,17 @@ extern "C" __global__ void __launch_bounds__(160, 6) hc_post_reduce_norm_quant_s
     const float* __restrict__ add_f32_ptr,
 #endif
     const __nv_bfloat16* __restrict__ residual_ptr,
+#if HLSE_SPLIT_WEIGHTS
+    const float* __restrict__ pre_ptr,
+    const float* __restrict__ post_ptr,
+    const float* __restrict__ comb_ptr,
+#else
     const float* __restrict__ weights_ptr,
+#endif
     const __nv_bfloat16* __restrict__ gamma_ptr,
+#if !HLSE_SKIP_H_OUT
     __nv_bfloat16* __restrict__ h_out_ptr,
+#endif
     __nv_bfloat16* __restrict__ x_out_ptr,
 #if HLSE_MEGA_STAGE
     uint8_t* __restrict__ sym_unicast,
@@ -1655,7 +1763,7 @@ extern "C" __global__ void __launch_bounds__(160, 6) hc_post_reduce_norm_quant_s
     int64_t shared_sf_tokens,
     int64_t block_m,
     int64_t sf_block_m,
-#else
+#elif !HLSE_SKIP_QUANT
     uint8_t* __restrict__ codes_ptr,
     uint8_t* __restrict__ scales_ptr,
 #endif
@@ -1697,7 +1805,13 @@ extern "C" __global__ void __launch_bounds__(160, 6) hc_post_reduce_norm_quant_s
 
     __shared__ float s_w[24];
     if (tid < 24) {
+#if HLSE_SPLIT_WEIGHTS
+        s_w[tid] = (tid < 4) ? dsv41_ld_f32(pre_ptr + tok * 4 + tid)
+                 : (tid < 8) ? dsv41_ld_f32(post_ptr + tok * 4 + (tid - 4))
+                             : dsv41_ld_f32(comb_ptr + tok * 16 + (tid - 8));
+#else
         s_w[tid] = dsv41_ld_f32(weights_ptr + tok * 24 + tid);
+#endif
     }
     __syncthreads();
 
@@ -1762,8 +1876,10 @@ extern "C" __global__ void __launch_bounds__(160, 6) hc_post_reduce_norm_quant_s
                 xa[2 * j + 0] += rd * r2.x;
                 xa[2 * j + 1] += rd * r2.y;
             }
+#if !HLSE_SKIP_H_OUT
             dsv41_st_cs_u4(
                 h_out_ptr + (tok * 4 + d) * 5120 + c8, *reinterpret_cast<const uint4*>(out2));
+#endif
         }
 
         __nv_bfloat162 xb[4];
@@ -1802,23 +1918,28 @@ extern "C" __global__ void __launch_bounds__(160, 6) hc_post_reduce_norm_quant_s
         const __nv_bfloat162* bg = reinterpret_cast<const __nv_bfloat162*>(&rg);
         const __nv_bfloat162* bx = reinterpret_cast<const __nv_bfloat162*>(&xv);
         __nv_bfloat162 x2[4];
+#if !HLSE_SKIP_QUANT
         float y[8];
         float amax = 1e-4f;
+#endif
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             float2 fg = __bfloat1622float2(bg[j]);
             float2 fx = __bfloat1622float2(bx[j]);
             x2[j] = __floats2bfloat162_rn(fx.x * rstd * fg.x, fx.y * rstd * fg.y);
+#if !HLSE_SKIP_QUANT
             float2 fy = __bfloat1622float2(x2[j]);
             y[2 * j + 0] = fy.x;
             y[2 * j + 1] = fy.y;
             amax = fmaxf(amax, fmaxf(fabsf(fy.x), fabsf(fy.y)));
+#endif
         }
         if constexpr (HLSE_SKIP_X_OUT == 0) {
             *reinterpret_cast<uint4*>(x_out_ptr + tok * 5120 + c8) =
                 *reinterpret_cast<const uint4*>(x2);
         }
 
+#if !HLSE_SKIP_QUANT
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1, 4));
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2, 4));
         uint8_t exp_code = dsv41_e8m0_pow2_ceil(amax * (1.0f / 448.0f));
@@ -1845,6 +1966,7 @@ extern "C" __global__ void __launch_bounds__(160, 6) hc_post_reduce_norm_quant_s
                 scales_ptr[tok * 160 + c] = exp_code;
             }
         }
+#endif
 #endif
     }
     DSV41_PDL_RELEASE();

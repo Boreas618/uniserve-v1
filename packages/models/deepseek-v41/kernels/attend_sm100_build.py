@@ -468,6 +468,9 @@ def compile(request):
                 f"dspark_attend_h64_k64_cuda requires a Blackwell target with "
                 f"tcgen05 tensor memory, not {request.target.name}"
             )
+        o_scale_mn_u32 = (
+            1 if bool(request.fields.get("O_SCALE_MN_U32", False)) else 0
+        )
         unit = cuda.Unit(
             source=source,
             standard="c++20",
@@ -480,6 +483,7 @@ def compile(request):
                 "DSV41_FUSE_QUANT": 1,
                 "DSV41_ROPE_Q": 1,
                 "DSV41_PARTS": 1,
+                "DSV41_O_SCALE_MN_U32": o_scale_mn_u32,
                 "HLSE_KERNEL_DSPARK_ATTEND_H64_K64": 1,
             },
         )
@@ -494,7 +498,7 @@ def compile(request):
             "sink_ptr": "*fp32",
             "freq_ptr": "*fp32",
             "out_codes_ptr": "*fp8e4nv",
-            "out_scales_ptr": "*u8",
+            "out_scales_ptr": "*u32" if o_scale_mn_u32 else "*u8",
             "requests": "i64",
             "tokens": "i64",
             "width": "i64",

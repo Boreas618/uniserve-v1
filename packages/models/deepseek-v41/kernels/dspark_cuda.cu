@@ -18,6 +18,9 @@
 #ifndef HLSE_SWIZZLE_SCALES
 #define HLSE_SWIZZLE_SCALES 0
 #endif
+#ifndef HLSE_SCALE_LAYOUT
+#define HLSE_SCALE_LAYOUT HLSE_SWIZZLE_SCALES
+#endif
 
 // Programmatic dependent launch. A grid may start as soon as its predecessor releases it, while
 // that predecessor and earlier kernels of the step still run; only the wait guarantees that every
@@ -694,10 +697,27 @@ extern "C" __global__ void __launch_bounds__(128) dsv41_stream_mean_quant_sm100(
     const int64_t out_col = src_idx * dim + c8;
     *reinterpret_cast<uint2*>(codes_ptr + tok * total_dim + out_col) =
         *reinterpret_cast<const uint2*>(pk);
-    if ((threadIdx.x & 3) == 0) {
+    if constexpr (HLSE_SCALE_LAYOUT == 2) {
+      const uint32_t e0 = ec;
+      const uint32_t e1 = __shfl_down_sync(mask, e0, 4);
+      const uint32_t e2 = __shfl_down_sync(mask, e0, 8);
+      const uint32_t e3 = __shfl_down_sync(mask, e0, 12);
+      if ((threadIdx.x & 15) == 0) {
+        const int64_t sf_k = out_col >> 7;
+        const int64_t aligned_m = (static_cast<int64_t>(gridDim.x) + 127) & ~127LL;
+        uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(scales_ptr);
+        dst_u32[sf_k * aligned_m + tok] =
+            e0 | (e1 << 8) | (e2 << 16) | (e3 << 24);
+        if (tok == 0) {
+          for (int64_t p = static_cast<int64_t>(gridDim.x); p < aligned_m; ++p) {
+            dst_u32[sf_k * aligned_m + p] = 0x7F7F7F7Fu;
+          }
+        }
+      }
+    } else if ((threadIdx.x & 3) == 0) {
       const int k_sf = static_cast<int>(total_dim >> 5);
       const int c = static_cast<int>(out_col >> 5);
-      if constexpr (HLSE_SWIZZLE_SCALES != 0) {
+      if constexpr (HLSE_SCALE_LAYOUT == 1) {
         dsv41_store_sf_swizzled(
             scales_ptr, static_cast<int>(tok), c, static_cast<int>(gridDim.x), k_sf, ec);
       } else {

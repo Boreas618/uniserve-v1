@@ -83,6 +83,9 @@
 #ifndef DSV41_SPLITKV
 #define DSV41_SPLITKV 0
 #endif
+#ifndef DSV41_O_SCALE_MN_U32
+#define DSV41_O_SCALE_MN_U32 0
+#endif
 
 namespace {
 
@@ -8429,8 +8432,27 @@ extern "C" __global__ void __launch_bounds__(416, 1) dspark_attend_h64_k64_cuda(
       }
     }
     if (tid < 64) {
+#if DSV41_O_SCALE_MN_U32
+      uint32_t* sc_u32 = reinterpret_cast<uint32_t*>(out_scales_ptr);
+      const int64_t aligned_m = (tokens + 127) & ~127LL;
+      const uint4 w = s_epi_scales_u4[tid];
+      const int64_t base_k = static_cast<int64_t>(tid) * 4;
+      sc_u32[(base_k + 0) * aligned_m + tok] = w.x;
+      sc_u32[(base_k + 1) * aligned_m + tok] = w.y;
+      sc_u32[(base_k + 2) * aligned_m + tok] = w.z;
+      sc_u32[(base_k + 3) * aligned_m + tok] = w.w;
+      if (tok == 0) {
+        for (int64_t p = tokens; p < aligned_m; ++p) {
+          sc_u32[(base_k + 0) * aligned_m + p] = 0x7F7F7F7Fu;
+          sc_u32[(base_k + 1) * aligned_m + p] = 0x7F7F7F7Fu;
+          sc_u32[(base_k + 2) * aligned_m + p] = 0x7F7F7F7Fu;
+          sc_u32[(base_k + 3) * aligned_m + p] = 0x7F7F7F7Fu;
+        }
+      }
+#else
       *reinterpret_cast<uint4*>(out_scales_ptr + (static_cast<int64_t>(tok) * 64 + tid) * 16) =
           s_epi_scales_u4[tid];
+#endif
     }
   }
   __syncthreads();

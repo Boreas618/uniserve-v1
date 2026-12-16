@@ -404,14 +404,25 @@ impl Kernel<DsparkAttentionQuant> for DsparkAttentionQuantKernel {
         let page_stride = page_stride(a.draft_plane)?;
         if heads == 64 && dim == 512 && (1..=5).contains(&a.drafts) && tokens == requests * a.drafts
         {
-            let module = compute::module(
-                ATTEND_SM100,
-                &[
-                    ("kernel", Value::Text("dspark_attend_h64_k64_cuda")),
-                    ("WINDOW", Value::from(a.window)),
-                    ("PAGE", Value::from(page)),
-                ],
-            )?;
+            let o_scale_mn_u32 = a.scales.dtype() == DType::U32;
+            if o_scale_mn_u32 {
+                let expected = [heads * dim / 128, tokens.next_multiple_of(128)];
+                if a.scales.shape() != expected {
+                    return Err(Error::new(format!(
+                        "dspark_attend_h64_k64: MN-major U32 scales shape {:?}, expected {expected:?}",
+                        a.scales.shape()
+                    )));
+                }
+            }
+            let mut fields = vec![
+                ("kernel", Value::Text("dspark_attend_h64_k64_cuda")),
+                ("WINDOW", Value::from(a.window)),
+                ("PAGE", Value::from(page)),
+            ];
+            if o_scale_mn_u32 {
+                fields.push(("O_SCALE_MN_U32", Value::Bool(true)));
+            }
+            let module = compute::module(ATTEND_SM100, &fields)?;
             let mut args = vec![
                 Arg::Read(a.query),
                 Arg::Read(a.block_k_codes),
@@ -775,13 +786,19 @@ fn stream_mean_quant_launch<'a>(
         )));
     }
     let total_dim = a.parts * dim;
-    // `codes` `[tokens, parts * dim]`; `scales` 2-D `[tokens, parts * dim / 32]`, or 1-D in the
-    // 128x4 swizzled layout of the padded rows and scale columns.
-    let swizzle_scales = a.scales.shape().len() == 1;
-    let scale_shape = if swizzle_scales {
-        vec![tokens.next_multiple_of(128) * (total_dim / 32).next_multiple_of(4)]
+    // `codes` `[tokens, parts * dim]`; `scales` 2-D `[tokens, parts * dim / 32]` E8M0,
+    // 1-D 128x4 swizzled E8M0, or DeepGEMM MN-major `[parts * dim / 128, align128(tokens)]` U32.
+    let scale_layout = if a.scales.dtype() == DType::U32 {
+        2usize
+    } else if a.scales.shape().len() == 1 {
+        1usize
     } else {
-        vec![tokens, total_dim / 32]
+        0usize
+    };
+    let scale_shape = match scale_layout {
+        2 => vec![total_dim / 128, tokens.next_multiple_of(128)],
+        1 => vec![tokens.next_multiple_of(128) * (total_dim / 32).next_multiple_of(4)],
+        _ => vec![tokens, total_dim / 32],
     };
     if a.scales.shape() != scale_shape || a.codes.shape() != [tokens, total_dim] {
         return Err(Error::new(format!(
@@ -791,13 +808,18 @@ fn stream_mean_quant_launch<'a>(
             a.scales.shape()
         )));
     }
-    let module = compute::module(
-        DSPARK_CUDA,
-        &[
+    let fields = if scale_layout == 2 {
+        vec![
             ("KERNEL", Value::Text("dsv41_stream_mean_quant_sm100")),
-            ("SWIZZLE_SCALES", Value::Bool(swizzle_scales)),
-        ],
-    )?;
+            ("SCALE_LAYOUT", Value::from(2usize)),
+        ]
+    } else {
+        vec![
+            ("KERNEL", Value::Text("dsv41_stream_mean_quant_sm100")),
+            ("SWIZZLE_SCALES", Value::Bool(scale_layout == 1)),
+        ]
+    };
+    let module = compute::module(DSPARK_CUDA, &fields)?;
     let args = vec![
         Arg::Read(a.h),
         Arg::Write(a.codes),

@@ -36,17 +36,25 @@ def compile(request):
         return
 
     if kernel == "hc_reduce_rmsnorm_quant_sm100":
-        swizzle_scales = (
-            1 if bool(request.fields.get("swizzle_scales", False)) else 0
-        )
+        if "scale_layout" in request.fields:
+            scale_layout = int(request.field("scale_layout"))
+        else:
+            scale_layout = (
+                1 if bool(request.fields.get("swizzle_scales", False)) else 0
+            )
         skip_x_out = 1 if bool(request.fields.get("skip_x_out", False)) else 0
+        split_weights = (
+            1 if bool(request.fields.get("split_weights", False)) else 0
+        )
         unit = cuda.Unit(
             source=source,
             standard="c++20",
             definitions={
                 "HLSE_KERNEL_HC_REDUCE_NORM_QUANT": 1,
-                "HLSE_SWIZZLE_SCALES": swizzle_scales,
+                "HLSE_SWIZZLE_SCALES": 1 if scale_layout == 1 else 0,
+                "HLSE_SCALE_LAYOUT": scale_layout,
                 "HLSE_SKIP_X_OUT": skip_x_out,
+                "HLSE_SPLIT_WEIGHTS": split_weights,
             },
         )
         signature = {
@@ -55,7 +63,7 @@ def compile(request):
             "gamma_ptr": "*bf16",
             "x_out_ptr": "*bf16",
             "codes_ptr": "*fp8e4nv",
-            "scales_ptr": "*u8",
+            "scales_ptr": "*u32" if scale_layout == 2 else "*u8",
             "first": "i64",
             "eps": "fp32",
         }
@@ -67,36 +75,54 @@ def compile(request):
         return
 
     if kernel == "hc_post_from_f32_sm100":
+        split_weights = (
+            1 if bool(request.fields.get("split_weights", False)) else 0
+        )
         unit = cuda.Unit(
             source=source,
             standard="c++20",
-            definitions={"HLSE_KERNEL_HC_POST_F32": 1},
+            definitions={
+                "HLSE_KERNEL_HC_POST_F32": 1,
+                "HLSE_SPLIT_WEIGHTS": split_weights,
+            },
         )
         signature = {
             "f_ptr": "*fp32",
             "residual_ptr": "*bf16",
-            "weights_ptr": "*fp32",
-            "out_ptr": "*bf16",
-            "dim": "i64",
         }
+        if split_weights:
+            signature["post_ptr"] = "*fp32"
+            signature["comb_ptr"] = "*fp32"
+        else:
+            signature["weights_ptr"] = "*fp32"
+        signature.update({"out_ptr": "*bf16", "dim": "i64"})
         cuda.cubin(
             request, unit, cuda.Kernel(kernel, 8, signature, shared=0, pdl=True)
         )
         return
 
     if kernel == "hc_post_bf16_sm100":
+        split_weights = (
+            1 if bool(request.fields.get("split_weights", False)) else 0
+        )
         unit = cuda.Unit(
             source=source,
             standard="c++20",
-            definitions={"HLSE_KERNEL_HC_POST_BF16": 1},
+            definitions={
+                "HLSE_KERNEL_HC_POST_BF16": 1,
+                "HLSE_SPLIT_WEIGHTS": split_weights,
+            },
         )
         signature = {
             "f_ptr": "*bf16",
             "residual_ptr": "*bf16",
-            "weights_ptr": "*fp32",
-            "out_ptr": "*bf16",
-            "dim": "i64",
         }
+        if split_weights:
+            signature["post_ptr"] = "*fp32"
+            signature["comb_ptr"] = "*fp32"
+        else:
+            signature["weights_ptr"] = "*fp32"
+        signature.update({"out_ptr": "*bf16", "dim": "i64"})
         cuda.cubin(
             request, unit, cuda.Kernel(kernel, 4, signature, shared=0, pdl=True)
         )
@@ -107,6 +133,11 @@ def compile(request):
             1 if bool(request.fields.get("swizzle_scales", False)) else 0
         )
         skip_x_out = 1 if bool(request.fields.get("skip_x_out", False)) else 0
+        skip_h_out = 1 if bool(request.fields.get("skip_h_out", False)) else 0
+        skip_quant = 1 if bool(request.fields.get("skip_quant", False)) else 0
+        split_weights = (
+            1 if bool(request.fields.get("split_weights", False)) else 0
+        )
         add_f32 = 1 if bool(request.fields.get("add_f32", False)) else 0
         mega_stage = 1 if bool(request.fields.get("mega_stage", False)) else 0
         unit = cuda.Unit(
@@ -116,6 +147,9 @@ def compile(request):
                 "HLSE_KERNEL_HC_POST_REDUCE_NORM_QUANT": 1,
                 "HLSE_SWIZZLE_SCALES": swizzle_scales,
                 "HLSE_SKIP_X_OUT": skip_x_out,
+                "HLSE_SKIP_H_OUT": skip_h_out,
+                "HLSE_SKIP_QUANT": skip_quant,
+                "HLSE_SPLIT_WEIGHTS": split_weights,
                 "HLSE_ADD_F32": add_f32,
                 "HLSE_MEGA_STAGE": mega_stage,
             },
@@ -123,15 +157,17 @@ def compile(request):
         signature = {"f_ptr": "*bf16"}
         if add_f32:
             signature["add_f32_ptr"] = "*fp32"
-        signature.update(
-            {
-                "residual_ptr": "*bf16",
-                "weights_ptr": "*fp32",
-                "gamma_ptr": "*bf16",
-                "h_out_ptr": "*bf16",
-                "x_out_ptr": "*bf16",
-            }
-        )
+        signature["residual_ptr"] = "*bf16"
+        if split_weights:
+            signature["pre_ptr"] = "*fp32"
+            signature["post_ptr"] = "*fp32"
+            signature["comb_ptr"] = "*fp32"
+        else:
+            signature["weights_ptr"] = "*fp32"
+        signature["gamma_ptr"] = "*bf16"
+        if not skip_h_out:
+            signature["h_out_ptr"] = "*bf16"
+        signature["x_out_ptr"] = "*bf16"
         if mega_stage:
             signature.update(
                 {
@@ -146,6 +182,8 @@ def compile(request):
                     "eps": "fp32",
                 }
             )
+        elif skip_quant:
+            signature["eps"] = "fp32"
         else:
             signature.update(
                 {
@@ -172,6 +210,11 @@ def compile(request):
             1 if bool(request.fields.get("swizzle_scales", False)) else 0
         )
         skip_x_out = 1 if bool(request.fields.get("skip_x_out", False)) else 0
+        skip_h_out = 1 if bool(request.fields.get("skip_h_out", False)) else 0
+        skip_quant = 1 if bool(request.fields.get("skip_quant", False)) else 0
+        split_weights = (
+            1 if bool(request.fields.get("split_weights", False)) else 0
+        )
         add_f32 = 1 if bool(request.fields.get("add_f32", False)) else 0
         mega_stage = 1 if bool(request.fields.get("mega_stage", False)) else 0
         unit = cuda.Unit(
@@ -182,6 +225,9 @@ def compile(request):
                 "HLSE_CLUSTER": cluster,
                 "HLSE_SWIZZLE_SCALES": swizzle_scales,
                 "HLSE_SKIP_X_OUT": skip_x_out,
+                "HLSE_SKIP_H_OUT": skip_h_out,
+                "HLSE_SKIP_QUANT": skip_quant,
+                "HLSE_SPLIT_WEIGHTS": split_weights,
                 "HLSE_ADD_F32": add_f32,
                 "HLSE_MEGA_STAGE": mega_stage,
             },
@@ -189,15 +235,17 @@ def compile(request):
         signature = {"f_ptr": "*bf16"}
         if add_f32:
             signature["add_f32_ptr"] = "*fp32"
-        signature.update(
-            {
-                "residual_ptr": "*bf16",
-                "weights_ptr": "*fp32",
-                "gamma_ptr": "*bf16",
-                "h_out_ptr": "*bf16",
-                "x_out_ptr": "*bf16",
-            }
-        )
+        signature["residual_ptr"] = "*bf16"
+        if split_weights:
+            signature["pre_ptr"] = "*fp32"
+            signature["post_ptr"] = "*fp32"
+            signature["comb_ptr"] = "*fp32"
+        else:
+            signature["weights_ptr"] = "*fp32"
+        signature["gamma_ptr"] = "*bf16"
+        if not skip_h_out:
+            signature["h_out_ptr"] = "*bf16"
+        signature["x_out_ptr"] = "*bf16"
         if mega_stage:
             signature.update(
                 {
@@ -212,6 +260,8 @@ def compile(request):
                     "eps": "fp32",
                 }
             )
+        elif skip_quant:
+            signature["eps"] = "fp32"
         else:
             signature.update(
                 {
@@ -239,6 +289,11 @@ def compile(request):
             1 if bool(request.fields.get("swizzle_scales", False)) else 0
         )
         skip_x_out = 1 if bool(request.fields.get("skip_x_out", False)) else 0
+        skip_h_out = 1 if bool(request.fields.get("skip_h_out", False)) else 0
+        skip_quant = 1 if bool(request.fields.get("skip_quant", False)) else 0
+        split_weights = (
+            1 if bool(request.fields.get("split_weights", False)) else 0
+        )
         add_f32 = 1 if bool(request.fields.get("add_f32", False)) else 0
         mega_stage = 1 if bool(request.fields.get("mega_stage", False)) else 0
         unit = cuda.Unit(
@@ -248,6 +303,9 @@ def compile(request):
                 "HLSE_KERNEL_HC_POST_REDUCE_NORM_QUANT_STREAM": 1,
                 "HLSE_SWIZZLE_SCALES": swizzle_scales,
                 "HLSE_SKIP_X_OUT": skip_x_out,
+                "HLSE_SKIP_H_OUT": skip_h_out,
+                "HLSE_SKIP_QUANT": skip_quant,
+                "HLSE_SPLIT_WEIGHTS": split_weights,
                 "HLSE_ADD_F32": add_f32,
                 "HLSE_MEGA_STAGE": mega_stage,
             },
@@ -255,15 +313,17 @@ def compile(request):
         signature = {"f_ptr": "*bf16"}
         if add_f32:
             signature["add_f32_ptr"] = "*fp32"
-        signature.update(
-            {
-                "residual_ptr": "*bf16",
-                "weights_ptr": "*fp32",
-                "gamma_ptr": "*bf16",
-                "h_out_ptr": "*bf16",
-                "x_out_ptr": "*bf16",
-            }
-        )
+        signature["residual_ptr"] = "*bf16"
+        if split_weights:
+            signature["pre_ptr"] = "*fp32"
+            signature["post_ptr"] = "*fp32"
+            signature["comb_ptr"] = "*fp32"
+        else:
+            signature["weights_ptr"] = "*fp32"
+        signature["gamma_ptr"] = "*bf16"
+        if not skip_h_out:
+            signature["h_out_ptr"] = "*bf16"
+        signature["x_out_ptr"] = "*bf16"
         if mega_stage:
             signature.update(
                 {
@@ -278,6 +338,8 @@ def compile(request):
                     "eps": "fp32",
                 }
             )
+        elif skip_quant:
+            signature["eps"] = "fp32"
         else:
             signature.update(
                 {
