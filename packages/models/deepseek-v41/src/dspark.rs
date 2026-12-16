@@ -36,14 +36,15 @@ use crate::attention::{MARK, PLANE_FIELDS, Rope, win_stride_bf16};
 use crate::config::{AttentionConfig, Config, MAX_DSPARK_BLOCK_SIZE};
 use crate::hyper::{Connection, HcMixes, NormQuant, Partial, Streams, lamport_reduce_argmax};
 use crate::kernels::{
-    DsparkAttend, DsparkAttendArgs, DsparkAttentionQuant, DsparkAttentionQuantArgs,
-    DsparkBuildBlock, DsparkBuildBlockArgs, DsparkMarkovChainBf16, DsparkMarkovChainBf16Args,
-    DsparkPrepareEntries, DsparkPrepareEntriesArgs, DsparkWriteContext, DsparkWriteContextAll,
-    DsparkWriteContextAllArgs, DsparkWriteContextArgs, DsparkWriteContextPacked,
-    DsparkWriteContextPackedArgs, Quantize, QuantizeArgs, RopeHeads, RopeHeadsArgs,
-    RopeHeadsInvQuant, RopeHeadsInvQuantArgs, SplitQKvNorm, SplitQKvNormArgs, StreamMeanCat,
-    StreamMeanCatArgs, StreamMeanQuantArgs, capability_at_least, launch_stream_mean_quant,
-    pack_dspark_proposal, start_stream_mean_quant, supports_tcgen05_sm10x,
+    DSPARK_MEGA_MOE_MAX_TOKENS, DsparkAttend, DsparkAttendArgs, DsparkAttentionQuant,
+    DsparkAttentionQuantArgs, DsparkBuildBlock, DsparkBuildBlockArgs, DsparkMarkovChainBf16,
+    DsparkMarkovChainBf16Args, DsparkPrepareEntries, DsparkPrepareEntriesArgs, DsparkWriteContext,
+    DsparkWriteContextAll, DsparkWriteContextAllArgs, DsparkWriteContextArgs,
+    DsparkWriteContextPacked, DsparkWriteContextPackedArgs, MEGA_MOE_STAGED_ACTS,
+    MEGA_MOE_STAGED_TOPK, Quantize, QuantizeArgs, RopeHeads, RopeHeadsArgs, RopeHeadsInvQuant,
+    RopeHeadsInvQuantArgs, SplitQKvNorm, SplitQKvNormArgs, StreamMeanCat, StreamMeanCatArgs,
+    StreamMeanQuantArgs, capability_at_least, launch_stream_mean_quant, pack_dspark_proposal,
+    start_stream_mean_quant, supports_tcgen05_sm10x,
 };
 use crate::linear::{BlockScaled, Head, quantize_swizzled};
 use crate::moe::Experts;
@@ -441,34 +442,85 @@ impl DraftBlock {
                 attn_started.map_or(Ok(()), Started::wait)
             })?;
         drop((x_codes, x_scales));
-        let (h, x, x_codes, x_scales) = if self.attn.reduces() {
-            streams.all_reduce_write_and_read_norm_quant(
+        let (h, x, x_codes, x_scales, mega_staged) = if self.attn.reduces() {
+            let (h, x, x_codes, x_scales) = streams.all_reduce_write_and_read_norm_quant(
                 f,
                 &h,
                 &attn_spread,
                 &self.ffn_norm,
                 false,
                 false,
-            )?
+            )?;
+            (h, x, x_codes, x_scales, None)
         } else {
-            streams.write_and_read_norm_quant_opts(
-                &f.into_rows()?,
-                &h,
-                &attn_spread,
-                &self.ffn_norm,
-                false,
-                false,
-            )?
+            let rows = f.into_rows()?;
+            let staged = if self.ffn.is_mega_moe() {
+                if let Some((mut sym, offsets)) =
+                    self.ffn
+                        .mega_moe_staging(h.len(), h.width(), DSPARK_MEGA_MOE_MAX_TOKENS)?
+                {
+                    streams
+                        .write_and_read_norm_stage_mega(
+                            &rows,
+                            &h,
+                            &attn_spread,
+                            &self.ffn_norm,
+                            &mut sym,
+                            None,
+                            offsets,
+                        )?
+                        .map(|(h_mid, x)| (h_mid, x, sym, offsets))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((h, x, sym, offsets)) = staged {
+                (
+                    h,
+                    x,
+                    Tensor::unbound(),
+                    Tensor::unbound(),
+                    Some((sym, offsets)),
+                )
+            } else {
+                let (h, x, x_codes, x_scales) = streams.write_and_read_norm_quant_opts(
+                    &rows,
+                    &h,
+                    &attn_spread,
+                    &self.ffn_norm,
+                    false,
+                    false,
+                )?;
+                (h, x, x_codes, x_scales, None)
+            }
         };
         drop(attn_spread);
 
         let mut ffn_spread = streams.spread(&self.ffn_connection, &h)?;
         let ffn_started = streams.start_spread(&self.ffn_connection, &h, &mut ffn_spread)?;
-        let f = self
-            .ffn
-            .forward_quantized_local(&x, &x_codes, &x_scales, move || {
-                ffn_started.map_or(Ok(()), Started::wait)
-            })?;
+        let f = if let Some((mut sym, offsets)) = mega_staged {
+            let topk_staged = self
+                .ffn
+                .try_stage_mega_routes(&x, &mut sym, offsets, None)?;
+            let staged_flags =
+                MEGA_MOE_STAGED_ACTS | if topk_staged { MEGA_MOE_STAGED_TOPK } else { 0 };
+            self.ffn.forward_mega_staged(
+                &x,
+                None,
+                None,
+                sym,
+                staged_flags,
+                DSPARK_MEGA_MOE_MAX_TOKENS,
+                move || ffn_started.map_or(Ok(()), Started::wait),
+            )?
+        } else {
+            self.ffn
+                .forward_quantized_local(&x, &x_codes, &x_scales, move || {
+                    ffn_started.map_or(Ok(()), Started::wait)
+                })?
+        };
         drop((x, x_codes, x_scales));
         match tail {
             DraftTail::NextNormQuant(next_norm) => {

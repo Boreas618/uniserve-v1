@@ -13,13 +13,20 @@ use hlse::{Error, Result, register};
 
 use super::{MEGA_MOE_SM100, device_sms, supports_tcgen05_sm10x};
 
-/// Symmetric buffer reservation name on `Axis::Experts`.
+/// Symmetric buffer reservation name on `Axis::Experts` for target layers.
 const MEGA_MOE_BUFFER: &str = "deepseek-v41/mega_moe_sm100";
+/// Dedicated compact symmetric buffer reservation name on `Axis::Experts` for DSpark drafter
+/// layers (`128` experts / `top = 3` / `max_tokens = 1024`, ~80 MB vs 3.75 GiB HBM freed).
+const DSPARK_MEGA_MOE_BUFFER: &str = "deepseek-v41/dspark_mega_moe_sm100";
 
 /// Maximum per-rank tokens served by DeepGEMM MegaMoE in a single collective launch
 /// (`DEFAULT_MAX_NUM_BATCHED_TOKENS = 8192`: covers decode, `K=5` verify, 4K prefill, and 8K
 /// chunked prefill without ever diverging onto a different cross-rank collective).
 pub(crate) const MEGA_MOE_MAX_TOKENS: usize = 8192;
+/// Fixed per-rank token capacity for DSpark's `DEP` MegaMoE layers (`1024` draft tokens = up to
+/// `256` concurrent requests/rank at `drafts = 4`, uniform across every rank including
+/// `expert_join` and mixed prefill/decode unions).
+pub(crate) const DSPARK_MEGA_MOE_MAX_TOKENS: usize = 1024;
 
 /// Maximum expert-parallel ranks supported by DeepGEMM `SymBuffer` (`kNumMaxRanks`).
 pub(crate) const MEGA_MOE_MAX_RANKS: usize = 72;
@@ -294,10 +301,14 @@ pub(crate) fn supports_deep_gemm_mega_moe(
     Ok((2..=MEGA_MOE_MAX_RANKS).contains(&ranks))
 }
 
-/// Reserves the symmetric DeepGEMM MegaMoE workspace on `axis` when running on Blackwell `sm_100`
-/// with an `Axis::Experts` symmetric heap and supported expert geometry.
-pub(crate) fn mega_moe_buffer(
+/// Reserves a named symmetric DeepGEMM MegaMoE workspace on `axis` sized for `reserve_max_tokens`
+/// when running on Blackwell `sm_100` with an `Axis::Experts` symmetric heap and supported expert
+/// geometry.
+#[allow(clippy::too_many_arguments)]
+fn mega_moe_buffer_for(
     axis: Axis,
+    buffer_name: &'static str,
+    reserve_max_tokens: usize,
     experts: usize,
     held: usize,
     hidden: usize,
@@ -316,7 +327,7 @@ pub(crate) fn mega_moe_buffer(
     let (_, _, region_bytes) = mega_moe_layout(
         ranks,
         held,
-        MEGA_MOE_MAX_TOKENS,
+        reserve_max_tokens,
         hidden,
         inter,
         top,
@@ -324,14 +335,56 @@ pub(crate) fn mega_moe_buffer(
         sms,
         false,
     );
-    let sym = collective::symmetric(
+    let sym = collective::symmetric(axis, buffer_name, region_bytes, 256, collective::Fill::Zero)?;
+    Ok(sym.filter(|s| s.ranks as usize == ranks))
+}
+
+/// Reserves the symmetric DeepGEMM MegaMoE workspace for target layers (`8192` reservation) on
+/// `axis`.
+pub(crate) fn mega_moe_buffer(
+    axis: Axis,
+    experts: usize,
+    held: usize,
+    hidden: usize,
+    inter: usize,
+    top: usize,
+    shared: usize,
+) -> Result<Option<collective::Symmetric>> {
+    mega_moe_buffer_for(
         axis,
         MEGA_MOE_BUFFER,
-        region_bytes,
-        256,
-        collective::Fill::Zero,
-    )?;
-    Ok(sym.filter(|s| s.ranks as usize == ranks))
+        MEGA_MOE_MAX_TOKENS,
+        experts,
+        held,
+        hidden,
+        inter,
+        top,
+        shared,
+    )
+}
+
+/// Reserves the compact symmetric DeepGEMM MegaMoE workspace for DSpark drafter layers (`1024`
+/// reservation) on `axis`.
+pub(crate) fn dspark_mega_moe_buffer(
+    axis: Axis,
+    experts: usize,
+    held: usize,
+    hidden: usize,
+    inter: usize,
+    top: usize,
+    shared: usize,
+) -> Result<Option<collective::Symmetric>> {
+    mega_moe_buffer_for(
+        axis,
+        DSPARK_MEGA_MOE_BUFFER,
+        DSPARK_MEGA_MOE_MAX_TOKENS,
+        experts,
+        held,
+        hidden,
+        inter,
+        top,
+        shared,
+    )
 }
 
 operator! {
@@ -544,6 +597,23 @@ mod tests {
         assert_eq!(sf_ring_148, 46_080);
         assert_eq!(bytes_148, align_up(898_855_808, 256));
         assert_eq!(mega_moe_sms(148), 148);
+
+        // DSpark DEP4 (`128` experts, `held = 32`, `top = 3`, `max_tokens = 1024`, `148` SMs):
+        // matches C++ `MegaMoEBuffer::get_num_bytes()` = `102,770,560` bytes (~102.8 MB).
+        let (ds_ring, ds_sf_ring, ds_bytes) = mega_moe_layout(
+            4,
+            32,
+            DSPARK_MEGA_MOE_MAX_TOKENS,
+            5120,
+            2304,
+            3,
+            1,
+            148,
+            false,
+        );
+        assert_eq!(ds_ring, 3_456);
+        assert_eq!(ds_sf_ring, 6_912);
+        assert_eq!(ds_bytes, align_up(102_770_560, 256));
         assert_eq!(mega_moe_sms(149), 148);
 
         // Compact decode/verify tiers verified byte-for-byte against C++ `MegaMoEBuffer`.

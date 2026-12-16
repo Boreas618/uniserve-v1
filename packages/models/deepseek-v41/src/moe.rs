@@ -26,20 +26,20 @@ use crate::config::MoeConfig;
 use crate::hyper::Partial;
 pub use crate::hyper::RoutedSum;
 use crate::kernels::{
-    Align, AlignArgs, Combine, CombineArgs, ExpertDown, ExpertDownAccum, ExpertDownAccumArgs,
-    ExpertDownArgs, ExpertUp, ExpertUpArgs, Grouping, MEGA_MOE_STAGED_TOPK, MegaMoEArgs,
-    MegaMoeInputOffsets, ROUTER_PARTIALS, Route, RouteArgs, RoutedExperts, RoutedExpertsArgs,
-    RouterOverlap, RouterOverlapArgs, RouterPhase, SHARED_OVERLAP_MAX_TOKENS, SharedDownCombine,
-    SharedDownCombineArgs, SharedOverlapArgs, SharedOverlapCombine, SharedOverlapCombineArgs,
-    SharedUpSwigluQuant, SharedUpSwigluQuantArgs, SwigluQuant, SwigluQuantArgs,
-    capability_at_least, device_sms, expert_down_joins_before, launch_add_bf16_f32,
-    launch_align_dispatched, launch_combine_masked, launch_mega_moe, launch_pack_dispatched_routes,
-    launch_pack_quantize_dispatched, launch_remap_routes, launch_router_mega_stage,
-    launch_unpack_routes, mega_moe_buffer, mega_moe_input_offsets, routed_record_len,
-    router_is_overlapped, router_mega_stage_fits, router_records, router_route_align_is_overlapped,
-    router_scratch, shared_down_is_overlapped, shared_is_overlapped, start_router,
-    start_shared_down, start_shared_expert, supports_deep_gemm_mega_moe, supports_down_accum,
-    supports_routed_experts, supports_sm100_moe,
+    Align, AlignArgs, Combine, CombineArgs, DSPARK_MEGA_MOE_MAX_TOKENS, ExpertDown,
+    ExpertDownAccum, ExpertDownAccumArgs, ExpertDownArgs, ExpertUp, ExpertUpArgs, Grouping,
+    MEGA_MOE_STAGED_TOPK, MegaMoEArgs, MegaMoeInputOffsets, ROUTER_PARTIALS, Route, RouteArgs,
+    RoutedExperts, RoutedExpertsArgs, RouterOverlap, RouterOverlapArgs, RouterPhase,
+    SHARED_OVERLAP_MAX_TOKENS, SharedDownCombine, SharedDownCombineArgs, SharedOverlapArgs,
+    SharedOverlapCombine, SharedOverlapCombineArgs, SharedUpSwigluQuant, SharedUpSwigluQuantArgs,
+    SwigluQuant, SwigluQuantArgs, capability_at_least, device_sms, dspark_mega_moe_buffer,
+    expert_down_joins_before, launch_add_bf16_f32, launch_align_dispatched, launch_combine_masked,
+    launch_mega_moe, launch_pack_dispatched_routes, launch_pack_quantize_dispatched,
+    launch_remap_routes, launch_router_mega_stage, launch_unpack_routes, mega_moe_buffer,
+    mega_moe_input_offsets, routed_record_len, router_is_overlapped, router_mega_stage_fits,
+    router_records, router_route_align_is_overlapped, router_scratch, shared_down_is_overlapped,
+    shared_is_overlapped, start_router, start_shared_down, start_shared_expert,
+    supports_deep_gemm_mega_moe, supports_down_accum, supports_routed_experts, supports_sm100_moe,
 };
 use crate::linear::{BlockScaled, quantize};
 
@@ -74,16 +74,36 @@ impl MoePlacement {
     ///   lightweight `128/3` layers replicate locally (`128 x 2304`, `+5.0 GiB/GPU`) to avoid
     ///   single-`meta.routed` conflicts, `live_tokens < 3 * rows` truncation on short prefills,
     ///   and 3 extra cross-GPU roundtrips per step.
+    ///
+    /// When `dspark_mega` is true on Blackwell `DEP` (`exchange = true`, `tensor = 1`), DSpark
+    /// instead shards `1/EP` whole experts (`32 x 2304` on DEP4) through DeepGEMM MegaMoE,
+    /// cutting per-step DSpark HBM weight reads 4× and freeing 3.75 GiB/GPU vs local replication.
     pub(crate) fn resolve(
         mesh: &DeviceMesh,
         experts: usize,
         intermediate: usize,
         is_drafter: bool,
+        dspark_mega: bool,
     ) -> Result<Self> {
         let tensor_parts = mesh.tensor.parts as usize;
         let expert_parts = mesh.experts.parts as usize;
 
         if is_drafter && mesh.exchanges_experts() {
+            if dspark_mega
+                && tensor_parts == 1
+                && expert_parts > 1
+                && experts.is_multiple_of(expert_parts)
+            {
+                return Ok(Self {
+                    held: mesh.experts.range(experts),
+                    inter_local: intermediate,
+                    inter_split: None,
+                    all_local: false,
+                    exchanges: true,
+                    reduces: false,
+                    shared_reduces: false,
+                });
+            }
             let expert_tensor = mesh.tensor;
             let tp_inter = tensor_parts > 1
                 && intermediate.is_multiple_of(tensor_parts)
@@ -340,6 +360,9 @@ pub struct Experts {
     all_local: bool,
     /// Whether routed tokens exchange across `Axis::Experts` (`DEP` `ExpertUnion`).
     exchanges: bool,
+    /// Whether this MoE block belongs to the DSpark drafter (uses its own compact `1024`-token
+    /// symmetric buffer and unmasked draft rows rather than target `live_rows`).
+    is_drafter: bool,
     top: usize,
     scale: f32,
     limit: f32,
@@ -486,7 +509,21 @@ impl Experts {
             )));
         }
 
-        let base_placement = MoePlacement::resolve(mesh, experts, intermediate, is_drafter)?;
+        let expert_parts = mesh.experts.parts as usize;
+        let dspark_mega = is_drafter
+            && mesh.exchanges_experts()
+            && parts == 1
+            && expert_parts > 1
+            && experts.is_multiple_of(expert_parts)
+            && supports_deep_gemm_mega_moe(
+                experts,
+                experts / expert_parts,
+                hidden,
+                intermediate,
+                top,
+            )?;
+        let base_placement =
+            MoePlacement::resolve(mesh, experts, intermediate, is_drafter, dspark_mega)?;
         let order = if !is_drafter {
             hlse::base::routed(block, experts, top, base_placement.inter_local, hidden)?
         } else {
@@ -500,7 +537,13 @@ impl Experts {
         let placement = if physical_experts == experts {
             base_placement
         } else {
-            MoePlacement::resolve(mesh, physical_experts, intermediate, is_drafter)?
+            MoePlacement::resolve(
+                mesh,
+                physical_experts,
+                intermediate,
+                is_drafter,
+                dspark_mega,
+            )?
         };
         let (ep_rank, ep_ranks) = if mesh.experts.parts > 1 {
             (mesh.experts.index as usize, mesh.experts.parts as usize)
@@ -849,6 +892,7 @@ impl Experts {
             held: placement.held,
             all_local: placement.all_local,
             exchanges: placement.exchanges,
+            is_drafter,
             top,
             scale: moe.routed_scaling_factor,
             limit: moe.swiglu_limit,
@@ -868,6 +912,36 @@ impl Experts {
         matches!(self.weights, ExpertWeights::Mega(_))
     }
 
+    fn mega_buffer(
+        &self,
+        experts: usize,
+        held: usize,
+        hidden: usize,
+        intermediate: usize,
+    ) -> Result<Option<collective::Symmetric>> {
+        if self.is_drafter {
+            dspark_mega_moe_buffer(
+                Axis::Experts,
+                experts,
+                held,
+                hidden,
+                intermediate,
+                self.top,
+                1,
+            )
+        } else {
+            mega_moe_buffer(
+                Axis::Experts,
+                experts,
+                held,
+                hidden,
+                intermediate,
+                self.top,
+                1,
+            )
+        }
+    }
+
     /// Reserves this layer's `Axis::Experts` DeepGEMM MegaMoE symmetric buffer and computes the
     /// exact `sym.unicast` staging offsets + dynamic `block_m` for zero-copy direct-write from the
     /// preceding norm/quant and router kernels. Returns `Ok(None)` when this layer does not use
@@ -883,20 +957,19 @@ impl Experts {
         };
         let held = self.held.len();
         let intermediate = mega.l2_weights.width() * 2;
-        let Some(sym) = mega_moe_buffer(
-            Axis::Experts,
-            self.physical_experts,
-            held,
-            hidden,
-            intermediate,
-            self.top,
-            1,
-        )?
-        .filter(|s| {
-            s.ranks as usize * held == self.physical_experts
-                && s.rank as usize * held == self.held.start
-        }) else {
+        let Some(sym) = self
+            .mega_buffer(self.physical_experts, held, hidden, intermediate)?
+            .filter(|s| {
+                s.ranks as usize * held == self.physical_experts
+                    && s.rank as usize * held == self.held.start
+            })
+        else {
             return Ok(None);
+        };
+        let eff_max_tokens = if self.is_drafter {
+            DSPARK_MEGA_MOE_MAX_TOKENS
+        } else {
+            max_tokens
         };
         let offsets = mega_moe_input_offsets(
             sym.ranks as usize,
@@ -904,7 +977,7 @@ impl Experts {
             tokens,
             hidden,
             self.top,
-            max_tokens,
+            eff_max_tokens,
         );
         Ok(Some((sym, offsets)))
     }
@@ -994,7 +1067,16 @@ impl Experts {
         } else {
             Some(self.route_ids_weights(x, tokens, hidden, experts, top, held)?)
         };
-        let live = hlse::compute::live_rows()?;
+        let live = if self.is_drafter {
+            Tensor::unbound()
+        } else {
+            hlse::compute::live_rows()?
+        };
+        let eff_max_tokens = if self.is_drafter {
+            DSPARK_MEGA_MOE_MAX_TOKENS
+        } else {
+            max_tokens
+        };
         let mut routed_out = x.like();
         launch_mega_moe(
             MegaMoEArgs {
@@ -1005,7 +1087,7 @@ impl Experts {
                 live: live.is_bound().then_some(&live),
                 top,
                 staged_flags,
-                max_tokens,
+                max_tokens: eff_max_tokens,
                 l1_weights: &mega.l1_weights,
                 l1_scales: &mega.l1_scales,
                 l2_weights: &mega.l2_weights,
@@ -1928,12 +2010,12 @@ impl Experts {
         let std = match &self.weights {
             ExpertWeights::Mega(mega) => {
                 let intermediate = mega.l2_weights.width() * 2;
-                let maybe_sym =
-                    mega_moe_buffer(Axis::Experts, experts, held, hidden, intermediate, top, 1)?
-                        .filter(|s| {
-                            s.ranks as usize * held == experts
-                                && s.rank as usize * held == self.held.start
-                        });
+                let maybe_sym = self
+                    .mega_buffer(self.physical_experts, held, hidden, intermediate)?
+                    .filter(|s| {
+                        s.ranks as usize * held == self.physical_experts
+                            && s.rank as usize * held == self.held.start
+                    });
                 let Some(mut sym) = maybe_sym else {
                     if !hlse::compute::loads_modules()? {
                         // Meta extent-learning walk (`Target::Meta`) lends no symmetric buffers
@@ -1948,7 +2030,16 @@ impl Experts {
                          symmetric heap",
                     ));
                 };
-                let live = hlse::compute::live_rows()?;
+                let live = if self.is_drafter {
+                    Tensor::unbound()
+                } else {
+                    hlse::compute::live_rows()?
+                };
+                let eff_max_tokens = if self.is_drafter {
+                    DSPARK_MEGA_MOE_MAX_TOKENS
+                } else {
+                    mega_max_tokens
+                };
                 launch_mega_moe(
                     MegaMoEArgs {
                         x_codes: Some(x_codes),
@@ -1958,7 +2049,7 @@ impl Experts {
                         live: live.is_bound().then_some(&live),
                         top,
                         staged_flags: 0,
-                        max_tokens: mega_max_tokens,
+                        max_tokens: eff_max_tokens,
                         l1_weights: &mega.l1_weights,
                         l1_scales: &mega.l1_scales,
                         l2_weights: &mega.l2_weights,
@@ -2294,7 +2385,7 @@ mod tests {
     #[test]
     fn moe_placement_resolves_tp4_tep4_dep4_and_dspark() -> Result<()> {
         let tp4 = mesh(Split::new(4, 2)?, Split::WHOLE, false);
-        let target_tp4 = MoePlacement::resolve(&tp4, 384, 2304, false)?;
+        let target_tp4 = MoePlacement::resolve(&tp4, 384, 2304, false, false)?;
         assert_eq!(target_tp4.held, 0..384);
         assert_eq!(target_tp4.inter_local, 576);
         assert_eq!(target_tp4.inter_split, Some(Split::new(4, 2)?));
@@ -2303,7 +2394,7 @@ mod tests {
         assert!(target_tp4.reduces);
         assert!(target_tp4.shared_reduces);
 
-        let dspark_tp4 = MoePlacement::resolve(&tp4, 128, 2304, true)?;
+        let dspark_tp4 = MoePlacement::resolve(&tp4, 128, 2304, true, false)?;
         assert_eq!(dspark_tp4.held, 0..128);
         assert_eq!(dspark_tp4.inter_local, 576);
         assert!(dspark_tp4.all_local);
@@ -2312,7 +2403,7 @@ mod tests {
 
         // TEP4 & DP2xTEP4: `tensor == experts == (4, r)`, `exchange = false` -> whole experts!
         let tep4 = mesh(Split::new(4, 1)?, Split::new(4, 1)?, false);
-        let target_tep4 = MoePlacement::resolve(&tep4, 384, 2304, false)?;
+        let target_tep4 = MoePlacement::resolve(&tep4, 384, 2304, false, false)?;
         assert_eq!(target_tep4.held, 96..192);
         assert_eq!(target_tep4.inter_local, 2304);
         assert_eq!(target_tep4.inter_split, None);
@@ -2321,7 +2412,7 @@ mod tests {
         assert!(target_tep4.reduces);
         assert!(target_tep4.shared_reduces);
 
-        let dspark_tep4 = MoePlacement::resolve(&tep4, 128, 2304, true)?;
+        let dspark_tep4 = MoePlacement::resolve(&tep4, 128, 2304, true, false)?;
         assert_eq!(dspark_tep4.held, 32..64);
         assert_eq!(dspark_tep4.inter_local, 2304);
         assert_eq!(dspark_tep4.inter_split, None);
@@ -2331,7 +2422,7 @@ mod tests {
 
         // DEP4 (`ExpertUnion`): `tensor = WHOLE`, `experts = (4, r)`, `exchange = true`.
         let dep4 = mesh(Split::WHOLE, Split::new(4, 3)?, true);
-        let target_dep4 = MoePlacement::resolve(&dep4, 384, 2304, false)?;
+        let target_dep4 = MoePlacement::resolve(&dep4, 384, 2304, false, false)?;
         assert_eq!(target_dep4.held, 288..384);
         assert_eq!(target_dep4.inter_local, 2304);
         assert_eq!(target_dep4.inter_split, None);
@@ -2340,8 +2431,9 @@ mod tests {
         assert!(!target_dep4.reduces);
         assert!(!target_dep4.shared_reduces);
 
-        // DSpark under DEP4 replicates locally (`128 x 2304`, zero exchange, zero all-reduce).
-        let dspark_dep4 = MoePlacement::resolve(&dep4, 128, 2304, true)?;
+        // DSpark under DEP4 replicates locally when MegaMoE is unavailable, and shards `1/EP`
+        // whole experts (`32 x 2304`, `exchanges = true`) when Blackwell MegaMoE is available.
+        let dspark_dep4 = MoePlacement::resolve(&dep4, 128, 2304, true, false)?;
         assert_eq!(dspark_dep4.held, 0..128);
         assert_eq!(dspark_dep4.inter_local, 2304);
         assert_eq!(dspark_dep4.inter_split, None);
@@ -2350,9 +2442,18 @@ mod tests {
         assert!(!dspark_dep4.reduces);
         assert!(!dspark_dep4.shared_reduces);
 
+        let dspark_dep4_mega = MoePlacement::resolve(&dep4, 128, 2304, true, true)?;
+        assert_eq!(dspark_dep4_mega.held, 96..128);
+        assert_eq!(dspark_dep4_mega.inter_local, 2304);
+        assert_eq!(dspark_dep4_mega.inter_split, None);
+        assert!(!dspark_dep4_mega.all_local);
+        assert!(dspark_dep4_mega.exchanges);
+        assert!(!dspark_dep4_mega.reduces);
+        assert!(!dspark_dep4_mega.shared_reduces);
+
         // TP1 keeps all experts whole without reduction or exchange.
         let tp1 = mesh(Split::WHOLE, Split::WHOLE, false);
-        let target_tp1 = MoePlacement::resolve(&tp1, 384, 2304, false)?;
+        let target_tp1 = MoePlacement::resolve(&tp1, 384, 2304, false, false)?;
         assert_eq!(target_tp1.held, 0..384);
         assert_eq!(target_tp1.inter_local, 2304);
         assert!(target_tp1.all_local);
@@ -2361,7 +2462,7 @@ mod tests {
 
         // TP8 (`2304 / 8 = 288`, not 64-aligned) falls back to contiguous expert sharding.
         let tp8 = mesh(Split::new(8, 2)?, Split::WHOLE, false);
-        let target_tp8 = MoePlacement::resolve(&tp8, 384, 2304, false)?;
+        let target_tp8 = MoePlacement::resolve(&tp8, 384, 2304, false, false)?;
         assert_eq!(target_tp8.held, 96..144);
         assert_eq!(target_tp8.inter_local, 2304);
         assert_eq!(target_tp8.inter_split, None);
