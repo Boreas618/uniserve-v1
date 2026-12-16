@@ -2,14 +2,11 @@
 //! its routed block, each read through a hyper-connection, or the same computation as one fused
 //! operator where the device and the rank's place serve it.
 
-use std::ops::Range;
-
 use crate::fused::ops::{PackedExperts, PackedExpertsArgs};
 use hlse::checkpoint::{Layout, Rows, Tiles};
 use hlse::kernel::call;
 use layers::nn::{
-    Columns, GatedDeltaNet, HyperConnection, Linear, Moe, Nvfp4Product, PleLayer, Rotary,
-    RowLinear, SparseMoe, SparseMoeConfig,
+    Columns, GatedDeltaNet, HyperConnection, Nvfp4Product, PleLayer, Rotary, SparseMoe,
 };
 use layers::ops::{Nvfp4FusedMoeArgs, activation};
 use layers::prelude::*;
@@ -121,7 +118,7 @@ impl DecoderLayer {
                     IndexedMoeLayer::serves(streams, attention, experts, eps, mesh)?
                 }
             };
-        let mlp = sparse_moe(
+        let mlp = SparseMoe::open_with(
             config.hidden_size,
             &config.moe,
             weights.at("mlp"),
@@ -394,97 +391,4 @@ impl Nvfp4Product for Projection {
             out: a.out,
         })
     }
-}
-
-/// A layer's routed experts and its shared expert at `weights` (`<layer>.mlp`), at the rank
-/// `mesh` places: the experts one module an expert, the shared expert's gate and up projections
-/// apart.
-///
-/// The rank holds the expert axis's window of the block's slots ([`DeviceMesh::experts`]), each
-/// slot the expert the deployment's order places there, and its block of each expert's width
-/// ([`DeviceMesh::expert_tensor`]); the shared expert is split as a dense layer is, over the
-/// whole tensor group.
-fn sparse_moe(
-    hidden_size: usize,
-    config: &SparseMoeConfig,
-    weights: Weights<'_>,
-    quantization: &Quantization,
-    mesh: &DeviceMesh,
-    block: String,
-    projection: Option<Projection>,
-) -> Result<SparseMoe> {
-    let (experts, intermediate) = (
-        config.routed.num_experts,
-        config.routed.moe_intermediate_size,
-    );
-    let width = mesh.expert_tensor();
-    if !experts.is_multiple_of(mesh.experts.parts as usize)
-        || !intermediate.is_multiple_of(width.parts as usize)
-    {
-        return Err(Error::new(format!(
-            "{experts} experts of {intermediate} columns over {} expert and {} tensor ranks",
-            mesh.experts.parts, width.parts
-        )));
-    }
-
-    // The router's weights are the softmax over the selected logits; the block routes one row of
-    // `hidden_size` a token, read through the layer's hyper-connection.
-    let routing = config.routed.routing(hidden_size, true, block);
-    let columns = width.range(intermediate);
-    let held = routing.held(mesh, columns.len())?;
-    // The decoder stack's experts are stored one module an expert (NVFP4); the drafter's as
-    // Hugging Face's two BF16 stacks.
-    let stacks = weights.at("experts");
-    let stacks = if stacks.at("gate_up_proj").holds()? {
-        held.stacked(&stacks, (hidden_size, intermediate), &columns)?
-    } else if let Some(product) = projection.filter(|_| held.identity(experts)) {
-        held.modules_with(
-            &stacks,
-            quantization,
-            (experts, hidden_size),
-            &columns,
-            product,
-        )?
-    } else {
-        held.modules(&stacks, quantization, (experts, hidden_size), &columns)?
-    };
-    // Fuse the MoE router (`[experts, hidden]`), shared-expert gate padded to 8 rows (keeping `N`
-    // and every strided output slice 16-byte aligned for Blackwell `tcgen05` GEMM, `topk_softmax`,
-    // and `silu_and_mul`), and shared-expert `gate_proj` + `up_proj` into one input projection
-    // (eliminating two GEMMs per MTP/unfused layer).
-    let shared_rows = mesh.tensor.range(config.shared_expert_intermediate_size);
-    let local_shared = shared_rows.len();
-    let gate_stride = (experts + 1).next_multiple_of(8) - experts;
-    let gate_run = 0..experts;
-    let shared_gate_runs: Vec<Range<usize>> = (0..gate_stride).map(|_| 0..1).collect();
-    let shared_runs = std::slice::from_ref(&shared_rows);
-    let shared_weights = weights.at("shared_expert");
-    let fused_in = Linear::concat(
-        quantization,
-        hidden_size,
-        &[
-            (weights.at("gate"), std::slice::from_ref(&gate_run)),
-            (
-                weights.at("shared_expert_gate"),
-                shared_gate_runs.as_slice(),
-            ),
-            (shared_weights.at("gate_proj"), shared_runs),
-            (shared_weights.at("up_proj"), shared_runs),
-        ],
-    )?;
-    let shared_down = RowLinear::new(
-        shared_weights.at("down_proj"),
-        quantization,
-        config.shared_expert_intermediate_size,
-        hidden_size,
-        mesh.tensor,
-    )?;
-
-    Ok(SparseMoe::fused_with_shared(
-        Moe::new(stacks, routing, &held, mesh)?,
-        fused_in,
-        gate_stride,
-        local_shared,
-        shared_down,
-    ))
 }

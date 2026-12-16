@@ -38,11 +38,11 @@ pub use rules::{
 use hlse::primitives::Unary;
 use serde::Deserialize;
 
-use crate::nn::{Linear, Rotary};
+use crate::nn::{Linear, Rotary, RowLinear};
 use crate::ops::{
     ApplyRotaryEmb, ApplyRotaryEmbArgs, DenseAttentionVarlen, DenseAttentionVarlenArgs,
-    LayerNorm as LayerNormOp, LayerNormArgs, Linear as LinearOp, LinearArgs, Patchify,
-    PatchifyArgs, ResizeBicubic, ResizeBicubicArgs, made,
+    LayerNorm as LayerNormOp, LayerNormArgs, Patchify, PatchifyArgs, ResizeBicubic,
+    ResizeBicubicArgs, made,
 };
 use crate::prelude::*;
 use crate::quantization::Quantization;
@@ -383,15 +383,106 @@ impl LayerNorm {
     }
 }
 
+/// Offsets and element lengths of the four 4-byte-aligned per-image host arrays packed into a
+/// single `U32` buffer for one H2D transfer (`taps`, `weights`, `coordinates`, `offsets`).
+struct GridMetadataLayout {
+    frame: usize,
+    patches: usize,
+    taps: usize,
+    weights: usize,
+    coordinates: usize,
+    offsets: usize,
+}
+
+/// Packs a grid's bilinear position taps (`u32`), bilinear weights (`f32` bits), 2D rotary
+/// coordinates (`i32` bits), and per-frame attention offsets (`u32`) into one contiguous `Vec<u32>`
+/// so `VisionTower::forward` stages all grid metadata in a single H2D transfer.
+fn pack_grid_metadata(
+    side: usize,
+    merge: usize,
+    [time, height, width]: [usize; 3],
+) -> (Vec<u32>, GridMetadataLayout) {
+    let frame = height * width;
+    let patches = time * frame;
+    let taps = position_taps(side, (height, width), merge);
+    let weights = position_weights(side, (height, width), merge);
+    let rows: Vec<i32> = (0..frame).map(|cell| (cell / width) as i32).collect();
+    let columns: Vec<i32> = (0..frame).map(|cell| (cell % width) as i32).collect();
+    let merged_rows = merge_order(&rows, (height, width), merge);
+    let merged_columns = merge_order(&columns, (height, width), merge);
+    let taps_len = taps.len();
+    let weights_len = weights.len();
+    let coords_len = 2 * patches;
+    let offsets_len = time + 1;
+
+    let mut packed = Vec::with_capacity(taps_len + weights_len + coords_len + offsets_len);
+    packed.extend_from_slice(&taps);
+    packed.extend(weights.into_iter().map(f32::to_bits));
+    for axis in [&merged_rows, &merged_columns] {
+        for _ in 0..time {
+            packed.extend(axis.iter().map(|&coord| coord as u32));
+        }
+    }
+    packed.extend((0..=time).map(|frame_idx| (frame_idx * frame) as u32));
+
+    let layout = GridMetadataLayout {
+        frame,
+        patches,
+        taps: taps_len,
+        weights: weights_len,
+        coordinates: coords_len,
+        offsets: offsets_len,
+    };
+    (packed, layout)
+}
+
+/// Output projection of a vision sublayer: a single fused biased linear when unsharded, or a
+/// row-parallel linear reduced over the tensor axis followed by a single bias addition under TP.
+enum OutputLinear {
+    Whole(Linear),
+    Sharded { linear: RowLinear, bias: Tensor },
+}
+
+impl OutputLinear {
+    fn new(
+        weights: Weights<'_>,
+        quantization: &Quantization,
+        input: usize,
+        output: usize,
+        tensor: Split,
+    ) -> Result<Self> {
+        if tensor.parts <= 1 {
+            return Ok(Self::Whole(Linear::biased(
+                weights,
+                quantization,
+                input,
+                output,
+                Parallel::None,
+            )?));
+        }
+        let bias = weights.at("bias").tensor(&[output], Parallel::None)?;
+        let linear = RowLinear::new(weights, quantization, input, output, tensor)?;
+        Ok(Self::Sharded { linear, bias })
+    }
+
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Whole(linear) => linear.forward(x),
+            Self::Sharded { linear, bias } => linear.forward(x)?.reduce()?.broadcast_add(bias),
+        }
+    }
+}
+
 /// One block of the tower.
 struct VisionBlock {
     norm1: LayerNorm,
-    /// The fused `qkv` projection's rows and bias, and the output projection.
-    qkv: (Tensor, Tensor),
-    proj: Linear,
+    /// Fused `[Q | K | V]` projection (`[3 * local_hidden, hidden]`), quantized and column-sharded
+    /// per head across the tensor axis when tensor parallelism is active.
+    qkv: Linear,
+    proj: OutputLinear,
     norm2: LayerNorm,
     fc1: Linear,
-    fc2: Linear,
+    fc2: OutputLinear,
 }
 
 /// A patch merger: four neighbouring patches' rows as one, projected into the language model's
@@ -399,7 +490,7 @@ struct VisionBlock {
 struct PatchMerger {
     norm: LayerNorm,
     fc1: Linear,
-    fc2: Linear,
+    fc2: OutputLinear,
     /// Whether the merged rows are normalized (the DeepStack mergers) rather than the patches.
     postshuffle: bool,
 }
@@ -418,6 +509,13 @@ impl PatchMerger {
     }
 }
 
+/// Image processor rules together with their pre-uploaded `[mean; std]` (`[2 * CHANNELS]` F32)
+/// device normalization buffer.
+struct BoundImages {
+    rules: ImageRules,
+    normalization: Tensor,
+}
+
 /// The Qwen3-VL vision tower.
 pub struct VisionTower {
     patch_embed: Linear,
@@ -426,15 +524,22 @@ pub struct VisionTower {
     blocks: Vec<VisionBlock>,
     merger: PatchMerger,
     deepstack_mergers: Vec<PatchMerger>,
+    /// Attention heads held by this rank (`config.heads / tp.parts`).
+    local_heads: usize,
     config: VisionConfig,
     /// The image processor an `encode` resizes, normalizes and patches a frame by; `None` for a
     /// tower whose checkpoint states none, which encodes no image.
-    images: Option<ImageRules>,
+    images: Option<BoundImages>,
 }
 
 impl VisionTower {
-    /// The tower of `config` at `weights` (`model.visual`), its projections in the
-    /// representation `quantization` states.
+    /// The tower of `config` at `weights` (`model.visual`), its projections in the representation
+    /// `quantization` states, optionally sharded across `tensor` when all sharded dimensions
+    /// (`heads`, `intermediate`, and `hidden * merge²`) divide `tensor.parts`.
+    ///
+    /// Pass `Split::WHOLE` when `encode` runs outside a collective launch barrier (solo eager
+    /// staging), or the rank's tensor split when the tower executes collectively across all TP
+    /// ranks.
     ///
     /// # Errors
     ///
@@ -443,18 +548,38 @@ impl VisionTower {
         config: VisionConfig,
         weights: &Weights<'_>,
         quantization: &Quantization,
+        tensor: Split,
     ) -> Result<Self> {
         let hidden = config.hidden;
         let merged_width = hidden * config.merge * config.merge;
-        let linear = |weights: Weights<'_>, input: usize, output: usize| {
-            Linear::biased(weights, quantization, input, output, Parallel::None)
+        let parts = tensor.parts.max(1) as usize;
+        let tp = if parts > 1
+            && config.heads.is_multiple_of(parts)
+            && config.intermediate.is_multiple_of(parts)
+            && merged_width.is_multiple_of(parts)
+        {
+            tensor
+        } else {
+            Split::WHOLE
+        };
+        let tp_parts = tp.parts.max(1) as usize;
+        let local_heads = config.heads / tp_parts;
+        let column = match tp_parts {
+            1 => Parallel::None,
+            _ => Parallel::Column(tp),
+        };
+        let col_linear = |weights: Weights<'_>, input: usize, output: usize| {
+            Linear::biased(weights, quantization, input, output, column)
+        };
+        let out_linear = |weights: Weights<'_>, input: usize, output: usize| {
+            OutputLinear::new(weights, quantization, input, output, tp)
         };
         let merger = |weights: Weights<'_>, postshuffle: bool| -> Result<PatchMerger> {
             let norm_width = if postshuffle { merged_width } else { hidden };
             Ok(PatchMerger {
                 norm: LayerNorm::new(&weights.at("norm"), norm_width)?,
-                fc1: linear(weights.at("linear_fc1"), merged_width, merged_width)?,
-                fc2: linear(weights.at("linear_fc2"), merged_width, config.out_hidden)?,
+                fc1: col_linear(weights.at("linear_fc1"), merged_width, merged_width)?,
+                fc2: out_linear(weights.at("linear_fc2"), merged_width, config.out_hidden)?,
                 postshuffle,
             })
         };
@@ -462,22 +587,31 @@ impl VisionTower {
         let blocks = (0..config.depth)
             .map(|index| {
                 let block = weights.at("blocks").at(index);
-                let qkv = block.at("attn").at("qkv");
+                let qkv_mod = block.at("attn").at("qkv");
+                let qkv = if tp_parts == 1 {
+                    Linear::biased(qkv_mod, quantization, hidden, 3 * hidden, Parallel::None)?
+                } else {
+                    let q_rows = tp.range(hidden);
+                    let local_hidden = q_rows.len();
+                    let k_rows = hidden + q_rows.start..hidden + q_rows.end;
+                    let v_rows = 2 * hidden + q_rows.start..2 * hidden + q_rows.end;
+                    let runs = [q_rows, k_rows, v_rows];
+                    let bias = qkv_mod
+                        .at("bias")
+                        .select(&[3 * local_hidden], &[(0, &runs)])?;
+                    Linear::concat(quantization, hidden, &[(qkv_mod, &runs[..])])?.with_bias(bias)
+                };
                 Ok(VisionBlock {
                     norm1: LayerNorm::new(&block.at("norm1"), hidden)?,
-                    qkv: (
-                        qkv.at("weight")
-                            .tensor(&[3 * hidden, hidden], Parallel::None)?,
-                        qkv.at("bias").tensor(&[3 * hidden], Parallel::None)?,
-                    ),
-                    proj: linear(block.at("attn").at("proj"), hidden, hidden)?,
+                    qkv,
+                    proj: out_linear(block.at("attn").at("proj"), hidden, hidden)?,
                     norm2: LayerNorm::new(&block.at("norm2"), hidden)?,
-                    fc1: linear(
+                    fc1: col_linear(
                         block.at("mlp").at("linear_fc1"),
                         hidden,
                         config.intermediate,
                     )?,
-                    fc2: linear(
+                    fc2: out_linear(
                         block.at("mlp").at("linear_fc2"),
                         config.intermediate,
                         hidden,
@@ -516,6 +650,7 @@ impl VisionTower {
             blocks,
             merger: merger(weights.at("merger"), false)?,
             deepstack_mergers,
+            local_heads,
             config,
             images: None,
         })
@@ -529,46 +664,55 @@ impl VisionTower {
     /// A processor that patches otherwise than the tower embeds: another patch size, temporal
     /// patch or merge, or a tower of other than three input channels.
     pub fn with_images(mut self, images: Option<ImageRules>) -> Result<Self> {
-        if let Some(rules) = &images {
-            let processor = &rules.config;
-            let tower = &self.config;
-            let patched = [
-                processor.patch_size,
-                processor.temporal_patch_size,
-                processor.merge_size,
-            ]
-            .map(|extent| extent as usize);
-            let embedded = [tower.patch_size, tower.temporal_patch_size, tower.merge];
-            if patched != embedded || tower.in_channels != CHANNELS {
-                return Err(Error::new(format!(
-                    "the image processor patches by {patched:?} (patch, temporal, merge), the \
-                     tower embeds {embedded:?} of {} channels",
-                    tower.in_channels
-                )));
+        self.images = match images {
+            Some(rules) => {
+                let processor = &rules.config;
+                let tower = &self.config;
+                let patched = [
+                    processor.patch_size,
+                    processor.temporal_patch_size,
+                    processor.merge_size,
+                ]
+                .map(|extent| extent as usize);
+                let embedded = [tower.patch_size, tower.temporal_patch_size, tower.merge];
+                if patched != embedded || tower.in_channels != CHANNELS {
+                    return Err(Error::new(format!(
+                        "the image processor patches by {patched:?} (patch, temporal, merge), the \
+                         tower embeds {embedded:?} of {} channels",
+                        tower.in_channels
+                    )));
+                }
+                let (mean, std) = rules.pixel_normalization();
+                let packed = [mean[0], mean[1], mean[2], std[0], std[1], std[2]];
+                let normalization =
+                    Tensor::host(&packed, &[2 * CHANNELS])?.to_device(&self.pos_embed)?;
+                Some(BoundImages {
+                    rules,
+                    normalization,
+                })
             }
-        }
-        self.images = images;
+            None => None,
+        };
         Ok(self)
     }
 
     /// The position embedding of a grid: the table's rows at the four corners each patch
     /// samples, weighed bilinearly in FP32, repeated over the grid's frames.
-    fn position_embedding(&self, [time, height, width]: [usize; 3]) -> Result<Tensor> {
-        let (side, merge, hidden) = (self.config.side, self.config.merge, self.config.hidden);
-        let frame = height * width;
-
-        let taps = position_taps(side, (height, width), merge);
-        let weights = position_weights(side, (height, width), merge);
-        let taps = Tensor::host(&taps, &[taps.len()])?.to_device(&self.pos_embed)?;
-        let weights = Tensor::host(&weights, &[4, frame, 1])?.to_device(&self.pos_embed)?;
-
+    fn position_embedding(
+        &self,
+        time: usize,
+        frame: usize,
+        taps: &Tensor,
+        weights: &Tensor,
+    ) -> Result<Tensor> {
+        let hidden = self.config.hidden;
         let rows = self
             .pos_embed
-            .take(&taps, 0)?
+            .take(taps, 0)?
             .reshape(&[4, frame, hidden])?
             .to_dtype(DType::F32)?;
         let blended = rows
-            .broadcast_mul(&weights)?
+            .broadcast_mul(weights)?
             .sum(0)?
             .to_dtype(self.pos_embed.dtype())?;
         let frames: Vec<&Tensor> = (0..time).map(|_| &blended).collect();
@@ -584,53 +728,56 @@ impl VisionTower {
     /// Pixels that do not describe the grid.
     pub fn forward(&self, grid: [usize; 3], pixels: &Tensor) -> Result<Tensor> {
         let [time, height, width] = grid;
-        let (merge, heads) = (self.config.merge, self.config.heads);
+        let merge = self.config.merge;
         let hidden_width = self.config.hidden;
-        let head_dim = hidden_width / heads;
+        let head_dim = hidden_width / self.config.heads;
+        let local_heads = self.local_heads;
+        let local_hidden = local_heads * head_dim;
         let patches = time * height * width;
 
-        let embedded = self.patch_embed.forward(pixels)?;
-        let mut hidden = embedded.broadcast_add(&self.position_embedding(grid)?)?;
-        drop(embedded);
+        // Pack all four per-image host metadata arrays (`taps`, `weights`, `coordinates`,
+        // `offsets`) into one contiguous `U32` H2D transfer, slicing typed zero-copy views on the
+        // device.
+        let (packed, layout) = pack_grid_metadata(self.config.side, merge, grid);
+        let metadata = Tensor::host(&packed, &[packed.len()])?.to_device(pixels)?;
+        let taps = metadata.narrow(0, 0, layout.taps)?;
+        let pos_weights = metadata
+            .narrow(0, layout.taps, layout.weights)?
+            .view_as(DType::F32)?
+            .reshape(&[4, layout.frame, 1])?;
+        let coords_start = layout.taps + layout.weights;
+        let coordinates = metadata
+            .narrow(0, coords_start, layout.coordinates)?
+            .view_as(DType::I32)?
+            .reshape(&[2, layout.patches])?;
+        let offsets = metadata.narrow(0, coords_start + layout.coordinates, layout.offsets)?;
 
-        // Each patch's (row, column) in merge order, repeated over the frames, and the frames'
-        // row offsets.
-        let rows: Vec<i32> = (0..height * width)
-            .map(|cell| (cell / width) as i32)
-            .collect();
-        let columns: Vec<i32> = (0..height * width)
-            .map(|cell| (cell % width) as i32)
-            .collect();
-        let coordinates: Vec<i32> = [
-            merge_order(&rows, (height, width), merge),
-            merge_order(&columns, (height, width), merge),
-        ]
-        .iter()
-        .flat_map(|axis| (0..time).flat_map(move |_| axis.iter().copied()))
-        .collect();
-        let coordinates = Tensor::host(&coordinates, &[2, patches])?.to_device(pixels)?;
+        let embedded = self.patch_embed.forward(pixels)?;
+        let mut hidden = embedded.broadcast_add(&self.position_embedding(
+            time,
+            layout.frame,
+            &taps,
+            &pos_weights,
+        )?)?;
+        drop((embedded, taps, pos_weights));
+
         let (cos, sin) = self.rotary.forward(&coordinates)?;
-        let offsets: Vec<u32> = (0..=time)
-            .map(|frame| (frame * height * width) as u32)
-            .collect();
-        let offsets = Tensor::host(&offsets, &[offsets.len()])?.to_device(pixels)?;
+        drop((coordinates, metadata));
 
         let merged_width = hidden_width * merge * merge;
         let mut deepstack = Vec::new();
         for (index, block) in self.blocks.iter().enumerate() {
             let normalized = block.norm1.forward(&hidden)?;
-            let window = |first: usize| -> Result<Tensor> {
-                let weight = block.qkv.0.narrow(0, first, hidden_width)?;
-                let bias = block.qkv.1.narrow(0, first, hidden_width)?;
-                let projected = made(|out| {
-                    call::<LinearOp>(LinearArgs {
-                        x: &normalized,
-                        weight: &weight,
-                        bias: &bias,
-                        out,
-                    })
-                })?;
-                projected.reshape(&[patches, heads, head_dim])
+            let qkv = block.qkv.forward(&normalized)?;
+            drop(normalized);
+
+            // Slice Q, K, V from the single fused QKV GEMM into contiguous `[patches, local_heads,
+            // head_dim]` views (`ApplyRotaryEmb` expects dense rows and `DenseAttentionVarlen`
+            // shares one `(kv_st, kv_sh)` stride pair across key and value).
+            let slice_qkv = |offset: usize| -> Result<Tensor> {
+                qkv.narrow(1, offset, local_hidden)?
+                    .contiguous()?
+                    .reshape(&[patches, local_heads, head_dim])
             };
             let turned = |x: Tensor| -> Result<Tensor> {
                 made(|out| {
@@ -642,10 +789,12 @@ impl VisionTower {
                     })
                 })
             };
-            // The three projections, then the query and the key turned.
-            let (query, key, value) =
-                (window(0)?, window(hidden_width)?, window(2 * hidden_width)?);
-            drop(normalized);
+            let (query, key, value) = (
+                slice_qkv(0)?,
+                slice_qkv(local_hidden)?,
+                slice_qkv(2 * local_hidden)?,
+            );
+            drop(qkv);
             let (query, key) = (turned(query)?, turned(key)?);
 
             let attended = made(|out| {
@@ -665,7 +814,7 @@ impl VisionTower {
             drop((query, key, value));
             let attended = block
                 .proj
-                .forward(&attended.reshape(&[patches, hidden_width])?)?;
+                .forward(&attended.reshape(&[patches, local_hidden])?)?;
             hidden = hidden.broadcast_add(&attended)?;
             drop(attended);
 
@@ -717,7 +866,7 @@ impl VisionTower {
         };
         let mut fields = context.content_fields()?;
         let (frame, _) = context.split();
-        let rules = self.images.as_ref().ok_or_else(|| {
+        let images = self.images.as_ref().ok_or_else(|| {
             Error::new("an encode of a checkpoint that states no image processor")
         })?;
 
@@ -744,13 +893,13 @@ impl VisionTower {
             let side = |side: usize| {
                 u32::try_from(side).map_err(|_| Error::new("a frame side exceeds a u32"))
             };
-            let grid = rules.grid(side(width)?, side(height)?)?;
+            let grid = images.rules.grid(side(width)?, side(height)?)?;
             (
                 [grid.t, grid.h, grid.w].map(|extent| extent as usize),
                 frame,
             )
         };
-        let pixels = self.pixels(rules, frame, grid)?;
+        let pixels = self.pixels(images, frame, grid)?;
 
         let features = self.forward(grid, &pixels)?;
         drop(pixels);
@@ -788,8 +937,8 @@ impl VisionTower {
     /// processors, normalized by `rules` on the 0..=255 scale
     /// ([`ImageRules::pixel_normalization`]) and patched in merge order, each patch repeated over
     /// the temporal patch, as the processor's `pixel_values` lay them out.
-    fn pixels(&self, rules: &ImageRules, frame: &Tensor, grid: [usize; 3]) -> Result<Tensor> {
-        self.frame_pixels(rules, frame, grid, self.config.temporal_patch_size)
+    fn pixels(&self, images: &BoundImages, frame: &Tensor, grid: [usize; 3]) -> Result<Tensor> {
+        self.frame_pixels(images, frame, grid, self.config.temporal_patch_size)
     }
 
     /// The patch rows of `frames`, `[height, width, 3]` U8 frames on the host or the device, of
@@ -805,13 +954,13 @@ impl VisionTower {
     /// A tower whose checkpoint states no image processor, or a count of frames that is neither
     /// one image's nor the grid's ([`temporal_steps`]).
     pub fn patches(&self, frames: &[Tensor], grid: [usize; 3]) -> Result<Tensor> {
-        let rules = self
+        let images = self
             .images
             .as_ref()
             .ok_or_else(|| Error::new("patches of a checkpoint that states no image processor"))?;
         let temporal = self.config.temporal_patch_size;
         if let ([frame], 1) = (frames, grid[0]) {
-            return self.pixels(rules, frame, grid);
+            return self.pixels(images, frame, grid);
         }
         let samples = temporal_steps(frames.len(), grid[0], temporal).ok_or_else(|| {
             Error::new(format!(
@@ -833,7 +982,7 @@ impl VisionTower {
             let frame = &frames[sample];
             let (block, step) = (index / temporal, index % temporal);
             let rows = self
-                .frame_pixels(rules, frame, [1, grid[1], grid[2]], 1)?
+                .frame_pixels(images, frame, [1, grid[1], grid[2]], 1)?
                 .reshape(&[cells, CHANNELS, 1, patch * patch])?;
             steps
                 .narrow(0, block * cells, cells)?
@@ -847,7 +996,7 @@ impl VisionTower {
     /// each patch repeated over `temporal` frames.
     fn frame_pixels(
         &self,
-        rules: &ImageRules,
+        images: &BoundImages,
         frame: &Tensor,
         grid: [usize; 3],
         temporal: usize,
@@ -865,9 +1014,8 @@ impl VisionTower {
         })?;
         drop(planes);
 
-        let (mean, std) = rules.pixel_normalization();
-        let mean = Tensor::host(&mean, &[CHANNELS])?.to_device(&self.pos_embed)?;
-        let std = Tensor::host(&std, &[CHANNELS])?.to_device(&self.pos_embed)?;
+        let mean = images.normalization.narrow(0, 0, CHANNELS)?;
+        let std = images.normalization.narrow(0, CHANNELS, CHANNELS)?;
         let dtype = self.pos_embed.dtype();
         let mut pixels = Tensor::temporary(&[grid[1] * grid[2], tubelet], dtype);
         call::<Patchify>(PatchifyArgs {
@@ -1017,5 +1165,41 @@ mod tests {
                 "positions={invalid}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn grid_metadata_packs_taps_weights_coordinates_and_offsets_bit_exactly() {
+        let grid = [2, 4, 6];
+        let (side, merge) = (48, 2);
+        let (packed, layout) = pack_grid_metadata(side, merge, grid);
+
+        assert_eq!(layout.frame, 24);
+        assert_eq!(layout.patches, 48);
+        assert_eq!(
+            packed.len(),
+            layout.taps + layout.weights + layout.coordinates + layout.offsets
+        );
+
+        let expected_taps = position_taps(side, (4, 6), merge);
+        let expected_weights = position_weights(side, (4, 6), merge);
+        assert_eq!(&packed[..layout.taps], expected_taps.as_slice());
+
+        let weights_end = layout.taps + layout.weights;
+        let unpacked_weights: Vec<f32> = packed[layout.taps..weights_end]
+            .iter()
+            .map(|&bits| f32::from_bits(bits))
+            .collect();
+        assert_eq!(unpacked_weights, expected_weights);
+
+        let coords_end = weights_end + layout.coordinates;
+        let unpacked_coords: Vec<i32> = packed[weights_end..coords_end]
+            .iter()
+            .map(|&bits| bits as i32)
+            .collect();
+        assert_eq!(unpacked_coords.len(), 2 * 48);
+        // Each temporal frame repeats the same merge-ordered spatial coordinates.
+        assert_eq!(&unpacked_coords[0..24], &unpacked_coords[24..48]);
+        assert_eq!(&unpacked_coords[48..72], &unpacked_coords[72..96]);
+        assert_eq!(&packed[coords_end..], &[0, 24, 48]);
     }
 }

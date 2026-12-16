@@ -12,7 +12,6 @@ use layers::ops::{
     GatedResidualNorm, GatedResidualNormArgs, activation,
 };
 use layers::prelude::*;
-use layers::quantization::Quantization;
 
 use crate::config::Config;
 
@@ -169,7 +168,7 @@ impl DecoderLayer {
         let attention = Attention::fused(
             weights.at("attention"),
             ("wqkv", "wo"),
-            &Quantization::DENSE,
+            &config.quantization,
             hidden,
             heads,
             parallel,
@@ -188,7 +187,7 @@ impl DecoderLayer {
         let feed_forward = match config.moe.routes(layer) {
             false => FeedForward::Dense(Box::new(UngatedMlp::of_modules(
                 (ffn.at("up"), ffn.at("down")),
-                &Quantization::DENSE,
+                &config.quantization,
                 (hidden, config.moe.first_dense_intermediate_size),
                 parallel,
             )?)),
@@ -357,7 +356,7 @@ impl Model for Ergo {
             norm,
             lm_head: Head::vocab_parallel(
                 weights.at("output"),
-                &Quantization::DENSE,
+                &config.quantization,
                 hidden,
                 config.vocab_size,
                 mesh.tensor,

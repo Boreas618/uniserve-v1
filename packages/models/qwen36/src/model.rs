@@ -158,10 +158,14 @@ impl Model for Qwen36 {
         let image_width = vision.out_hidden;
         // The tower's `encode` resizes, normalizes and patches each decoded frame by the
         // checkpoint's image processor; a checkpoint that states none encodes no image.
+        // `ContentState::encode` runs via solo `graphs.run_eager` outside the collective launch
+        // barrier, so the tower stays replicated (`Split::WHOLE`) to avoid issuing TP collectives
+        // inside solo eager scopes.
         let visual = VisionTower::new(
             vision,
             &checkpoint.weights(dtype).at("model").at("visual"),
             &config.quantization,
+            Split::WHOLE,
         )?
         .with_images(ImageRules::open(checkpoint)?)?;
         let rope = text.rope_parameters.rotary(text.attention.head_dim)?;

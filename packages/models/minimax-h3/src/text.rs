@@ -123,7 +123,8 @@ struct Layer {
 /// encoder's block (Megatron's split: each rank holds its block of the query and key/value
 /// heads and of the MLP's gated width, the output and down projections sum their partial
 /// products over the block's tensor axis, and the embedding table is split by vocabulary rows).
-/// The vision tower is whole on every rank: every rank reads the merged rows it sets in place.
+/// The vision tower is likewise tensor-parallel over `tensor` whenever its head and MLP widths
+/// divide the split, producing identical reduced merged rows on every rank.
 pub(crate) struct TextEncoder {
     visual: VisionTower,
     vision: VisionConfig,
@@ -226,7 +227,8 @@ impl TextEncoder {
             visual: VisionTower::new(
                 vision.clone(),
                 &weights.at("model").at("visual"),
-                &Quantization::DENSE,
+                quantization,
+                tensor,
             )?
             .with_images(Some(images))?,
             vision,

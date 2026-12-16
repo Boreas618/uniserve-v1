@@ -438,6 +438,9 @@ pub struct Config {
     #[serde(default = "yes")]
     pub sample_from_anchor: bool,
     pub dflash_config: Dflash,
+    /// Optional quantization declaration for drafter projections; dense when omitted.
+    #[serde(default, rename = "quantization_config")]
+    pub quantization: Quantization,
 }
 
 /// The drafter's own fields of [`Config`] (`dflash_config`).
@@ -650,7 +653,7 @@ impl Drafter {
                     input_norm: RmsNorm::new(layer.at("input_layernorm"), hidden, eps)?,
                     attention: Attention::new(
                         layer.at("self_attn"),
-                        &Quantization::DENSE,
+                        &config.quantization,
                         hidden,
                         heads,
                         parallel,
@@ -660,7 +663,7 @@ impl Drafter {
                     post_norm: RmsNorm::new(layer.at("post_attention_layernorm"), hidden, eps)?,
                     mlp: Mlp::new(
                         layer.at("mlp"),
-                        &Quantization::DENSE,
+                        &config.quantization,
                         hidden,
                         config.intermediate_size,
                         parallel,
@@ -683,7 +686,7 @@ impl Drafter {
                 kv_modules.push((attn.at("v_proj"), &kv_rows[..]));
                 k_norm_parts.push((attn.at("k_norm").at("weight"), whole));
             }
-            let stacked_kv = Linear::concat(&Quantization::DENSE, hidden, &kv_modules)?;
+            let stacked_kv = Linear::concat(&config.quantization, hidden, &kv_modules)?;
             let stacked_k_norm =
                 Weights::concat(&[config.num_hidden_layers * heads.head_dim], &k_norm_parts)?
                     .reshape(&[config.num_hidden_layers, heads.head_dim])?;
@@ -699,7 +702,7 @@ impl Drafter {
             // each feature is one rank's whole sum; the ranks' blocks are gathered after.
             fc: Linear::new(
                 weights.at("fc"),
-                &Quantization::DENSE,
+                &config.quantization,
                 targets.len() * hidden,
                 hidden,
                 parallel,

@@ -9,7 +9,6 @@ use layers::quantization::Quantization;
 
 use crate::attention::{AttentionCoords, GatedAttention};
 use crate::config::{LayerType, TextConfig};
-use crate::moe::sparse_moe;
 use crate::route_lin::FoldedProjection;
 
 /// What a decoder layer mixes its tokens with.
@@ -91,7 +90,7 @@ impl DecoderLayer {
             )?,
             mixer,
             post_attention_layernorm,
-            mlp: sparse_moe(
+            mlp: SparseMoe::open(
                 config.hidden_size,
                 &config.moe,
                 weights.at("mlp"),

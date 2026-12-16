@@ -297,8 +297,12 @@ impl Model for Qwen3 {
             normalized = ulysses::gather(&normalized, self.sequence, tokens)?;
         }
 
-        let logits = self.lm_head.forward(&normalized, batch.logits)?;
-        let tokens = sample(&logits, batch.sampling)?;
+        let tokens = if layers::step::greedy(batch.sampling) {
+            self.lm_head.greedy_argmax(&normalized, batch.logits)?
+        } else {
+            let logits = self.lm_head.forward(&normalized, batch.logits)?;
+            sample(&logits, batch.sampling)?
+        };
 
         Ok(Outputs::tokens(tokens).hidden(normalized))
     }

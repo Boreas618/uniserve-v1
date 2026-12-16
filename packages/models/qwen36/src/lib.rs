@@ -24,7 +24,6 @@ pub mod attention;
 pub mod config;
 pub mod layer;
 mod model;
-pub mod moe;
 pub mod mtp;
 pub mod processor;
 mod route_lin;

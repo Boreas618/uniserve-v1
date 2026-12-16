@@ -6,22 +6,26 @@
 //! representation it stores them in ([`StackedExpertWeights`], `LocalExperts::modules`) for the experts
 //! [`Routing::held`] names.
 
-use hlse::Result;
+use std::ops::Range;
+
+use hlse::checkpoint::Weights;
 use hlse::compute::{self, collective};
 use hlse::kernel::call;
 use hlse::mesh::{Axis, DeviceMesh};
 use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result};
 use serde::Deserialize;
 
-use super::experts::{LocalExperts, Nvfp4Stacks, Routes, StackedExpertWeights};
+use super::experts::{LocalExperts, Nvfp4Product, Nvfp4Stacks, Routes, StackedExpertWeights};
 use super::linear::{Linear, Partial, RowLinear};
 use super::mlp::Mlp;
 use crate::ops::{
-    ActLinear, ActLinearArgs, Mxfp4SparseExperts, Mxfp4SparseExpertsArgs, RoutedExperts,
-    RoutedExpertsArgs, SharedExpertAdd, SharedExpertAddArgs, SigmoidGatedAdd, SigmoidGatedAddArgs,
-    SiluAndMul, SiluAndMulArgs, SparseExperts, SparseExpertsArgs, TensorExt, TopkSigmoid,
-    TopkSigmoidArgs, TopkSoftmax, TopkSoftmaxArgs, activation,
+    ActLinear, ActLinearArgs, Mxfp4SparseExperts, Mxfp4SparseExpertsArgs, Nvfp4FusedMoe,
+    RoutedExperts, RoutedExpertsArgs, SharedExpertAdd, SharedExpertAddArgs, SigmoidGatedAdd,
+    SigmoidGatedAddArgs, SiluAndMul, SiluAndMulArgs, SparseExperts, SparseExpertsArgs, TensorExt,
+    TopkSigmoid, TopkSigmoidArgs, TopkSoftmax, TopkSoftmaxArgs, activation,
 };
+use crate::quantization::Quantization;
 
 /// Shared routed mixture-of-experts dimensions (`num_experts` / `n_routed_experts`,
 /// `num_experts_per_tok`, `moe_intermediate_size`).
@@ -516,7 +520,7 @@ impl SparseMoe {
     }
 
     /// The block whose router, shared-expert gate (padded to `gate_stride` rows for 16-byte
-    /// Blackwell GEMM and strided-load alignment), and shared-expert `gate_proj` + `up_proj`
+    /// tensor-core GEMM and strided-load alignment), and shared-expert `gate_proj` + `up_proj`
     /// weights are concatenated into one projection (two GEMMs fewer per layer).
     pub fn fused_with_shared(
         experts: Moe,
@@ -534,6 +538,116 @@ impl SparseMoe {
                 down,
             },
         }
+    }
+
+    /// Opens a routed softmax-top-k MoE block with a sigmoid-gated shared expert at `weights`
+    /// (`<layer>.mlp`), fusing `[gate, shared_expert_gate (8-row aligned),
+    /// shared_expert.gate_proj, shared_expert.up_proj]` into one input projection.
+    ///
+    /// Supports both stacked Hugging Face expert tensors (`experts.gate_up_proj` /
+    /// `experts.down_proj`) and per-expert module checkpoints (`experts.<e>.{up,gate,down}_proj`).
+    pub fn open(
+        hidden_size: usize,
+        config: &SparseMoeConfig,
+        weights: Weights<'_>,
+        quantization: &Quantization,
+        mesh: &DeviceMesh,
+        block: String,
+    ) -> Result<Self> {
+        Self::open_with::<Nvfp4FusedMoe>(
+            hidden_size,
+            config,
+            weights,
+            quantization,
+            mesh,
+            block,
+            None,
+        )
+    }
+
+    /// Like [`Self::open`], using `product` for per-expert NVFP4 routed stacks when this rank
+    /// holds every expert in checkpoint id order (`LocalExperts::identity`).
+    pub fn open_with<P: Nvfp4Product + 'static>(
+        hidden_size: usize,
+        config: &SparseMoeConfig,
+        weights: Weights<'_>,
+        quantization: &Quantization,
+        mesh: &DeviceMesh,
+        block: String,
+        product: Option<P>,
+    ) -> Result<Self> {
+        // 8 BF16 elements = 16 bytes, keeping the fused GEMM N dimension and every strided output
+        // slice 16-byte aligned for tensor-core GEMM, `topk_softmax`, and `silu_and_mul`.
+        const ALIGN_ROWS: usize = 8;
+
+        let (experts, intermediate) = (
+            config.routed.num_experts,
+            config.routed.moe_intermediate_size,
+        );
+        let width = mesh.expert_tensor();
+        if !experts.is_multiple_of(mesh.experts.parts as usize)
+            || !intermediate.is_multiple_of(width.parts as usize)
+        {
+            return Err(Error::new(format!(
+                "{experts} experts of {intermediate} columns over {} expert and {} tensor ranks",
+                mesh.experts.parts, width.parts
+            )));
+        }
+
+        let routing = config.routed.routing(hidden_size, true, block);
+        let columns = width.range(intermediate);
+        let held = routing.held(mesh, columns.len())?;
+
+        let stacks = weights.at("experts");
+        let stacks = if stacks.at("gate_up_proj").holds()? {
+            held.stacked(&stacks, (hidden_size, intermediate), &columns)?
+        } else if let Some(product) = product.filter(|_| held.identity(experts)) {
+            held.modules_with(
+                &stacks,
+                quantization,
+                (experts, hidden_size),
+                &columns,
+                product,
+            )?
+        } else {
+            held.modules(&stacks, quantization, (experts, hidden_size), &columns)?
+        };
+
+        let shared_rows = mesh.tensor.range(config.shared_expert_intermediate_size);
+        let local_shared = shared_rows.len();
+        let gate_stride = (experts + 1).next_multiple_of(ALIGN_ROWS) - experts;
+        let gate_run = 0..experts;
+        let shared_gate_runs: Vec<Range<usize>> = (0..gate_stride).map(|_| 0..1).collect();
+        let shared_runs = std::slice::from_ref(&shared_rows);
+        let shared_weights = weights.at("shared_expert");
+        let fused_in = Linear::concat(
+            quantization,
+            hidden_size,
+            &[
+                (weights.at("gate"), std::slice::from_ref(&gate_run)),
+                (
+                    weights.at("shared_expert_gate"),
+                    shared_gate_runs.as_slice(),
+                ),
+                (shared_weights.at("gate_proj"), shared_runs),
+                (shared_weights.at("up_proj"), shared_runs),
+            ],
+        )?;
+        let shared_down = RowLinear::new(
+            shared_weights.at("down_proj"),
+            quantization,
+            config.shared_expert_intermediate_size,
+            hidden_size,
+            mesh.tensor,
+        )?;
+
+        Ok(Self::fused_with_shared(
+            Moe::new(stacks, routing, &held, mesh)?,
+            fused_in,
+            gate_stride,
+            local_shared,
+            shared_down,
+        ))
     }
 
     /// The NVFP4 stacks when this rank holds every routed expert in checkpoint order (`0..experts`).
