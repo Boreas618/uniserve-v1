@@ -1040,18 +1040,20 @@ impl Kernel<DsparkMarkovChainBf16> for DsparkMarkovChainBf16Kernel {
         let module = compute::module(DSPARK_MARKOV_BF16_SM100, &[])?;
 
         // Phase 0: gather initial `[rows, 256]` BF16 anchor embeddings before depth 0.
+        // Pass null (`0`) for tensors unused in phase 0 so the planner sees no read-before-write
+        // edge on `bias` before `Gemm` populates it.
         compute::launch(
             &module,
             Grid::linear(1),
             &mut [
                 Arg::Read(a.embed),
                 Arg::Read(a.anchors),
-                Arg::Read(a.base),
-                Arg::Read(&bias),
+                Arg::from(0usize),
+                Arg::from(0usize),
                 Arg::Write(&mut prev_embeds),
-                Arg::Write(&mut partial),
-                Arg::Write(a.tokens_out),
-                Arg::Write(a.parents_out),
+                Arg::from(0usize),
+                Arg::from(0usize),
+                Arg::from(0usize),
                 Arg::from(rows),
                 Arg::from(stride),
                 Arg::from(bias_stride),
@@ -1076,7 +1078,7 @@ impl Kernel<DsparkMarkovChainBf16> for DsparkMarkovChainBf16Kernel {
                 Grid::linear(1),
                 &mut [
                     Arg::Read(a.embed),
-                    Arg::Read(a.anchors),
+                    Arg::from(0usize),
                     Arg::Read(a.base),
                     Arg::Read(&bias),
                     Arg::Write(&mut prev_embeds),
