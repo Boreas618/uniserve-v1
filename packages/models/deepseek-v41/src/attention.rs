@@ -86,11 +86,10 @@ pub const fn key_bf16(index_head_dim: usize) -> usize {
 
 /// Byte budget for the full-context Level-1 indexer `scores` scratch buffer per chunk.
 /// Computes dynamic query chunk rows (`budget / (capacity * sizeof(u32))`) so context scales to
-/// 1M+ without hardcoded context caps, while keeping decode/verify batches up to 256 tokens/rank
-/// unchunked at 1M (`capacity = 1,048,576` -> 256 rows = 1 GiB, `524,288` -> 512 rows = 1 GiB,
-/// restoring single-chunk `Window #2` overlap on layer 20 for `c=64/128` verify and cutting
-/// `prefill/4096` full-context indexer launches 4x inside the existing MoE scratch peak).
-const INDEX_SCORES_BUDGET_BYTES: usize = 1024 * 1024 * 1024;
+/// 1M+ without hardcoded context caps, while keeping decode/verify batches up to 512 tokens/rank
+/// unchunked at 1M (`capacity = 1,048,576` -> 512 rows = 2 GiB, `524,288` -> 1024 rows = 2 GiB;
+/// `c=192` `M=288` allocates only 1.15 GiB and stays on the single-chunk fast path on layer 20).
+const INDEX_SCORES_BUDGET_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
 /// Where one layer's window key and optional compressed source lie in the 16-plane layout.
 #[derive(Clone, Copy, Debug)]
@@ -1681,16 +1680,33 @@ impl Indexer {
                         scores: &mut scores,
                         blk_max,
                     })?;
-                    call::<SelectTopkFullBlockMaxSharded>(SelectTopkFullBlockMaxShardedArgs {
-                        scores: &scores,
-                        blk_max,
-                        place,
-                        source,
-                        q_offset,
-                        out_offset: local_off,
-                        q_count,
-                        out: &mut list_local,
-                    })?;
+                    if self.topk == 512 && matches!(source.ratio, 1 | 2) {
+                        launch_select_topk_full_blkmax(AttnOverlapSelectTopkFullBlockMaxArgs {
+                            scores: &scores,
+                            blk_max,
+                            slots: place.slots,
+                            positions: place.positions,
+                            out: &mut list_local,
+                            q_count,
+                            q_offset,
+                            out_offset: local_off,
+                            capacity: source.capacity,
+                            max_blocks,
+                            ratio: source.ratio,
+                            topk: self.topk,
+                        })?;
+                    } else {
+                        call::<SelectTopkFullBlockMaxSharded>(SelectTopkFullBlockMaxShardedArgs {
+                            scores: &scores,
+                            blk_max,
+                            place,
+                            source,
+                            q_offset,
+                            out_offset: local_off,
+                            q_count,
+                            out: &mut list_local,
+                        })?;
+                    }
                     if let Some(cand) = cand_out.as_mut() {
                         call::<SelectCandidateBlocksBlockMaxSharded>(
                             SelectCandidateBlocksBlockMaxShardedArgs {
@@ -1721,15 +1737,32 @@ impl Indexer {
                         scores: &mut scores,
                         blk_max,
                     })?;
-                    call::<SelectTopkFullBlockMax>(SelectTopkFullBlockMaxArgs {
-                        scores: &scores,
-                        blk_max,
-                        place,
-                        source,
-                        q_offset,
-                        q_count,
-                        out: &mut list_local,
-                    })?;
+                    if self.topk == 512 && matches!(source.ratio, 1 | 2) {
+                        launch_select_topk_full_blkmax(AttnOverlapSelectTopkFullBlockMaxArgs {
+                            scores: &scores,
+                            blk_max,
+                            slots: place.slots,
+                            positions: place.positions,
+                            out: &mut list_local,
+                            q_count,
+                            q_offset,
+                            out_offset: local_off,
+                            capacity: source.capacity,
+                            max_blocks,
+                            ratio: source.ratio,
+                            topk: self.topk,
+                        })?;
+                    } else {
+                        call::<SelectTopkFullBlockMax>(SelectTopkFullBlockMaxArgs {
+                            scores: &scores,
+                            blk_max,
+                            place,
+                            source,
+                            q_offset,
+                            q_count,
+                            out: &mut list_local,
+                        })?;
+                    }
                     if let Some(cand) = cand_out.as_mut() {
                         call::<SelectCandidateBlocksBlockMax>(SelectCandidateBlocksBlockMaxArgs {
                             blk_max,

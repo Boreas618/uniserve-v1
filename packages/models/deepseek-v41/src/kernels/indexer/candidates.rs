@@ -122,7 +122,7 @@ pub(crate) fn candidates_use_g4(
     let min_g4_q = if sharded { 8usize } else { 48usize };
     let max_g4_splits = if sharded { 64usize } else { 16usize };
     q_count >= min_g4_q
-        && (total_tokens <= 4 * requests || requests.saturating_mul(max_g4_splits) >= 2 * sms)
+        && (total_tokens <= 4 * requests || requests.saturating_mul(max_g4_splits) >= sms)
 }
 
 fn launch_index_score_candidates(
@@ -187,7 +187,7 @@ fn launch_index_score_candidates(
                 .div_ceil(total_tokens.max(1))
                 .clamp(1, total_groups)
         };
-        let wave = 2 * sms;
+        let wave = sms.max(1);
         let splits = (wave / active_groups).clamp(1, max_g4_splits);
         let work_groups = if active_groups >= total_groups {
             total_groups
