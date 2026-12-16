@@ -246,9 +246,12 @@ impl ModelRunner {
         // Match `Column::LiveTokens` written by `stage::columns::write_token_columns`: a strided
         // verification step reads `stride` device-staged tokens per live request row (even when
         // `batch.columns.tokens()` carries fewer host-staged tokens), so the agreed exchange
-        // capacity must cover `calls * stride` to keep every dispatched row within the step's
-        // per-rank slot stride.
-        let tokens = union_live_tokens(batch, &base);
+        // capacity must cover `calls * stride`. For packed prefill (`stride == 0`), advertise at
+        // least `base.tokens` so sibling ranks (`expert_join` / `verify`) select the exact same
+        // capacity class when a prompt lands inside a prefill bucket whose smallest class exceeds
+        // the compact decode class (e.g. `pt = 1500` in `prefill/2048` when the classes are
+        // `[1536, 8192]`).
+        let tokens = union_step_tokens(batch, &base);
         let asked = plan::asked_parts(&self.active.buckets, &base);
         let exchange_sig = self.exchange_signature(&base, &shape);
         let agreed = loop {
@@ -2194,6 +2197,18 @@ fn union_live_tokens(batch: &ScheduleOutput, base: &Bucket) -> u32 {
     }
 }
 
+/// Token count advertised by a rank entering an expert-union step: preserves exact live-row count
+/// for strided decode/verify buckets (which carry every capacity class in the global ladder) and
+/// floors packed prefill buckets (`stride == 0`) at `base.tokens` so every rank selects the exact
+/// same `bucket.capacity` class even when `live_tokens < base.tokens` spans a class boundary.
+fn union_step_tokens(batch: &ScheduleOutput, base: &Bucket) -> u32 {
+    let live = union_live_tokens(batch, base);
+    match base.stride() {
+        0 => live.max(base.tokens),
+        _ => live,
+    }
+}
+
 /// Updates per-slot dirty rotation flags: fresh slots start at rotation 0, and only strided steps
 /// (`stride > 1`) can advance a slot onto a spare state-ring page (`hlse::progress::Commit`).
 fn record_slot_rotations(
@@ -2404,6 +2419,52 @@ mod tests {
         let rank1 = at_capacity(&buckets, &rank1_base, agreed).unwrap();
         assert_eq!((rank0.rows, rank0.tokens, rank0.capacity), (24, 144, 768));
         assert_eq!((rank1.rows, rank1.tokens, rank1.capacity), (36, 216, 768));
+    }
+
+    #[test]
+    fn asymmetric_prefill_and_join_agree_on_identical_capacity_class_across_prompt_lengths() {
+        // Mirror `expand_expert_classes` global ladder `[1536, 8192]` for DEP4 K=5 (`mrr=256`).
+        let prefill_1024 = Bucket::step("prefill", StepMode::PREFILL_GREEDY, 256, 1024);
+        let prefill_2048 = Bucket::step("prefill", StepMode::PREFILL_GREEDY, 256, 2048);
+        let prefill_4096 = Bucket::step("prefill", StepMode::PREFILL_GREEDY, 256, 4096);
+        let join = Bucket::expert_join();
+        let buckets = Buckets::new(vec![
+            prefill_1024.at_capacity(1536),
+            prefill_1024.at_capacity(8192),
+            prefill_2048.at_capacity(8192),
+            prefill_4096.at_capacity(8192),
+            join.at_capacity(1536),
+            join.at_capacity(8192),
+        ]);
+
+        for (pt, base, expected_cap) in [
+            (5u32, &prefill_1024, 1536u32),
+            (1024, &prefill_1024, 1536),
+            (1500, &prefill_2048, 8192),
+            (1536, &prefill_2048, 8192),
+            (1865, &prefill_2048, 8192),
+            (2035, &prefill_2048, 8192),
+            (2048, &prefill_2048, 8192),
+            (4096, &prefill_4096, 8192),
+        ] {
+            let batch = dummy_batch(1, pt as usize, "prefill");
+            let step_tokens = union_step_tokens(&batch, base);
+            let agreed = Agreed {
+                capacity: step_tokens.max(1),
+                parts: 1,
+                round: 1,
+                kernels: 0,
+                eager: false,
+                deferred: false,
+            };
+            let prefill_chosen = at_capacity(&buckets, base, agreed).unwrap();
+            let join_chosen = at_capacity(&buckets, &join, agreed).unwrap();
+            assert_eq!(prefill_chosen.capacity, expected_cap, "pt={pt}");
+            assert_eq!(
+                prefill_chosen.capacity, join_chosen.capacity,
+                "cross-rank capacity diverged at pt={pt}"
+            );
+        }
     }
 
     /// An `expert_join` carries the union round in `batch.id`, which can numerically equal an

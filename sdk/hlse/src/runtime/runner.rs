@@ -389,8 +389,8 @@ pub fn plan_buckets(
 }
 
 /// Expands `buckets` (plus the `"expert_join"` bucket) across the expert-union step capacity
-/// classes up to `capacity`, adding the smallest class and intermediate `beside` class whenever
-/// they are at most one quarter of `capacity`.
+/// classes up to `capacity`, using one shared sorted class ladder (`decode`, optional `beside`,
+/// `capacity`) so every co-executing rank selects the exact same `bucket.capacity`.
 pub fn expand_expert_classes(buckets: &[Bucket], capacity: u32, beside: u32) -> Vec<Bucket> {
     let decode = buckets
         .iter()
@@ -400,7 +400,19 @@ pub fn expand_expert_classes(buckets: &[Bucket], capacity: u32, beside: u32) -> 
         })
         .map(|bucket| bucket.tokens)
         .max()
-        .unwrap_or(1);
+        .unwrap_or(1)
+        .min(capacity);
+
+    let mut classes = Vec::with_capacity(3);
+    if decode.saturating_mul(4) <= capacity {
+        classes.push(decode);
+    }
+    if decode < beside && beside.saturating_mul(4) <= capacity {
+        classes.push(beside);
+    }
+    if classes.last().copied() != Some(capacity) {
+        classes.push(capacity);
+    }
 
     let join = Bucket {
         function: "expert_join".into(),
@@ -414,28 +426,13 @@ pub fn expand_expert_classes(buckets: &[Bucket], capacity: u32, beside: u32) -> 
 
     let mut expanded = Vec::new();
     for bucket in buckets.iter().chain(std::iter::once(&join)) {
-        let small = bucket.tokens.max(decode).min(capacity);
-        expanded.push(Bucket {
-            capacity,
-            ..bucket.clone()
-        });
-        if small.saturating_mul(4) <= capacity {
-            expanded.push(Bucket {
-                capacity: small,
-                ..bucket.clone()
-            });
-        }
-        let is_progress_or_join = bucket.flags & Bucket::PROGRESS != 0
-            || bucket.flags & Bucket::JOIN != 0
-            || matches!(
-                bucket.function.as_ref(),
-                "decode" | "verify" | "expert_join"
-            );
-        if is_progress_or_join && small < beside && beside.saturating_mul(4) <= capacity {
-            expanded.push(Bucket {
-                capacity: beside,
-                ..bucket.clone()
-            });
+        for &class in &classes {
+            if class >= bucket.tokens || class == capacity {
+                expanded.push(Bucket {
+                    capacity: class,
+                    ..bucket.clone()
+                });
+            }
         }
     }
 
@@ -667,6 +664,40 @@ mod tests {
             .map(|b| b.capacity)
             .collect();
         assert_eq!(verify_small_caps, BTreeSet::from([32, 128, 1024]));
+    }
+
+    #[test]
+    fn expert_classes_share_one_global_ladder_without_orphan_prefill_tiers() {
+        // With `decode = 256 * 6 = 1536` and `expert_capacity = 8192`, `prefill/2048` must not
+        // invent a private `2048` capacity class that `expert_join` and `verify` lack; every
+        // bucket draws from `[1536, 8192]`.
+        let opts = RunnerOptions {
+            decode_batch_sizes: Some(vec![1, 64, 256]),
+            prefill_token_sizes: Some(vec![64, 1024, 2048, 4096, 8192]),
+            drafts: 5,
+            expert_capacity: 8192,
+            expert_beside: 0,
+            ..RunnerOptions::default()
+        };
+        let planned = plan_buckets(
+            &["verify", "prefill"],
+            &limits(256, 8192),
+            &opts,
+            SPLIT_ROWS,
+        );
+        let caps_of = |function: &str, tokens: u32| -> BTreeSet<u32> {
+            planned
+                .iter()
+                .filter(|b| b.function.as_ref() == function && b.tokens == tokens)
+                .map(|b| b.capacity)
+                .collect()
+        };
+        assert_eq!(caps_of("expert_join", 1), BTreeSet::from([1536, 8192]));
+        assert_eq!(caps_of("verify", 1536), BTreeSet::from([1536, 8192]));
+        assert_eq!(caps_of("prefill", 1024), BTreeSet::from([1536, 8192]));
+        assert_eq!(caps_of("prefill", 2048), BTreeSet::from([8192]));
+        assert_eq!(caps_of("prefill", 4096), BTreeSet::from([8192]));
+        assert_eq!(caps_of("prefill", 8192), BTreeSet::from([8192]));
     }
 
     /// The microbatches of each planned shape, by function and rows, over every capacity class.
