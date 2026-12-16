@@ -9,12 +9,13 @@
 //!   `Dspark::propose` runs once per step over the step's `tokens` and `rows`:
 //!     1. Projects `main_x` through each stage's `wkv`, writes MXFP8 context keys into the
 //!        single-plane draft cache (`drafter`, 3 stages × 272 BF16 = 816 <= 1216 BF16).
-//!     2. Builds the `D = 3` draft block `[anchor, noise, noise]` per request and runs all 3
-//!        `DraftBlock`s ONCE with non-causal block attention over `[last 128 context, D block]`.
-//!     3. Projects `target_head(norm(hc_pre(h)))` (`[rows * D, vocab]` FP32) and runs the 3-step
-//!        greedy chain of the shared Markov head (`layers::nn::dspark::Markov` over
-//!        `mtp.2.markov_head.{embed, head}`, an FP32 chain) to produce `(d0, d1, d2)`.
-//!     4. Packs `(d0, d1, d2)` into the step's `[rows, 3]` `Proposal`, which the forward
+//!     2. Builds the `D` (`1..=config.dspark.dspark_block_size`) draft block `[anchor, noise, ...]`
+//!        per request and runs all 3 `DraftBlock`s ONCE with non-causal block attention over
+//!        `[last 128 context, D block]`.
+//!     3. Projects `target_head(norm(hc_pre(h)))` (`[rows * D, vocab]` FP32) and runs the `D`-step
+//!        Markov chain (`layers::nn::dspark::Markov` over `mtp.2.markov_head.{embed, head}`, an
+//!        FP32 chain) to produce `(d0, ..., d_{D-1})`.
+//!     4. Packs `(d0, ..., d_{D-1})` into the step's `[rows, D]` `Proposal`, which the forward
 //!        returns with the target's tokens (`Outputs::propose`).
 
 use std::cell::OnceCell;
@@ -29,22 +30,20 @@ use layers::ops::{DraftBlock as DraftBlockOp, DraftBlockArgs, KvWrite, KvWriteAr
 use layers::prelude::*;
 use layers::step::greedy;
 
-use crate::attention::{MARK, PLANE_FIELDS, Rope, WIN_STRIDE_BF16};
-use crate::config::{AttentionConfig, Config};
+use crate::attention::{MARK, PLANE_FIELDS, PLANE_WIDTH, Rope, WIN_STRIDE_BF16};
+use crate::config::{AttentionConfig, Config, MAX_DSPARK_BLOCK_SIZE};
 use crate::hyper::{Connection, HcMixes, NormQuant, Partial, Streams, lamport_reduce_argmax};
 use crate::kernels::{
     DsparkAttend, DsparkAttendArgs, DsparkAttentionQuant, DsparkAttentionQuantArgs,
-    DsparkBuildBlock, DsparkBuildBlockArgs, DsparkPackProposal3, DsparkPackProposal3Args,
-    DsparkPrepareEntries, DsparkPrepareEntriesArgs, DsparkWriteContextAll,
-    DsparkWriteContextAllArgs, RopeHeads, RopeHeadsArgs, RopeHeadsInvQuant, RopeHeadsInvQuantArgs,
-    SplitQKvNorm, SplitQKvNormArgs, StreamMeanCat, StreamMeanCatArgs, StreamMeanQuantArgs,
-    capability_at_least, launch_stream_mean_quant, start_stream_mean_quant, supports_tcgen05_sm10x,
+    DsparkBuildBlock, DsparkBuildBlockArgs, DsparkPrepareEntries, DsparkPrepareEntriesArgs,
+    DsparkWriteContext, DsparkWriteContextAll, DsparkWriteContextAllArgs, DsparkWriteContextArgs,
+    RopeHeads, RopeHeadsArgs, RopeHeadsInvQuant, RopeHeadsInvQuantArgs, SplitQKvNorm,
+    SplitQKvNormArgs, StreamMeanCat, StreamMeanCatArgs, StreamMeanQuantArgs, capability_at_least,
+    launch_stream_mean_quant, pack_dspark_proposal, start_stream_mean_quant,
+    supports_tcgen05_sm10x,
 };
 use crate::linear::{BlockScaled, Head, quantize_swizzled};
 use crate::moe::Experts;
-
-/// Number of speculative draft tokens produced per verification step (`nextn = 3`).
-pub const DRAFT_TOKENS: usize = 3;
 
 /// One DSpark stage's attention (`mtp.{0,1,2}.attn`).
 struct DraftAttention {
@@ -74,6 +73,7 @@ struct DraftStep<'a> {
     tables: &'a Tensor,
     plane: &'a Tensor,
     rope: &'a Rope,
+    drafts: usize,
 }
 
 impl DraftAttention {
@@ -158,7 +158,7 @@ impl DraftAttention {
     }
 
     /// Non-causal block attention over pre-quantized `(x_codes, x_scales)` for the
-    /// `rows * DRAFT_TOKENS` draft tokens over the sliding window plus the block's own keys,
+    /// `rows * step.drafts` draft tokens over the sliding window plus the block's own keys,
     /// returning this TP rank's pre-allreduce output as [`Partial`]. Invokes `before_out` right
     /// before `wo_b` (after `wo_a`) to preserve the `wo_b` -> Lamport PDL dependency edge.
     fn forward_quantized_local<F>(
@@ -224,7 +224,10 @@ impl DraftAttention {
 
         let mut att_codes = Tensor::temporary(&[tokens, heads * dim], DType::Fp8);
         let mut att_scales = Tensor::temporary(&[tokens, heads * dim / 32], DType::E8m0);
-        if supports_tcgen05_sm10x()? && heads.is_multiple_of(16) && dim == 512 && DRAFT_TOKENS <= 64
+        if supports_tcgen05_sm10x()?
+            && heads.is_multiple_of(16)
+            && dim == 512
+            && step.drafts <= MAX_DSPARK_BLOCK_SIZE
         {
             // `dspark_attend_inv_quant_sm100` fuses forward partial Q-RoPE into its Q load,
             // eliminating standalone `RopeHeads` launches across all 3 DSpark stages.
@@ -242,7 +245,7 @@ impl DraftAttention {
                 scales: &mut att_scales,
                 stage_off: self.stage_off,
                 window: self.window,
-                drafts: DRAFT_TOKENS,
+                drafts: step.drafts,
                 scale: 1.0 / (dim as f32).sqrt(),
             })?;
             drop((query, block_k_codes, block_k_scales));
@@ -266,7 +269,7 @@ impl DraftAttention {
                 out: &mut attended,
                 stage_off: self.stage_off,
                 window: self.window,
-                drafts: DRAFT_TOKENS,
+                drafts: step.drafts,
                 scale: 1.0 / (dim as f32).sqrt(),
             })?;
             drop((query, block_k_codes, block_k_scales));
@@ -461,9 +464,6 @@ impl DraftBlock {
     }
 }
 
-/// The target layers whose attention inputs the drafter reads.
-pub const TARGET_LAYERS: usize = 3;
-
 /// The checkpoint's `dspark_target_layer_ids`, validated against the target and bound to the
 /// drafter's capture slots.
 ///
@@ -472,20 +472,20 @@ pub const TARGET_LAYERS: usize = 3;
 /// layer. Slot `k` therefore holds the `k`-th lowest target layer, whatever order the checkpoint
 /// lists the layers in. Each layer is captured once, so the layers are distinct, and each is a
 /// layer of the target.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TargetLayers([usize; TARGET_LAYERS]);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetLayers(Vec<usize>);
 
 impl TargetLayers {
     /// Binds `ids` (`dspark_target_layer_ids`) to capture slots for a target of `layers` layers.
     ///
-    /// Errors when `ids` does not name exactly [`TARGET_LAYERS`] layers, names a layer twice, or
-    /// names a layer at or past `layers`.
+    /// Errors when `ids` is empty, names a layer twice, or names a layer at or past `layers`.
     pub fn new(ids: &[usize], layers: usize) -> Result<Self> {
-        let Ok(mut slots) = <[usize; TARGET_LAYERS]>::try_from(ids) else {
-            return Err(Error::new(format!(
-                "DSpark expects {TARGET_LAYERS} target layers, got {ids:?}"
-            )));
-        };
+        if ids.is_empty() {
+            return Err(Error::new(
+                "DSpark requires at least one target layer in dspark_target_layer_ids",
+            ));
+        }
+        let mut slots = ids.to_vec();
 
         // Ascending: the order the target's forward captures them in.
         slots.sort_unstable();
@@ -494,12 +494,22 @@ impl TargetLayers {
                 "DSpark target layers {ids:?} name a layer twice"
             )));
         }
-        if slots[TARGET_LAYERS - 1] >= layers {
+        if slots.last().is_some_and(|&last| last >= layers) {
             return Err(Error::new(format!(
                 "DSpark target layers {ids:?} name a layer past the target's {layers}"
             )));
         }
         Ok(Self(slots))
+    }
+
+    /// Number of captured target layers.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether no target layers are configured.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 
     /// The capture slot of target layer `layer`, `None` for a layer the drafter does not read.
@@ -508,48 +518,47 @@ impl TargetLayers {
     }
 }
 
-/// `main_proj`'s MXFP8 input `[tokens, 3 * hidden]` and its scales ([`Dspark::main_input`]),
-/// with one handle on each per capture slot for the part that slot writes.
+/// `main_proj`'s MXFP8 input `[tokens, n_targets * hidden]` and its scales ([`Dspark::main_input`]),
+/// with one handle on each per capture slot for the slice that slot writes.
 pub struct MainInput {
     codes: Tensor,
     scales: Tensor,
-    code_parts: [Tensor; TARGET_LAYERS],
-    scale_parts: [Tensor; TARGET_LAYERS],
+    code_parts: Vec<Tensor>,
+    scale_parts: Vec<Tensor>,
 }
 
 impl MainInput {
     /// Each capture slot's `(codes, scales)` handles.
-    fn parts(&mut self) -> [(&mut Tensor, &mut Tensor); TARGET_LAYERS] {
-        let [c0, c1, c2] = &mut self.code_parts;
-        let [s0, s1, s2] = &mut self.scale_parts;
-        [(c0, s0), (c1, s1), (c2, s2)]
+    fn parts(&mut self) -> Vec<(&mut Tensor, &mut Tensor)> {
+        self.code_parts
+            .iter_mut()
+            .zip(self.scale_parts.iter_mut())
+            .collect()
     }
 }
 
 /// The target layers' captured inputs, and with a [`MainInput`] the stream mean + MXFP8 quant of
-/// each into its third of `main_proj`'s input as soon as the capture is made: the earlier
+/// each into its slice of `main_proj`'s input as soon as the capture is made: the earlier
 /// captures' parts are started beside the forward (they run beside the following layers), and
 /// only the last capture's part stays in the forward's order before `main_proj`.
 pub struct Captures<'a> {
-    held: &'a [OnceCell<Tensor>; TARGET_LAYERS],
-    parts: [Option<(&'a mut Tensor, &'a mut Tensor)>; TARGET_LAYERS],
+    held: &'a [OnceCell<Tensor>],
+    parts: Vec<Option<(&'a mut Tensor, &'a mut Tensor)>>,
     started: Vec<Started<'a>>,
 }
 
 impl<'a> Captures<'a> {
     /// Captures into `held`, writing the quantized means into `input` when there is one.
-    pub fn new(
-        held: &'a [OnceCell<Tensor>; TARGET_LAYERS],
-        input: Option<&'a mut MainInput>,
-    ) -> Self {
+    pub fn new(held: &'a [OnceCell<Tensor>], input: Option<&'a mut MainInput>) -> Self {
+        let count = held.len();
         let parts = match input {
-            Some(input) => input.parts().map(Some),
-            None => Default::default(),
+            Some(input) => input.parts().into_iter().map(Some).collect(),
+            None => (0..count).map(|_| None).collect(),
         };
         Self {
             held,
             parts,
-            started: Vec::with_capacity(TARGET_LAYERS - 1),
+            started: Vec::with_capacity(count.saturating_sub(1)),
         }
     }
 
@@ -558,20 +567,22 @@ impl<'a> Captures<'a> {
     ///
     /// Errors when the slot was already captured.
     pub fn capture(&mut self, slot: usize, h: Tensor) -> Result<()> {
+        let total = self.held.len();
         if self.held[slot].set(h).is_err() {
             return Err(Error::new(format!(
                 "DSpark capture slot {slot} captured twice"
             )));
         }
-        if slot + 1 == TARGET_LAYERS {
+        if slot + 1 == total {
             return Ok(());
         }
-        let held: &'a [OnceCell<Tensor>; TARGET_LAYERS] = self.held;
+        let held: &'a [OnceCell<Tensor>] = self.held;
         if let (Some(h), Some((codes, scales))) = (held[slot].get(), self.parts[slot].take()) {
             self.started
                 .push(start_stream_mean_quant(StreamMeanQuantArgs {
                     h,
                     part: slot,
+                    parts: total,
                     codes,
                     scales,
                 })?);
@@ -584,8 +595,12 @@ impl<'a> Captures<'a> {
     ///
     /// Errors when a slot with a part holds no capture.
     pub fn finish(mut self) -> Result<()> {
-        let last = TARGET_LAYERS - 1;
-        let held: &'a [OnceCell<Tensor>; TARGET_LAYERS] = self.held;
+        let total = self.held.len();
+        if total == 0 {
+            return Ok(());
+        }
+        let last = total - 1;
+        let held: &'a [OnceCell<Tensor>] = self.held;
         if let Some((codes, scales)) = self.parts[last].take() {
             let Some(h) = held[last].get() else {
                 return Err(Error::new("DSpark's last target layer was not captured"));
@@ -593,14 +608,16 @@ impl<'a> Captures<'a> {
             launch_stream_mean_quant(StreamMeanQuantArgs {
                 h,
                 part: last,
+                parts: total,
                 codes,
                 scales,
             })?;
         }
         if self.parts.iter().any(Option::is_some) {
             return Err(Error::new(format!(
-                "DSpark captured {} of its target layers' inputs",
-                held.iter().filter(|h| h.get().is_some()).count()
+                "DSpark captured {} of its {} target layers' inputs",
+                held.iter().filter(|h| h.get().is_some()).count(),
+                total,
             )));
         }
         self.started.drain(..).try_for_each(Started::wait)
@@ -634,8 +651,7 @@ pub struct Dspark {
     reads: bool,
     /// Whether this drafter keeps draft distributions (`Acceptance::keeps_distributions`).
     keeps: bool,
-    /// The drafts a verification checks: the deployment's, at most the [`DRAFT_TOKENS`] a
-    /// proposal holds.
+    /// The drafts a verification checks: the deployment's, at most `config.dspark.dspark_block_size`.
     drafts: usize,
 }
 
@@ -669,9 +685,26 @@ impl Dspark {
         let rates = &acceptance.rates;
         let dspark = &config.dspark;
         let n_layers = dspark.num_nextn_predict_layers;
-        if n_layers != 3 {
+        if n_layers == 0 {
+            return Err(Error::new(
+                "DSpark drafter requires num_nextn_predict_layers >= 1",
+            ));
+        }
+        if n_layers * WIN_STRIDE_BF16 > PLANE_WIDTH {
             return Err(Error::new(format!(
-                "DSpark drafter expects 3 MTP layers, got {n_layers}"
+                "DSpark drafter has {n_layers} stages needing {} BF16 cols, exceeding single-plane width {PLANE_WIDTH}",
+                n_layers * WIN_STRIDE_BF16
+            )));
+        }
+        let max_drafts = dspark.dspark_block_size;
+        if !(1..=MAX_DSPARK_BLOCK_SIZE).contains(&max_drafts) {
+            return Err(Error::new(format!(
+                "DSpark drafter expects dspark_block_size in 1..={MAX_DSPARK_BLOCK_SIZE}, got {max_drafts}"
+            )));
+        }
+        if drafts == 0 || drafts > max_drafts {
+            return Err(Error::new(format!(
+                "DSpark drafter supports 1..={max_drafts} drafts (`dspark_block_size`), got {drafts}"
             )));
         }
         let target_layers =
@@ -679,7 +712,7 @@ impl Dspark {
 
         let mtp = weights.at("mtp");
         let mtp0 = mtp.at(0);
-        let mtp2 = mtp.at(n_layers - 1);
+        let mtp_last = mtp.at(n_layers - 1);
         let eps = config.rms_norm_eps;
 
         let blocks = (0..n_layers)
@@ -688,19 +721,20 @@ impl Dspark {
 
         let hidden = config.hidden_size;
         let markov_rank = dspark.dspark_markov_rank;
-        let markov_head = mtp2.at("markov_head");
+        let markov_head = mtp_last.at("markov_head");
         let markov = Markov::new(
             (markov_head.at("embed"), markov_head.at("head")),
             (config.vocab_size, markov_rank),
             mesh.tensor,
         )?;
-        let norm = RmsNorm::new(mtp2.at("norm"), hidden, eps)?;
+        let norm = RmsNorm::new(mtp_last.at("norm"), hidden, eps)?;
         let rates = Tensor::host(rates, &[rates.len()])?.to_device(norm.weight())?;
+        let main_in_width = target_layers.len() * hidden;
 
         Ok(Self {
             main_proj: BlockScaled::new(
                 mtp0.with_dtype(DType::Fp8).at("main_proj"),
-                3 * hidden,
+                main_in_width,
                 hidden,
                 Parallel::None,
             )?,
@@ -718,7 +752,7 @@ impl Dspark {
             drafting,
             reads,
             keeps,
-            drafts: drafts.min(DRAFT_TOKENS),
+            drafts,
         })
     }
 
@@ -748,12 +782,14 @@ impl Dspark {
         &self.rates
     }
 
-    /// `main_proj`'s MXFP8 input for a step of `tokens` rows, which the captures fill one third
+    /// `main_proj`'s MXFP8 input for a step of `tokens` rows, which the captures fill one slice
     /// each as they are made ([`Captures`]); `None` where `main_proj` is BF16 or the device has
     /// no per-capture quantization, and [`Dspark::combine_hidden`] then concatenates the means
     /// after the last capture instead.
     pub fn main_input(&self, tokens: usize) -> Result<Option<MainInput>> {
         let hidden = self.hidden_size;
+        let n_targets = self.target_layers.len();
+        let total_dim = n_targets * hidden;
         if !self.main_proj.is_fp8()
             || self.hc_mult != 4
             || !hidden.is_multiple_of(1024)
@@ -762,21 +798,25 @@ impl Dspark {
             return Ok(None);
         }
 
-        let codes = Tensor::temporary(&[tokens, 3 * hidden], DType::Fp8);
+        let codes = Tensor::temporary(&[tokens, total_dim], DType::Fp8);
         // Above 16 rows `main_proj`'s GEMM reads its scales pre-swizzled in 128x4 atoms (1-D).
         let scales = if tokens > 16 {
             Tensor::temporary(
-                &[tokens.next_multiple_of(128) * (3 * hidden / 32).next_multiple_of(4)],
+                &[tokens.next_multiple_of(128) * (total_dim / 32).next_multiple_of(4)],
                 DType::E8m0,
             )
         } else {
-            Tensor::temporary(&[tokens, 3 * hidden / 32], DType::E8m0)
+            Tensor::temporary(&[tokens, total_dim / 32], DType::E8m0)
         };
         // A handle of its own on the same elements for each capture's part: each part writes a
-        // disjoint third, and `main_proj` reads `codes` and `scales` after all parts are waited for.
+        // disjoint slice, and `main_proj` reads `codes` and `scales` after all parts are waited for.
         let alias = |t: &Tensor| t.reshape(&t.shape());
-        let code_parts = [alias(&codes)?, alias(&codes)?, alias(&codes)?];
-        let scale_parts = [alias(&scales)?, alias(&scales)?, alias(&scales)?];
+        let code_parts = (0..n_targets)
+            .map(|_| alias(&codes))
+            .collect::<Result<Vec<_>>>()?;
+        let scale_parts = (0..n_targets)
+            .map(|_| alias(&scales))
+            .collect::<Result<Vec<_>>>()?;
         Ok(Some(MainInput {
             codes,
             scales,
@@ -786,7 +826,7 @@ impl Dspark {
     }
 
     /// Combines the hyper-connection streams captured at the target layers into `main_x`
-    /// `[tokens, hidden_size]` BF16 (`main_norm(main_proj(cat([h0.mean, h1.mean, h2.mean])))`),
+    /// `[tokens, hidden_size]` BF16 (`main_norm(main_proj(cat([h_k.mean for k])))`),
     /// `held[k]` the input of the layer in capture slot `k` ([`TargetLayers::slot`]). With
     /// `input` ([`Dspark::main_input`]), the captures already wrote the quantized means into it
     /// ([`Captures::finish`]), and only `main_proj` and the norm run here.
@@ -794,27 +834,39 @@ impl Dspark {
     /// Errors when a slot holds no capture.
     pub fn combine_hidden(
         &self,
-        held: &[OnceCell<Tensor>; TARGET_LAYERS],
+        held: &[OnceCell<Tensor>],
         input: Option<&MainInput>,
     ) -> Result<Tensor> {
         let projected = if let Some(input) = input {
             self.main_proj
                 .forward_quantized(&input.codes, &input.scales, 1, DType::Bf16)?
         } else {
-            let [Some(h0), Some(h1), Some(h2)] = held.each_ref().map(OnceCell::get) else {
+            let expected = self.target_layers.len();
+            let captures: Vec<&Tensor> = held.iter().filter_map(OnceCell::get).collect();
+            if captures.len() != expected || held.len() != expected {
                 return Err(Error::new(format!(
-                    "DSpark captured {} of its target layers' inputs",
-                    held.iter().filter(|h| h.get().is_some()).count()
+                    "DSpark captured {} of its {expected} target layers' inputs",
+                    captures.len(),
                 )));
+            }
+            let joined = if let [h0, h1, h2] = captures.as_slice() {
+                let tokens = h0.len();
+                let mut joined = Tensor::temporary(&[tokens, 3 * self.hidden_size], DType::Bf16);
+                call::<StreamMeanCat>(StreamMeanCatArgs {
+                    h0,
+                    h1,
+                    h2,
+                    out: &mut joined,
+                })?;
+                joined
+            } else {
+                let means = captures
+                    .iter()
+                    .map(|h| h.mean(1))
+                    .collect::<Result<Vec<_>>>()?;
+                let refs: Vec<&Tensor> = means.iter().collect();
+                layers::ops::concat(&refs, 1)?
             };
-            let tokens = h0.len();
-            let mut joined = Tensor::temporary(&[tokens, 3 * self.hidden_size], DType::Bf16);
-            call::<StreamMeanCat>(StreamMeanCatArgs {
-                h0,
-                h1,
-                h2,
-                out: &mut joined,
-            })?;
             if self.main_proj.is_fp8() {
                 let (codes, scales) = quantize_swizzled(&joined)?;
                 self.main_proj
@@ -847,6 +899,7 @@ impl Dspark {
         let rows = offsets.len().saturating_sub(1);
         let vocab = target_head.vocabulary();
         let vocab_cap = vocab.saturating_sub(1);
+        let num_drafts = self.drafts;
         let sampled = self.drafting == Drafting::Sampled;
         if sampled {
             let draft_draws = step
@@ -854,9 +907,9 @@ impl Dspark {
                 .shape()
                 .first()
                 .map_or(0, |held| held.saturating_sub(2));
-            if draft_draws < DRAFT_TOKENS {
+            if draft_draws < num_drafts {
                 return Err(Error::new(format!(
-                    "a sampled DSpark chain of {DRAFT_TOKENS} drafts from {draft_draws} draft draws a token"
+                    "a sampled DSpark chain of {num_drafts} drafts from {draft_draws} draft draws a token"
                 )));
             }
         }
@@ -912,47 +965,64 @@ impl Dspark {
         drop(resolved_slots);
 
         // 2. Quantize `main_x` once (with 1D 128x4 pre-swizzled scales when `tokens > 16` on
-        //    sm_100+), project the 3 retained stage `wkv` weights, and write packed MXFP8 context
-        //    keys for all 3 stages in a single PDL CUDA launch (hot-update safe: reuses exact
-        //    boot-opened `wkv` and `kv_norm` tensors without new `Weights::concat`).
+        //    sm_100+), project each stage's `wkv`, and write packed MXFP8 context keys into
+        //    `draft_plane` (single fused PDL CUDA launch when 3 stages, per-stage otherwise).
         let (main_codes, main_scales) = quantize_swizzled(main_x)?;
-        let kv0 =
-            self.blocks[0]
+        if let [b0, b1, b2] = self.blocks.as_slice() {
+            let kv0 = b0
                 .attn
                 .wkv
                 .forward_quantized(&main_codes, &main_scales, 1, DType::Bf16)?;
-        let kv1 =
-            self.blocks[1]
+            let kv1 = b1
                 .attn
                 .wkv
                 .forward_quantized(&main_codes, &main_scales, 1, DType::Bf16)?;
-        let kv2 =
-            self.blocks[2]
+            let kv2 = b2
                 .attn
                 .wkv
                 .forward_quantized(&main_codes, &main_scales, 1, DType::Bf16)?;
-        drop((main_codes, main_scales));
-        call::<DsparkWriteContextAll>(DsparkWriteContextAllArgs {
-            kv0: &kv0,
-            kv1: &kv1,
-            kv2: &kv2,
-            kv_norm0: &self.blocks[0].attn.kv_norm,
-            kv_norm1: &self.blocks[1].attn.kv_norm,
-            kv_norm2: &self.blocks[2].attn.kv_norm,
-            positions,
-            freq: rope.plain_freq(),
-            slots: &draft_slots,
-            plane: &mut draft_plane,
-            stage_stride: WIN_STRIDE_BF16,
-            eps: self.eps,
-        })?;
-        drop((kv0, kv1, kv2));
+            drop((main_codes, main_scales));
+            call::<DsparkWriteContextAll>(DsparkWriteContextAllArgs {
+                kv0: &kv0,
+                kv1: &kv1,
+                kv2: &kv2,
+                kv_norm0: &b0.attn.kv_norm,
+                kv_norm1: &b1.attn.kv_norm,
+                kv_norm2: &b2.attn.kv_norm,
+                positions,
+                freq: rope.plain_freq(),
+                slots: &draft_slots,
+                plane: &mut draft_plane,
+                stage_stride: WIN_STRIDE_BF16,
+                eps: self.eps,
+            })?;
+            drop((kv0, kv1, kv2));
+        } else {
+            for (stage, block) in self.blocks.iter().enumerate() {
+                let kv =
+                    block
+                        .attn
+                        .wkv
+                        .forward_quantized(&main_codes, &main_scales, 1, DType::Bf16)?;
+                call::<DsparkWriteContext>(DsparkWriteContextArgs {
+                    kv: &kv,
+                    kv_norm: &block.attn.kv_norm,
+                    positions,
+                    freq: rope.plain_freq(),
+                    slots: &draft_slots,
+                    plane: &mut draft_plane,
+                    stage_off: stage * WIN_STRIDE_BF16,
+                    eps: self.eps,
+                })?;
+            }
+            drop((main_codes, main_scales));
+        }
 
-        // 3. Build D-token draft blocks `[anchor, noise, noise]` per request and embed once.
+        // 3. Build D-token draft blocks `[anchor, noise, ...]` per request and embed once.
         let mut anchor_ids = Tensor::temporary(&[rows], DType::U32);
         let mut anchor_pos = Tensor::temporary(&[rows], DType::I32);
-        let mut block_ids = Tensor::temporary(&[rows * DRAFT_TOKENS], DType::U32);
-        let mut block_pos = Tensor::temporary(&[rows * DRAFT_TOKENS], DType::I32);
+        let mut block_ids = Tensor::temporary(&[rows * num_drafts], DType::U32);
+        let mut block_pos = Tensor::temporary(&[rows * num_drafts], DType::I32);
         call::<DsparkBuildBlock>(DsparkBuildBlockArgs {
             ids: &next_ids,
             positions,
@@ -962,7 +1032,7 @@ impl Dspark {
             block_ids: &mut block_ids,
             block_pos: &mut block_pos,
             noise_id: self.noise_token_id,
-            drafts: DRAFT_TOKENS,
+            drafts: num_drafts,
         })?;
         drop((next_ids, last));
 
@@ -977,6 +1047,7 @@ impl Dspark {
             tables: &draft_tables,
             plane: &draft_plane,
             rope,
+            drafts: num_drafts,
         };
         let mut pre = None;
         let mut pre_input = None;
@@ -1039,20 +1110,20 @@ impl Dspark {
         }
 
         let mut distributions = match self.keeps {
-            true => Some(Tensor::temporary(&[rows, DRAFT_TOKENS, vocab], DType::F32)),
+            true => Some(Tensor::temporary(&[rows, num_drafts, vocab], DType::F32)),
             false => None,
         };
         let all_greedy = greedy(step.sampling);
         let drafts = if sampled && (self.keeps || !all_greedy) {
             let mut temperatures = Tensor::temporary(&[rows], DType::F32);
-            let mut uniforms = Tensor::temporary(&[DRAFT_TOKENS, rows], DType::F32);
+            let mut uniforms = Tensor::temporary(&[num_drafts, rows], DType::F32);
             let mut unused_anchors = Tensor::temporary(&[rows], DType::U32);
-            let mut unused_ids = Tensor::temporary(&[rows, DRAFT_TOKENS], DType::U32);
-            let mut unused_pos = Tensor::temporary(&[rows, DRAFT_TOKENS], DType::I32);
+            let mut unused_ids = Tensor::temporary(&[rows, num_drafts], DType::U32);
+            let mut unused_pos = Tensor::temporary(&[rows, num_drafts], DType::I32);
             let mut unused_lengths = Tensor::temporary(&[rows], DType::U32);
             let mut unused_offsets = Tensor::temporary(&[rows + 1], DType::U32);
             let mut unused_queries = Tensor::temporary(&[rows], DType::U32);
-            let mut unused_parents = Tensor::temporary(&[rows, DRAFT_TOKENS], DType::I32);
+            let mut unused_parents = Tensor::temporary(&[rows, num_drafts], DType::I32);
             let unbound = Tensor::unbound();
             call::<DraftBlockOp>(DraftBlockArgs {
                 positions,
@@ -1102,23 +1173,16 @@ impl Dspark {
             res
         } else {
             self.markov
-                .greedy(&local_base, &anchor_ids, DRAFT_TOKENS, |local_best| {
+                .greedy(&local_base, &anchor_ids, num_drafts, |local_best| {
                     lamport_reduce_argmax(local_best, ranks, vocab)
                 })?
         };
         drop((local_base, anchor_ids));
 
-        // 6. Pack `[d0, d1, d2]` into `Proposal { tokens: [rows, 3] U32, parents: [rows, 3] I32 }`.
-        let mut prop_tokens = Tensor::temporary(&[rows, DRAFT_TOKENS], DType::U32);
-        let mut prop_parents = Tensor::temporary(&[rows, DRAFT_TOKENS], DType::I32);
-        call::<DsparkPackProposal3>(DsparkPackProposal3Args {
-            d0: &drafts[0],
-            d1: &drafts[1],
-            d2: &drafts[2],
-            tokens_out: &mut prop_tokens,
-            parents_out: &mut prop_parents,
-            vocab_cap,
-        })?;
+        // 6. Pack `[d0, ..., d_{D-1}]` into `Proposal { tokens: [rows, D] U32, parents: [rows, D] I32 }`.
+        let mut prop_tokens = Tensor::temporary(&[rows, num_drafts], DType::U32);
+        let mut prop_parents = Tensor::temporary(&[rows, num_drafts], DType::I32);
+        pack_dspark_proposal(&drafts, &mut prop_tokens, &mut prop_parents, vocab_cap)?;
 
         let proposal = Proposal::new(prop_tokens, prop_parents);
         Ok(match distributions {
@@ -1150,19 +1214,22 @@ mod tests {
     }
 
     #[test]
-    fn target_layers_are_three_distinct_layers_of_the_target() {
-        for ids in [
-            &[37, 38][..],
-            &[36, 37, 38, 39][..],
-            &[37, 37, 39][..],
-            &[38, 39, 40][..],
-        ] {
+    fn target_layers_are_non_empty_distinct_layers_of_the_target() {
+        for ids in [&[][..], &[37, 37, 39][..], &[38, 39, 40][..]] {
             assert!(
                 TargetLayers::new(ids, LAYERS).is_err(),
                 "{ids:?} was accepted"
             );
         }
-        assert!(TargetLayers::new(&[0, 1, 39], LAYERS).is_ok());
+        assert_eq!(TargetLayers::new(&[39], LAYERS).unwrap().len(), 1);
+        assert_eq!(TargetLayers::new(&[37, 38], LAYERS).unwrap().len(), 2);
+        assert_eq!(TargetLayers::new(&[0, 1, 39], LAYERS).unwrap().len(), 3);
+        let four = TargetLayers::new(&[39, 36, 38, 37], LAYERS).unwrap();
+        assert_eq!(four.len(), 4);
+        assert_eq!(
+            [36, 37, 38, 39].map(|layer| four.slot(layer)),
+            [Some(0), Some(1), Some(2), Some(3)]
+        );
     }
 
     #[test]

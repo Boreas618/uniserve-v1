@@ -112,6 +112,7 @@ KERNELS = {
             "scales_ptr": "*u8",
             "dim": "i64",
             "part": "i64",
+            "parts": "i64",
         },
     ),
     "dsv41_dspark_write_context_all_sm100": (
@@ -154,15 +155,23 @@ KERNELS = {
             "is_verify": "i64",
         },
     ),
-    "dsv41_dspark_pack_proposal3_sm100": (
+    "dsv41_dspark_pack_proposal_sm100": (
         1,
         {
             "d0_ptr": "*u32",
             "d1_ptr": "*u32",
             "d2_ptr": "*u32",
+            "d3_ptr": "*u32",
+            "d4_ptr": "*u32",
+            "d5_ptr": "*u32",
+            "d6_ptr": "*u32",
+            "d7_ptr": "*u32",
             "tokens_out_ptr": "*u32",
             "parents_out_ptr": "*i32",
             "rows": "i64",
+            "offset": "i64",
+            "count": "i64",
+            "total_drafts": "i64",
             "vocab_cap": "i64",
         },
     ),

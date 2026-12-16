@@ -51,6 +51,9 @@ pub enum ExpertDtype {
 /// The block of a projection's scale the kernels read.
 const WEIGHT_BLOCK: [usize; 2] = [32, 32];
 
+/// Maximum draft block width supported by the 64-key DSpark block attention tile.
+pub(crate) const MAX_DSPARK_BLOCK_SIZE: usize = 64;
+
 impl Config {
     /// The text configuration of `checkpoint`'s `config.json`, after checking that its weights
     /// are encoded as the kernels read them.
@@ -73,8 +76,210 @@ impl Config {
                 "config.json: projections scaled per {block:?} block, the kernels read {WEIGHT_BLOCK:?}"
             )));
         }
+        let config = published.text_config;
+        config.validate()?;
 
-        Ok(published.text_config)
+        Ok(config)
+    }
+
+    /// Validates mathematical, architectural, and kernel-contract invariants across all parsed
+    /// fields so no malformed or out-of-range configuration value is silently accepted or clamped.
+    fn validate(&self) -> Result<()> {
+        if self.vocab_size == 0 {
+            return Err(Error::new("config.json: vocab_size must be > 0"));
+        }
+        if self.hidden_size == 0 || !self.hidden_size.is_multiple_of(WEIGHT_BLOCK[1]) {
+            return Err(Error::new(format!(
+                "config.json: hidden_size={} must be a positive multiple of {}",
+                self.hidden_size, WEIGHT_BLOCK[1]
+            )));
+        }
+        if self.num_hidden_layers == 0 {
+            return Err(Error::new("config.json: num_hidden_layers must be > 0"));
+        }
+        if !self.rms_norm_eps.is_finite() || self.rms_norm_eps <= 0.0 {
+            return Err(Error::new(format!(
+                "config.json: rms_norm_eps={} must be finite and > 0",
+                self.rms_norm_eps
+            )));
+        }
+        if self.max_position_embeddings == 0 {
+            return Err(Error::new(
+                "config.json: max_position_embeddings must be > 0",
+            ));
+        }
+
+        let attn = &self.attention;
+        if attn.num_attention_heads == 0
+            || attn.o_groups == 0
+            || !attn.num_attention_heads.is_multiple_of(attn.o_groups)
+        {
+            return Err(Error::new(format!(
+                "config.json: num_attention_heads={} must be positive and divisible by o_groups={}",
+                attn.num_attention_heads, attn.o_groups
+            )));
+        }
+        if attn.head_dim == 0
+            || attn.qk_rope_head_dim > attn.head_dim
+            || !attn.qk_rope_head_dim.is_multiple_of(2)
+        {
+            return Err(Error::new(format!(
+                "config.json: invalid head_dim={} / qk_rope_head_dim={}",
+                attn.head_dim, attn.qk_rope_head_dim
+            )));
+        }
+        if attn.q_lora_rank == 0 || attn.o_lora_rank == 0 || attn.sliding_window == 0 {
+            return Err(Error::new(
+                "config.json: q_lora_rank, o_lora_rank, and sliding_window must be > 0",
+            ));
+        }
+        if attn.compress_ratios.len() < self.num_hidden_layers {
+            return Err(Error::new(format!(
+                "config.json: compress_ratios len {} < num_hidden_layers {}",
+                attn.compress_ratios.len(),
+                self.num_hidden_layers
+            )));
+        }
+        if let Some(&bad) = attn
+            .kv_source_layer_ids
+            .iter()
+            .find(|&&id| id >= self.num_hidden_layers)
+        {
+            return Err(Error::new(format!(
+                "config.json: kv_source_layer_id {bad} >= num_hidden_layers {}",
+                self.num_hidden_layers
+            )));
+        }
+
+        let idx = &self.indexer;
+        if idx.index_n_heads == 0
+            || idx.index_head_dim == 0
+            || idx.index_topk == 0
+            || idx.candidate_block_size == 0
+            || idx.candidate_topk_blocks == 0
+        {
+            return Err(Error::new("config.json: indexer dimensions must be > 0"));
+        }
+        if idx.candidate_source_layer_id >= self.num_hidden_layers {
+            return Err(Error::new(format!(
+                "config.json: candidate_source_layer_id {} >= num_hidden_layers {}",
+                idx.candidate_source_layer_id, self.num_hidden_layers
+            )));
+        }
+        if let Some(&bad) = idx
+            .index_source_layer_ids
+            .iter()
+            .find(|&&id| id >= self.num_hidden_layers)
+        {
+            return Err(Error::new(format!(
+                "config.json: index_source_layer_id {bad} >= num_hidden_layers {}",
+                self.num_hidden_layers
+            )));
+        }
+
+        let rope = &self.rope;
+        if !rope.rope_theta.is_finite()
+            || rope.rope_theta <= 0.0
+            || !rope.compress_rope_theta.is_finite()
+            || rope.compress_rope_theta <= 0.0
+            || !rope.rope_scaling.factor.is_finite()
+            || rope.rope_scaling.factor <= 0.0
+            || rope.rope_scaling.original_max_position_embeddings == 0
+        {
+            return Err(Error::new("config.json: invalid RoPE / YaRN parameters"));
+        }
+
+        let moe = &self.moe;
+        if moe.routed.num_experts == 0
+            || moe.routed.num_experts_per_tok == 0
+            || moe.routed.num_experts_per_tok > moe.routed.num_experts
+            || moe.routed.moe_intermediate_size == 0
+            || !moe.routed_scaling_factor.is_finite()
+            || !moe.swiglu_limit.is_finite()
+            || moe.swiglu_limit <= 0.0
+        {
+            return Err(Error::new("config.json: invalid MoE parameters"));
+        }
+
+        let hyper = &self.hyper;
+        if hyper.hc_mult == 0
+            || hyper.hc_sinkhorn_iters == 0
+            || !hyper.hc_eps.is_finite()
+            || hyper.hc_eps <= 0.0
+        {
+            return Err(Error::new(
+                "config.json: invalid hyper-connection parameters",
+            ));
+        }
+
+        let eng = &self.engram;
+        if eng.engram_layer_ids.len() != eng.engram_num_embeddings.len() {
+            return Err(Error::new(
+                "config.json: engram_layer_ids and engram_num_embeddings length mismatch",
+            ));
+        }
+        if let Some(&bad) = eng
+            .engram_layer_ids
+            .iter()
+            .find(|&&id| id >= self.num_hidden_layers)
+        {
+            return Err(Error::new(format!(
+                "config.json: engram_layer_id {bad} >= num_hidden_layers {}",
+                self.num_hidden_layers
+            )));
+        }
+        if !eng.engram_layer_ids.is_empty()
+            && (eng.engram_num_embeddings.contains(&0)
+                || eng.engram_max_ngram_size == 0
+                || eng.engram_n_heads == 0
+                || eng.engram_head_dim == 0
+                || eng.engram_vocab_size == 0
+                || eng.engram_compressed_vocab_size == 0
+                || eng.engram_pad_token_id >= self.vocab_size)
+        {
+            return Err(Error::new("config.json: invalid Engram parameters"));
+        }
+
+        let dsp = &self.dspark;
+        if (dsp.num_nextn_predict_layers > 0) != !dsp.dspark_target_layer_ids.is_empty() {
+            return Err(Error::new(
+                "config.json: num_nextn_predict_layers and dspark_target_layer_ids must both be empty or both non-empty",
+            ));
+        }
+        if dsp.enabled() {
+            if !(1..=MAX_DSPARK_BLOCK_SIZE).contains(&dsp.dspark_block_size) {
+                return Err(Error::new(format!(
+                    "config.json: dspark_block_size={} must be in 1..={MAX_DSPARK_BLOCK_SIZE}",
+                    dsp.dspark_block_size
+                )));
+            }
+            if (dsp.dspark_noise_token_id as usize) >= self.vocab_size {
+                return Err(Error::new(format!(
+                    "config.json: dspark_noise_token_id={} >= vocab_size={}",
+                    dsp.dspark_noise_token_id, self.vocab_size
+                )));
+            }
+            if dsp.dspark_markov_rank == 0
+                || dsp.dspark_n_routed_experts == 0
+                || dsp.dspark_num_experts_per_tok == 0
+                || dsp.dspark_num_experts_per_tok > dsp.dspark_n_routed_experts
+            {
+                return Err(Error::new(
+                    "config.json: invalid DSpark Markov or expert routing parameters",
+                ));
+            }
+            if let Some(&bad) = dsp
+                .dspark_target_layer_ids
+                .iter()
+                .find(|&&id| id >= self.num_hidden_layers)
+            {
+                return Err(Error::new(format!(
+                    "config.json: dspark_target_layer_id {bad} >= num_hidden_layers {}",
+                    self.num_hidden_layers
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -253,7 +458,9 @@ pub struct EngramConfig {
 pub struct DsparkConfig {
     /// The DSpark drafter's blocks (weights under `mtp.*`).
     pub num_nextn_predict_layers: usize,
-    /// The token that fills a draft block's positions after its anchor (`[anchor, noise, noise]`).
+    /// Maximum draft tokens proposed in one DSpark block (`dspark_block_size` in `config.json`).
+    pub dspark_block_size: usize,
+    /// The token that fills a draft block's positions after its anchor (`[anchor, noise, ...]`).
     pub dspark_noise_token_id: u32,
     /// The target layers whose input streams the drafter reads.
     pub dspark_target_layer_ids: Vec<usize>,
@@ -304,6 +511,7 @@ mod tests {
         assert_eq!(config.engram.engram_layer_ids, [1, 14]);
         assert_eq!(config.engram.engram_compressed_vocab_size, 99_092);
         assert_eq!(config.dspark.num_nextn_predict_layers, 3);
+        assert_eq!(config.dspark.dspark_block_size, 5);
         assert!(config.dspark.enabled());
         assert_eq!(config.indexer.candidate_source_layer_id, 20);
         assert_eq!(config.attention.kv_source(10), Some(8));
@@ -331,5 +539,43 @@ mod tests {
         flat["quantization_config"] = document["quantization_config"].clone();
 
         assert!(parse(&flat).is_err());
+    }
+
+    #[test]
+    fn validates_dspark_block_size_bounds() {
+        let mut zero = published();
+        zero["text_config"]["dspark_block_size"] = serde_json::json!(0);
+        assert!(parse(&zero).is_err());
+
+        let mut too_large = published();
+        too_large["text_config"]["dspark_block_size"] = serde_json::json!(65);
+        assert!(parse(&too_large).is_err());
+
+        let mut omitted = published();
+        omitted["text_config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("dspark_block_size");
+        assert!(parse(&omitted).is_err());
+
+        let mut bad_noise = published();
+        bad_noise["text_config"]["dspark_noise_token_id"] = serde_json::json!(129_280);
+        assert!(parse(&bad_noise).is_err());
+
+        let mut bad_experts = published();
+        bad_experts["text_config"]["dspark_num_experts_per_tok"] = serde_json::json!(129);
+        assert!(parse(&bad_experts).is_err());
+
+        let mut half_dspark = published();
+        half_dspark["text_config"]["dspark_target_layer_ids"] = serde_json::json!([]);
+        assert!(parse(&half_dspark).is_err());
+
+        let mut bad_groups = published();
+        bad_groups["text_config"]["o_groups"] = serde_json::json!(7);
+        assert!(parse(&bad_groups).is_err());
+
+        let mut bad_hidden = published();
+        bad_hidden["text_config"]["hidden_size"] = serde_json::json!(5121);
+        assert!(parse(&bad_hidden).is_err());
     }
 }

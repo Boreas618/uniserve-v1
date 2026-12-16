@@ -633,17 +633,18 @@ extern "C" __global__ void __launch_bounds__(32) dsv41_dspark_pop_draft_sm100(
 
 // Grid: (tokens, dim / 1024, 1), Block: (128, 1, 1).
 // HC-4 stream mean of one DSpark capture `h [tokens, 4, dim]` + direct per-32 MXFP8
-// quantization into its third `part` (0..3) of `main_proj`'s input
-// `(codes [tokens, 3 * dim], scales [tokens, 3 * dim / 32])`: columns `part * dim ..`, the
-// concatenation order of the three captures. Every 32-column scale group lies inside one third,
-// so the three launches write the same bytes as one launch over the concatenation would, and
-// each capture's launch can run as soon as that capture exists.
+// quantization into slice `part` (`0..parts`) of `main_proj`'s input
+// `(codes [tokens, parts * dim], scales [tokens, parts * dim / 32])`: columns `part * dim ..`,
+// the concatenation order of the captures. Every 32-column scale group lies inside one slice,
+// so the per-capture launches write the same bytes as one launch over the concatenation would,
+// and each capture's launch can run as soon as that capture exists.
 extern "C" __global__ void __launch_bounds__(128) dsv41_stream_mean_quant_sm100(
     const __nv_bfloat16* __restrict__ h_ptr,
     uint8_t* __restrict__ codes_ptr,
     uint8_t* __restrict__ scales_ptr,
     int64_t dim,
-    int64_t part) {
+    int64_t part,
+    int64_t parts) {
   const int64_t tok = blockIdx.x;
   const int64_t src_idx = part;
   const int64_t blk = static_cast<int64_t>(blockIdx.y);
@@ -689,11 +690,12 @@ extern "C" __global__ void __launch_bounds__(128) dsv41_stream_mean_quant_sm100(
     for (int j = 0; j < 4; ++j) {
       pk[j] = dsv41_pack_e4m3x2(v[2 * j] * inv, v[2 * j + 1] * inv);
     }
+    const int64_t total_dim = parts * dim;
     const int64_t out_col = src_idx * dim + c8;
-    *reinterpret_cast<uint2*>(codes_ptr + tok * 3 * dim + out_col) =
+    *reinterpret_cast<uint2*>(codes_ptr + tok * total_dim + out_col) =
         *reinterpret_cast<const uint2*>(pk);
     if ((threadIdx.x & 3) == 0) {
-      const int k_sf = static_cast<int>((3 * dim) >> 5);
+      const int k_sf = static_cast<int>(total_dim >> 5);
       const int c = static_cast<int>(out_col >> 5);
       if constexpr (HLSE_SWIZZLE_SCALES != 0) {
         dsv41_store_sf_swizzled(
@@ -951,14 +953,24 @@ extern "C" __global__ void __launch_bounds__(64) dsv41_dspark_prepare_entries_sm
 }
 
 // Grid: (ceil(rows / 32), 1, 1), Block: (32, 1, 1).
-// Single-launch PDL CUDA replacement for the 3-iteration Triton `dspark_pack_proposal` loop.
-extern "C" __global__ void __launch_bounds__(32) dsv41_dspark_pack_proposal3_sm100(
+// Packs up to 8 contiguous draft-depth columns `[offset, offset + count)` of a `total_drafts`-wide
+// linear DSpark proposal chain into `Proposal { tokens_out [rows, total_drafts] U32,
+// parents_out [rows, total_drafts] I32 }` in a single PDL CUDA launch.
+extern "C" __global__ void __launch_bounds__(32) dsv41_dspark_pack_proposal_sm100(
     const uint32_t* __restrict__ d0_ptr,
     const uint32_t* __restrict__ d1_ptr,
     const uint32_t* __restrict__ d2_ptr,
+    const uint32_t* __restrict__ d3_ptr,
+    const uint32_t* __restrict__ d4_ptr,
+    const uint32_t* __restrict__ d5_ptr,
+    const uint32_t* __restrict__ d6_ptr,
+    const uint32_t* __restrict__ d7_ptr,
     uint32_t* __restrict__ tokens_out_ptr,
     int32_t* __restrict__ parents_out_ptr,
     int64_t rows,
+    int64_t offset,
+    int64_t count,
+    int64_t total_drafts,
     int64_t vocab_cap) {
   const int64_t row = static_cast<int64_t>(blockIdx.x) * 32 + threadIdx.x;
 
@@ -967,14 +979,41 @@ extern "C" __global__ void __launch_bounds__(32) dsv41_dspark_pack_proposal3_sm1
 
   if (row < rows) {
     const uint32_t cap = static_cast<uint32_t>(vocab_cap);
-    uint32_t* tok_row = tokens_out_ptr + row * 3;
-    int32_t* par_row = parents_out_ptr + row * 3;
-    tok_row[0] = min(dsv41_ld_u32(d0_ptr + row), cap);
-    tok_row[1] = min(dsv41_ld_u32(d1_ptr + row), cap);
-    tok_row[2] = min(dsv41_ld_u32(d2_ptr + row), cap);
-    par_row[0] = -1;
-    par_row[1] = 0;
-    par_row[2] = 1;
+    uint32_t* tok_row = tokens_out_ptr + row * total_drafts + offset;
+    int32_t* par_row = parents_out_ptr + row * total_drafts + offset;
+    const int32_t base = static_cast<int32_t>(offset) - 1;
+    if (count > 0) {
+      tok_row[0] = min(dsv41_ld_u32(d0_ptr + row), cap);
+      par_row[0] = base + 0;
+    }
+    if (count > 1) {
+      tok_row[1] = min(dsv41_ld_u32(d1_ptr + row), cap);
+      par_row[1] = base + 1;
+    }
+    if (count > 2) {
+      tok_row[2] = min(dsv41_ld_u32(d2_ptr + row), cap);
+      par_row[2] = base + 2;
+    }
+    if (count > 3) {
+      tok_row[3] = min(dsv41_ld_u32(d3_ptr + row), cap);
+      par_row[3] = base + 3;
+    }
+    if (count > 4) {
+      tok_row[4] = min(dsv41_ld_u32(d4_ptr + row), cap);
+      par_row[4] = base + 4;
+    }
+    if (count > 5) {
+      tok_row[5] = min(dsv41_ld_u32(d5_ptr + row), cap);
+      par_row[5] = base + 5;
+    }
+    if (count > 6) {
+      tok_row[6] = min(dsv41_ld_u32(d6_ptr + row), cap);
+      par_row[6] = base + 6;
+    }
+    if (count > 7) {
+      tok_row[7] = min(dsv41_ld_u32(d7_ptr + row), cap);
+      par_row[7] = base + 7;
+    }
   }
   DSV41_PDL_RELEASE();
 }

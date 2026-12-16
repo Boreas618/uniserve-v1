@@ -11,7 +11,7 @@ use layers::step::{VERIFY, greedy, next_step};
 
 use crate::attention::{Attention, AttentionMetadata, MARK, PLANE_FIELDS, PLANES, PlaneMap, Rope};
 use crate::config::Config;
-use crate::dspark::{Captures, Dspark, ProposeStep, TARGET_LAYERS};
+use crate::dspark::{Captures, Dspark, ProposeStep};
 use crate::engram::{Engram, EngramPlan, Hashing, exchange_engram_lookups};
 use crate::hyper::{Connection, HcMixes, NormQuant, Streams};
 use crate::kernels::{ENGRAM_LATE_LEAD, capability_at_least};
@@ -534,8 +534,13 @@ impl Model for DeepseekV41 {
         };
 
         // The inputs of the drafter's target layers, each in its capture slot, and `main_proj`'s
-        // MXFP8 input, whose third of each capture is quantized as soon as it is captured.
-        let held: [OnceCell<Tensor>; TARGET_LAYERS] = Default::default();
+        // MXFP8 input, whose slice of each capture is quantized as soon as it is captured.
+        let held: Vec<OnceCell<Tensor>> = (0..self
+            .dspark
+            .as_ref()
+            .map_or(0, |dspark| dspark.target_layers.len()))
+            .map(|_| OnceCell::new())
+            .collect();
         let mut main_input = match &self.dspark {
             Some(dspark) => dspark.main_input(ids.len())?,
             None => None,

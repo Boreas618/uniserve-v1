@@ -631,16 +631,17 @@ impl Kernel<LocalArgmax> for LocalArgmaxKernel {
 
 /// One DSpark capture's part of `main_proj`'s MXFP8 input: the HC-4 stream mean of `h`
 /// `[tokens, 4, dim]` BF16, quantized per 32 columns into columns `part * dim ..` of `codes`
-/// `[tokens, 3 * dim]` E4M3 and its scales: `[tokens, 3 * dim / 32]` E8M0, or, 1-D, the
-/// 128x4-swizzled layout of `[tokens.next_multiple_of(128), (3 * dim / 32).next_multiple_of(4)]`.
+/// `[tokens, parts * dim]` E4M3 and its scales: `[tokens, parts * dim / 32]` E8M0, or, 1-D, the
+/// 128x4-swizzled layout of `[tokens.next_multiple_of(128), (parts * dim / 32).next_multiple_of(4)]`.
 ///
-/// Each 32-column scale group lies inside one capture's third, so the three parts together write
-/// the bytes one quantization of the concatenated means would. `codes` and `scales` are whole
+/// Each 32-column scale group lies inside one capture's slice, so the `parts` launches together
+/// write the bytes one quantization of the concatenated means would. `codes` and `scales` are whole
 /// `main_proj` input buffers (each part a handle of its own on the same elements); a part writes
-/// only its third.
+/// only its slice.
 pub struct StreamMeanQuantArgs<'a> {
     pub h: &'a Tensor,
     pub part: usize,
+    pub parts: usize,
     pub codes: &'a mut Tensor,
     pub scales: &'a mut Tensor,
 }
@@ -661,27 +662,33 @@ fn stream_mean_quant_launch<'a>(
 ) -> Result<(compute::Module, Grid, Vec<Arg<'a>>)> {
     let shape = a.h.shape();
     let (tokens, dim) = (shape[0], shape[2]);
-    if !stream_mean_quant_serves(a.h)? || a.part >= 3 || a.codes.dtype() != DType::Fp8 {
+    if !stream_mean_quant_serves(a.h)?
+        || a.parts == 0
+        || a.part >= a.parts
+        || a.codes.dtype() != DType::Fp8
+    {
         return Err(Error::new(format!(
             "stream_mean_quant serves sm_100 BF16 HC-4 captures of a multiple of 1024 columns \
-             into E4M3 codes, parts 0..3; got {shape:?} {:?} part {}",
+             into E4M3 codes, part < parts; got {shape:?} {:?} part {} of {}",
             a.h.dtype(),
-            a.part
+            a.part,
+            a.parts
         )));
     }
-    // `codes` `[tokens, 3 * dim]`; `scales` 2-D `[tokens, 3 * dim / 32]`, or 1-D in the 128x4
-    // swizzled layout of the padded rows and scale columns.
+    let total_dim = a.parts * dim;
+    // `codes` `[tokens, parts * dim]`; `scales` 2-D `[tokens, parts * dim / 32]`, or 1-D in the
+    // 128x4 swizzled layout of the padded rows and scale columns.
     let swizzle_scales = a.scales.shape().len() == 1;
     let scale_shape = if swizzle_scales {
-        vec![tokens.next_multiple_of(128) * (3 * dim / 32).next_multiple_of(4)]
+        vec![tokens.next_multiple_of(128) * (total_dim / 32).next_multiple_of(4)]
     } else {
-        vec![tokens, 3 * dim / 32]
+        vec![tokens, total_dim / 32]
     };
-    if a.scales.shape() != scale_shape || a.codes.shape() != [tokens, 3 * dim] {
+    if a.scales.shape() != scale_shape || a.codes.shape() != [tokens, total_dim] {
         return Err(Error::new(format!(
             "stream_mean_quant: codes {:?} (expected {:?}), scales {:?} (expected {scale_shape:?})",
             a.codes.shape(),
-            [tokens, 3 * dim],
+            [tokens, total_dim],
             a.scales.shape()
         )));
     }
@@ -698,6 +705,7 @@ fn stream_mean_quant_launch<'a>(
         Arg::Write(a.scales),
         Arg::from(dim),
         Arg::from(a.part),
+        Arg::from(a.parts),
     ];
     Ok((
         module,
@@ -933,45 +941,108 @@ impl Kernel<DsparkPrepareEntries> for DsparkPrepareEntriesKernel {
     }
 }
 
+/// Maximum draft-depth columns packed by one [`DsparkPackProposal`] CUDA launch.
+pub(crate) const DSPARK_PACK_CHUNK: usize = 8;
+
 operator! {
-    /// Packs `[d0, d1, d2]` into `Proposal { tokens: [rows, 3] U32, parents: [rows, 3] I32 }` in
-    /// one launch.
-    DsparkPackProposal3, DsparkPackProposal3Args = "dspark_pack_proposal3" {
+    /// Packs up to [`DSPARK_PACK_CHUNK`] contiguous draft-depth columns `[offset, offset + count)`
+    /// of a `total_drafts`-wide linear chain into `Proposal { tokens_out [rows, total_drafts] U32,
+    /// parents_out [rows, total_drafts] I32 }`.
+    DsparkPackProposal, DsparkPackProposalArgs = "dspark_pack_proposal" {
         d0: read,
         d1: read,
         d2: read,
+        d3: read,
+        d4: read,
+        d5: read,
+        d6: read,
+        d7: read,
         tokens_out: write,
         parents_out: write,
+        offset: integer,
+        count: integer,
+        total_drafts: integer,
         vocab_cap: integer,
     }
 }
 
-struct DsparkPackProposal3Kernel;
+/// Packs an arbitrary non-empty linear chain `drafts` (`[rows]` U32 per depth) into
+/// `tokens_out` `[rows, drafts.len()]` U32 and `parents_out` `[rows, drafts.len()]` I32,
+/// using one PDL CUDA launch for `drafts.len() <= 8` and 8-column slices beyond.
+pub(crate) fn pack_dspark_proposal(
+    drafts: &[Tensor],
+    tokens_out: &mut Tensor,
+    parents_out: &mut Tensor,
+    vocab_cap: usize,
+) -> Result<()> {
+    let total_drafts = drafts.len();
+    if total_drafts == 0 {
+        return Err(Error::new("dspark_pack_proposal: empty draft chain"));
+    }
+    for (chunk_idx, chunk) in drafts.chunks(DSPARK_PACK_CHUNK).enumerate() {
+        let offset = chunk_idx * DSPARK_PACK_CHUNK;
+        let count = chunk.len();
+        let pad = &chunk[0];
+        let at = |i: usize| chunk.get(i).unwrap_or(pad);
+        hlse::kernel::call::<DsparkPackProposal>(DsparkPackProposalArgs {
+            d0: at(0),
+            d1: at(1),
+            d2: at(2),
+            d3: at(3),
+            d4: at(4),
+            d5: at(5),
+            d6: at(6),
+            d7: at(7),
+            tokens_out,
+            parents_out,
+            offset,
+            count,
+            total_drafts,
+            vocab_cap,
+        })?;
+    }
+    Ok(())
+}
 
-impl Kernel<DsparkPackProposal3> for DsparkPackProposal3Kernel {
-    fn launch(&self, a: DsparkPackProposal3Args<'_>) -> Result<()> {
+struct DsparkPackProposalKernel;
+
+impl Kernel<DsparkPackProposal> for DsparkPackProposalKernel {
+    fn launch(&self, a: DsparkPackProposalArgs<'_>) -> Result<()> {
         let rows = a.d0.len();
-        if rows == 0 {
+        if rows == 0 || a.count == 0 {
             return Ok(());
         }
+        if a.count > DSPARK_PACK_CHUNK || a.offset + a.count > a.total_drafts {
+            return Err(Error::new(format!(
+                "dspark_pack_proposal: invalid slice offset={} count={} for total_drafts={}",
+                a.offset, a.count, a.total_drafts
+            )));
+        }
+        let inputs = [a.d0, a.d1, a.d2, a.d3, a.d4, a.d5, a.d6, a.d7];
         if capability_at_least(10, 0)?
-            && a.d0.dtype() == DType::U32
-            && a.d1.dtype() == DType::U32
-            && a.d2.dtype() == DType::U32
+            && inputs[..a.count].iter().all(|t| t.dtype() == DType::U32)
             && a.tokens_out.dtype() == DType::U32
             && a.parents_out.dtype() == DType::I32
         {
             let module = compute::module(
                 DSPARK_CUDA,
-                &[("KERNEL", Value::Text("dsv41_dspark_pack_proposal3_sm100"))],
+                &[("KERNEL", Value::Text("dsv41_dspark_pack_proposal_sm100"))],
             )?;
             let mut args = vec![
                 Arg::Read(a.d0),
                 Arg::Read(a.d1),
                 Arg::Read(a.d2),
+                Arg::Read(a.d3),
+                Arg::Read(a.d4),
+                Arg::Read(a.d5),
+                Arg::Read(a.d6),
+                Arg::Read(a.d7),
                 Arg::Write(a.tokens_out),
                 Arg::Write(a.parents_out),
                 Arg::from(rows),
+                Arg::from(a.offset),
+                Arg::from(a.count),
+                Arg::from(a.total_drafts),
                 Arg::from(a.vocab_cap),
             ];
             return compute::launch(&module, Grid::linear(rows.div_ceil(32)), &mut args);
@@ -984,12 +1055,12 @@ impl Kernel<DsparkPackProposal3> for DsparkPackProposal3Kernel {
             ("rows", I64_ARG),
             ("step", I64_ARG),
             ("vocab_cap", I64_ARG),
-            ("DRAFTS", Value::Integer(3)),
+            ("DRAFTS", Value::from(a.total_drafts)),
             ("BLOCK", Value::from(pack_block)),
             ("num_warps", Value::Integer(1)),
         ];
         let pack_module = compute::module(PACK_PROPOSAL_TRITON, &pack_constants)?;
-        for (step, draft) in [a.d0, a.d1, a.d2].into_iter().enumerate() {
+        for (j, draft) in inputs[..a.count].iter().enumerate() {
             compute::launch(
                 &pack_module,
                 Grid::linear(rows.div_ceil(pack_block).max(1)),
@@ -998,7 +1069,7 @@ impl Kernel<DsparkPackProposal3> for DsparkPackProposal3Kernel {
                     Arg::Write(a.tokens_out),
                     Arg::Write(a.parents_out),
                     Arg::from(rows),
-                    Arg::from(step),
+                    Arg::from(a.offset + j),
                     Arg::from(a.vocab_cap),
                 ],
             )?;
@@ -1013,7 +1084,7 @@ pub(super) fn register() {
     register::kernel::<DsparkWriteContextAll>("", DsparkWriteContextAllKernel);
     register::kernel::<DsparkBuildBlock>("", DsparkBuildBlockKernel);
     register::kernel::<DsparkPrepareEntries>("", DsparkPrepareEntriesKernel);
-    register::kernel::<DsparkPackProposal3>("", DsparkPackProposal3Kernel);
+    register::kernel::<DsparkPackProposal>("", DsparkPackProposalKernel);
     register::kernel::<DsparkAttend>("", DsparkAttendKernel);
     register::kernel::<DsparkAttentionQuant>("", DsparkAttentionQuantKernel);
     register::kernel::<DsparkReduceArgmax>("", DsparkReduceArgmaxKernel);
