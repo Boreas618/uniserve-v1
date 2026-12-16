@@ -1109,7 +1109,7 @@ async fn serving_the_committed_package_again_starts_a_replica_that_serves_no_eng
     let checkpoint = tempfile::tempdir().unwrap();
     std::fs::write(
         checkpoint.path().join("config.json"),
-        r#"{"architectures": ["Qwen3ForCausalLM"]}"#,
+        r#"{"architectures": ["Qwen3ForCausalLM"], "max_position_embeddings": 32768}"#,
     )
     .unwrap();
     let mut config = crate::test_support::default_config();

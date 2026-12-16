@@ -289,10 +289,9 @@ pub struct CheckpointOptions {
     /// and the requests in flight under it end as they would have.
     #[reload(step)]
     pub served_model_name: Option<String>,
-    /// Longest sequence a request may reach, in tokens. Unset, a checkpoint
-    /// with a root `config.json` uses its `max_position_embeddings` (8192
-    /// when it declares none) and a video pipeline its family's default
-    /// prompt bound.
+    /// Longest sequence a request may reach, in tokens. Unset, a chat checkpoint
+    /// with a root `config.json` uses its declared context length (refused if
+    /// none is declared) and a video pipeline its family's default prompt bound.
     #[reload(epoch)]
     pub max_model_len: Option<NonZeroU32>,
     /// A weight adapter fused into the checkpoint's weights at load, for

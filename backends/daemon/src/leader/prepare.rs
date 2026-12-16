@@ -589,6 +589,16 @@ pub(crate) fn prepare_engine(
         engine.model.lora_path = Some(adapter.directory.to_string_lossy().into_owned());
     }
     if engine.model.max_model_len == 0 {
+        if kind == ModelKind::Chat
+            && let Some(model) = &checkpoints.model
+        {
+            anyhow::bail!(
+                "chat checkpoint {} declares no context length in `config.json` \
+                 (`max_position_embeddings`, `text_config.max_position_embeddings`, etc.): \
+                 set `max_model_len` explicitly",
+                model.directory.display()
+            );
+        }
         engine.model.max_model_len = 8192;
     }
     Ok(engine)
@@ -968,7 +978,10 @@ mod tests {
             "a directory read in place has no lock"
         );
 
-        let chat = holding(&[("config.json", r#"{"architectures": ["Qwen3ForCausalLM"]}"#)]);
+        let chat = holding(&[(
+            "config.json",
+            r#"{"architectures": ["Qwen3ForCausalLM"], "max_position_embeddings": 32768}"#,
+        )]);
         let mut config = serving_directory(chat.path());
         config.checkpoint.video.max_seconds = Some(5.0);
         let checkpoints = resolve_through(&config, &Locks::default(), None, None).unwrap();
@@ -1121,7 +1134,10 @@ mod tests {
             "2222222222222222222222222222222222222222",
         );
         let drafter_files = [("config.json", r#"{"architectures": ["DSparkDraftModel"]}"#)];
-        let target = holding(&[("config.json", r#"{"architectures": ["Qwen3ForCausalLM"]}"#)]);
+        let target = holding(&[(
+            "config.json",
+            r#"{"architectures": ["Qwen3ForCausalLM"], "max_position_embeddings": 32768}"#,
+        )]);
         let pinned = publish(hub.path(), "Org/Drafter", (first, None), &drafter_files);
         let mut config = serving_directory(target.path());
         config.engine.speculative = Some(proto::config::SpeculativeConfig {
@@ -1193,13 +1209,16 @@ mod tests {
     fn speculative_tokens_opt_in_resolves_native_checkpoint_block_size() {
         let embedded = holding(&[(
             "config.json",
-            r#"{"architectures": ["DeepseekV41ForCausalLM"], "text_config": {"dspark_block_size": 5}}"#,
+            r#"{"architectures": ["DeepseekV41ForCausalLM"], "max_position_embeddings": 1048576, "text_config": {"dspark_block_size": 5}}"#,
         )]);
         let drafter = holding(&[(
             "config.json",
             r#"{"architectures": ["DSparkDraftModel"], "block_size": 8}"#,
         )]);
-        let plain = holding(&[("config.json", r#"{"architectures": ["Qwen3ForCausalLM"]}"#)]);
+        let plain = holding(&[(
+            "config.json",
+            r#"{"architectures": ["Qwen3ForCausalLM"], "max_position_embeddings": 32768}"#,
+        )]);
 
         // 1. Omitted `[speculative_config]` stays disabled (`0`) even when the model declares
         //    `dspark_block_size`.
@@ -1297,6 +1316,57 @@ mod tests {
             format!("{err:#}").contains("num_speculative_tokens"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn chat_checkpoint_without_context_length_fails_closed_unless_max_model_len_is_set() {
+        let missing_ctx = holding(&[("config.json", r#"{"architectures": ["Qwen3ForCausalLM"]}"#)]);
+        let config = serving_directory(missing_ctx.path());
+        let resolved = resolve_through(&config, &Locks::default(), None, None).unwrap();
+
+        // 1. Omitted `max_model_len` on a chat checkpoint declaring no context length fails
+        //    closed rather than silently falling back to 8192.
+        let err = prepare_engine(
+            &config,
+            &ExplicitKeys::from_paths(Vec::new()),
+            &resolved,
+            media_installed,
+        )
+        .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("max_model_len"), "{message}");
+        assert!(
+            message.contains(&missing_ctx.path().display().to_string()),
+            "{message}"
+        );
+
+        // 2. Setting `max_model_len` explicitly overrides the missing checkpoint field.
+        let mut explicit = serving_directory(missing_ctx.path());
+        explicit.checkpoint.max_model_len = std::num::NonZeroU32::new(4096);
+        let launch = prepare_engine(
+            &explicit,
+            &ExplicitKeys::from_paths(Vec::new()),
+            &resolved,
+            media_installed,
+        )
+        .unwrap();
+        assert_eq!(launch.model.max_model_len, 4096);
+
+        // 3. Nested multimodal/LLM context length keys still resolve automatically.
+        let nested_ctx = holding(&[(
+            "config.json",
+            r#"{"architectures": ["BagelForCausalLM"], "llm_config": {"max_position_embeddings": 32768}}"#,
+        )]);
+        let nested_cfg = serving_directory(nested_ctx.path());
+        let nested_res = resolve_through(&nested_cfg, &Locks::default(), None, None).unwrap();
+        let nested_launch = prepare_engine(
+            &nested_cfg,
+            &ExplicitKeys::from_paths(Vec::new()),
+            &nested_res,
+            media_installed,
+        )
+        .unwrap();
+        assert_eq!(nested_launch.model.max_model_len, 32768);
     }
 
     /// A stand-in for `hlse-download` that takes its channel and never answers, recording
