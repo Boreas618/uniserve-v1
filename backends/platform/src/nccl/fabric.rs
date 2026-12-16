@@ -43,9 +43,10 @@ use crate::Background;
 use crate::driver::{
     CU_MULTICAST_GRANULARITY_MINIMUM, CuMulticastObjectProp, Driver, driver, in_context,
 };
-use crate::memory::copy::{copy_from_host, copy_to_host, memset_d8};
+use crate::memory::copy::{copy_from_host, copy_to_host, fill_u8, memset_d8};
 use crate::memory::private::{self, NvmlPresence, PrivateAllocation, PrivateReservation};
 use crate::memory::vmm::{OwnedAllocationHandle, ReservedAddress};
+use crate::regions::RegionAccess;
 use crate::sys::cuda as sys;
 use crate::{
     DeviceAttribute, DeviceId, DevicePtr, DeviceRange, Error, Lease, Lender, Point, PrimaryContext,
@@ -471,6 +472,15 @@ fn defer_retired_carved(
 ) {
     if retired.is_empty() || reclaim::discarding() {
         return;
+    }
+    // `retire_superseded` only retires idle buffers (`marks` all drained), so every lease over
+    // `carved.team` and its `unicast` sub-slices has already returned before deferred VA unmap.
+    for carved in &retired {
+        if carved.team != 0 {
+            let range = crate::trace::Range::Address(carved.team);
+            crate::trace::release(range);
+            crate::trace::unmap(range);
+        }
     }
     reclaim::defer(move |background| {
         if reclaim::discarding() {
@@ -1003,6 +1013,17 @@ impl FabricTeam {
                     local_slices.push(slice);
                 }
                 state.phys_handles = phys_handles;
+                // Register each local device's whole-arena multicast VA view now that global
+                // Phase 4b consensus committed the arena.
+                for slice in &local_slices {
+                    if slice.mc_base != 0 && arena_bytes > 0 {
+                        crate::trace::map_range(
+                            crate::trace::Range::Address(slice.mc_base),
+                            arena_bytes as u64,
+                            RegionAccess::ReadWrite,
+                        );
+                    }
+                }
                 let _ = self.arena.set(FabricArena {
                     num_granules,
                     arena_bytes,
@@ -1138,6 +1159,14 @@ impl FabricTeam {
                 state.clock += 1;
                 carved.made = state.clock;
                 carved.used = state.clock;
+                let team_bytes = self.ranks * carved.bytes;
+                if carved.team != 0 && team_bytes > 0 {
+                    crate::trace::map_range(
+                        crate::trace::Range::Address(carved.team),
+                        team_bytes as u64,
+                        RegionAccess::ReadWrite,
+                    );
+                }
                 let window = self.window(arena, &mut carved, rank, local_idx, lender);
                 state.map.entry(name.to_owned()).or_default().push(carved);
                 Ok(window)
@@ -1308,9 +1337,7 @@ impl FabricTeam {
             let alloc_res = (|| -> Result<PrivateAllocation> {
                 let local = private::allocate(background, slice.device, reservation.local_bytes)?;
                 let stream = Stream::with_least_priority(slice.device)?;
-                // SAFETY: fresh allocation exclusively owned by this buffer.
-                unsafe { memset_d8(local.address(), 0, reservation.local_bytes, &stream)? };
-                Point::record_blocking(&stream)?.wait()?;
+                fill_u8(&local.lease(), 0, &stream)?.wait()?;
                 Ok(local)
             })();
             match alloc_res {
@@ -1422,6 +1449,23 @@ impl Drop for FabricTeam {
                 std::mem::take(&mut state.map),
             )
         };
+
+        // Every `Lease` over any carved team range or multicast arena view holds `Arc<FabricTeam>`,
+        // so all leases have returned before `FabricTeam::drop` runs.
+        for carved in buffers.values().flatten() {
+            if carved.team != 0 {
+                let range = crate::trace::Range::Address(carved.team);
+                crate::trace::release(range);
+                crate::trace::unmap(range);
+            }
+        }
+        for slice in &local_slices {
+            if slice.mc_base != 0 {
+                let range = crate::trace::Range::Address(slice.mc_base);
+                crate::trace::release(range);
+                crate::trace::unmap(range);
+            }
+        }
 
         reclaim::defer(move |background| {
             if reclaim::discarding() {

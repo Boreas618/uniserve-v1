@@ -25,9 +25,10 @@ use crate::driver::{
     CU_MULTICAST_GRANULARITY_MINIMUM, CuMulticastObjectProp, Driver, driver, in_context,
     reserve_addresses,
 };
-use crate::memory::copy::{memset_d8, memset_d16, memset_d32};
+use crate::memory::copy::{fill_u8, memset_d8, memset_d16, memset_d32};
 use crate::memory::private::{self, NvmlPresence, PrivateAllocation, PrivateReservation};
 use crate::memory::vmm::{OwnedAllocationHandle, ReservedAddress};
+use crate::regions::RegionAccess;
 use crate::sys::cuda as sys;
 use crate::{Background, Reclaim};
 use crate::{
@@ -304,6 +305,12 @@ impl SharedMulticast {
             if *mc_base == 0 || reclaim::discarding() {
                 continue;
             }
+            // All `MulticastBuffer`s and `Lease`s referencing `mc_base` (and its per-entry
+            // sub-slices) have already dropped before `SharedMulticast::teardown_parts` executes;
+            // retire the mapping in the trace/ledger before `cuMemAddressFree` returns the VA.
+            let range = crate::trace::Range::Address(*mc_base);
+            crate::trace::release(range);
+            crate::trace::unmap(range);
             let step = in_context(context.raw(), |driver| {
                 let mut local = Ok(());
                 {
@@ -401,6 +408,29 @@ impl StagingMulticast {
             .flatten()
             .collect();
         let entries = std::mem::take(&mut self.entries);
+        // Register each whole-object multicast VA view and each buffer's contiguous team VA range
+        // now that `create_batched` has mapped and filled every rank and cannot unwind. Per-buffer
+        // `multicast` (`mc_base + mc_offset`) and `unicast` (`team + rank * bytes`) leases derive
+        // cleanly as sub-slices of these explicit spans.
+        for &(_, mc_base) in &mc_views {
+            if mc_base != 0 && self.total_bytes > 0 {
+                crate::trace::map_range(
+                    crate::trace::Range::Address(mc_base),
+                    self.total_bytes as u64,
+                    RegionAccess::ReadWrite,
+                );
+            }
+        }
+        for entry in &entries {
+            let team_bytes = entry.bytes * entry.slices.len();
+            if entry.team != 0 && team_bytes > 0 {
+                crate::trace::map_range(
+                    crate::trace::Range::Address(entry.team),
+                    team_bytes as u64,
+                    RegionAccess::ReadWrite,
+                );
+            }
+        }
         let shared = Arc::new(SharedMulticast {
             mc_handle,
             total_bytes: self.total_bytes,
@@ -932,6 +962,13 @@ impl Drop for MulticastBuffer {
         if reclaim::discarding() || shared.mc_handle == 0 {
             return;
         }
+        // Every `Lease` over `self.team` (and its per-rank `unicast` sub-slices) holds `Arc<Team>`,
+        // so all leases have returned before `MulticastBuffer::drop` runs.
+        if self.team != 0 {
+            let range = crate::trace::Range::Address(self.team);
+            crate::trace::release(range);
+            crate::trace::unmap(range);
+        }
         let mc_handle = shared.mc_handle;
         let mc_offset = self.mc_offset;
         let bytes = self.bytes;
@@ -1272,9 +1309,7 @@ impl Team {
             };
             let zeroed = (|| -> Result<()> {
                 let stream = Stream::with_least_priority(device)?;
-                // SAFETY: the allocation belongs to this buffer alone and no kernel addresses it yet.
-                unsafe { memset_d8(local.address(), 0, reservation.local_bytes, &stream)? };
-                Point::record_blocking(&stream)?.wait()?;
+                fill_u8(&local.lease(), 0, &stream)?.wait()?;
                 Ok(())
             })();
             if let Err(error) = zeroed {

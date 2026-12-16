@@ -1398,3 +1398,82 @@ fn sub_slice_grant_requires_owned_parent_span_and_blocks_parent_unmap_while_leas
         Ok(())
     );
 }
+
+#[test]
+fn symmetric_multicast_views_and_team_ranges_support_base_and_subslice_leases() {
+    let mut ledger = DeviceMonitor::new();
+    let mut ranges = RangeRegistry::new();
+
+    // Mirrors `MulticastBuffer::create_batched`: one shared multicast view covering two packed
+    // entries (`4 MiB + 54 MiB = 58 MiB`) and one `ranks * bytes` team range per entry.
+    let mc_base = 0x400_2000_0000u64;
+    let entry0_bytes = 4u64 << 20;
+    let entry1_bytes = 54u64 << 20;
+    let total_mc_bytes = entry0_bytes + entry1_bytes;
+    let ranks = 4u64;
+    let team0 = 0x400_0000_0000u64;
+    let team1 = 0x400_0100_0000u64;
+
+    assert_eq!(
+        ledger.map_with(
+            &mut ranges,
+            Range::Address(mc_base),
+            total_mc_bytes,
+            RegionAccess::ReadWrite,
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        ledger.map_with(
+            &mut ranges,
+            Range::Address(team0),
+            ranks * entry0_bytes,
+            RegionAccess::ReadWrite,
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        ledger.map_with(
+            &mut ranges,
+            Range::Address(team1),
+            ranks * entry1_bytes,
+            RegionAccess::ReadWrite,
+        ),
+        Ok(())
+    );
+
+    // Entry 0 (mc_offset = 0) and Entry 1 (mc_offset = 4 MiB) window leases + rank-2 unicast
+    // narrow sub-slices must all be accepted cleanly.
+    assert_eq!(ledger.grant(&mut ranges, 1, Range::Address(team0)), Ok(()));
+    assert_eq!(
+        ledger.grant(&mut ranges, 2, Range::Address(mc_base)),
+        Ok(())
+    );
+    assert_eq!(
+        ledger.grant(&mut ranges, 3, Range::Address(team0 + 2 * entry0_bytes)),
+        Ok(())
+    );
+    assert_eq!(ledger.grant(&mut ranges, 4, Range::Address(team1)), Ok(()));
+    assert_eq!(
+        ledger.grant(&mut ranges, 5, Range::Address(mc_base + entry0_bytes)),
+        Ok(())
+    );
+    assert_eq!(
+        ledger.grant(&mut ranges, 6, Range::Address(team1 + 2 * entry1_bytes)),
+        Ok(())
+    );
+
+    for lease_id in 1..=6 {
+        assert_eq!(ledger.return_lease(&ranges, lease_id), Ok(()));
+    }
+
+    // Teardown of each team range and the shared multicast view retires all sub-slices cleanly.
+    for base in [team0, team1, mc_base] {
+        assert_eq!(ledger.release(&mut ranges, Range::Address(base)), Ok(()));
+        assert_eq!(
+            ledger.unmap(&mut ranges, Range::Address(base), false),
+            Ok(())
+        );
+    }
+    assert_eq!(ledger.refusals(), 0);
+}

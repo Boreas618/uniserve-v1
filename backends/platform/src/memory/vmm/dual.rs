@@ -1107,9 +1107,17 @@ impl<P> DualSlotTable<P> {
             seg.payload = item.payload;
             self.view.set_mapped(item.index, item.bytes);
             if let Some((_, rw_addr)) = item.rw_target {
-                crate::trace::map(crate::trace::Range::Address(rw_addr));
+                crate::trace::map_range(
+                    crate::trace::Range::Address(rw_addr),
+                    item.bytes as u64,
+                    RegionAccess::ReadWrite,
+                );
             }
-            crate::trace::map(crate::trace::Range::Address(item.kernel_addr));
+            crate::trace::map_range(
+                crate::trace::Range::Address(item.kernel_addr),
+                item.bytes as u64,
+                region_access(item.protection),
+            );
         }
     }
 
