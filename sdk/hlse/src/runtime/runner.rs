@@ -184,11 +184,51 @@ fn function_flags(function: &str) -> u8 {
 /// eagerly without multiplying graph pool memory while keeping scheduler token ceilings full.
 pub const DEFAULT_PREFILL_GRAPH_MAX_TOKENS: u32 = 512;
 
-/// Default decode/verification row sizes when `cuda_graph_config.decode_batch_sizes` is omitted:
-/// exact powers of two for small batches plus intermediate steps above 16 (`<= 1.25x` worst-case
-/// padding waste) without dense graph explosion.
+/// Default decode/verification row sizes when `cuda_graph_config.decode_batch_sizes` is omitted,
+/// sized for `stride` tokens per row (`1` for plain decode, `drafts + 1` for speculative
+/// verification) up to `max_requests`.
+///
+/// Each padded row multiplies wasted compute by `stride`:
+/// - For plain decode (`stride <= 1`), uses powers of two up to 8, step 4 through 32, step 8
+///   through 128, step 16 through 256, step 32 through 512, and power-of-two doubling above 512.
+/// - For speculative verification (`stride >= 2`), uses finer steps (step 2 in `10..=16`, step 4
+///   in `20..=128`, step 8 in `136..=256`, step 16 in `272..=512`, doubling above 512) so padding
+///   waste stays bounded (`<= 9.1%` above 32 rows, `<= 6.1%` above 48 rows) instead of 16-row
+///   jumps (`+31–45%` wasted verify tokens).
+pub fn default_decode_rows_for_stride(stride: u32, max_requests: u32) -> Vec<u32> {
+    if max_requests == 0 {
+        return Vec::new();
+    }
+    let mut rows: Vec<u32> = if stride <= 1 {
+        let mut v = vec![1, 2, 4, 8];
+        v.extend((12..=32).step_by(4));
+        v.extend((40..=128).step_by(8));
+        v.extend((144..=256).step_by(16));
+        v.extend((288..=512).step_by(32));
+        v
+    } else {
+        let mut v = vec![1, 2, 4, 6, 8];
+        v.extend((10..=16).step_by(2));
+        v.extend((20..=128).step_by(4));
+        v.extend((136..=256).step_by(8));
+        v.extend((272..=512).step_by(16));
+        v
+    };
+    rows.retain(|&size| size <= max_requests);
+    let mut next = rows.last().copied().unwrap_or(1).saturating_mul(2);
+    while next > 0 && next < max_requests {
+        rows.push(next);
+        next = next.saturating_mul(2);
+    }
+    if max_requests > rows.last().copied().unwrap_or(0) {
+        rows.push(max_requests);
+    }
+    rows
+}
+
+/// Default plain-decode row sizes up to 128 when `cuda_graph_config.decode_batch_sizes` is omitted.
 pub fn default_decode_rows() -> Vec<u32> {
-    vec![1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 80, 96, 112, 128]
+    default_decode_rows_for_stride(1, 128)
 }
 
 /// Default prefill token sizes prepared when `cuda_graph_config.prefill_token_sizes` is omitted:
@@ -239,20 +279,10 @@ pub fn plan_buckets(
         functions
     };
 
+    let stride = opts.drafts.saturating_add(1);
     let mut decode_rows = match &opts.decode_batch_sizes {
         Some(explicit) => explicit.clone(),
-        None => {
-            let mut rows = default_decode_rows();
-            let mut next = rows.last().copied().unwrap_or(128).saturating_mul(2);
-            while next > 0 && next < limits.requests {
-                rows.push(next);
-                next = next.saturating_mul(2);
-            }
-            if limits.requests > rows.last().copied().unwrap_or(0) {
-                rows.push(limits.requests);
-            }
-            rows
-        }
+        None => default_decode_rows_for_stride(stride, limits.requests),
     };
     let mut prefill_tokens = match &opts.prefill_token_sizes {
         Some(explicit) => explicit.clone(),
@@ -717,7 +747,10 @@ mod tests {
             .collect();
         assert_eq!(
             decode_rows,
-            vec![1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 80, 96, 112, 128, 256]
+            vec![
+                1, 2, 4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120,
+                128, 144, 160, 176, 192, 208, 224, 240, 256,
+            ]
         );
 
         let prefill_tokens: Vec<u32> = planned
@@ -761,5 +794,42 @@ mod tests {
             .map(|b| b.tokens)
             .max();
         assert_eq!(wide_prefill_max, Some(16_384));
+    }
+
+    #[test]
+    fn speculative_default_ladder_uses_fine_four_row_steps_to_bound_padding_waste() {
+        let planned = plan_buckets(
+            &["verify", "prefill"],
+            &limits(256, 8192),
+            &RunnerOptions {
+                drafts: 5,
+                ..RunnerOptions::default()
+            },
+            SPLIT_ROWS,
+        );
+        let verify_rows: Vec<u32> = planned
+            .iter()
+            .filter(|b| b.function.as_ref() == "verify")
+            .map(|b| b.requests)
+            .collect();
+        // Strictly increasing, step 2 in 10..=16, step 4 in 20..=128, step 8 in 136..=256.
+        assert!(verify_rows.windows(2).all(|w| w[0] < w[1]));
+        for target in [
+            10, 12, 14, 16, 20, 24, 28, 32, 36, 48, 52, 64, 128, 136, 192, 256,
+        ] {
+            assert!(verify_rows.contains(&target), "missing tier {target}");
+        }
+        // Padding at 33 rows (c=128+1 per DP4 rank) and 49 rows (c=192+1) stays <= 9.1% / 6.1%.
+        let bucket_for = |rows: u32| verify_rows.iter().copied().find(|&r| r >= rows).unwrap();
+        assert_eq!(bucket_for(33), 36);
+        assert_eq!(bucket_for(49), 52);
+        assert_eq!(bucket_for(129), 136);
+        // Every verify bucket scales tokens by stride = drafts + 1 = 6.
+        assert!(
+            planned
+                .iter()
+                .filter(|b| b.function.as_ref() == "verify")
+                .all(|b| b.tokens == b.requests * 6)
+        );
     }
 }

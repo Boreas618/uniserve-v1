@@ -2378,6 +2378,34 @@ mod tests {
         assert!(too_large.is_err());
     }
 
+    #[test]
+    fn at_capacity_preserves_dp_local_decode_row_bucket_across_asymmetric_ranks() {
+        // Rank 0 holds 24 verify rows (144 tokens at K=5) while rank 1 holds 36 rows (216 tokens).
+        // Both ranks agree on `agreed.capacity = 216`, yet each replays its own local `(rows,
+        // tokens)` graph rather than padding rank 0 up to rank 1's 36 rows.
+        let rank0_base = Bucket::step("verify", StepMode::DECODE_GREEDY, 24, 144);
+        let rank1_base = Bucket::step("verify", StepMode::DECODE_GREEDY, 36, 216);
+        let buckets = Buckets::new(vec![
+            rank0_base.at_capacity(768).in_parts(1),
+            rank0_base.at_capacity(2048).in_parts(1),
+            rank1_base.at_capacity(768).in_parts(1),
+            rank1_base.at_capacity(2048).in_parts(1),
+        ]);
+        let agreed = Agreed {
+            capacity: 216,
+            parts: 1,
+            round: 1,
+            kernels: 0,
+            eager: false,
+            deferred: false,
+        };
+
+        let rank0 = at_capacity(&buckets, &rank0_base, agreed).unwrap();
+        let rank1 = at_capacity(&buckets, &rank1_base, agreed).unwrap();
+        assert_eq!((rank0.rows, rank0.tokens, rank0.capacity), (24, 144, 768));
+        assert_eq!((rank1.rows, rank1.tokens, rank1.capacity), (36, 216, 768));
+    }
+
     /// An `expert_join` carries the union round in `batch.id`, which can numerically equal an
     /// in-flight real batch's scheduler `BatchId` (e.g. round 5 while `prefill` batch 5 is still
     /// executing on the lander thread). `StepFlight::take_landed` must ignore `expert_join` and
