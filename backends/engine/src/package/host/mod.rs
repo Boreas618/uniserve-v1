@@ -437,6 +437,7 @@ pub(super) struct Opening {
     /// Lifetime-erased pointer to the [`CheckpointLoader`] lent strictly for `Runtime::with_loader`.
     loader: Option<*const CheckpointLoader<'static>>,
     pub(super) next_tensor: u32,
+    pub(super) next_constant: u32,
     pub(super) tensor_handles: HashMap<u32, String>,
     pub(super) origins: HashMap<String, [u8; 32]>,
     derived: DerivedGraph,

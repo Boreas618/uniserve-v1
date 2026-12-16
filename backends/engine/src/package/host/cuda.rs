@@ -53,6 +53,20 @@ fn cache_key(name: String, pinned: Option<DType>, layout: Layout, residency: Res
 struct CachedReopenModule;
 
 impl Runtime {
+    /// Deterministic per-open constant name so distinct modules whose open-time host constants
+    /// start with identical bytes (e.g. per-layer identity expert `slots` tables) own distinct
+    /// fixed-VA weight allocations and can diverge independently on live `CommitExperts` reloads.
+    fn next_open_constant_name(&mut self) -> String {
+        match self.opening.as_mut() {
+            Some(opening) => {
+                let seq = opening.next_constant;
+                opening.next_constant += 1;
+                format!("{OPEN_CONSTANT}.{seq}")
+            }
+            None => OPEN_CONSTANT.to_owned(),
+        }
+    }
+
     pub(super) fn checkpoint_holds(&mut self, name: &str) -> Result<bool, String> {
         if self.files.load_format() == "dummy" {
             return Ok(false);
@@ -688,15 +702,10 @@ impl Runtime {
                         .map_err(|error| format!("copy to dtype: {error}"))?;
                     let bytes = read_bytes_of(&typed)?;
                     let origin = bytes_origin(b"const", to_dtype, typed.dims(), &bytes);
+                    let const_name = self.next_open_constant_name();
                     let published = self
                         .loader()?
-                        .constant(
-                            OPEN_CONSTANT,
-                            to_dtype,
-                            typed.shape(),
-                            &bytes,
-                            OPEN_PRODUCER,
-                        )
+                        .constant(&const_name, to_dtype, typed.shape(), &bytes, OPEN_PRODUCER)
                         .map_err(|error| format!("publish constant: {error}"))?;
                     if let Some(opening) = self.opening.as_mut() {
                         opening.derived.bind_direct(
@@ -791,16 +800,15 @@ impl Runtime {
             ));
         }
 
-        if declared
-            && matches!(src.device(), Device::Cpu)
-            && let Ok(loader) = self.loader()
-        {
+        if declared && matches!(src.device(), Device::Cpu) && self.loader().is_ok() {
             let typed = src
                 .to_dtype(element)
                 .map_err(|error| format!("copy to dtype: {error}"))?;
             let bytes = read_bytes_of(&typed)?;
-            let published = loader
-                .constant(OPEN_CONSTANT, element, typed.shape(), &bytes, OPEN_PRODUCER)
+            let const_name = self.next_open_constant_name();
+            let published = self
+                .loader()?
+                .constant(&const_name, element, typed.shape(), &bytes, OPEN_PRODUCER)
                 .map_err(|error| format!("publish constant: {error}"))?;
             return self.bind(handles, to, published);
         }

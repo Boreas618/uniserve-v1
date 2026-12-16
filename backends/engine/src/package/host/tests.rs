@@ -1704,3 +1704,69 @@ fn host_ops_fault_scope_preserves_typed_transient_oom_across_wasm_boundary() {
     let mut fresh = super::capture_ops_fault();
     assert!(fresh.take().is_none());
 }
+
+#[test]
+fn open_constants_with_identical_initial_bytes_diverge_cleanly_on_reload() {
+    let checkpoint = weights::Checkpoint::config_only(std::path::Path::new("."));
+    let open_slots = |layers: [&[u32]; 2]| -> Vec<(weights::WeightKey, bool)> {
+        let meta = weights::MetaWeights::new();
+        let loader = weights::CheckpointLoader::new(&checkpoint, &meta, None);
+        let runtime = Runtime::new(Files::at(std::path::PathBuf::from(".")));
+        let stats_store = std::sync::Arc::new(crate::stats::Store::new());
+        let (mut objects, host) = super::runtime_objects(
+            runtime,
+            &stats_store,
+            std::sync::Arc::new(registry::Unreachable),
+        );
+        let instance = objects.instantiate().unwrap();
+        objects.enter(instance);
+        service::lock(&host).opening = Some(super::Opening {
+            loader: Some(std::ptr::from_ref(&loader).cast::<weights::CheckpointLoader<'static>>()),
+            ..super::Opening::default()
+        });
+        for slots in layers {
+            let bytes: Vec<u8> = slots.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut rt = service::lock(&host);
+            let src = rt
+                .device_host(
+                    objects.handles_mut(),
+                    &[slots.len() as u64],
+                    DType::U32,
+                    &bytes,
+                )
+                .unwrap();
+            let dst = rt
+                .device_temporary(objects.handles_mut(), &[slots.len() as u64], DType::U32)
+                .unwrap();
+            rt.copy(objects.handles_mut(), dst, src).unwrap();
+        }
+        service::lock(&host).opening = None;
+        meta.into_order()
+    };
+
+    let identity = [0u32, 1, 2, 3];
+    let serving = open_slots([&identity, &identity]);
+    assert_eq!(serving.len(), 2);
+    assert_ne!(
+        serving[0].0, serving[1].0,
+        "distinct open-time constants must get distinct weight keys even with identical initial bytes"
+    );
+    assert_eq!(serving[0].0.tensors, vec!["open.const.0".to_owned()]);
+    assert_eq!(serving[1].0.tensors, vec!["open.const.1".to_owned()]);
+
+    // Reopening with identical bytes requires zero replacements (100% cache hit).
+    let unchanged = open_slots([&identity, &identity]);
+    let noop_pairs = crate::storage::reload::paired(&serving, &unchanged).unwrap();
+    assert!(noop_pairs.is_empty());
+
+    // Divergent per-layer tables after EPLB rebalance pair cleanly into 2 fixed-VA replacements.
+    let layer0 = [3u32, 2, 1, 0];
+    let layer1 = [1u32, 0, 3, 2];
+    let rebalanced = open_slots([&layer0, &layer1]);
+    let pairs = crate::storage::reload::paired(&serving, &rebalanced).unwrap();
+    assert_eq!(pairs.len(), 2);
+    assert_eq!(pairs[0].0, serving[0].0);
+    assert_eq!(pairs[0].1, rebalanced[0].0);
+    assert_eq!(pairs[1].0, serving[1].0);
+    assert_eq!(pairs[1].1, rebalanced[1].0);
+}
