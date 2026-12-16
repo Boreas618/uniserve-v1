@@ -1845,9 +1845,20 @@ mod tests {
         let graph_view_v = reservation
             .narrow_reservation(base + 0x1000, (total_bytes - 0x1000) as u64)
             .expect("reservation view at interior offset");
+        // Re-narrowing an already-narrowed reservation view (as `ops::lent` does when lending a
+        // KV plane operand to a package kernel while segment 0 is still unmapped) preserves the
+        // reservation without triggering `grant (rule Owner)`.
+        let lent_view_k = graph_view_k
+            .narrow_reservation(base, total_bytes as u64)
+            .expect("re-narrow reservation view at base + 0");
         assert_eq!(reservation.trace_id(), 0);
         assert_eq!(graph_view_k.trace_id(), 0);
         assert_eq!(graph_view_v.trace_id(), 0);
+        assert_eq!(lent_view_k.trace_id(), 0);
+        let pre_map_pt = trace::try_record(stream_raw)
+            .expect("re-narrowing unmapped-seg0 reservation must not trigger grant (rule Owner)");
+        trace::try_observe(pre_map_pt).expect("observe pre-map point");
+        drop(lent_view_k);
 
         // 2. Post-warmup grow maps segment 0 (`ImmutableArena[0]`, ReadOnly) at `base` while
         //    `reservation`, `graph_view_k`, and `graph_view_v` remain live.

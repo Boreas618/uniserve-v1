@@ -627,8 +627,12 @@ pub unsafe fn lent(operand: &Operand, device: &Device) -> Result<Tensor> {
                 address: operand.address(),
             })?;
             let bytes = byte_length(operand.dtype, span as u64)?;
+            // Preserve `Lease::reservation` on table-addressed segmented arena views (whose
+            // segment 0 may start unmapped when `ro_held == 0` or remap while graphs live); for
+            // direct leases (`Lease::new` / `Lease::page_locked`), `narrow_reservation` still
+            // mints a direct `DeviceModel` trace lease identically to `narrow`.
             CudaStorage::leased(
-                &lease.narrow(operand.address(), bytes)?,
+                &lease.narrow_reservation(operand.address(), bytes)?,
                 span,
                 operand.dtype,
                 gpu,

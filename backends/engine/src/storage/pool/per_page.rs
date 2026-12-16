@@ -810,7 +810,12 @@ impl PerPage {
                 ..
             } => {
                 let dev = ops::cuda(device.0 as usize);
-                let flags = written.lease().slice(0, *indices as u64)?;
+                // Preserve `Lease::reservation` on dual-arena segmented per-page metadata whose
+                // table-indexed `[0, indices)` view spans `[ro, Guard, rw]`; single-arena
+                // `Exclusive` storage still mints a direct `TraceId` identically to `slice`.
+                let flags = written
+                    .lease()
+                    .narrow_reservation(written.address(), *indices as u64)?;
                 // SAFETY: `flags` spans `indices` U8 entries owned by `written`.
                 let written = unsafe { ops::external(&flags, &[*indices], DType::U8, &dev) }?;
                 let scales = scales
@@ -819,7 +824,9 @@ impl PerPage {
                         scale
                             .as_ref()
                             .map(|storage| {
-                                let entries = storage.lease().slice(0, 4 * *indices as u64)?;
+                                let entries = storage
+                                    .lease()
+                                    .narrow_reservation(storage.address(), 4 * *indices as u64)?;
                                 // SAFETY: `entries` spans `indices` F32 entries owned by `storage`.
                                 Ok(unsafe {
                                     ops::external(&entries, &[*indices], DType::F32, &dev)
