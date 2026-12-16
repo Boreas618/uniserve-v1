@@ -194,10 +194,10 @@ pub const DEFAULT_PREFILL_GRAPH_MAX_TOKENS: u32 = 4096;
 /// Each padded row multiplies wasted compute by `stride`:
 /// - For plain decode (`stride <= 1`), uses powers of two up to 8, step 4 through 32, step 8
 ///   through 128, step 16 through 256, step 32 through 512, and power-of-two doubling above 512.
-/// - For speculative verification (`stride >= 2`), uses finer steps (step 2 in `10..=16`, step 4
-///   in `20..=128`, step 8 in `136..=256`, step 16 in `272..=512`, doubling above 512) so padding
-///   waste stays bounded (`<= 9.1%` above 32 rows, `<= 6.1%` above 48 rows) instead of 16-row
-///   jumps (`+31–45%` wasted verify tokens).
+/// - For speculative verification (`stride >= 2`), uses finer steps (step 2 in `10..=64`, step 4
+///   in `68..=128`, step 8 in `136..=256`, step 16 in `272..=512`, doubling above 512) so padding
+///   waste stays bounded (`<= 3.0%` above 32 rows, `<= 2.0%` above 48 rows) instead of 4-row or
+///   16-row jumps (`+6–45%` wasted verify tokens).
 pub fn default_decode_rows_for_stride(stride: u32, max_requests: u32) -> Vec<u32> {
     if max_requests == 0 {
         return Vec::new();
@@ -211,8 +211,8 @@ pub fn default_decode_rows_for_stride(stride: u32, max_requests: u32) -> Vec<u32
         v
     } else {
         let mut v = vec![1, 2, 4, 6, 8];
-        v.extend((10..=16).step_by(2));
-        v.extend((20..=128).step_by(4));
+        v.extend((10..=64).step_by(2));
+        v.extend((68..=128).step_by(4));
         v.extend((136..=256).step_by(8));
         v.extend((272..=512).step_by(16));
         v
@@ -847,17 +847,18 @@ mod tests {
             .filter(|b| b.function.as_ref() == "verify")
             .map(|b| b.requests)
             .collect();
-        // Strictly increasing, step 2 in 10..=16, step 4 in 20..=128, step 8 in 136..=256.
+        // Strictly increasing, step 2 in 10..=64, step 4 in 68..=128, step 8 in 136..=256.
         assert!(verify_rows.windows(2).all(|w| w[0] < w[1]));
         for target in [
-            10, 12, 14, 16, 20, 24, 28, 32, 36, 48, 52, 64, 128, 136, 192, 256,
+            10, 12, 14, 16, 18, 20, 24, 30, 32, 34, 48, 50, 54, 64, 68, 128, 136, 192, 256,
         ] {
             assert!(verify_rows.contains(&target), "missing tier {target}");
         }
-        // Padding at 33 rows (c=128+1 per DP4 rank) and 49 rows (c=192+1) stays <= 9.1% / 6.1%.
+        // Padding at 33 rows (c=128+1 per DP4 rank), 49 rows (c=192+1), and 53 rows stays <= 3%.
         let bucket_for = |rows: u32| verify_rows.iter().copied().find(|&r| r >= rows).unwrap();
-        assert_eq!(bucket_for(33), 36);
-        assert_eq!(bucket_for(49), 52);
+        assert_eq!(bucket_for(33), 34);
+        assert_eq!(bucket_for(49), 50);
+        assert_eq!(bucket_for(53), 54);
         assert_eq!(bucket_for(129), 136);
         // Every verify bucket scales tokens by stride = drafts + 1 = 6.
         assert!(
