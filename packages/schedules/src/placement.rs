@@ -16,23 +16,23 @@ use hlse::schedule::{self, Packing};
 ///
 /// Returns `(group_index, hit_tokens)` for the chosen candidate, or `None` when `candidates` is
 /// empty.
-pub(crate) fn pick_group(
+pub(crate) fn pick_group<T: Ord>(
     step: &Packing<'_>,
     request: &Request,
     candidates: &[usize],
-    tie_order: impl Fn(usize) -> usize,
+    tie_order: impl Fn(usize) -> T,
 ) -> Option<(usize, u32)> {
     let thresholds = schedule::balance_thresholds();
     pick_group_with(step, request, candidates, thresholds, tie_order)
 }
 
 /// Core shared placement rule parameterized by explicit `(abs_threshold, rel_threshold)` bounds.
-pub(crate) fn pick_group_with(
+pub(crate) fn pick_group_with<T: Ord>(
     step: &Packing<'_>,
     request: &Request,
     candidates: &[usize],
     (abs_threshold, rel_threshold): (usize, f64),
-    tie_order: impl Fn(usize) -> usize,
+    tie_order: impl Fn(usize) -> T,
 ) -> Option<(usize, u32)> {
     let least = *candidates
         .iter()

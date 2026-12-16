@@ -9,12 +9,13 @@
 //!    batches are one phase each, and a group's queue of batches in flight may have room for only
 //!    one of them, so neither keeps the other waiting.
 //! 2. Waiting requests, each with its first chunk to the group that computes the fewest requests
-//!    among those whose free positions hold its pending tokens (among all groups when none does),
-//!    the admissions of the step counted; equally loaded groups take admissions in turn, from the
-//!    group after the one the last admission went to. The base admits them in this order until the
-//!    first whose memory it cannot place, so a later request never takes the room an earlier one
-//!    waits for. An admission computes nothing in the step that starts it, so the budget bounds
-//!    the running requests alone.
+//!    (breaking ties in favour of a group whose free positions hold its uncached pending tokens,
+//!    then round-robin from the group after the one the last admission went to), the admissions of
+//!    the step counted. Keeping every group eligible prevents a stale `free` report during a
+//!    concurrent burst from piling requests onto one rank. The base admits them in this order until
+//!    the first whose memory it cannot place, so a later request never takes the room an earlier
+//!    one waits for. An admission computes nothing in the step that starts it, so the budget
+//!    bounds the running requests alone.
 //!
 //! The leader calls the same schedule over the deployment's replicas as groups for each new
 //! request, so the built-in rule routes a request to the replica with the fewest requests in
@@ -169,9 +170,11 @@ impl hlse::Checkpointable for Fcfs {
 
 impl Fcfs {
     /// Selects a group for an admission of `pending` tokens using the shared cache-aware
-    /// placement rule ([`placement::pick_group`]): considers groups whose free positions hold the
-    /// request's uncached tokens (or all groups when none fits), breaking equal-hit/equal-load
-    /// ties round-robin starting at [`Fcfs::turn`]. Returns `None` without a group.
+    /// placement rule ([`placement::pick_group`]): keeps every group in contention so live request
+    /// load always dominates stale per-rank free-position reports, preferring a group whose free
+    /// positions hold the request's uncached tokens (`pending - hit <= free`) as a tie-breaker
+    /// among equally loaded groups before round-robin [`Fcfs::turn`]. Returns `None` without a
+    /// group.
     fn select_group(
         &self,
         step: &Packing<'_>,
@@ -183,17 +186,11 @@ impl Fcfs {
             return None;
         }
         let groups = step.groups();
-        let fits = |group: &usize| {
-            pending.saturating_sub(groups[*group].hit(request)) <= step.free(*group)
-        };
-        let candidates: Vec<usize> = if (0..count).any(|group| fits(&group)) {
-            (0..count).filter(fits).collect()
-        } else {
-            (0..count).collect()
-        };
+        let candidates: Vec<usize> = (0..count).collect();
         let turn = self.turn % count;
         placement::pick_group(step, request, &candidates, |group| {
-            (group + count - turn) % count
+            let fits = pending.saturating_sub(groups[group].hit(request)) <= step.free(group);
+            (!fits, (group + count - turn) % count)
         })
     }
 }
@@ -487,5 +484,96 @@ mod tests {
             );
         }
         assert_eq!(base.pick(&mut schedule, &[0], profiled), [(0, 1, 512)]);
+    }
+
+    #[test]
+    fn stale_free_report_never_skews_homogeneous_dp_burst() {
+        let mut schedule = Fcfs::default();
+        let mut loads = [0usize; 4];
+        // Only rank 1 holds a stale free-position snapshot >= 2048; ranks 0/2/3 report
+        // `< 2048` across the whole arrival burst (e.g. within one 250 ms report_period).
+        let stale_free = [1024_u32, 8192, 0, 512];
+
+        for req_idx in 0..192_u64 {
+            let mut base = Base::default();
+            base.options_mut().chunked_prefill_size = 8192;
+            let mut next_id = 1_u64;
+            for (group, &count) in loads.iter().enumerate() {
+                for _ in 0..count {
+                    base.record(
+                        next_id,
+                        Record {
+                            arrived_at: next_id,
+                            pending: 1,
+                            generated: 4,
+                            group: Some(group),
+                            ..Record::default()
+                        },
+                    );
+                    next_id += 1;
+                }
+            }
+            let waiting_id = 10_000 + req_idx;
+            base.record(waiting_id, waiting(waiting_id, 2048));
+
+            let work = base.pick(&mut schedule, &stale_free, budget(8192, 256));
+            let chosen = work
+                .iter()
+                .find_map(|&(group, id, _)| (id == waiting_id).then_some(group))
+                .expect("waiting request must be placed");
+            if req_idx == 0 {
+                // Among equally loaded groups, the fitting rank still wins the tie.
+                assert_eq!(chosen, 1);
+            }
+            loads[chosen] += 1;
+
+            let min_load = *loads.iter().min().unwrap();
+            let max_load = *loads.iter().max().unwrap();
+            assert!(
+                max_load - min_load <= 1,
+                "burst step {req_idx} skewed loads to {loads:?}"
+            );
+            if req_idx + 1 == 128 {
+                assert_eq!(loads, [32, 32, 32, 32]);
+            }
+        }
+        assert_eq!(loads, [48, 48, 48, 48]);
+    }
+
+    #[test]
+    fn global_imbalance_overrides_prefix_hit_even_when_least_loaded_group_has_low_stale_free() {
+        let mut base = Base::default();
+        base.options_mut().balance_abs_threshold = 2;
+        base.options_mut().balance_rel_threshold = 1.5;
+        for id in 1..=5_u64 {
+            base.record(
+                id,
+                Record {
+                    arrived_at: id,
+                    pending: 1,
+                    generated: 4,
+                    group: Some(0),
+                    ..Record::default()
+                },
+            );
+        }
+        base.record(
+            6,
+            Record {
+                arrived_at: 6,
+                pending: 1,
+                generated: 4,
+                group: Some(1),
+                ..Record::default()
+            },
+        );
+        base.record(7, waiting(7, 2048));
+        base.hit(0, 7, 1024);
+
+        let work = base.pick(&mut Fcfs::default(), &[8192, 0], budget(8192, 64));
+        assert!(
+            work.iter().any(|&(group, id, _)| group == 1 && id == 7),
+            "imbalanced load must route to least-loaded group 1 despite stale free=0: {work:?}"
+        );
     }
 }
