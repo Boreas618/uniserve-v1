@@ -115,7 +115,7 @@ impl Kernel<RgbBytes> for RgbBytesTriton {
                 ("out2", I64_ARG),
                 ("CHANNELS", Value::from(RGB_CHANNELS)),
                 ("BLOCK", Value::from(BLOCK)),
-                ("PDL", Value::Bool(false)),
+                ("PDL", Value::Bool(true)),
                 ("num_warps", Value::Integer(WARPS)),
             ],
         )?;
@@ -174,7 +174,7 @@ impl Kernel<PcmInterleave> for PcmInterleaveTriton {
                 ("samples", I32_ARG),
                 ("block", I32_ARG),
                 ("BLOCK", Value::from(BLOCK)),
-                ("PDL", Value::Bool(false)),
+                ("PDL", Value::Bool(true)),
                 ("num_warps", Value::Integer(WARPS)),
             ],
         )?;

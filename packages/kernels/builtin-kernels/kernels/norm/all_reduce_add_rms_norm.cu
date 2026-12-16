@@ -2555,6 +2555,8 @@ constexpr int64_t kArnBtMiB = 1024LL * 1024LL;
 constexpr int64_t kArnBtInBytes = 10LL * kArnBtMiB;
 constexpr int64_t kArnBtOutBytes = 10LL * kArnBtMiB;
 constexpr int64_t kArnBtSlotBytes = kArnBtInBytes + kArnBtOutBytes;  // 20 MiB
+constexpr int64_t kArnBtAckBytes = 1024LL;
+constexpr int64_t kArnBtPayloadBytes = kArnBtSlotBytes - kArnBtAckBytes;
 constexpr int64_t kArnBtOutOffsetU4 = kArnBtInBytes >> 4;
 constexpr int64_t kArnBtRegionBytes = 3LL * kArnBtSlotBytes;          // 60 MiB
 constexpr int64_t kArnBtLocalBytes = 256;
@@ -2783,6 +2785,7 @@ __global__ void __launch_bounds__(kBlockThreads, 1) hlse_ar_add_rms_norm_bt_twos
     uint64_t seq;
     asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(seq) : "l"(bt_lstate + 0));
     const int slot = static_cast<int>(seq % 3ULL);
+    const int clear_slot = (slot == 0) ? 2 : (slot - 1);
     const int64_t slot_off = static_cast<int64_t>(slot) * kArnBtSlotBytes;
     uint4* uc_slot = reinterpret_cast<uint4*>(static_cast<char*>(bt_unicast) + slot_off);
     uint4* mc_stage2 =
@@ -2790,6 +2793,41 @@ __global__ void __launch_bounds__(kBlockThreads, 1) hlse_ar_add_rms_norm_bt_twos
     uint4* uc_stage2 = uc_slot + kArnBtOutOffsetU4;
     char* peers_slot = static_cast<char*>(bt_peers) + slot_off;
     const uint4* src_u4 = reinterpret_cast<const uint4*>(src_ptr);
+
+    // Clear any deferred-clear slot left by a preceding `vocab_embedding` / `all_gather_rms_norm`
+    // call on the shared ring (zero work when the prior call cleared inline).
+    uint64_t clear_n_u4_raw;
+    asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];"
+                 : "=l"(clear_n_u4_raw)
+                 : "l"(bt_lstate + 2 + clear_slot));
+    const int64_t clear_n_u4 = static_cast<int64_t>(clear_n_u4_raw);
+    if (clear_n_u4 > 0) {
+        char* uc_clear_bytes =
+            static_cast<char*>(bt_unicast) + static_cast<int64_t>(clear_slot) * kArnBtSlotBytes;
+        uint4* uc_clear = reinterpret_cast<uint4*>(uc_clear_bytes);
+        const int64_t clear_stride = static_cast<int64_t>(gridDim.x) * kBlockThreads;
+        const int64_t clear_v0 = static_cast<int64_t>(bid) * kBlockThreads + tid;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+        const uint64_t nz64 = 0x8000800080008000ULL;
+        const int64_t clear_n_u8 = clear_n_u4 >> 1;
+        for (int64_t v = clear_v0; v < clear_n_u8; v += clear_stride) {
+            asm volatile("st.relaxed.gpu.global.v4.u64 [%0], {%1,%1,%1,%1};"
+                         :: "l"(uc_clear + (v << 1)), "l"(nz64)
+                         : "memory");
+        }
+        if ((clear_n_u4 & 1LL) != 0LL && bid == 0 && tid == 0) {
+            arn_st_relaxed_gpu_nz_u4(uc_clear + (clear_n_u4 - 1));
+        }
+#else
+        for (int64_t v = clear_v0; v < clear_n_u4; v += clear_stride) {
+            arn_st_relaxed_gpu_nz_u4(uc_clear + v);
+        }
+#endif
+        if (bid == 0 && tid < NRanks) {
+            uint4* clear_ack = reinterpret_cast<uint4*>(uc_clear_bytes + kArnBtPayloadBytes);
+            arn_st_relaxed_gpu_nz_u4(clear_ack + tid);
+        }
+    }
 
     // Stage 1 + Stage 2: push-all-first 256-bit peer-unicast -> owner canonical reduce + multimem.st.
     {
@@ -2913,12 +2951,16 @@ __global__ void __launch_bounds__(kBlockThreads, 1) hlse_ar_add_rms_norm_bt_twos
     __syncthreads();
     if (tid == 0) {
         uint64_t prev;
-        asm volatile("atom.relaxed.gpu.global.add.u64 %0, [%1], 1;"
+        asm volatile("atom.acq_rel.gpu.global.add.u64 %0, [%1], 1;"
                      : "=l"(prev)
                      : "l"(bt_lstate + 1)
                      : "memory");
         if (prev + 1ULL == static_cast<uint64_t>(gridDim.x)) {
             asm volatile("st.relaxed.gpu.global.u64 [%0], 0;" :: "l"(bt_lstate + 1) : "memory");
+            asm volatile("st.relaxed.gpu.global.u64 [%0], 0;"
+                         :: "l"(bt_lstate + 2 + clear_slot) : "memory");
+            asm volatile("st.relaxed.gpu.global.u64 [%0], 0;"
+                         :: "l"(bt_lstate + 2 + slot) : "memory");
             asm volatile("st.relaxed.gpu.global.u64 [%0], %1;"
                          :: "l"(bt_lstate + 0), "l"(seq + 1ULL)
                          : "memory");

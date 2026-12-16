@@ -63,6 +63,7 @@ query that sees no named key writes zero.
 
 import triton
 import triton.language as tl
+from hlse_kernels import dependent_launch
 
 #: The most (query token, query head) pairs one prefill program holds, its
 #: `BLOCK_Q · GROUP_PAD`, and the most elements its query tile holds, which
@@ -159,7 +160,9 @@ def _paged_attention_decode_kernel(
     QUANTIZED: tl.constexpr,
     OUT_BF16: tl.constexpr,
     WINDOW: tl.constexpr,
+    PDL: tl.constexpr,  # noqa: N803
 ):
+    dependent_launch.prologue(PDL)
     row = tl.program_id(0)
     head = tl.program_id(1)
     kv_head = head // GROUP
@@ -574,6 +577,7 @@ def _paged_attention_prefill_kernel(
     TENSOR_CORES: tl.constexpr,
     F16_SCORES: tl.constexpr,
     WINDOW: tl.constexpr,
+    PDL: tl.constexpr,  # noqa: N803
 ):
     """One tile of a batch row's query tokens, over the keys they see, causally.
 
@@ -668,6 +672,7 @@ def _paged_attention_prefill_kernel(
     o_stride_tokens = o_stride_tokens // OUT_UNIT * OUT_UNIT
     o_stride_heads = o_stride_heads // OUT_UNIT * OUT_UNIT
 
+    dependent_launch.prologue(PDL)
     tile = tl.num_programs(0) - 1 - tl.program_id(0)
     kv_head = tl.program_id(1)
     dims = tl.arange(0, HEAD_DIM)

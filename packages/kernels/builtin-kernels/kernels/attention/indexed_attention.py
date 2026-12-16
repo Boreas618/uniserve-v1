@@ -29,6 +29,7 @@ position writes zeros.
 
 import triton
 import triton.language as tl
+from hlse_kernels import dependent_launch
 
 
 @triton.jit
@@ -97,6 +98,7 @@ def _indexed_attention_kernel(
     DIM_PAD: tl.constexpr,  # noqa: N803
     PAGE: tl.constexpr,  # noqa: N803
     BLOCK_N: tl.constexpr,  # noqa: N803
+    PDL: tl.constexpr,  # noqa: N803
 ):
     """Attend query head ``program_id(0)`` of token ``program_id(1)``.
 
@@ -106,6 +108,7 @@ def _indexed_attention_kernel(
     ``page_stride`` elements apart in both; ``page_table`` is ``[rows,
     max_pages]`` and ``rows`` ``[tokens]``.
     """
+    dependent_launch.prologue(PDL)
     head = tl.program_id(0)
     token = tl.program_id(1).to(tl.int64)
     kv_head = head // (HEADS // KV_HEADS)

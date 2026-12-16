@@ -31,21 +31,21 @@
 namespace {
 
 constexpr int64_t kMiB = 1024LL * 1024LL;
-constexpr int64_t kTwoShotOffset = 2LL * kMiB;
+constexpr int64_t kTwoShotOffset = 4LL * kMiB;
 constexpr int64_t kTwoShotBytes = 24LL * kMiB;
-constexpr int64_t kFlagBaseOffset = kTwoShotOffset + kTwoShotBytes;
+constexpr int64_t kFlagBaseOffset = 52LL * kMiB;
 constexpr int64_t kTwoShotFlagOffset = 128;
-constexpr int64_t kRegionBytes = kFlagBaseOffset + 256;
+constexpr int64_t kRegionBytes = kFlagBaseOffset + 384;
 constexpr int64_t kLocalTwoShotOffset = 256;
-constexpr int64_t kLocalBytes = 512;
+constexpr int64_t kLocalBytes = 768;
 constexpr int kThreads = 512;
 constexpr int kMaxCtas = 128;
 
-// Shared 3-ring zero-barrier Lamport buffer (`builtin-kernels/collective_lamport`,
-// `Fill::Bits16(0x8000)`): three 10 MiB slots (payload `[0, 10 MiB - 1024)` + per-rank 16-byte
-// acks `[10 MiB - 1024, 10 MiB)`) and 256 B local state, shared seamlessly with
-// `all_gather_rms_norm` under identical `grid = ctas() <= 128` arrival strides.
-constexpr int64_t kLamportSlotBytes = 10LL * kMiB;
+// Pooled 3-ring zero-barrier buffer (`builtin-kernels/collective_ring`, `Fill::Bits16(0x8000)`):
+// three 20 MiB slots (payload `[0, 20 MiB - 1024)` + per-rank 16-byte acks `[20 MiB - 1024, 20 MiB)`)
+// and 256 B local state, shared seamlessly across `vocab_embedding`, `all_gather_rms_norm`,
+// `all_reduce`, and `all_reduce_add_rms_norm`.
+constexpr int64_t kLamportSlotBytes = 20LL * kMiB;
 constexpr int64_t kLamportAckBytes = 1024LL;
 constexpr int64_t kLamportPayloadBytes = kLamportSlotBytes - kLamportAckBytes;
 constexpr int64_t kLamportRegionBytes = 3LL * kLamportSlotBytes;
@@ -595,11 +595,11 @@ __global__ void __launch_bounds__(kThreads) hlse_vocab_embedding_lamport_kernel(
       st_relaxed_gpu_u4(clear_u4 + v, sentinel);
     }
 #endif
-  }
-  if (bid == 0 && tid < nranks) {
-    uint4* clear_ack = reinterpret_cast<uint4*>(uc_clear_bytes + kLamportPayloadBytes);
-    st_relaxed_gpu_u4(
-        clear_ack + tid, make_uint4(0x80008000u, 0x80008000u, 0x80008000u, 0x80008000u));
+    if (bid == 0 && tid < nranks) {
+      uint4* clear_ack = reinterpret_cast<uint4*>(uc_clear_bytes + kLamportPayloadBytes);
+      st_relaxed_gpu_u4(
+          clear_ack + tid, make_uint4(0x80008000u, 0x80008000u, 0x80008000u, 0x80008000u));
+    }
   }
 
   // Step 3: Zero-barrier poll from local `uc_slot` straight into `out_ptr`.
@@ -632,7 +632,10 @@ __global__ void __launch_bounds__(kThreads) hlse_vocab_embedding_lamport_kernel(
                  : "=l"(prev)
                  : "l"(lamport_state + 1)
                  : "memory");
-    if (prev + 1ULL == (seq + 1ULL) * static_cast<uint64_t>(gridDim.x)) {
+    if (prev + 1ULL == static_cast<uint64_t>(gridDim.x)) {
+      asm volatile("st.relaxed.gpu.global.u64 [%0], 0;" ::"l"(lamport_state + 1) : "memory");
+      asm volatile("st.relaxed.gpu.global.u64 [%0], 0;" ::"l"(lamport_state + 2 + clear_slot)
+                   : "memory");
       asm volatile("st.relaxed.gpu.global.u64 [%0], %1;"
                    ::"l"(lamport_state + 2 + slot), "l"(static_cast<uint64_t>(total_u4))
                    : "memory");
@@ -756,7 +759,7 @@ int32_t launch(hlse_vocab_embedding_call* call, cudaStream_t stream) {
   }
   if (call->region_bytes < kRegionBytes || call->local_bytes < kLocalBytes) {
     return refuse(
-        call, "vocab_embedding requires all_reduce's 26 MiB + 256 B symmetric buffer and 512 B local state");
+        call, "vocab_embedding requires the 52 MiB + 384 B pooled barrier buffer and 768 B local state");
   }
   if (!aligned(call->table) || !aligned(call->out)) {
     return refuse(call, "vocab_embedding requires 16-byte aligned table and out");

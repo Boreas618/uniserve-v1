@@ -172,6 +172,7 @@ impl Kernel<IndexScores> for BuiltinIndexScores {
                 ("TOKENS", Value::from(tile)),
                 ("BLOCK", Value::from(INDEX_SCORE_COLUMNS)),
                 ("IEEE", Value::Bool(ieee)),
+                ("PDL", Value::Bool(true)),
                 ("num_warps", Value::Integer(INDEXED_WARPS)),
             ],
         )?;
@@ -312,6 +313,7 @@ impl Kernel<IndexedAttention> for BuiltinIndexedAttention {
                     ("DIM_PAD", Value::from(dim_pad)),
                     ("PAGE", Value::from(page)),
                     ("BLOCK_N", Value::from(indexed_rows(dim_pad, 64))),
+                    ("PDL", Value::Bool(true)),
                     ("num_warps", Value::Integer(INDEXED_WARPS)),
                 ],
             )?;
@@ -362,6 +364,7 @@ impl Kernel<IndexedAttention> for BuiltinIndexedAttention {
                 ("PAGE", Value::from(page)),
                 ("BLOCK_N", Value::from(INDEXED_TILE)),
                 ("STAGES", Value::Integer(INDEXED_STAGES)),
+                ("PDL", Value::Bool(true)),
                 ("num_warps", Value::Integer(INDEXED_WARPS)),
             ],
         )?;

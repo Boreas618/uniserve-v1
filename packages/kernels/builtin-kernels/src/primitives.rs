@@ -468,7 +468,7 @@ fn traversal(rank: Value) -> [Constant; 4] {
     [
         ("RANK", rank),
         ("BLOCK", Value::from(BLOCK)),
-        ("PDL", Value::Bool(false)),
+        ("PDL", Value::Bool(true)),
         ("num_warps", Value::Integer(WARPS)),
     ]
 }
@@ -1246,7 +1246,7 @@ impl Kernel<Reduce> for ReduceTriton {
             ("REDUCED", reduced.rank(NAME)?),
             ("ROWS", Value::from(rows)),
             ("TILE", Value::from(tile)),
-            ("PDL", Value::Bool(false)),
+            ("PDL", Value::Bool(true)),
             ("num_warps", Value::Integer(WARPS)),
         ];
         constants.extend(words(&[

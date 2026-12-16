@@ -43,6 +43,7 @@ type; a head that names no position receives zeros.
 
 import triton
 import triton.language as tl
+from hlse_kernels import dependent_launch
 
 
 @triton.jit
@@ -68,6 +69,7 @@ def _indexed_attention_scaled_kernel(
     PAGE: tl.constexpr,  # noqa: N803
     BLOCK_N: tl.constexpr,  # noqa: N803
     STAGES: tl.constexpr,  # noqa: N803
+    PDL: tl.constexpr,  # noqa: N803
 ):
     """Attend the query heads of key/value head ``program_id(0)`` of token
     ``program_id(1)``.
@@ -80,6 +82,7 @@ def _indexed_attention_scaled_kernel(
     max_pages]`` and ``rows`` ``[tokens]``. ``BLOCK_M`` is the group's heads
     padded to a power of two; ``STAGES`` the tiles the loop's loads run ahead.
     """  # noqa: D205
+    dependent_launch.prologue(PDL)
     GROUP: tl.constexpr = HEADS // KV_HEADS  # noqa: N806
     LOG2E: tl.constexpr = 1.4426950408889634  # noqa: N806
     # Below every score a named position can take, and finite, so that a

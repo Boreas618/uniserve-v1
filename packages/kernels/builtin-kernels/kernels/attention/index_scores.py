@@ -34,6 +34,7 @@ rectified products are zero.
 
 import triton
 import triton.language as tl
+from hlse_kernels import dependent_launch
 
 
 @triton.jit
@@ -100,6 +101,7 @@ def _index_scores_kernel(
     TOKENS: tl.constexpr,  # noqa: N803
     BLOCK: tl.constexpr,  # noqa: N803
     IEEE: tl.constexpr,  # noqa: N803
+    PDL: tl.constexpr,  # noqa: N803
 ):
     """Score one block of columns of one tile of tokens.
 
@@ -109,6 +111,7 @@ def _index_scores_kernel(
     ``rows`` and ``visible`` ``[tokens]``; ``out`` is the contiguous
     ``[tokens, max_pages * GROUPS]`` FP32 score rows.
     """
+    dependent_launch.prologue(PDL)
     block = tl.program_id(0)
     first = tl.program_id(1).to(tl.int64) * TOKENS
     columns = max_pages * GROUPS

@@ -25,6 +25,7 @@ The kernel body imports nothing but Triton.
 
 import triton
 import triton.language as tl
+from hlse_kernels import dependent_launch
 
 
 @triton.jit
@@ -38,8 +39,10 @@ def _nvfp4_alphas_kernel(
     down_ptr,
     held,
     BLOCK: tl.constexpr,  # noqa: N803
+    PDL: tl.constexpr,  # noqa: N803
 ):
     """The three ``[held]`` alphas; grid ``(cdiv(held, BLOCK),)``."""
+    dependent_launch.prologue(PDL)
     hidden_scale = tl.load(hidden_scale_ptr)
     gated_scale = tl.load(gated_scale_ptr)
 

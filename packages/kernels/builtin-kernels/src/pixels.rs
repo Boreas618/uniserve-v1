@@ -186,7 +186,7 @@ fn pass(source: &Tensor, filter: &Filter, horizontal: bool, out: &mut Tensor) ->
             ("precision", I64_ARG),
             ("HORIZONTAL", Value::Bool(horizontal)),
             ("BLOCK", Value::from(BLOCK)),
-            ("PDL", Value::Bool(false)),
+            ("PDL", Value::Bool(true)),
             ("num_warps", Value::Integer(WARPS)),
         ],
     )?;
@@ -316,7 +316,7 @@ impl Kernel<Patchify> for PatchifyTriton {
                 ("patches", I64_ARG),
                 ("width", I64_ARG),
                 ("BLOCK", Value::from(BLOCK)),
-                ("PDL", Value::Bool(false)),
+                ("PDL", Value::Bool(true)),
                 ("num_warps", Value::Integer(WARPS)),
             ],
         )?;

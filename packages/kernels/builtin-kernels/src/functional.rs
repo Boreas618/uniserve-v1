@@ -141,7 +141,7 @@ impl Kernel<LayerNorm> for BuiltinLayerNorm {
                 ("has_bias", I32_ARG),
                 ("BLOCK", Value::from(tile)),
                 ("HAS_BIAS", Value::Bool(has_bias)),
-                ("PDL", Value::Bool(false)),
+                ("PDL", Value::Bool(true)),
                 ("num_warps", Value::Integer(row_warps(tile))),
             ];
             let program = compute::module(LAYER_NORM_SOURCE, &constants)?;
@@ -420,7 +420,7 @@ impl Kernel<RotaryFactors> for BuiltinRotaryFactors {
                 ("CUTS", Value::List(cuts)),
                 ("INTERLEAVED", Value::Bool(interleaved)),
                 ("BLOCK", Value::from(BLOCK)),
-                ("PDL", Value::Bool(false)),
+                ("PDL", Value::Bool(true)),
                 ("num_warps", Value::Integer(4)),
             ]);
             let source = if sectioned {
@@ -624,7 +624,7 @@ impl Kernel<RmsNormAs> for BuiltinRmsNormAs {
                 ("columns", extent(columns)),
                 ("eps", F32_ARG),
                 ("BLOCK", Value::from(tile)),
-                ("PDL", Value::Bool(false)),
+                ("PDL", Value::Bool(true)),
                 ("CENTRED", Value::Bool(false)),
                 ("GROUPS", Value::from(1usize)),
                 ("num_warps", Value::Integer(row_warps(tile))),
@@ -854,7 +854,7 @@ impl Kernel<ApplyRotaryEmb> for BuiltinApplyRotaryEmb {
                 ("ROWS", Value::from(APPLY_TOKENS)),
                 ("HEADS_TILE", Value::from(APPLY_HEADS)),
                 ("INTERLEAVED", Value::Bool(false)),
-                ("PDL", Value::Bool(false)),
+                ("PDL", Value::Bool(true)),
                 ("num_warps", Value::Integer(4)),
             ]);
             let source = if narrowed {

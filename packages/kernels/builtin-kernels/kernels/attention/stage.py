@@ -23,6 +23,7 @@ width]` with row stride `target_row_stride`; each row of the source has
 
 import triton
 import triton.language as tl
+from hlse_kernels import dependent_launch
 
 
 @triton.jit(
@@ -43,7 +44,9 @@ def _stage_kernel(
     width,
     GATHER: tl.constexpr,
     BLOCK: tl.constexpr,
+    PDL: tl.constexpr,  # noqa: N803
 ):
+    dependent_launch.prologue(PDL)
     slot = tl.program_id(0)
     row = slot // span
     place = slot - row * span

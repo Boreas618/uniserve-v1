@@ -325,6 +325,7 @@ fn encode_fp8(x: &Tensor, scale: &Tensor, out: &mut Tensor) -> Result<()> {
             ("x_row_stride", I64_ARG),
             ("out_row_stride", I64_ARG),
             ("BLOCK", Value::from(FP8_BLOCK)),
+            ("PDL", Value::Bool(true)),
             ("num_warps", Value::Integer(4)),
         ],
     )?;
@@ -423,6 +424,7 @@ pub(crate) fn encode_nvfp4(
                 "PADDED_TILE",
                 Value::from(padded_columns.next_power_of_two()),
             ),
+            ("PDL", Value::Bool(true)),
             ("num_warps", Value::Integer(4)),
         ],
     )?;

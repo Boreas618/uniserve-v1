@@ -60,7 +60,7 @@ impl Kernel<TopK> for BuiltinTopK {
                 ("width", I32_ARG),
                 ("TILE", Value::from(TOP_K_TILE)),
                 ("LENGTHS", Value::Bool(lengths)),
-                ("PDL", Value::Bool(false)),
+                ("PDL", Value::Bool(true)),
                 ("num_warps", Value::Integer(8)),
             ];
             let program = compute::module(TOP_K_SOURCE, &constants)?;
@@ -143,7 +143,7 @@ impl Kernel<IndexPut> for BuiltinIndexPut {
             ("COLUMNS", Value::from(*columns)),
             ("REPLACE", Value::Bool(true)),
             ("BLOCK", Value::from(block)),
-            ("PDL", Value::Bool(false)),
+            ("PDL", Value::Bool(true)),
             ("SKIP", Value::Bool(true)),
             (
                 "num_warps",

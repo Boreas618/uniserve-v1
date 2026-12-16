@@ -1069,7 +1069,7 @@ impl Kernel<SigmoidGatedAdd> for GatedAdd {
             return Ok(());
         }
         let block = columns.max(1).next_power_of_two().min(MAX_BLOCK);
-        let constants: [Constant; 7] = [
+        let constants: [Constant; 8] = [
             ("target_ptr", ptr(a.target.dtype())),
             ("update_ptr", ptr(a.update.dtype())),
             (
@@ -1088,6 +1088,7 @@ impl Kernel<SigmoidGatedAdd> for GatedAdd {
             ),
             ("gate_stride", I64_ARG),
             ("BLOCK", Value::from(block)),
+            ("PDL", Value::Bool(true)),
             ("num_warps", Value::Integer(4)),
         ];
         let program = compute::module(SIGMOID_GATED_ADD, &constants)?;

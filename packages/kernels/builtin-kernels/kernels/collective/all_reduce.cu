@@ -408,36 +408,39 @@ namespace {
 
 constexpr int64_t kMiB = 1024 * 1024;
 constexpr int64_t kOneShotOffset0 = 0;
-constexpr int64_t kOneShotOffset1 = 1 * kMiB;
+constexpr int64_t kOneShotOffset1 = 2 * kMiB;
 constexpr int64_t kOneShotMaxBytes = 1 * kMiB;
-constexpr int64_t kTwoShotOffset = 2 * kMiB;
+constexpr int64_t kTwoShotOffset = 4 * kMiB;
 constexpr int64_t kTwoShotBytes = 24 * kMiB;
-constexpr int64_t kFlagBaseOffset = kTwoShotOffset + kTwoShotBytes;
+constexpr int64_t kFlagBaseOffset = 52 * kMiB;
 constexpr int64_t kOneShotFlagOffset = 0;
 constexpr int64_t kTwoShotFlagOffset = 128;
-// The bytes of every rank's memory the layout takes (`ALL_REDUCE_BUFFER` in `core.rs`).
-constexpr int64_t kRegionBytes = kFlagBaseOffset + 256;
+// Pooled `Fill::Zero` barrier buffer (`COLLECTIVE_BARRIER_BUFFER` in `core/collective.rs`).
+constexpr int64_t kRegionBytes = kFlagBaseOffset + 384;
 constexpr int64_t kLocalOneShotOffset = 0;
 constexpr int64_t kLocalTwoShotOffset = 256;
-constexpr int64_t kLocalBytes = 512;
+constexpr int64_t kLocalBytes = 768;
 constexpr unsigned kThreads = 512;
 constexpr unsigned kBtThreads = 256;
 constexpr int kMaxCtas = 128;
 
-// Dedicated `Fill::Bits16(0x8000)` zero-barrier buffer layout (`ALL_REDUCE_BT_BUFFER` in
-// `core.rs`, 36 MiB region, 512 B local state):
-//   [0, 12 MiB)       3 x 4 MiB Multimem Lamport 1-shot BF16 slots (`NRanks * bytes <= 4 MiB`)
-//   [12 MiB, 36 MiB)  3 x 8 MiB peer-unicast BT 2-shot BF16 slots (`4 MiB` Stage 1 + `4 MiB` Stage 2)
-//   local [0, 256)    Lamport 1-shot state (`[0]` seq, `[1]` arrive, `[2..4]` clear_n_u4)
-//   local [256, 512)  BT 2-shot state (`[0]` seq, `[1]` arrive)
+// Pooled `Fill::Bits16(0x8000)` 3-ring zero-barrier buffer (`COLLECTIVE_RING_BUFFER` in
+// `core/collective.rs`, 3 x 20 MiB = 60 MiB region, 256 B local state):
+//   [0, 60 MiB)     3 x 20 MiB slots (`slot = seq % 3`):
+//                     - Lamport 1-shot uses `[0, 4 MiB)` (`NRanks` lanes, inline-cleared)
+//                     - BT 2-shot uses `[0, 10 MiB)` Stage-1 + `[10 MiB, 20 MiB)` Stage-2 (inline-cleared)
+//                     - Shared deferred-clear Lamport peers (`vocab_embedding`, `all_gather_rms_norm`)
+//                       use `[0, 20 MiB - 1024)` payload + `[20 MiB - 1024, 20 MiB)` acks
+//   local [0, 256)  shared ring state (`[0]` seq, `[1]` arrive, `[2..4]` deferred clear_n_u4)
 constexpr int64_t kArLamportSlotBytes = 4LL * kMiB;
-constexpr int64_t kArBtBaseOffset = 3LL * kArLamportSlotBytes;  // 12 MiB
-constexpr int64_t kArBtInBytes = 4LL * kMiB;
-constexpr int64_t kArBtOutBytes = 4LL * kMiB;
-constexpr int64_t kArBtSlotBytes = kArBtInBytes + kArBtOutBytes;  // 8 MiB
+constexpr int64_t kArBtInBytes = 10LL * kMiB;
+constexpr int64_t kArBtOutBytes = 10LL * kMiB;
+constexpr int64_t kArBtSlotBytes = kArBtInBytes + kArBtOutBytes;  // 20 MiB
+constexpr int64_t kArBtAckBytes = 1024LL;
+constexpr int64_t kArBtPayloadBytes = kArBtSlotBytes - kArBtAckBytes;
 constexpr int64_t kArBtOutOffsetU4 = kArBtInBytes >> 4;
-constexpr int64_t kArBtRegionBytes = kArBtBaseOffset + 3LL * kArBtSlotBytes;  // 36 MiB
-constexpr int64_t kArBtLocalBytes = 512;
+constexpr int64_t kArBtRegionBytes = 3LL * kArBtSlotBytes;  // 60 MiB
+constexpr int64_t kArBtLocalBytes = 256;
 
 __device__ __forceinline__ uint32_t ar_scrub_nz_u32(uint32_t v) {
   const uint32_t lo = (v & 0xffffu) == 0x8000u ? 0u : (v & 0xffffu);
@@ -655,11 +658,11 @@ __global__ void __launch_bounds__(kBtThreads, 1) hlse_ar_lamport_bf16(
 
   uint4* x_u4 = reinterpret_cast<uint4*>(x_ptr);
   uint4* uc_slot = reinterpret_cast<uint4*>(
-      static_cast<char*>(bt_unicast) + static_cast<int64_t>(slot) * kArLamportSlotBytes);
+      static_cast<char*>(bt_unicast) + static_cast<int64_t>(slot) * kArBtSlotBytes);
   uint4* mc_slot = reinterpret_cast<uint4*>(
-      static_cast<char*>(bt_multicast) + static_cast<int64_t>(slot) * kArLamportSlotBytes);
-  uint4* uc_clear = reinterpret_cast<uint4*>(
-      static_cast<char*>(bt_unicast) + static_cast<int64_t>(clear_slot) * kArLamportSlotBytes);
+      static_cast<char*>(bt_multicast) + static_cast<int64_t>(slot) * kArBtSlotBytes);
+  char* uc_clear_bytes =
+      static_cast<char*>(bt_unicast) + static_cast<int64_t>(clear_slot) * kArBtSlotBytes;
 
   // Phase 1: broadcast all scrubbed vectors via `multimem.st` upfront; cache first vector in reg.
   const int64_t v0 = static_cast<int64_t>(bid) * kBtThreads + tid;
@@ -673,62 +676,76 @@ __global__ void __launch_bounds__(kBtThreads, 1) hlse_ar_lamport_bf16(
     ar_multimem_st_u4(mc_slot + rank * kLaneU4 + v, xv);
   }
 
-  // Phase 2: clear `(seq + 2) % 3` remote peer lanes with 256-bit GPU-scope stores during flight.
+  // Phase 2: if the preceding call on the shared ring used deferred clearing (`vocab_embedding` /
+  // `all_gather_rms_norm`), clear its contiguous payload + per-rank acks in `clear_slot` during
+  // NVSwitch transit; otherwise a single cached load sees 0 and skips immediately.
   uint64_t clear_n_u4_raw;
   asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];"
                : "=l"(clear_n_u4_raw)
                : "l"(bt_lstate + 2 + clear_slot));
   const int64_t clear_n_u4 = static_cast<int64_t>(clear_n_u4_raw);
   if (clear_n_u4 > 0) {
+    uint4* uc_clear = reinterpret_cast<uint4*>(uc_clear_bytes);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     const uint64_t nz64 = 0x8000800080008000ULL;
     const int64_t clear_n_u8 = clear_n_u4 >> 1;
     for (int64_t v = v0; v < clear_n_u8; v += stride) {
-      for (int i = 0; i < NRanks - 1; ++i) {
-        const int pr = (rank32 + 1 + i) & (NRanks - 1);
-        uint4* p = uc_clear + static_cast<int64_t>(pr) * kLaneU4 + (v << 1);
-        asm volatile("st.relaxed.gpu.global.v4.u64 [%0], {%1,%1,%1,%1};"
-                     ::"l"(p), "l"(nz64)
-                     : "memory");
-      }
+      asm volatile("st.relaxed.gpu.global.v4.u64 [%0], {%1,%1,%1,%1};"
+                   ::"l"(uc_clear + (v << 1)), "l"(nz64)
+                   : "memory");
     }
     if ((clear_n_u4 & 1LL) != 0LL && bid == 0 && tid == 0) {
-      for (int i = 0; i < NRanks - 1; ++i) {
-        const int pr = (rank32 + 1 + i) & (NRanks - 1);
-        ar_st_relaxed_gpu_nz_u4(uc_clear + static_cast<int64_t>(pr) * kLaneU4 + (clear_n_u4 - 1));
-      }
+      ar_st_relaxed_gpu_nz_u4(uc_clear + (clear_n_u4 - 1));
     }
 #else
     for (int64_t v = v0; v < clear_n_u4; v += stride) {
-      for (int i = 0; i < NRanks - 1; ++i) {
-        const int pr = (rank32 + 1 + i) & (NRanks - 1);
-        ar_st_relaxed_gpu_nz_u4(uc_clear + static_cast<int64_t>(pr) * kLaneU4 + v);
-      }
+      ar_st_relaxed_gpu_nz_u4(uc_clear + v);
     }
 #endif
+    if (bid == 0 && tid < NRanks) {
+      uint4* clear_ack = reinterpret_cast<uint4*>(uc_clear_bytes + kArBtPayloadBytes);
+      ar_st_relaxed_gpu_nz_u4(clear_ack + tid);
+    }
   }
 
-  // Phase 3: poll peers, reduce canonically in FP32, and write in-place.
+  // Phase 3: poll peers, reduce canonically in FP32, write in-place, and inline-clear ALL `NRanks`
+  // lanes (polling self's loopback lane first so NVSwitch self-loopback cannot land after clear).
   if (v0 < n_u4) {
     x_u4[v0] = ar_poll_reduce_canonical<NRanks>(x0_self, uc_slot, rank32, kLaneU4, v0, false);
+    uint4 self_v = ar_ld_relaxed_sys_u4(uc_slot + static_cast<int64_t>(rank32) * kLaneU4 + v0);
+    while (ar_has_nz_u4(self_v)) {
+      self_v = ar_ld_relaxed_sys_u4(uc_slot + static_cast<int64_t>(rank32) * kLaneU4 + v0);
+    }
+#pragma unroll
+    for (int r = 0; r < NRanks; ++r) {
+      ar_st_relaxed_gpu_nz_u4(uc_slot + static_cast<int64_t>(r) * kLaneU4 + v0);
+    }
   }
   for (int64_t v = v0 + stride; v < n_u4; v += stride) {
     const uint4 xv = ar_scrub_nz_u4(x_u4[v]);
     x_u4[v] = ar_poll_reduce_canonical<NRanks>(xv, uc_slot, rank32, kLaneU4, v, false);
+    uint4 self_v = ar_ld_relaxed_sys_u4(uc_slot + static_cast<int64_t>(rank32) * kLaneU4 + v);
+    while (ar_has_nz_u4(self_v)) {
+      self_v = ar_ld_relaxed_sys_u4(uc_slot + static_cast<int64_t>(rank32) * kLaneU4 + v);
+    }
+#pragma unroll
+    for (int r = 0; r < NRanks; ++r) {
+      ar_st_relaxed_gpu_nz_u4(uc_slot + static_cast<int64_t>(r) * kLaneU4 + v);
+    }
   }
 
   __syncthreads();
   if (tid == 0) {
     uint64_t prev;
-    asm volatile("atom.relaxed.gpu.global.add.u64 %0, [%1], 1;"
+    asm volatile("atom.acq_rel.gpu.global.add.u64 %0, [%1], 1;"
                  : "=l"(prev)
                  : "l"(bt_lstate + 1)
                  : "memory");
     if (prev + 1ULL == static_cast<uint64_t>(gridDim.x)) {
       asm volatile("st.relaxed.gpu.global.u64 [%0], 0;" ::"l"(bt_lstate + 1) : "memory");
-      asm volatile("st.relaxed.gpu.global.u64 [%0], %1;"
-                   ::"l"(bt_lstate + 2 + slot), "l"(static_cast<uint64_t>(n_u4))
+      asm volatile("st.relaxed.gpu.global.u64 [%0], 0;" ::"l"(bt_lstate + 2 + clear_slot)
                    : "memory");
+      asm volatile("st.relaxed.gpu.global.u64 [%0], 0;" ::"l"(bt_lstate + 2 + slot) : "memory");
       asm volatile("st.relaxed.gpu.global.u64 [%0], %1;"
                    ::"l"(bt_lstate + 0), "l"(seq + 1ULL)
                    : "memory");
@@ -768,7 +785,8 @@ __global__ void __launch_bounds__(kBtThreads) hlse_ar_bt_twoshot_bf16(
   uint64_t seq;
   asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(seq) : "l"(bt_lstate + 0));
   const int slot = static_cast<int>(seq % 3ULL);
-  const int64_t slot_off = kArBtBaseOffset + static_cast<int64_t>(slot) * kArBtSlotBytes;
+  const int clear_slot = (slot == 0) ? 2 : (slot - 1);
+  const int64_t slot_off = static_cast<int64_t>(slot) * kArBtSlotBytes;
 
   uint4* x_u4 = reinterpret_cast<uint4*>(x_ptr);
   uint4* uc_slot = reinterpret_cast<uint4*>(static_cast<char*>(bt_unicast) + slot_off);
@@ -776,6 +794,39 @@ __global__ void __launch_bounds__(kBtThreads) hlse_ar_bt_twoshot_bf16(
       reinterpret_cast<uint4*>(static_cast<char*>(bt_multicast) + slot_off) + kArBtOutOffsetU4;
   uint4* uc_stage2 = uc_slot + kArBtOutOffsetU4;
   char* peers_slot = static_cast<char*>(bt_peers) + slot_off;
+
+  // Clear any deferred-clear slot left by a preceding `vocab_embedding` / `all_gather_rms_norm`
+  // call on the shared ring (zero work when the prior call cleared inline).
+  uint64_t clear_n_u4_raw;
+  asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];"
+               : "=l"(clear_n_u4_raw)
+               : "l"(bt_lstate + 2 + clear_slot));
+  const int64_t clear_n_u4 = static_cast<int64_t>(clear_n_u4_raw);
+  if (clear_n_u4 > 0) {
+    char* uc_clear_bytes =
+        static_cast<char*>(bt_unicast) + static_cast<int64_t>(clear_slot) * kArBtSlotBytes;
+    uint4* uc_clear = reinterpret_cast<uint4*>(uc_clear_bytes);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    const uint64_t nz64 = 0x8000800080008000ULL;
+    const int64_t clear_n_u8 = clear_n_u4 >> 1;
+    for (int64_t v = v0; v < clear_n_u8; v += stride) {
+      asm volatile("st.relaxed.gpu.global.v4.u64 [%0], {%1,%1,%1,%1};"
+                   ::"l"(uc_clear + (v << 1)), "l"(nz64)
+                   : "memory");
+    }
+    if ((clear_n_u4 & 1LL) != 0LL && bid == 0 && tid == 0) {
+      ar_st_relaxed_gpu_nz_u4(uc_clear + (clear_n_u4 - 1));
+    }
+#else
+    for (int64_t v = v0; v < clear_n_u4; v += stride) {
+      ar_st_relaxed_gpu_nz_u4(uc_clear + v);
+    }
+#endif
+    if (bid == 0 && tid < NRanks) {
+      uint4* clear_ack = reinterpret_cast<uint4*>(uc_clear_bytes + kArBtPayloadBytes);
+      ar_st_relaxed_gpu_nz_u4(clear_ack + tid);
+    }
+  }
 
   // Stage 1: push all remote peers' slices upfront via 256-bit `v4.u64` peer-unicast stores.
   const bool aligned_32 = ((reinterpret_cast<uintptr_t>(x_u4) & 31u) == 0u) && ((slice_u4 & 1LL) == 0LL);
@@ -838,12 +889,15 @@ __global__ void __launch_bounds__(kBtThreads) hlse_ar_bt_twoshot_bf16(
   __syncthreads();
   if (tid == 0) {
     uint64_t prev;
-    asm volatile("atom.relaxed.gpu.global.add.u64 %0, [%1], 1;"
+    asm volatile("atom.acq_rel.gpu.global.add.u64 %0, [%1], 1;"
                  : "=l"(prev)
                  : "l"(bt_lstate + 1)
                  : "memory");
     if (prev + 1ULL == static_cast<uint64_t>(gridDim.x)) {
       asm volatile("st.relaxed.gpu.global.u64 [%0], 0;" ::"l"(bt_lstate + 1) : "memory");
+      asm volatile("st.relaxed.gpu.global.u64 [%0], 0;" ::"l"(bt_lstate + 2 + clear_slot)
+                   : "memory");
+      asm volatile("st.relaxed.gpu.global.u64 [%0], 0;" ::"l"(bt_lstate + 2 + slot) : "memory");
       asm volatile("st.relaxed.gpu.global.u64 [%0], %1;"
                    ::"l"(bt_lstate + 0), "l"(seq + 1ULL)
                    : "memory");
@@ -915,7 +969,7 @@ int32_t launch(hlse_all_reduce_call* call, cudaStream_t stream) {
     return 0;
   }
   if (call->region_bytes < kRegionBytes || call->local_bytes < kLocalBytes) {
-    return refuse(call, "all_reduce lays out 26 MiB + 256 bytes of its symmetric buffer and 512 bytes of local state");
+    return refuse(call, "all_reduce lays out 52 MiB + 384 bytes of its symmetric buffer and 768 bytes of local state");
   }
   if (call->ranks < 2 || call->rank < 0 || call->rank >= call->ranks) {
     return refuse(call, "all_reduce meets two or more ranks");
@@ -977,7 +1031,7 @@ int32_t launch(hlse_all_reduce_call* call, cudaStream_t stream) {
       if (slice_u4 <= ((kArBtInBytes / call->ranks) >> 4)) {
         const int64_t needed = (n_u4 + kBtThreads - 1) / kBtThreads;
         const int bgrid = needed < 1 ? 1 : (needed < sms ? static_cast<int>(needed) : sms);
-        auto* lstate = reinterpret_cast<uint64_t*>(static_cast<char*>(call->bt_local) + 256);
+        auto* lstate = reinterpret_cast<uint64_t*>(call->bt_local);
         auto kernel = call->ranks == 2
                           ? hlse_ar_bt_twoshot_bf16<2>
                           : (call->ranks == 4 ? hlse_ar_bt_twoshot_bf16<4>

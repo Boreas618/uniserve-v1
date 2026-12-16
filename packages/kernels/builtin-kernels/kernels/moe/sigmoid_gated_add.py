@@ -10,6 +10,7 @@ stay with the operator's Rust side.
 
 import triton
 import triton.language as tl
+from hlse_kernels import dependent_launch
 
 
 @triton.jit(do_not_specialize=["columns", "gate_stride"])
@@ -20,6 +21,7 @@ def _sigmoid_gated_add_kernel(
     columns,
     gate_stride,
     BLOCK: tl.constexpr,  # noqa: N803
+    PDL: tl.constexpr,  # noqa: N803
 ):
     """Add one block of one row's gated update into the target.
 
@@ -28,6 +30,7 @@ def _sigmoid_gated_add_kernel(
     stride ``gate_stride`` (1 when contiguous, larger when sliced from a fused
     projection).
     """
+    dependent_launch.prologue(PDL)
     block = tl.program_id(0)
     row = tl.program_id(1).to(tl.int64)
     offsets = block * BLOCK + tl.arange(0, BLOCK)

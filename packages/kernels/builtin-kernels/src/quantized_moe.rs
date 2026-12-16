@@ -333,6 +333,7 @@ impl Kernel<Nvfp4FusedMoe> for Nvfp4Experts {
                 ("down_ptr", pointer(&down_alpha)),
                 ("held", I32_ARG),
                 ("BLOCK", Value::from(ALPHAS_BLOCK)),
+                ("PDL", Value::Bool(true)),
                 ("num_warps", Value::Integer(4)),
             ],
         )?;

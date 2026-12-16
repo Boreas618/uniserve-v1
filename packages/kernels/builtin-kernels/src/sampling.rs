@@ -295,7 +295,7 @@ fn logits_shape(logits: &Tensor, record: &Sampling) -> Result<Tensor> {
             ("EXTRAS", Value::from(counted.extras)),
             ("HISTORY", Value::from(counted.stride)),
             ("DIVIDE", Value::Bool(true)),
-            ("PDL", Value::Bool(false)),
+            ("PDL", Value::Bool(true)),
             ("num_warps", Value::Integer(4)),
         ],
     )?;
@@ -427,7 +427,7 @@ fn argmax(values: &Tensor, tokens: &mut Tensor) -> Result<()> {
             ("rows", I64),
             ("width", I32),
             ("BLOCK", Value::from(ARGMAX_BLOCK)),
-            ("PDL", Value::Bool(false)),
+            ("PDL", Value::Bool(true)),
             ("num_warps", Value::Integer(row_warps(width))),
         ],
     )?;
@@ -477,7 +477,7 @@ fn logprob_score(
             ("requested_stride", I64),
             ("SELECTED", Value::Bool(selected)),
             ("LEAST", Value::from(1usize)),
-            ("PDL", Value::Bool(false)),
+            ("PDL", Value::Bool(true)),
             ("num_warps", Value::Integer(row_warps(step))),
         ],
     )?;
@@ -518,7 +518,7 @@ fn log_softmax(logits: &Tensor, requested: Option<(&Tensor, usize)>) -> Result<T
             ("requested_stride", I64),
             ("SELECTED", Value::Bool(selected)),
             ("LEAST", Value::from(1usize)),
-            ("PDL", Value::Bool(false)),
+            ("PDL", Value::Bool(true)),
             ("num_warps", Value::Integer(row_warps(step))),
         ],
     )?;
@@ -565,7 +565,7 @@ fn logprob_gather(
             ("requested_stride", I64),
             ("SELECTED", Value::Bool(selected)),
             ("LEAST", Value::from(1usize)),
-            ("PDL", Value::Bool(false)),
+            ("PDL", Value::Bool(true)),
             ("num_warps", Value::Integer(row_warps(step))),
         ],
     )?;
@@ -627,7 +627,7 @@ fn select_top(
             ("requested_stride", I64),
             ("SELECTED", Value::Bool(selected)),
             ("LEAST", Value::from(2usize)),
-            ("PDL", Value::Bool(false)),
+            ("PDL", Value::Bool(true)),
             ("num_warps", Value::Integer(row_warps(tile))),
         ],
     )?;

@@ -365,14 +365,13 @@ impl Kernel<QkNormRope> for BuiltinQkNormRope {
         } else {
             None
         };
-        let pdl = weights.is_some();
         launch_qk_norm_rope(
             "qk_norm_rope",
             (a.query, a.key),
             weights,
             (a.cos, a.sin),
             a.eps,
-            (a.centred, a.interleaved, pdl),
+            (a.centred, a.interleaved, true),
         )
     }
 }

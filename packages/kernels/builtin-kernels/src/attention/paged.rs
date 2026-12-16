@@ -191,6 +191,7 @@ pub(super) fn stage(
             ("width", I32_ARG),
             ("GATHER", Value::Bool(gather)),
             ("BLOCK", Value::from(block)),
+            ("PDL", Value::Bool(true)),
             ("num_warps", Value::Integer(4)),
         ],
     )?;
@@ -528,6 +529,7 @@ fn triton_base_constants(
         // A compile-time window: each window a module of its own, and the unbounded one (zero)
         // free of the window's bounds and masks.
         ("WINDOW", Value::from(window)),
+        ("PDL", Value::Bool(true)),
     ]);
     constants
 }

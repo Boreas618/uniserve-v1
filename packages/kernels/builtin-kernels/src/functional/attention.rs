@@ -447,7 +447,7 @@ impl Kernel<VsaScores> for BuiltinVsaScores {
                 ("BLOCK", Value::from(block)),
                 ("KEY_TILES", Value::Integer(SCORE_KEY_TILES)),
                 ("QUERIES", Value::from(POOLED_QUERIES)),
-                ("PDL", Value::Bool(false)),
+                ("PDL", Value::Bool(true)),
                 ("num_warps", Value::Integer(warps)),
             ];
             let program = compute::module(VSA_SCORES_SOURCE, &constants)?;
@@ -523,14 +523,14 @@ impl Kernel<VsaSelectTiles> for BuiltinVsaSelectTiles {
 struct BuiltinSparseAttention;
 impl Kernel<SparseAttention> for BuiltinSparseAttention {
     fn launch(&self, a: SparseAttentionArgs<'_>) -> Result<()> {
-        // Real GPU launches populate device properties during startup and must reject non-SM10x
+        // Real GPU launches populate device properties during startup and must reject pre-Blackwell
         // devices before compiling or executing the tcgen05 kernel. Pure-CPU meta-device profiling
         // intentionally exposes no GPU properties and only traces tensor shapes and kernel keys.
         if let Ok(properties) = compute::properties() {
             let (major, minor) = properties.capability;
-            if major != 10 {
+            if major < 10 {
                 return Err(Error::new(format!(
-                    "sparse_attention tcgen05 kernel requires SM100 (Blackwell), got SM{major}{minor}"
+                    "sparse_attention tcgen05 kernel requires SM100+ (Blackwell or newer), got SM{major}{minor}"
                 )));
             }
         }
@@ -664,7 +664,7 @@ impl Kernel<VsaCompressPooled> for BuiltinVsaCompressPooled {
                 ("BLOCK", Value::from(block)),
                 ("QUERIES", Value::from(POOLED_QUERIES)),
                 ("KEYS", Value::Integer(COMPRESS_KEY_TILES)),
-                ("PDL", Value::Bool(false)),
+                ("PDL", Value::Bool(true)),
                 ("num_warps", Value::Integer(4)),
             ];
             let program = compute::module(VSA_COMPRESS_SOURCE, &constants)?;
@@ -971,6 +971,26 @@ mod tests {
         }));
         assert!(sm100_res.is_ok(), "SM100 should succeed: {sm100_res:?}");
         assert_eq!(sm100_launches, 1);
+
+        let (sm103_res, sm103_launches) = run_sparse(Ok(Properties {
+            capability: (10, 3),
+            multiprocessors: 160,
+            memory_bandwidth: 0,
+            bf16_throughput: None,
+            nvfp4_throughput: None,
+        }));
+        assert!(sm103_res.is_ok(), "SM103 should succeed: {sm103_res:?}");
+        assert_eq!(sm103_launches, 1);
+
+        let (sm110_res, sm110_launches) = run_sparse(Ok(Properties {
+            capability: (11, 0),
+            multiprocessors: 160,
+            memory_bandwidth: 0,
+            bf16_throughput: None,
+            nvfp4_throughput: None,
+        }));
+        assert!(sm110_res.is_ok(), "SM110+ should succeed: {sm110_res:?}");
+        assert_eq!(sm110_launches, 1);
 
         let (sm90_res, sm90_launches) = run_sparse(Ok(Properties {
             capability: (9, 0),

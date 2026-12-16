@@ -37,6 +37,7 @@ The kernel body imports nothing but Triton.
 
 import triton
 import triton.language as tl
+from hlse_kernels import dependent_launch
 
 #: The elements one block scale covers.
 GROUP = tl.constexpr(16)
@@ -102,6 +103,7 @@ def _nvfp4_quantize_kernel(
     SWIZZLED: tl.constexpr,  # noqa: N803
     PADDED_COLUMNS: tl.constexpr,  # noqa: N803
     PADDED_TILE: tl.constexpr,  # noqa: N803
+    PDL: tl.constexpr,  # noqa: N803
 ):
     """Encode a row's block; grid ``(rows, cdiv(COLUMNS, BLOCK))``.
 
@@ -112,6 +114,7 @@ def _nvfp4_quantize_kernel(
     otherwise. ``BLOCK`` is a multiple of sixteen; a block past ``COLUMNS`` is
     masked whole, since ``COLUMNS`` is whole blocks.
     """
+    dependent_launch.prologue(PDL)
     row = tl.program_id(0).to(tl.int64)
     chunk = tl.program_id(1)
     chunks = tl.num_programs(1)

@@ -42,13 +42,13 @@ constexpr int kWideWarps = kWideThreads / 32;
 constexpr int64_t kMaxHidden = 8192;
 constexpr int kMaxCtas = 128;
 
-// Shared 3-ring zero-barrier Lamport buffer (`builtin-kernels/collective_lamport`,
-// `Fill::Bits16(0x8000)`): three 10 MiB slots (payload `[0, 10 MiB - 1024)` + per-rank 16-byte
-// acks `[10 MiB - 1024, 10 MiB)`) and 256 B zero-initialized local state:
+// Pooled 3-ring zero-barrier buffer (`builtin-kernels/collective_ring`, `Fill::Bits16(0x8000)`):
+// three 20 MiB slots (payload `[0, 20 MiB - 1024)` + per-rank 16-byte acks
+// `[20 MiB - 1024, 20 MiB)`) and 256 B zero-initialized local state:
 //   local_state[0]    = seq (monotonic call counter, starts at 0)
-//   local_state[1]    = arrivals (total CTA arrivals across calls; last CTA sees `(seq+1)*grid`)
+//   local_state[1]    = arrivals (reset to 0 by the last CTA of each launch)
 //   local_state[2..5] = slot_n_u4[3] (uint4s written into each ring slot, cleared on `seq + 1`)
-constexpr int64_t kSharedLamportSlotBytes = 10LL * kMiB;
+constexpr int64_t kSharedLamportSlotBytes = 20LL * kMiB;
 constexpr int64_t kSharedLamportAckBytes = 1024LL;
 constexpr int64_t kSharedLamportPayloadBytes = kSharedLamportSlotBytes - kSharedLamportAckBytes;
 constexpr int64_t kSharedLamportRegionBytes = 3LL * kSharedLamportSlotBytes;
@@ -508,11 +508,11 @@ __global__ void __launch_bounds__(kWideThreads, 1) hlse_all_gather_rms_norm_lamp
       st_relaxed_gpu_u4(clear_u4 + i, sentinel);
     }
 #endif
-  }
-  if (bid == 0 && tid < nranks) {
-    uint4* clear_ack = reinterpret_cast<uint4*>(uc_clear_bytes + kSharedLamportPayloadBytes);
-    st_relaxed_gpu_u4(
-        clear_ack + tid, make_uint4(0x80008000u, 0x80008000u, 0x80008000u, 0x80008000u));
+    if (bid == 0 && tid < nranks) {
+      uint4* clear_ack = reinterpret_cast<uint4*>(uc_clear_bytes + kSharedLamportPayloadBytes);
+      st_relaxed_gpu_u4(
+          clear_ack + tid, make_uint4(0x80008000u, 0x80008000u, 0x80008000u, 0x80008000u));
+    }
   }
 
   // Step 3: Zero-barrier inline poll + 1024-thread RMSNorm from local `uc_slot`.
@@ -579,7 +579,10 @@ __global__ void __launch_bounds__(kWideThreads, 1) hlse_all_gather_rms_norm_lamp
                  : "=l"(prev)
                  : "l"(lamport_state + 1)
                  : "memory");
-    if (prev + 1ULL == (seq + 1ULL) * static_cast<uint64_t>(gridDim.x)) {
+    if (prev + 1ULL == static_cast<uint64_t>(gridDim.x)) {
+      asm volatile("st.relaxed.gpu.global.u64 [%0], 0;" ::"l"(lamport_state + 1) : "memory");
+      asm volatile("st.relaxed.gpu.global.u64 [%0], 0;" ::"l"(lamport_state + 2 + clear_slot)
+                   : "memory");
       asm volatile("st.relaxed.gpu.global.u64 [%0], %1;"
                    ::"l"(lamport_state + 2 + slot), "l"(static_cast<uint64_t>(rows * hidden_u4))
                    : "memory");

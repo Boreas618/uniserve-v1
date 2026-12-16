@@ -15,6 +15,7 @@ The kernel body imports nothing but Triton.
 
 import triton
 import triton.language as tl
+from hlse_kernels import dependent_launch
 
 #: The largest finite E4M3 magnitude.
 E4M3_MAX = tl.constexpr(448.0)
@@ -29,12 +30,14 @@ def _fp8_quantize_kernel(
     x_row_stride,
     out_row_stride,
     BLOCK: tl.constexpr,  # noqa: N803
+    PDL: tl.constexpr,  # noqa: N803
 ):
     """Encode a row's block; grid ``(rows, cdiv(columns, BLOCK))``.
 
     ``x`` and ``out`` are ``[rows, columns]`` with unit column stride, their
     rows ``x_row_stride`` and ``out_row_stride`` elements apart.
     """
+    dependent_launch.prologue(PDL)
     row = tl.program_id(0).to(tl.int64)
     index = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     live = index < columns

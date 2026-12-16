@@ -437,7 +437,7 @@ impl Kernel<Snake> for BuiltinSnake {
                 ("channels", I32_ARG),
                 ("width", I32_ARG),
                 ("BLOCK", Value::from(BLOCK)),
-                ("PDL", Value::Bool(false)),
+                ("PDL", Value::Bool(true)),
                 ("num_warps", Value::Integer(4)),
             ];
             let program = compute::module(SNAKE_SOURCE, &constants)?;
@@ -486,7 +486,7 @@ impl Kernel<AdaptiveAvgPool> for BuiltinAdaptiveAvgPool {
                 ("OUTPUT", Value::from(output)),
                 ("WINDOW", Value::from(window)),
                 ("BLOCK", Value::from(BLOCK)),
-                ("PDL", Value::Bool(false)),
+                ("PDL", Value::Bool(true)),
                 ("num_warps", Value::Integer(4)),
             ];
             let program = compute::module(ADAPTIVE_POOL_SOURCE, &constants)?;
@@ -669,7 +669,7 @@ impl Kernel<Blend> for BuiltinBlend {
                 ("block", U32_ARG),
                 ("AXIS", Value::from(kernel_axis)),
                 ("BLOCK", Value::from(BLOCK)),
-                ("PDL", Value::Bool(false)),
+                ("PDL", Value::Bool(true)),
                 ("num_warps", Value::Integer(8)),
                 ("enable_fp_fusion", Value::Bool(false)),
             ];
