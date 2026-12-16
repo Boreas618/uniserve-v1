@@ -3,12 +3,13 @@
 //!
 //! Wraps DeepGEMM's `sm100_fp8_fp4_mega_moe_impl` (routed MXFP8×FP4 experts + in-kernel MXFP8×FP8
 //! shared expert overlapped during the NVLink dispatch gap + per-K-block L1→L2 overlap + TMA
-//! combine) directly over EvoServe's `Axis::Experts` symmetric heap.
+//! combine) directly over HLSE's `Axis::Experts` symmetric heap.
 
 use hlse::compute::{self, Arg, Grid, Value, collective};
+use hlse::kernel::{Kernel, call};
 use hlse::mesh::Axis;
 use hlse::tensor::{DType, Tensor};
-use hlse::{Error, Result};
+use hlse::{Error, Result, register};
 
 use super::{MEGA_MOE_SM100, device_sms, supports_tcgen05_sm10x};
 
@@ -149,18 +150,14 @@ const fn deep_gemm_signals_bytes() -> usize {
     align_up(at, 128)
 }
 
-/// Selects the GPC-safe persistent 2SM CTA count (`kNumSMs`, even) from the physical SM count.
+/// Selects the persistent 2SM CTA count (`kNumSMs`, even) from the physical SM count.
 ///
-/// On 8-GPC 148-SM GB200 (`4×18 + 4×19` SMs), odd-SM GPCs cannot pair their 19th SM across GPCs,
-/// so at most `72` 2SM clusters (`144` CTAs) can be simultaneously resident across cooperative
-/// `grid_sync`. Reserving 4 SMs (or rounding down to a multiple of 8 for SM >= 16) matches
-/// hardware 2SM cluster residency without relying on a chip-specific constant.
+/// Blackwell disables SMs in 2-SM TPC pairs so every GPC has an even SM count (`6×18 + 2×20 =
+/// 148` SMs = `74` 2SM clusters on GB200). Because HLSE runs MegaMoE exclusively on the main
+/// stream with no concurrent compute side stream, using all `physical_sms & !1` SMs (`148` on
+/// GB200) reclaims 4 idle SMs (`+2.8%`) over `144`.
 pub(crate) fn mega_moe_sms(physical_sms: usize) -> usize {
-    if physical_sms >= 16 {
-        (physical_sms / 8) * 8
-    } else {
-        physical_sms & !1
-    }
+    physical_sms & !1
 }
 
 /// Computes `(ring_tokens, sf_ring_tokens, sym_region_bytes)` matching DeepGEMM's
@@ -304,6 +301,154 @@ pub(crate) fn mega_moe_buffer(
     Ok(sym.filter(|s| s.ranks as usize == ranks))
 }
 
+operator! {
+    /// Blackwell `sm_100a` DeepGEMM persistent 2SM symmetric MegaMoE (`DEP`).
+    ///
+    /// Registered as a first-class operator so `hlse::call` natively records `%globaltimer`
+    /// timing when kernel profiling counters are enabled, with zero overhead when disabled.
+    MegaMoe, MegaMoeOpArgs = "mega_moe_sm100" {
+        x_codes: bound,
+        x_scales: bound,
+        ids: bound,
+        weights: bound,
+        live: bound,
+        l1_weights: read,
+        l1_scales: read,
+        l2_weights: read,
+        l2_scales: read,
+        shared_l1_weights: bound,
+        shared_l1_scales: bound,
+        shared_l2_weights: bound,
+        shared_l2_scales: bound,
+        out: write,
+        sym_unicast: write,
+        sym_peers: write,
+        sym_local: write,
+        top: integer,
+        staged_flags: integer,
+        rank: integer,
+        ranks: integer,
+    }
+}
+
+struct MegaMoeKernel;
+
+impl Kernel<MegaMoe> for MegaMoeKernel {
+    fn launch(&self, a: MegaMoeOpArgs<'_>) -> Result<()> {
+        let tokens = a.out.len();
+        let hidden = a.out.width();
+        let top = a.top;
+        let held = a.l1_weights.shape()[0];
+        let inter = a.l2_weights.width() * 2;
+        let ranks = a.ranks;
+        let rank = a.rank;
+        let experts = held * ranks;
+        let shared = usize::from(a.shared_l1_weights.is_bound());
+        let acts_staged = (a.staged_flags & MEGA_MOE_STAGED_ACTS as usize) != 0;
+        let topk_staged = (a.staged_flags & MEGA_MOE_STAGED_TOPK as usize) != 0;
+        if a.out.dtype() != DType::Bf16 {
+            return Err(Error::new("launch_mega_moe: requires BF16 out"));
+        }
+        if !acts_staged {
+            if !a.x_codes.is_bound() || !a.x_scales.is_bound() {
+                return Err(Error::new(
+                    "launch_mega_moe: missing x_codes/x_scales when MEGA_MOE_STAGED_ACTS is unset",
+                ));
+            }
+            if a.x_codes.dtype() != DType::Fp8 || a.x_scales.dtype() != DType::E8m0 {
+                return Err(Error::new(
+                    "launch_mega_moe: requires FP8 x_codes and E8M0 x_scales",
+                ));
+            }
+        }
+        if !topk_staged {
+            if !a.ids.is_bound() || !a.weights.is_bound() {
+                return Err(Error::new(
+                    "launch_mega_moe: missing ids/weights when MEGA_MOE_STAGED_TOPK is unset",
+                ));
+            }
+            if a.ids.dtype() != DType::U32 || a.weights.dtype() != DType::F32 {
+                return Err(Error::new(
+                    "launch_mega_moe: requires U32 ids and F32 weights",
+                ));
+            }
+        }
+        if tokens > MEGA_MOE_MAX_TOKENS {
+            return Err(Error::new(format!(
+                "launch_mega_moe: tokens ({tokens}) exceed MEGA_MOE_MAX_TOKENS \
+                 ({MEGA_MOE_MAX_TOKENS})"
+            )));
+        }
+        let sms = mega_moe_sms(device_sms()?);
+        let block_m = mega_moe_block_m(tokens, held);
+        let num_stages = mega_moe_num_stages(block_m);
+        let (ring_tokens, sf_ring_tokens, _) = mega_moe_layout(
+            ranks,
+            held,
+            MEGA_MOE_MAX_TOKENS,
+            hidden,
+            inter,
+            top,
+            shared,
+            sms,
+            false,
+        );
+        let constants = [
+            ("max_tokens", Value::from(MEGA_MOE_MAX_TOKENS)),
+            ("hidden", Value::from(hidden)),
+            ("inter", Value::from(inter)),
+            ("experts", Value::from(experts)),
+            ("shared", Value::from(shared)),
+            ("top", Value::from(top)),
+            ("ranks", Value::from(ranks)),
+            ("sms", Value::from(sms)),
+            ("block_m", Value::from(block_m)),
+            ("num_stages", Value::from(num_stages)),
+            ("ring_tokens", Value::from(ring_tokens)),
+            ("sf_ring_tokens", Value::from(sf_ring_tokens)),
+            ("fp8_combine", Value::from(0usize)),
+        ];
+        let module = compute::module(MEGA_MOE_SM100, &constants)?;
+        fn opt_read(tensor: &Tensor) -> Arg<'_> {
+            match tensor.is_bound() {
+                true => Arg::Read(tensor),
+                false => Arg::from(0usize),
+            }
+        }
+        let region_bytes = a.sym_unicast.len();
+        let local_bytes = a.sym_local.len();
+        let mut args = [
+            opt_read(a.x_codes),
+            opt_read(a.x_scales),
+            opt_read(a.ids),
+            opt_read(a.weights),
+            opt_read(a.live),
+            Arg::Read(a.l1_weights),
+            Arg::Read(a.l1_scales),
+            Arg::Read(a.l2_weights),
+            Arg::Read(a.l2_scales),
+            opt_read(a.shared_l1_weights),
+            opt_read(a.shared_l1_scales),
+            opt_read(a.shared_l2_weights),
+            opt_read(a.shared_l2_scales),
+            Arg::Write(a.out),
+            Arg::Write(a.sym_unicast),
+            Arg::Write(a.sym_peers),
+            Arg::Write(a.sym_local),
+            Arg::from(region_bytes),
+            Arg::from(local_bytes),
+            Arg::from(tokens),
+            Arg::from(rank),
+            Arg::from(a.staged_flags),
+        ];
+        collective::launch(Axis::Experts, &module, Grid::linear(1), &mut args)
+    }
+}
+
+pub(super) fn register() {
+    register::kernel::<MegaMoe>("", MegaMoeKernel);
+}
+
 /// Operands for [`launch_mega_moe`].
 pub struct MegaMoEArgs<'a> {
     pub x_codes: Option<&'a Tensor>,
@@ -326,110 +471,30 @@ pub struct MegaMoEArgs<'a> {
 
 /// Launches DeepGEMM's persistent 2SM symmetric MegaMoE along `Axis::Experts`.
 pub fn launch_mega_moe<'a>(a: MegaMoEArgs<'a>, sym: &mut collective::Symmetric) -> Result<()> {
-    let tokens = a.out.len();
-    let hidden = a.out.width();
-    let top = a.top;
-    let held = a.l1_weights.shape()[0];
-    let inter = a.l2_weights.width() * 2;
-    let ranks = sym.ranks as usize;
-    let rank = sym.rank as usize;
-    let experts = held * ranks;
-    let shared = usize::from(a.shared_l1_weights.is_some());
-    let acts_staged = (a.staged_flags & MEGA_MOE_STAGED_ACTS) != 0;
-    let topk_staged = (a.staged_flags & MEGA_MOE_STAGED_TOPK) != 0;
-    if a.out.dtype() != DType::Bf16 {
-        return Err(Error::new("launch_mega_moe: requires BF16 out"));
-    }
-    if !acts_staged {
-        let (Some(x_codes), Some(x_scales)) = (a.x_codes, a.x_scales) else {
-            return Err(Error::new(
-                "launch_mega_moe: missing x_codes/x_scales when MEGA_MOE_STAGED_ACTS is unset",
-            ));
-        };
-        if x_codes.dtype() != DType::Fp8 || x_scales.dtype() != DType::E8m0 {
-            return Err(Error::new(
-                "launch_mega_moe: requires FP8 x_codes and E8M0 x_scales",
-            ));
-        }
-    }
-    if !topk_staged {
-        let (Some(ids), Some(weights)) = (a.ids, a.weights) else {
-            return Err(Error::new(
-                "launch_mega_moe: missing ids/weights when MEGA_MOE_STAGED_TOPK is unset",
-            ));
-        };
-        if ids.dtype() != DType::U32 || weights.dtype() != DType::F32 {
-            return Err(Error::new(
-                "launch_mega_moe: requires U32 ids and F32 weights",
-            ));
-        }
-    }
-    if tokens > MEGA_MOE_MAX_TOKENS {
-        return Err(Error::new(format!(
-            "launch_mega_moe: tokens ({tokens}) exceed MEGA_MOE_MAX_TOKENS ({MEGA_MOE_MAX_TOKENS})"
-        )));
-    }
-    let sms = mega_moe_sms(device_sms()?);
-    let block_m = mega_moe_block_m(tokens, held);
-    let num_stages = mega_moe_num_stages(block_m);
-    let (ring_tokens, sf_ring_tokens, _) = mega_moe_layout(
-        ranks,
-        held,
-        MEGA_MOE_MAX_TOKENS,
-        hidden,
-        inter,
-        top,
-        shared,
-        sms,
-        false,
-    );
-    let constants = [
-        ("max_tokens", Value::from(MEGA_MOE_MAX_TOKENS)),
-        ("hidden", Value::from(hidden)),
-        ("inter", Value::from(inter)),
-        ("experts", Value::from(experts)),
-        ("shared", Value::from(shared)),
-        ("top", Value::from(top)),
-        ("ranks", Value::from(ranks)),
-        ("sms", Value::from(sms)),
-        ("block_m", Value::from(block_m)),
-        ("num_stages", Value::from(num_stages)),
-        ("ring_tokens", Value::from(ring_tokens)),
-        ("sf_ring_tokens", Value::from(sf_ring_tokens)),
-        ("fp8_combine", Value::from(0usize)),
-    ];
-    let module = compute::module(MEGA_MOE_SM100, &constants)?;
-    let opt_read = |t: Option<&'a Tensor>| match t {
-        Some(tensor) => Arg::Read(tensor),
-        None => Arg::from(0usize),
-    };
-    let region_bytes = sym.unicast.len();
-    let local_bytes = sym.local.len();
-    let mut args = [
-        opt_read(a.x_codes),
-        opt_read(a.x_scales),
-        opt_read(a.ids),
-        opt_read(a.weights),
-        opt_read(a.live),
-        Arg::Read(a.l1_weights),
-        Arg::Read(a.l1_scales),
-        Arg::Read(a.l2_weights),
-        Arg::Read(a.l2_scales),
-        opt_read(a.shared_l1_weights),
-        opt_read(a.shared_l1_scales),
-        opt_read(a.shared_l2_weights),
-        opt_read(a.shared_l2_scales),
-        Arg::Write(a.out),
-        Arg::Write(&mut sym.unicast),
-        Arg::Write(&mut sym.peers),
-        Arg::Write(&mut sym.local),
-        Arg::from(region_bytes),
-        Arg::from(local_bytes),
-        Arg::from(tokens),
-        Arg::from(rank),
-        Arg::from(a.staged_flags as usize),
-    ];
-    collective::launch(Axis::Experts, &module, Grid::linear(1), &mut args)
+    let unbound = Tensor::unbound();
+    call::<MegaMoe>(MegaMoeOpArgs {
+        x_codes: a.x_codes.unwrap_or(&unbound),
+        x_scales: a.x_scales.unwrap_or(&unbound),
+        ids: a.ids.unwrap_or(&unbound),
+        weights: a.weights.unwrap_or(&unbound),
+        live: a.live.unwrap_or(&unbound),
+        l1_weights: a.l1_weights,
+        l1_scales: a.l1_scales,
+        l2_weights: a.l2_weights,
+        l2_scales: a.l2_scales,
+        shared_l1_weights: a.shared_l1_weights.unwrap_or(&unbound),
+        shared_l1_scales: a.shared_l1_scales.unwrap_or(&unbound),
+        shared_l2_weights: a.shared_l2_weights.unwrap_or(&unbound),
+        shared_l2_scales: a.shared_l2_scales.unwrap_or(&unbound),
+        out: a.out,
+        sym_unicast: &mut sym.unicast,
+        sym_peers: &mut sym.peers,
+        sym_local: &mut sym.local,
+        top: a.top,
+        staged_flags: a.staged_flags as usize,
+        rank: sym.rank as usize,
+        ranks: sym.ranks as usize,
+    })
 }
 
 #[cfg(test)]
@@ -438,12 +503,19 @@ mod tests {
 
     #[test]
     fn mega_moe_layout_matches_deep_gemm_dep4_geometry() {
-        let (ring_8k, sf_ring_8k, bytes_8k) =
+        let (ring_144, sf_ring_144, bytes_144) =
             mega_moe_layout(4, 96, MEGA_MOE_MAX_TOKENS, 5120, 2304, 6, 1, 144, false);
-        assert_eq!(ring_8k, 22_656);
-        assert_eq!(sf_ring_8k, 45_312);
-        assert_eq!(bytes_8k, align_up(895_823_744, 256));
-        assert_eq!(mega_moe_sms(148), 144);
+        assert_eq!(ring_144, 22_656);
+        assert_eq!(sf_ring_144, 45_312);
+        assert_eq!(bytes_144, align_up(895_823_744, 256));
+
+        let (ring_148, sf_ring_148, bytes_148) =
+            mega_moe_layout(4, 96, MEGA_MOE_MAX_TOKENS, 5120, 2304, 6, 1, 148, false);
+        assert_eq!(ring_148, 23_040);
+        assert_eq!(sf_ring_148, 46_080);
+        assert_eq!(bytes_148, align_up(898_855_808, 256));
+        assert_eq!(mega_moe_sms(148), 148);
+        assert_eq!(mega_moe_sms(149), 148);
 
         let off_dec = mega_moe_input_offsets(4, 96, 192, 5120, 6);
         assert_eq!(off_dec.input_token_bytes, 36_569_984);

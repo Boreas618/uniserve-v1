@@ -468,6 +468,7 @@ pub fn register() {
     linear::register();
     deepgemm_linear::register();
     moe::register();
+    mega_moe::register();
     hyper::register();
     rope::register();
     kv::register();

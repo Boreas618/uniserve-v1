@@ -5,7 +5,7 @@
 //   `shared_l1_sf`, and `live_ptr` padding-row masking) with DeepGEMM's 2SM (`cta_group::2`)
 //   persistent `sm100_fp8_fp4_mega_moe_impl` (routed FP8xFP4 + in-kernel FP8xFP8 shared expert
 //   during dispatch RTT + per-K-block L1->L2 overlap + TMA/NVLink combine).
-// - Operates directly on EvoServe's `Axis::Experts` `SymmetricHeap` (`sym_unicast` / `sym_peers`
+// - Operates directly on HLSE's `Axis::Experts` `SymmetricHeap` (`sym_unicast` / `sym_peers`
 //   with `offsets[r] = (r - rank) * region_bytes`) and supports zero-restart live hot-update.
 
 #include <cuda.h>
@@ -177,7 +177,7 @@ static constexpr size_t kMegaSmemBytes = sizeof(MegaSmemMirror);
 static_assert(kMegaSmemBytes <= 227u * 1024u,
               "MegaMoE SharedStorage exceeds SM100 dynamic shared memory limit");
 
-// Stage EvoServe's pre-quantized `(x_codes, x_scales, ids, weights)` into DeepGEMM's symmetric
+// Stage HLSE's pre-quantized `(x_codes, x_scales, ids, weights)` into DeepGEMM's symmetric
 // input slots (`input_token_buffer`, `input_sf_buffer`, `input_topk_idx_buffer`,
 // `input_topk_weights_buffer`, and UTCCP-swizzled `shared_l1_sf_buffer`). Rows `>= live_tokens`
 // get `topk_idx = -1, topk_weights = 0.0f` and zeroed `x_codes` so CUDA-graph padded rows emit
@@ -541,7 +541,7 @@ int32_t use_mega_moe(hlse_mega_moe_call* call, void* raw_stream) {
     }
   }
 
-  // 2. Populate DeepGEMM SymBuffer peer offsets over EvoServe's contiguous `sym_peers`.
+  // 2. Populate DeepGEMM SymBuffer peer offsets over HLSE's contiguous `sym_peers`.
   layout::SymBuffer<kRanks> sym_buf{};
   sym_buf.base = self_base;
   sym_buf.rank_idx = static_cast<uint32_t>(call->rank);
