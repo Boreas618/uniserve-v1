@@ -368,6 +368,18 @@ __device__ __forceinline__ void pdl_launch_dependents() {
 #endif
 }
 
+/// Coherent 16-byte global load (`ld.global.v4.u32`) for PDL-dependent step data.
+/// Using coherent `ld.global` instead of `__ldg` (`ld.global.nc`) satisfies Blackwell's
+/// `griddepcontrol.wait` coherency contract for buffers written by the preceding kernel.
+__device__ __forceinline__ int4 load_global_int4(const void* ptr) {
+  uint32_t x, y, z, w;
+  asm volatile("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(x), "=r"(y), "=r"(z), "=r"(w)
+               : "l"(ptr));
+  return make_int4(static_cast<int>(x), static_cast<int>(y), static_cast<int>(z),
+                   static_cast<int>(w));
+}
+
 /// Publishes `phase` in `flag`, after every store this thread made before it.
 __device__ __forceinline__ void store_release(uint32_t* flag, uint32_t phase) {
   Flag(*flag).store(phase, cuda::memory_order_release);
@@ -492,7 +504,7 @@ __global__ void __launch_bounds__(kThreads) dispatch_kernel(const DispatchParams
       const char* src = p.states + static_cast<int64_t>(token) * p.row;
       for (int64_t off = static_cast<int64_t>(threadIdx.x) * 16; off < p.row;
            off += static_cast<int64_t>(blockDim.x) * 16) {
-        const int4 v = __ldg(reinterpret_cast<const int4*>(src + off));
+        const int4 v = load_global_int4(src + off);
         for (int32_t d = 0; d < dst_count; ++d) {
           *reinterpret_cast<int4*>(dst_states[d] + off) = v;
         }
@@ -720,32 +732,32 @@ __global__ void __launch_bounds__(kThreads, 2) combine_kernel(const CombineParam
       // Fast path for up to 4 peer sources (DEP4): issue all peer NVLink loads in parallel
       // before FP32 accumulation to maximize memory-level parallelism with zero register spills.
       if (n_src == 4) {
-        const int4 p0 = *reinterpret_cast<const int4*>(sources[0] + byte_off);
-        const int4 p1 = *reinterpret_cast<const int4*>(sources[1] + byte_off);
-        const int4 p2 = *reinterpret_cast<const int4*>(sources[2] + byte_off);
-        const int4 p3 = *reinterpret_cast<const int4*>(sources[3] + byte_off);
+        const int4 p0 = load_global_int4(sources[0] + byte_off);
+        const int4 p1 = load_global_int4(sources[1] + byte_off);
+        const int4 p2 = load_global_int4(sources[2] + byte_off);
+        const int4 p3 = load_global_int4(sources[3] + byte_off);
         accumulate_vec<T>(s0, s1, s2, s3, p0);
         accumulate_vec<T>(s0, s1, s2, s3, p1);
         accumulate_vec<T>(s0, s1, s2, s3, p2);
         accumulate_vec<T>(s0, s1, s2, s3, p3);
       } else if (n_src == 3) {
-        const int4 p0 = *reinterpret_cast<const int4*>(sources[0] + byte_off);
-        const int4 p1 = *reinterpret_cast<const int4*>(sources[1] + byte_off);
-        const int4 p2 = *reinterpret_cast<const int4*>(sources[2] + byte_off);
+        const int4 p0 = load_global_int4(sources[0] + byte_off);
+        const int4 p1 = load_global_int4(sources[1] + byte_off);
+        const int4 p2 = load_global_int4(sources[2] + byte_off);
         accumulate_vec<T>(s0, s1, s2, s3, p0);
         accumulate_vec<T>(s0, s1, s2, s3, p1);
         accumulate_vec<T>(s0, s1, s2, s3, p2);
       } else if (n_src == 2) {
-        const int4 p0 = *reinterpret_cast<const int4*>(sources[0] + byte_off);
-        const int4 p1 = *reinterpret_cast<const int4*>(sources[1] + byte_off);
+        const int4 p0 = load_global_int4(sources[0] + byte_off);
+        const int4 p1 = load_global_int4(sources[1] + byte_off);
         accumulate_vec<T>(s0, s1, s2, s3, p0);
         accumulate_vec<T>(s0, s1, s2, s3, p1);
       } else if (n_src == 1) {
-        const int4 p0 = *reinterpret_cast<const int4*>(sources[0] + byte_off);
+        const int4 p0 = load_global_int4(sources[0] + byte_off);
         accumulate_vec<T>(s0, s1, s2, s3, p0);
       } else {
         for (int source = 0; source < n_src; ++source) {
-          const int4 packed = *reinterpret_cast<const int4*>(sources[source] + byte_off);
+          const int4 packed = load_global_int4(sources[source] + byte_off);
           accumulate_vec<T>(s0, s1, s2, s3, packed);
         }
       }
