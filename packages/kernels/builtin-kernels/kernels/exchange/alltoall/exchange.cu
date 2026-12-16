@@ -131,6 +131,7 @@ struct Transport {
   int64_t dtype;
   int64_t device;
   int64_t row;
+  bool pdl;
   Layout layout;
   CUdeviceptr base;    // `ranks` windows of `window` bytes, this rank's at `rank * window`
   size_t window;
@@ -353,6 +354,19 @@ void unmap_storage(Transport& transport) {
 /// A flag as every rank of the group sees it: peers on other devices and nodes
 /// read and write it over the fabric, so its ordering is of system scope.
 using Flag = cuda::atomic_ref<uint32_t, cuda::thread_scope_system>;
+using DeviceCounter = cuda::atomic_ref<uint32_t, cuda::thread_scope_device>;
+
+__device__ __forceinline__ void pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" : : : "memory");
+#endif
+}
+
+__device__ __forceinline__ void pdl_launch_dependents() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
+#endif
+}
 
 /// Publishes `phase` in `flag`, after every store this thread made before it.
 __device__ __forceinline__ void store_release(uint32_t* flag, uint32_t phase) {
@@ -361,20 +375,12 @@ __device__ __forceinline__ void store_release(uint32_t* flag, uint32_t phase) {
 
 /// Waits until every rank's flag in `flags` reached `phase`; what a peer stored
 /// before it published its phase is visible after the wait.
-__device__ void wait_for_peers(uint32_t* flags, int ranks, uint32_t phase) {
+__device__ __forceinline__ void wait_for_peers(uint32_t* flags, int ranks, uint32_t phase) {
   for (int rank = threadIdx.x; rank < ranks; rank += blockDim.x) {
     const Flag flag(flags[rank]);
     // Phases only grow, and the difference stays correct across a wrap.
     while (static_cast<int32_t>(flag.load(cuda::memory_order_acquire) - phase) < 0) {
     }
-  }
-}
-
-/// Copies `bytes` bytes, a multiple of 16, from `from` with every thread of a block.
-__device__ __forceinline__ void copy_row(char* to, const char* from, int64_t bytes) {
-  for (int64_t at = static_cast<int64_t>(threadIdx.x) * 16; at < bytes;
-       at += static_cast<int64_t>(blockDim.x) * 16) {
-    *reinterpret_cast<int4*>(to + at) = *reinterpret_cast<const int4*>(from + at);
   }
 }
 
@@ -393,11 +399,10 @@ struct DispatchParams {
   int64_t row;
 };
 
-/// Sends every live token once to each rank that holds one of its experts.
+/// Sends every live token once to each rank that holds one of its experts, waits for every
+/// peer's dispatch, and vacates unfilled trailing slots in the same launch (eliminating the
+/// separate `vacate_kernel` launch and barrier).
 ///
-/// A block takes tokens in turn. Its first threads name the ranks a token goes to
-/// and claim a slot in each; then the whole block stores the row into every target.
-/// The last block to finish publishes the counts and waits for every peer's.
 /// The rank holding expert `id`, or -1 for an id that names no expert.
 __device__ __forceinline__ int target_of(int32_t id, int experts, int per_rank) {
   return (id >= 0 && id < experts) ? id / per_rank : -1;
@@ -405,17 +410,28 @@ __device__ __forceinline__ int target_of(int32_t id, int experts, int per_rank) 
 
 __global__ void __launch_bounds__(kThreads) dispatch_kernel(const DispatchParams p) {
   __shared__ int32_t target_slot[kMaxRanks];
+  __shared__ char* dst_states[kMaxRanks];
+  __shared__ int32_t* dst_ids[kMaxRanks];
+  __shared__ float* dst_weights[kMaxRanks];
+  __shared__ int32_t n_dst;
   __shared__ bool is_last;
+
+  // PDL prologue: compute address bases while predecessor kernel's tail drains.
   char* own = p.peers.base[p.rank];
-  const int32_t step = *reinterpret_cast<const int32_t*>(own + p.layout.step);
-  const uint32_t phase = *reinterpret_cast<const uint32_t*>(own + p.layout.phase) + 1;
   auto* sent = reinterpret_cast<int32_t*>(own + p.layout.sent);
   auto* targets = reinterpret_cast<int32_t*>(own + p.layout.targets);
   auto* slots = reinterpret_cast<int32_t*>(own + p.layout.slots);
-  const int32_t tokens = p.live != nullptr ? min(*p.live, p.tokens) : p.tokens;
   const int per_rank = p.experts / p.ranks;
 
+  pdl_wait();
+
+  const int32_t step = *reinterpret_cast<const int32_t*>(own + p.layout.step);
+  const uint32_t phase = *reinterpret_cast<const uint32_t*>(own + p.layout.phase) + 1;
+  const int32_t tokens = p.live != nullptr ? min(*p.live, p.tokens) : p.tokens;
+  bool sent_any = false;
+
   for (int32_t token = blockIdx.x; token < tokens; token += gridDim.x) {
+    sent_any = true;
     for (int rank = threadIdx.x; rank < p.ranks; rank += blockDim.x) {
       target_slot[rank] = -1;
     }
@@ -441,41 +457,68 @@ __global__ void __launch_bounds__(kThreads) dispatch_kernel(const DispatchParams
       slots[static_cast<int64_t>(token) * p.top + route] = slot;
     }
     __syncthreads();
-    for (int target = 0; target < p.ranks; ++target) {
-      const int32_t slot = target_slot[target];
-      if (slot < 0) {
-        continue;
+
+    // Compact active peer destinations into shared memory so each `int4` of `p.states` is read
+    // once from local memory and multicast to every destination peer in parallel.
+    if (threadIdx.x == 0) {
+      int32_t count = 0;
+      for (int target = 0; target < p.ranks; ++target) {
+        const int32_t slot = target_slot[target];
+        if (slot < 0) {
+          continue;
+        }
+        const int64_t at = static_cast<int64_t>(p.rank) * step + slot;
+        char* peer = p.peers.base[target];
+        dst_states[count] = peer + p.layout.states + at * p.row;
+        dst_ids[count] = reinterpret_cast<int32_t*>(peer + p.layout.ids) + at * p.top;
+        dst_weights[count] = reinterpret_cast<float*>(peer + p.layout.weights) + at * p.top;
+        ++count;
       }
-      const int64_t at = static_cast<int64_t>(p.rank) * step + slot;
-      char* peer = p.peers.base[target];
-      copy_row(peer + p.layout.states + at * p.row, p.states + token * p.row, p.row);
+      n_dst = count;
+    }
+    __syncthreads();
+
+    const int32_t dst_count = n_dst;
+    if (dst_count > 0) {
       if (threadIdx.x < p.top) {
-        const int64_t route = at * p.top + threadIdx.x;
-        reinterpret_cast<int32_t*>(peer + p.layout.ids)[route] =
-            p.ids[static_cast<int64_t>(token) * p.top + threadIdx.x];
-        reinterpret_cast<float*>(peer + p.layout.weights)[route] =
-            p.weights[static_cast<int64_t>(token) * p.top + threadIdx.x];
+        const int64_t src_route = static_cast<int64_t>(token) * p.top + threadIdx.x;
+        const int32_t id_val = p.ids[src_route];
+        const float w_val = p.weights[src_route];
+        for (int32_t d = 0; d < dst_count; ++d) {
+          dst_ids[d][threadIdx.x] = id_val;
+          dst_weights[d][threadIdx.x] = w_val;
+        }
+      }
+      const char* src = p.states + static_cast<int64_t>(token) * p.row;
+      for (int64_t off = static_cast<int64_t>(threadIdx.x) * 16; off < p.row;
+           off += static_cast<int64_t>(blockDim.x) * 16) {
+        const int4 v = __ldg(reinterpret_cast<const int4*>(src + off));
+        for (int32_t d = 0; d < dst_count; ++d) {
+          *reinterpret_cast<int4*>(dst_states[d] + off) = v;
+        }
       }
     }
     __syncthreads();
   }
 
-  // Every store of this block reaches its peer before the block counts as finished.
-  __threadfence_system();
+  // Every remote peer store of this block reaches its peer before the block counts as finished.
+  if (sent_any) {
+    __threadfence_system();
+  }
   __syncthreads();
   if (threadIdx.x == 0) {
     auto* done = reinterpret_cast<uint32_t*>(own + p.layout.done);
-    is_last = atomicAdd(done, 1) + 1 == gridDim.x;
+    is_last = DeviceCounter(*done).fetch_add(1, cuda::memory_order_acq_rel) + 1 == gridDim.x;
   }
   __syncthreads();
   if (!is_last) {
     return;
   }
-  __threadfence();
   for (int target = threadIdx.x; target < p.ranks; target += blockDim.x) {
     char* peer = p.peers.base[target];
     reinterpret_cast<int32_t*>(peer + p.layout.received)[p.rank] = sent[target];
-    __threadfence_system();
+    // `store_release` at system scope orders `peer->received[p.rank]` and all prior stores
+    // visible to this thread before publishing `phase`.
     store_release(reinterpret_cast<uint32_t*>(peer + p.layout.dispatch_flags) + p.rank, phase);
     sent[target] = 0;
   }
@@ -483,25 +526,26 @@ __global__ void __launch_bounds__(kThreads) dispatch_kernel(const DispatchParams
     *reinterpret_cast<uint32_t*>(own + p.layout.done) = 0;
   }
   wait_for_peers(reinterpret_cast<uint32_t*>(own + p.layout.dispatch_flags), p.ranks, phase);
-}
+  __syncthreads();
 
-/// Marks the rows no source filled: a row past a source's count holds what an
-/// earlier step left there, and a route of it would run an expert for nothing.
-__global__ void __launch_bounds__(kThreads) vacate_kernel(const Peers peers, const Layout layout,
-                                                          int32_t rank, int32_t ranks,
-                                                          int32_t top, int32_t invalid) {
-  char* own = peers.base[rank];
-  const int32_t step = *reinterpret_cast<const int32_t*>(own + layout.step);
-  const auto* received = reinterpret_cast<const int32_t*>(own + layout.received);
-  auto* ids = reinterpret_cast<int32_t*>(own + layout.ids);
-  const int64_t routes = static_cast<int64_t>(ranks) * step * top;
-  for (int64_t at = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; at < routes;
-       at += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-    const int64_t row = at / top;
-    if (row % step >= received[row / step]) {
-      ids[at] = invalid;
+  // Fused vacate: mark only unfilled trailing slots `[received[src] .. step)` invalid so no
+  // stale route from an earlier step executes, avoiding a separate `vacate_kernel` launch.
+  const auto* received = reinterpret_cast<const int32_t*>(own + p.layout.received);
+  auto* own_ids = reinterpret_cast<int32_t*>(own + p.layout.ids);
+  const int32_t invalid = p.experts;
+  for (int src = 0; src < p.ranks; ++src) {
+    const int32_t rec = received[src];
+    const int64_t vacant_rows = static_cast<int64_t>(step - rec);
+    if (vacant_rows <= 0) {
+      continue;
+    }
+    const int64_t base = (static_cast<int64_t>(src) * step + rec) * p.top;
+    const int64_t count = vacant_rows * p.top;
+    for (int64_t i = threadIdx.x; i < count; i += blockDim.x) {
+      own_ids[base + i] = invalid;
     }
   }
+  pdl_launch_dependents();
 }
 
 struct CombineParams {
@@ -516,51 +560,117 @@ struct CombineParams {
   int64_t dtype;
   int64_t row;
   int32_t hidden;
+  int32_t splits;
 };
 
 template <typename T>
-__device__ __forceinline__ float widen(T value);
+__device__ __forceinline__ void accumulate_vec(float2& s0, float2& s1, float2& s2, float2& s3,
+                                               const int4& packed);
+
 template <>
-__device__ __forceinline__ float widen(__nv_bfloat16 value) {
-  return __bfloat162float(value);
+__device__ __forceinline__ void accumulate_vec<__nv_bfloat16>(float2& s0, float2& s1, float2& s2,
+                                                              float2& s3, const int4& packed) {
+  const auto* pairs = reinterpret_cast<const __nv_bfloat162*>(&packed);
+  const float2 f0 = __bfloat1622float2(pairs[0]);
+  const float2 f1 = __bfloat1622float2(pairs[1]);
+  const float2 f2 = __bfloat1622float2(pairs[2]);
+  const float2 f3 = __bfloat1622float2(pairs[3]);
+  s0.x += f0.x;
+  s0.y += f0.y;
+  s1.x += f1.x;
+  s1.y += f1.y;
+  s2.x += f2.x;
+  s2.y += f2.y;
+  s3.x += f3.x;
+  s3.y += f3.y;
 }
+
 template <>
-__device__ __forceinline__ float widen(__half value) {
-  return __half2float(value);
+__device__ __forceinline__ void accumulate_vec<__half>(float2& s0, float2& s1, float2& s2,
+                                                       float2& s3, const int4& packed) {
+  const auto* pairs = reinterpret_cast<const __half2*>(&packed);
+  const float2 f0 = __half22float2(pairs[0]);
+  const float2 f1 = __half22float2(pairs[1]);
+  const float2 f2 = __half22float2(pairs[2]);
+  const float2 f3 = __half22float2(pairs[3]);
+  s0.x += f0.x;
+  s0.y += f0.y;
+  s1.x += f1.x;
+  s1.y += f1.y;
+  s2.x += f2.x;
+  s2.y += f2.y;
+  s3.x += f3.x;
+  s3.y += f3.y;
 }
+
 template <>
-__device__ __forceinline__ float widen(float value) {
-  return value;
+__device__ __forceinline__ void accumulate_vec<float>(float2& s0, float2& s1, float2& /*s2*/,
+                                                      float2& /*s3*/, const int4& packed) {
+  const auto* vals = reinterpret_cast<const float*>(&packed);
+  s0.x += vals[0];
+  s0.y += vals[1];
+  s1.x += vals[2];
+  s1.y += vals[3];
 }
 
 template <typename T>
-__device__ __forceinline__ T narrow(float value);
+__device__ __forceinline__ int4 pack_vec(float2 s0, float2 s1, float2 s2, float2 s3);
+
 template <>
-__device__ __forceinline__ __nv_bfloat16 narrow(float value) {
-  return __float2bfloat16(value);
+__device__ __forceinline__ int4 pack_vec<__nv_bfloat16>(float2 s0, float2 s1, float2 s2,
+                                                        float2 s3) {
+  int4 packed;
+  auto* pairs = reinterpret_cast<__nv_bfloat162*>(&packed);
+  pairs[0] = __floats2bfloat162_rn(s0.x, s0.y);
+  pairs[1] = __floats2bfloat162_rn(s1.x, s1.y);
+  pairs[2] = __floats2bfloat162_rn(s2.x, s2.y);
+  pairs[3] = __floats2bfloat162_rn(s3.x, s3.y);
+  return packed;
 }
+
 template <>
-__device__ __forceinline__ __half narrow(float value) {
-  return __float2half(value);
+__device__ __forceinline__ int4 pack_vec<__half>(float2 s0, float2 s1, float2 s2, float2 s3) {
+  int4 packed;
+  auto* pairs = reinterpret_cast<__half2*>(&packed);
+  pairs[0] = __floats2half2_rn(s0.x, s0.y);
+  pairs[1] = __floats2half2_rn(s1.x, s1.y);
+  pairs[2] = __floats2half2_rn(s2.x, s2.y);
+  pairs[3] = __floats2half2_rn(s3.x, s3.y);
+  return packed;
 }
+
 template <>
-__device__ __forceinline__ float narrow(float value) {
-  return value;
+__device__ __forceinline__ int4 pack_vec<float>(float2 s0, float2 s1, float2 /*s2*/,
+                                                float2 /*s3*/) {
+  int4 packed;
+  auto* vals = reinterpret_cast<float*>(&packed);
+  vals[0] = s0.x;
+  vals[1] = s0.y;
+  vals[2] = s1.x;
+  vals[3] = s1.y;
+  return packed;
 }
 
 /// Sums each token's partial rows from the ranks that computed them, in FP32, and
 /// rounds once. Eight elements per thread of BF16 or FP16 is one 16-byte load.
 template <typename T>
-__global__ void __launch_bounds__(kThreads) combine_kernel(const CombineParams p) {
+__global__ void __launch_bounds__(kThreads, 2) combine_kernel(const CombineParams p) {
   constexpr int kVector = 16 / sizeof(T);
   __shared__ const char* sources[kMaxTop];
   __shared__ int count;
   __shared__ bool is_last;
+
+  // PDL prologue: compute address bases while predecessor local-combine kernel drains.
   char* own = p.peers.base[p.rank];
-  const int32_t step = *reinterpret_cast<const int32_t*>(own + p.layout.step);
-  const uint32_t phase = *reinterpret_cast<const uint32_t*>(own + p.layout.phase) + 1;
   const auto* targets = reinterpret_cast<const int32_t*>(own + p.layout.targets);
   const auto* slots = reinterpret_cast<const int32_t*>(own + p.layout.slots);
+
+  // Wait for predecessor (`combine_masked`) to finish writing `own->combined` before signalling
+  // peers that our combined rows are ready.
+  pdl_wait();
+
+  const int32_t step = *reinterpret_cast<const int32_t*>(own + p.layout.step);
+  const uint32_t phase = *reinterpret_cast<const uint32_t*>(own + p.layout.phase) + 1;
   const int32_t tokens = p.live != nullptr ? min(*p.live, p.tokens) : p.tokens;
 
   // The expert kernels ended before this launch began, so this rank's combined rows
@@ -575,7 +685,15 @@ __global__ void __launch_bounds__(kThreads) combine_kernel(const CombineParams p
   wait_for_peers(reinterpret_cast<uint32_t*>(own + p.layout.combine_flags), p.ranks, phase);
   __syncthreads();
 
-  for (int32_t token = blockIdx.x; token < p.tokens; token += gridDim.x) {
+  const int32_t splits = p.splits;
+  const int32_t total_vecs = p.hidden / kVector;
+  const int32_t slice = blockIdx.x % splits;
+  const int32_t vec_per_slice = (total_vecs + splits - 1) / splits;
+  const int32_t vec_begin = slice * vec_per_slice;
+  const int32_t vec_end = min(total_vecs, vec_begin + vec_per_slice);
+  const int32_t token_stride = max(1, static_cast<int32_t>(gridDim.x) / splits);
+
+  for (int32_t token = blockIdx.x / splits; token < p.tokens; token += token_stride) {
     T* out = static_cast<T*>(p.out) + static_cast<int64_t>(token) * p.hidden;
     if (threadIdx.x == 0) {
       int found = 0;
@@ -592,42 +710,81 @@ __global__ void __launch_bounds__(kThreads) combine_kernel(const CombineParams p
       count = found;
     }
     __syncthreads();
-    for (int at = threadIdx.x * kVector; at < p.hidden; at += blockDim.x * kVector) {
-      float sum[kVector];
-#pragma unroll
-      for (int lane = 0; lane < kVector; ++lane) {
-        sum[lane] = 0.0f;
-      }
-      for (int source = 0; source < count; ++source) {
-        const int4 packed = *reinterpret_cast<const int4*>(
-            sources[source] + static_cast<int64_t>(at) * sizeof(T));
-        const T* values = reinterpret_cast<const T*>(&packed);
-#pragma unroll
-        for (int lane = 0; lane < kVector; ++lane) {
-          sum[lane] += widen<T>(values[lane]);
+    const int n_src = count;
+    for (int32_t vec = vec_begin + threadIdx.x; vec < vec_end; vec += blockDim.x) {
+      const int64_t byte_off = static_cast<int64_t>(vec) * 16;
+      float2 s0 = make_float2(0.0f, 0.0f);
+      float2 s1 = make_float2(0.0f, 0.0f);
+      float2 s2 = make_float2(0.0f, 0.0f);
+      float2 s3 = make_float2(0.0f, 0.0f);
+      // Fast path for up to 4 peer sources (DEP4): issue all peer NVLink loads in parallel
+      // before FP32 accumulation to maximize memory-level parallelism with zero register spills.
+      if (n_src == 4) {
+        const int4 p0 = *reinterpret_cast<const int4*>(sources[0] + byte_off);
+        const int4 p1 = *reinterpret_cast<const int4*>(sources[1] + byte_off);
+        const int4 p2 = *reinterpret_cast<const int4*>(sources[2] + byte_off);
+        const int4 p3 = *reinterpret_cast<const int4*>(sources[3] + byte_off);
+        accumulate_vec<T>(s0, s1, s2, s3, p0);
+        accumulate_vec<T>(s0, s1, s2, s3, p1);
+        accumulate_vec<T>(s0, s1, s2, s3, p2);
+        accumulate_vec<T>(s0, s1, s2, s3, p3);
+      } else if (n_src == 3) {
+        const int4 p0 = *reinterpret_cast<const int4*>(sources[0] + byte_off);
+        const int4 p1 = *reinterpret_cast<const int4*>(sources[1] + byte_off);
+        const int4 p2 = *reinterpret_cast<const int4*>(sources[2] + byte_off);
+        accumulate_vec<T>(s0, s1, s2, s3, p0);
+        accumulate_vec<T>(s0, s1, s2, s3, p1);
+        accumulate_vec<T>(s0, s1, s2, s3, p2);
+      } else if (n_src == 2) {
+        const int4 p0 = *reinterpret_cast<const int4*>(sources[0] + byte_off);
+        const int4 p1 = *reinterpret_cast<const int4*>(sources[1] + byte_off);
+        accumulate_vec<T>(s0, s1, s2, s3, p0);
+        accumulate_vec<T>(s0, s1, s2, s3, p1);
+      } else if (n_src == 1) {
+        const int4 p0 = *reinterpret_cast<const int4*>(sources[0] + byte_off);
+        accumulate_vec<T>(s0, s1, s2, s3, p0);
+      } else {
+        for (int source = 0; source < n_src; ++source) {
+          const int4 packed = *reinterpret_cast<const int4*>(sources[source] + byte_off);
+          accumulate_vec<T>(s0, s1, s2, s3, packed);
         }
       }
-      int4 packed;
-      T* values = reinterpret_cast<T*>(&packed);
-#pragma unroll
-      for (int lane = 0; lane < kVector; ++lane) {
-        values[lane] = narrow<T>(sum[lane]);
-      }
-      *reinterpret_cast<int4*>(out + at) = packed;
+      *reinterpret_cast<int4*>(reinterpret_cast<char*>(out) + byte_off) =
+          pack_vec<T>(s0, s1, s2, s3);
     }
     __syncthreads();
   }
 
   // The last block moves the phase on, once no block reads it any more.
-  __syncthreads();
   if (threadIdx.x == 0) {
     auto* done = reinterpret_cast<uint32_t*>(own + p.layout.done);
-    is_last = atomicAdd(done, 1) + 1 == gridDim.x;
+    is_last = DeviceCounter(*done).fetch_add(1, cuda::memory_order_acq_rel) + 1 == gridDim.x;
     if (is_last) {
       *done = 0;
       *reinterpret_cast<uint32_t*>(own + p.layout.phase) = phase;
     }
   }
+  pdl_launch_dependents();
+}
+
+template <typename... Args>
+cudaError_t launch_exchange_kernel(
+    bool pdl, void (*kernel)(Args...), int blocks, int threads, cudaStream_t stream, Args... args) {
+  if (pdl) {
+    cudaLaunchConfig_t config = {};
+    config.gridDim = dim3(static_cast<unsigned>(blocks), 1, 1);
+    config.blockDim = dim3(static_cast<unsigned>(threads), 1, 1);
+    config.dynamicSmemBytes = 0;
+    config.stream = stream;
+    cudaLaunchAttribute attr = {};
+    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed = 1;
+    config.attrs = &attr;
+    config.numAttrs = 1;
+    return cudaLaunchKernelEx(&config, kernel, args...);
+  }
+  kernel<<<blocks, threads, 0, stream>>>(args...);
+  return cudaGetLastError();
 }
 
 /// The grid of one launch: a block per row, up to what the device holds at once.
@@ -683,6 +840,11 @@ extern "C" int32_t hlse_expert_exchange_create(hlse_exchange_lifecycle* call,
   transport->dtype = call->dtype;
   transport->device = call->device;
   transport->row = row;
+  int cc_major = 0;
+  if (cuDeviceGetAttribute(&cc_major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+                           static_cast<CUdevice>(call->device)) == CUDA_SUCCESS) {
+    transport->pdl = cc_major >= 9;
+  }
   transport->layout = layout_of(call->ranks, call->max_tokens, row, call->top);
   const int32_t mapped =
       map_storage(*transport, call->group, reinterpret_cast<CUstream>(stream), call->error);
@@ -826,8 +988,9 @@ extern "C" int32_t hlse_launch(hlse_exchange_call* call, void* stream) {
   }
   auto* raw = reinterpret_cast<cudaStream_t>(stream);
   const Peers peers = peers_of(*transport);
-  const int blocks = blocks_of(call->tokens);
+  cudaError_t launch_err = cudaSuccess;
   if (call->mode == HLSE_EXCHANGE_DISPATCH) {
+    const int blocks = blocks_of(call->tokens);
     const DispatchParams params{peers,
                                 transport->layout,
                                 static_cast<const char*>(call->states),
@@ -840,10 +1003,15 @@ extern "C" int32_t hlse_launch(hlse_exchange_call* call, void* stream) {
                                 transport->top,
                                 transport->experts,
                                 transport->row};
-    dispatch_kernel<<<blocks, kThreads, 0, raw>>>(params);
-    vacate_kernel<<<64, kThreads, 0, raw>>>(peers, transport->layout, transport->rank,
-                                            transport->ranks, transport->top, transport->experts);
+    launch_err =
+        launch_exchange_kernel(transport->pdl, dispatch_kernel, blocks, kThreads, raw, params);
   } else if (call->mode == HLSE_EXCHANGE_COMBINE) {
+    // Split wide hidden rows across 2 CTAs per token when token count is small so small-batch
+    // decode fills one full SM wave on Blackwell instead of leaving half the SMs idle.
+    const int32_t splits = (call->tokens > 0 && call->tokens <= 64 && transport->hidden >= 2048)
+                               ? 2
+                               : 1;
+    const int blocks = blocks_of(call->tokens * splits);
     const CombineParams params{peers,
                                transport->layout,
                                call->out,
@@ -854,22 +1022,26 @@ extern "C" int32_t hlse_launch(hlse_exchange_call* call, void* stream) {
                                transport->top,
                                transport->dtype,
                                transport->row,
-                               transport->hidden};
+                               transport->hidden,
+                               splits};
     switch (transport->dtype) {
       case HLSE_DTYPE_BF16:
-        combine_kernel<__nv_bfloat16><<<blocks, kThreads, 0, raw>>>(params);
+        launch_err = launch_exchange_kernel(transport->pdl, combine_kernel<__nv_bfloat16>, blocks,
+                                            kThreads, raw, params);
         break;
       case HLSE_DTYPE_F16:
-        combine_kernel<__half><<<blocks, kThreads, 0, raw>>>(params);
+        launch_err = launch_exchange_kernel(transport->pdl, combine_kernel<__half>, blocks,
+                                            kThreads, raw, params);
         break;
       default:
-        combine_kernel<float><<<blocks, kThreads, 0, raw>>>(params);
+        launch_err = launch_exchange_kernel(transport->pdl, combine_kernel<float>, blocks, kThreads,
+                                            raw, params);
         break;
     }
   } else {
     return refuse(call->error, "expert_exchange's alltoall transport launches a dispatch or a combine");
   }
-  if (cudaGetLastError() != cudaSuccess) {
+  if (launch_err != cudaSuccess) {
     return refuse(call->error, "expert_exchange could not start its kernels");
   }
   return 0;
