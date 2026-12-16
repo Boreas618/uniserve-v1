@@ -148,12 +148,7 @@ pub(crate) fn blkmax_launch_grid(
         return (splits, grid_blocks);
     }
 
-    let total_groups = if requests == tokens {
-        tokens.div_ceil(4)
-    } else {
-        requests
-    }
-    .max(1);
+    let total_groups = requests.max(1);
     let active_groups = if q_count >= tokens {
         total_groups
     } else {
@@ -836,8 +831,11 @@ mod tests {
         assert_eq!(blkmax_launch_grid(64, 256, 64, sms), (18, 296));
         // c1 verify unsharded (`requests=1, tokens=4, q_count=4`): active_groups=1, splits=64.
         assert_eq!(blkmax_launch_grid(1, 4, 4, sms), (64, 64));
-        // c32 decode (`requests=32, tokens=32, q_count=32`): total_groups=8, splits=37.
-        assert_eq!(blkmax_launch_grid(32, 32, 32, sms), (37, 296));
+        // Plain decode or prefill CUDA graph bucket with `requests == tokens`: always uses
+        // `requests` request-aligned groups (`offsets_ptr`) rather than assuming 1 token/request.
+        assert_eq!(blkmax_launch_grid(32, 32, 32, sms), (9, 288));
+        assert_eq!(blkmax_launch_grid(128, 128, 128, sms), (2, 256));
+        assert_eq!(blkmax_launch_grid(256, 256, 256, sms), (1, 256));
 
         // Prefill (`tokens > 4 * requests`): uses `q_count.div_ceil(4)` chunked 4-token groups.
         // 4K prefill on TP4 at 128K (`q_chunk=512`, `requests=4`): active_groups=128, splits=2, 256 CTAs.

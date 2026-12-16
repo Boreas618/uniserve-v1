@@ -317,25 +317,6 @@ __device__ __forceinline__ uint32_t float_to_ordered_u32(float v) {
 __device__ __forceinline__ void st_global_cs_u32(uint32_t* ptr, uint32_t v) {
   asm volatile("st.global.cs.u32 [%0], %1;" : : "l"(ptr), "r"(v) : "memory");
 }
-
-__device__ __forceinline__ bool same_req_table_4pt(
-    const int32_t* tab0, const int32_t* tabg, int32_t pos0, int32_t posg, int32_t max_tok) {
-  int32_t last_pg0 = min(pos0, max_tok) / DSV41_PAGE;
-  int32_t last_pgg = min(posg, max_tok) / DSV41_PAGE;
-  int32_t mid_pg0 = last_pg0 >> 1;
-  if (ld_global_i32(tabg) != ld_global_i32(tab0) ||
-      ld_global_i32(tabg + mid_pg0) != ld_global_i32(tab0 + mid_pg0) ||
-      ld_global_i32(tabg + last_pg0) != ld_global_i32(tab0 + last_pg0)) {
-    return false;
-  }
-  if (last_pg0 > 0 && ld_global_i32(tabg + last_pg0 - 1) != ld_global_i32(tab0 + last_pg0 - 1)) {
-    return false;
-  }
-  if (last_pgg != last_pg0 && ld_global_i32(tabg + last_pgg) != ld_global_i32(tab0 + last_pgg)) {
-    return false;
-  }
-  return true;
-}
 #endif
 
 #if defined(HLSE_KERNEL_INDEX_SCORE_FULL) || defined(HLSE_KERNEL_INDEX_SCORE_FULL_MC) || \
@@ -650,12 +631,9 @@ extern "C" __global__ void __launch_bounds__(224, 2) dsv41_index_score_full_sm10
 
   const uint32_t tmem_base = s_tmem_addr;
   const uint8_t* k_tmap = k_tmap_mut;
-  const bool per_token_rows = (requests == tokens);
   const bool chunked_groups = (tokens > 4 * requests) || (q_count < tokens);
-  const int num_groups = chunked_groups
-                             ? static_cast<int>((q_count + 3) >> 2)
-                             : (per_token_rows ? static_cast<int>((requests + 3) >> 2)
-                                               : static_cast<int>(requests));
+  const int num_groups =
+      chunked_groups ? static_cast<int>((q_count + 3) >> 2) : static_cast<int>(requests);
   const int total_work = num_groups * static_cast<int>(splits);
 
   for (int work = blockIdx.x; work < total_work; work += gridDim.x) {
@@ -669,12 +647,10 @@ extern "C" __global__ void __launch_bounds__(224, 2) dsv41_index_score_full_sm10
         s_req_range[0] = q_lo + grp * 4;
         s_req_range[1] = min(q_lo + grp * 4 + 4, q_hi);
       } else {
-        int32_t req_start = per_token_rows ? (grp * 4) : ld_global_i32(offsets_ptr + grp);
-        int32_t req_end = per_token_rows
-                              ? min(grp * 4 + 4, static_cast<int32_t>(tokens))
-                              : ((grp + 1 < static_cast<int>(requests))
-                                     ? ld_global_i32(offsets_ptr + grp + 1)
-                                     : static_cast<int32_t>(tokens));
+        int32_t req_start = ld_global_i32(offsets_ptr + grp);
+        int32_t req_end = (grp + 1 < static_cast<int>(requests))
+                              ? ld_global_i32(offsets_ptr + grp + 1)
+                              : static_cast<int32_t>(tokens);
         s_req_range[0] = max(req_start, q_lo);
         s_req_range[1] = min(req_end, q_hi);
       }
@@ -686,36 +662,14 @@ extern "C" __global__ void __launch_bounds__(224, 2) dsv41_index_score_full_sm10
     for (int32_t t0 = req_r_lo; t0 < req_r_hi;) {
       if (tid == 0) {
         int32_t rem = min(4, req_r_hi - t0);
-        int32_t g_cnt = 1;
-        int32_t req_id = per_token_rows ? t0 : grp;
-        int64_t slot0 = ld_global_i64(slots_ptr + t0);
-        int32_t pos0 = ld_global_i32(positions_ptr + t0);
-        if (chunked_groups && !per_token_rows) {
+        int32_t g_cnt = rem;
+        int32_t req_id = grp;
+        if (chunked_groups) {
           req_id = find_request(offsets_ptr, static_cast<int32_t>(requests), t0);
           int32_t req_end = (req_id + 1 < static_cast<int32_t>(requests))
                                 ? ld_global_i32(offsets_ptr + req_id + 1)
                                 : static_cast<int32_t>(tokens);
           g_cnt = min(rem, req_end - t0);
-        } else if (!per_token_rows) {
-          g_cnt = rem;
-        } else if (slot0 >= 0 && pos0 >= 0) {
-          const int32_t* tab0 = tables_ptr + static_cast<int64_t>(t0) * pitch;
-          int32_t max_tok = static_cast<int32_t>(capacity * DSV41_RATIO) - 1;
-          for (int g = 1; g < rem; ++g) {
-            int32_t tg = t0 + g;
-            int64_t slotg = ld_global_i64(slots_ptr + tg);
-            int32_t posg = ld_global_i32(positions_ptr + tg);
-            if (slotg < 0 || posg < 0) {
-              g_cnt = g + 1;
-              continue;
-            }
-            if (posg != pos0 + g) break;
-            if (!same_req_table_4pt(
-                    tab0, tables_ptr + static_cast<int64_t>(tg) * pitch, pos0, posg, max_tok)) {
-              break;
-            }
-            g_cnt = g + 1;
-          }
         }
         int32_t max_vis = 0;
         for (int g = 0; g < 4; ++g) {
@@ -1495,10 +1449,9 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_index_score_cand_g4_s
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
-  const bool per_token_rows = (requests == tokens);
   const int32_t toks_i = static_cast<int32_t>(tokens);
   const int32_t reqs_i = static_cast<int32_t>(requests);
-  const int32_t num_groups = per_token_rows ? ((reqs_i + 3) >> 2) : reqs_i;
+  const int32_t num_groups = reqs_i;
   const int splits_i = static_cast<int>(splits);
 
   // PDL prologue: build the 128 B 2D tensormap (BOX0=128 U4, BOX1=8 rows = 1 candidate block)
@@ -1534,9 +1487,6 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_index_score_cand_g4_s
     if (q_lo >= q_hi || num_groups <= 0) {
       s_grp_range[0] = 0;
       s_grp_range[1] = 0;
-    } else if (per_token_rows) {
-      s_grp_range[0] = min(q_lo >> 2, num_groups);
-      s_grp_range[1] = min((q_hi + 3) >> 2, num_groups);
     } else {
       int32_t lo = 0;
       int32_t hi = reqs_i;
@@ -1576,10 +1526,8 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_index_score_cand_g4_s
     if (tid == 0) {
       int32_t q_lo = static_cast<int32_t>(q_offset);
       int32_t q_hi = min(q_lo + static_cast<int32_t>(q_count), toks_i);
-      int32_t req_start = per_token_rows ? (grp * 4) : ld_global_i32(offsets_ptr + grp);
-      int32_t req_end = per_token_rows
-                            ? min(grp * 4 + 4, toks_i)
-                            : ((grp + 1 < reqs_i) ? ld_global_i32(offsets_ptr + grp + 1) : toks_i);
+      int32_t req_start = ld_global_i32(offsets_ptr + grp);
+      int32_t req_end = (grp + 1 < reqs_i) ? ld_global_i32(offsets_ptr + grp + 1) : toks_i;
       s_req_range[0] = max(req_start, q_lo);
       s_req_range[1] = min(req_end, q_hi);
     }
@@ -1589,31 +1537,7 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_index_score_cand_g4_s
 
     for (int32_t t0 = req_lo; t0 < req_hi;) {
       if (tid == 0) {
-        int32_t rem = min(4, req_hi - t0);
-        int32_t g_cnt = 1;
-        int64_t slot0 = ld_global_i64(slots_ptr + t0);
-        int32_t pos0 = ld_global_i32(positions_ptr + t0);
-        if (!per_token_rows) {
-          g_cnt = rem;
-        } else if (slot0 >= 0 && pos0 >= 0) {
-          const int32_t* tab0 = tables_ptr + static_cast<int64_t>(t0) * pitch;
-          int32_t max_tok = static_cast<int32_t>(capacity * DSV41_RATIO) - 1;
-          for (int g = 1; g < rem; ++g) {
-            int32_t tg = t0 + g;
-            int64_t slotg = ld_global_i64(slots_ptr + tg);
-            int32_t posg = ld_global_i32(positions_ptr + tg);
-            if (slotg < 0 || posg < 0) {
-              g_cnt = g + 1;
-              continue;
-            }
-            if (posg != pos0 + g) break;
-            if (!same_req_table_4pt(
-                    tab0, tables_ptr + static_cast<int64_t>(tg) * pitch, pos0, posg, max_tok)) {
-              break;
-            }
-            g_cnt = g + 1;
-          }
-        }
+        int32_t g_cnt = min(4, req_hi - t0);
         int32_t max_vis = 0;
         for (int g = 0; g < 4; ++g) {
           int32_t v = 0;
@@ -1826,8 +1750,7 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_index_score_cand_g4_s
               reinterpret_cast<const uint8_t*>(
                   (reinterpret_cast<uintptr_t>(tmap_ws_ptr) + 127ULL) & ~127ULL) +
               static_cast<size_t>(blockIdx.x) * 128;
-          const int32_t* req_table =
-              tables_ptr + static_cast<int64_t>(per_token_rows ? t0 : grp) * pitch;
+          const int32_t* req_table = tables_ptr + static_cast<int64_t>(grp) * pitch;
           int stage = 0;
           uint32_t empty_phase = 1;
           for (int bi = 0; bi < n_blocks; ++bi) {
@@ -1873,8 +1796,7 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_index_score_cand_g4_s
           const int sw = warp - SCALE_WARP0;
           const uint32_t full_bar0 = smem_u32(&s_mbars[0]);
           const uint32_t empty_bar0 = smem_u32(&s_mbars[STAGES]);
-          const int32_t* req_table =
-              tables_ptr + static_cast<int64_t>(per_token_rows ? t0 : grp) * pitch;
+          const int32_t* req_table = tables_ptr + static_cast<int64_t>(grp) * pitch;
           const uint8_t* plane_u8 = reinterpret_cast<const uint8_t*>(src_plane_ptr);
           const int64_t row_bytes = width * 2;
           const int64_t sc_off = key_off * 2 + 64;
@@ -2179,11 +2101,9 @@ dsv41_index_score_full_blkmax_mc_sm100(
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
-  const bool per_token_rows = (requests == tokens);
   const bool chunked_groups = (chunked != 0);
   const int32_t toks_i = static_cast<int32_t>(tokens);
   const int32_t reqs_i = static_cast<int32_t>(requests);
-  const int32_t num_groups = per_token_rows ? ((reqs_i + 3) >> 2) : reqs_i;
 
   // PDL prologue: build 128 B 2D tensormap strictly in CTA-local SMEM behind predecessor tail;
   // publish `tmap_ws_ptr`, allocate TMEM, and read dynamic metadata strictly AFTER wait.
@@ -2221,9 +2141,6 @@ dsv41_index_score_full_blkmax_mc_sm100(
     } else if (chunked_groups) {
       s_grp_range[0] = 0;
       s_grp_range[1] = (q_hi - q_lo + 3) >> 2;
-    } else if (per_token_rows) {
-      s_grp_range[0] = min(q_lo >> 2, num_groups);
-      s_grp_range[1] = min((q_hi + 3) >> 2, num_groups);
     } else {
       int32_t lo = 0;
       int32_t hi = reqs_i;
@@ -2267,10 +2184,8 @@ dsv41_index_score_full_blkmax_mc_sm100(
         s_req_range[0] = q_lo + grp * 4;
         s_req_range[1] = min(q_lo + grp * 4 + 4, q_hi);
       } else {
-        int32_t req_start = per_token_rows ? (grp * 4) : ld_global_i32(offsets_ptr + grp);
-        int32_t req_end = per_token_rows
-                              ? min(grp * 4 + 4, toks_i)
-                              : ((grp + 1 < reqs_i) ? ld_global_i32(offsets_ptr + grp + 1) : toks_i);
+        int32_t req_start = ld_global_i32(offsets_ptr + grp);
+        int32_t req_end = (grp + 1 < reqs_i) ? ld_global_i32(offsets_ptr + grp + 1) : toks_i;
         s_req_range[0] = max(req_start, q_lo);
         s_req_range[1] = min(req_end, q_hi);
       }
@@ -2282,35 +2197,13 @@ dsv41_index_score_full_blkmax_mc_sm100(
     for (int32_t t0 = req_r_lo; t0 < req_r_hi;) {
       if (tid == 0) {
         int32_t rem = min(4, req_r_hi - t0);
-        int32_t g_cnt = 1;
-        int32_t req_id = per_token_rows ? t0 : grp;
-        int64_t slot0 = ld_global_i64(slots_ptr + t0);
-        int32_t pos0 = ld_global_i32(positions_ptr + t0);
-        if (chunked_groups && !per_token_rows) {
+        int32_t g_cnt = rem;
+        int32_t req_id = grp;
+        if (chunked_groups) {
           req_id = find_request(offsets_ptr, reqs_i, t0);
           int32_t req_end =
               (req_id + 1 < reqs_i) ? ld_global_i32(offsets_ptr + req_id + 1) : toks_i;
           g_cnt = min(rem, req_end - t0);
-        } else if (!per_token_rows) {
-          g_cnt = rem;
-        } else if (slot0 >= 0 && pos0 >= 0) {
-          const int32_t* tab0 = tables_ptr + static_cast<int64_t>(t0) * pitch;
-          int32_t max_tok = static_cast<int32_t>(capacity * DSV41_RATIO) - 1;
-          for (int g = 1; g < rem; ++g) {
-            int32_t tg = t0 + g;
-            int64_t slotg = ld_global_i64(slots_ptr + tg);
-            int32_t posg = ld_global_i32(positions_ptr + tg);
-            if (slotg < 0 || posg < 0) {
-              g_cnt = g + 1;
-              continue;
-            }
-            if (posg != pos0 + g) break;
-            if (!same_req_table_4pt(
-                    tab0, tables_ptr + static_cast<int64_t>(tg) * pitch, pos0, posg, max_tok)) {
-              break;
-            }
-            g_cnt = g + 1;
-          }
         }
         int32_t max_vis = 0;
         for (int g = 0; g < 4; ++g) {
@@ -2431,8 +2324,7 @@ dsv41_index_score_full_blkmax_mc_sm100(
             reinterpret_cast<const uint8_t*>(
                 (reinterpret_cast<uintptr_t>(tmap_ws_ptr) + 127ULL) & ~127ULL) +
             static_cast<size_t>(blockIdx.x) * 128;
-        const int32_t* req_table =
-            tables_ptr + static_cast<int64_t>(per_token_rows ? t0 : s_meta[4]) * pitch;
+        const int32_t* req_table = tables_ptr + static_cast<int64_t>(s_meta[4]) * pitch;
         const uint8_t* plane_u8 = reinterpret_cast<const uint8_t*>(src_plane_ptr);
         const int64_t row_bytes = width * 2;
         int stage = 0;
@@ -2498,8 +2390,7 @@ dsv41_index_score_full_blkmax_mc_sm100(
         const int sw = warp - SCALE_WARP0;
         const uint32_t mb_full = smem_u32(&s_mbars[0]);
         const uint32_t mb_emp = smem_u32(&s_mbars[STAGES]);
-        const int32_t* req_table =
-            tables_ptr + static_cast<int64_t>(per_token_rows ? t0 : s_meta[4]) * pitch;
+        const int32_t* req_table = tables_ptr + static_cast<int64_t>(s_meta[4]) * pitch;
         const uint8_t* plane_u8 = reinterpret_cast<const uint8_t*>(src_plane_ptr);
         const int64_t row_bytes = width * 2;
         const int64_t sc_off = key_off * 2 + 64;

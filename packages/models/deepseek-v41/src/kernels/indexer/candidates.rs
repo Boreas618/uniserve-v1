@@ -151,12 +151,7 @@ fn launch_index_score_candidates(
         && q_count >= min_g4_q
         && (total_tokens <= 4 * requests || requests.saturating_mul(max_g4_splits) >= 2 * sms)
     {
-        let total_groups = if requests == total_tokens {
-            total_tokens.div_ceil(4)
-        } else {
-            requests
-        }
-        .max(1);
+        let total_groups = requests.max(1);
         let active_groups = if q_count >= total_tokens {
             total_groups
         } else {

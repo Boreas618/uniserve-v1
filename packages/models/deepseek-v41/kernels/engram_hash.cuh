@@ -85,17 +85,9 @@ __device__ __forceinline__ void dsv41_engram_hash(
     } else {
         const int32_t req_i32 = static_cast<int32_t>(requests);
         const int32_t max_tok = static_cast<int32_t>(tokens - 1);
-        int32_t req;
-        int32_t start;
-        if (req_i32 == static_cast<int32_t>(tokens) &&
-            static_cast<int32_t>(dsv41_hash_ld_u32(offsets_ptr + tok)) == tok) {
-            req = tok;
-            start = tok;
-        } else {
-            req = dsv41_find_request_u32(offsets_ptr, req_i32, tok);
-            int32_t off_r = static_cast<int32_t>(dsv41_hash_ld_u32(offsets_ptr + req));
-            start = min(max(off_r, 0), max_tok);
-        }
+        const int32_t req = dsv41_find_request_u32(offsets_ptr, req_i32, tok);
+        const int32_t off_r = static_cast<int32_t>(dsv41_hash_ld_u32(offsets_ptr + req));
+        const int32_t start = min(max(off_r, 0), max_tok);
         position = max(dsv41_hash_ld_i32(positions_ptr + tok), 0);
         first = dsv41_hash_ld_i32(positions_ptr + start);
         hist_row = history_ptr + static_cast<int64_t>(req) * (NGRAM - 1);

@@ -1281,30 +1281,14 @@ def _place(
     tokens,
     REQUESTS: tl.constexpr,  # noqa: N803
 ):
-    """A token's place in the step with O(1) decode/verify fast path."""
+    """A token's place in the step from its offsets range."""
     tok_i32 = token.to(tl.int32)
     max_tok = (tokens - 1).to(tl.int32)
-    if requests == tokens:
-        off_t = tl.load(offsets_ptr + tok_i32).to(tl.int32)
-        if off_t == tok_i32:
-            request = tok_i32
-            start = tok_i32
-        else:
-            request = _request(offsets_ptr, requests, tok_i32, REQUESTS).to(
-                tl.int32
-            )
-            start = tl.minimum(
-                tl.maximum(tl.load(offsets_ptr + request).to(tl.int32), 0),
-                max_tok,
-            ).to(tl.int32)
-    else:
-        request = _request(offsets_ptr, requests, tok_i32, REQUESTS).to(
-            tl.int32
-        )
-        start = tl.minimum(
-            tl.maximum(tl.load(offsets_ptr + request).to(tl.int32), 0),
-            max_tok,
-        ).to(tl.int32)
+    request = _request(offsets_ptr, requests, tok_i32, REQUESTS).to(tl.int32)
+    start = tl.minimum(
+        tl.maximum(tl.load(offsets_ptr + request).to(tl.int32), 0),
+        max_tok,
+    ).to(tl.int32)
     position = tl.maximum(tl.load(positions_ptr + tok_i32).to(tl.int32), 0)
     first = tl.load(positions_ptr + start).to(tl.int32)
     writes = tl.load(slots_ptr + tok_i32).to(tl.int64) >= 0
@@ -2373,27 +2357,11 @@ def engram_hash(
         position = 0
         first = 0
     else:
-        if requests == tokens:
-            off_t = tl.load(offsets_ptr + token).to(tl.int32)
-            if off_t == token:
-                request = token
-                start = token
-            else:
-                request = _request(offsets_ptr, requests, token, REQUESTS).to(
-                    tl.int32
-                )
-                start = tl.minimum(
-                    tl.maximum(tl.load(offsets_ptr + request).to(tl.int32), 0),
-                    max_tok,
-                ).to(tl.int32)
-        else:
-            request = _request(offsets_ptr, requests, token, REQUESTS).to(
-                tl.int32
-            )
-            start = tl.minimum(
-                tl.maximum(tl.load(offsets_ptr + request).to(tl.int32), 0),
-                max_tok,
-            ).to(tl.int32)
+        request = _request(offsets_ptr, requests, token, REQUESTS).to(tl.int32)
+        start = tl.minimum(
+            tl.maximum(tl.load(offsets_ptr + request).to(tl.int32), 0),
+            max_tok,
+        ).to(tl.int32)
         position = tl.maximum(tl.load(positions_ptr + token).to(tl.int32), 0)
         first = tl.load(positions_ptr + start).to(tl.int32)
         history = history_ptr + request.to(tl.int64) * (NGRAM - 1)

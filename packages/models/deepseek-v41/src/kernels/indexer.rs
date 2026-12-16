@@ -123,8 +123,6 @@ fn launch_sm100_index_score_full(
     let chunked_groups = tokens > 4 * requests || a.q_count < tokens;
     let num_groups = if chunked_groups {
         a.q_count.div_ceil(4)
-    } else if requests == tokens {
-        requests.div_ceil(4)
     } else {
         requests
     }

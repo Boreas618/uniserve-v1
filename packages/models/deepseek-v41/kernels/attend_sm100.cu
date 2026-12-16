@@ -2267,9 +2267,7 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_attend_h16_lean_cuda(
   const bool writes = (sl >= 0);
   const int32_t pos = (pos_raw < 0 || !writes) ? 0 : pos_raw;
   const int32_t req =
-      (requests == tokens)
-          ? static_cast<int32_t>(token)
-          : find_request(offsets_ptr, static_cast<int32_t>(requests), static_cast<int32_t>(token));
+      find_request(offsets_ptr, static_cast<int32_t>(requests), static_cast<int32_t>(token));
   const int32_t win_len = min(pos + 1, static_cast<int32_t>(DSV41_WINDOW));
   const int32_t win_start = pos + 1 - win_len;
   const int32_t win_blocks = (win_len + kBlockN - 1) / kBlockN;
@@ -3556,9 +3554,7 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
       int32_t gcnt = 0;
       const int32_t* req_table = nullptr;
       if (tid == 0) {
-        int32_t r0 = (requests == tokens)
-                         ? sub_t0
-                         : find_request(offsets_ptr, static_cast<int32_t>(requests), sub_t0);
+        int32_t r0 = find_request(offsets_ptr, static_cast<int32_t>(requests), sub_t0);
         const int32_t* tbl0 = tables_ptr + static_cast<int64_t>(r0) * pitch;
         int64_t sl0 = ld_g_i64(slots_ptr + sub_t0);
         bool w0 = (sl0 >= 0);
@@ -3577,9 +3573,7 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
             int64_t slk = ld_g_i64(slots_ptr + tk);
             int32_t pk = ld_g_i32(positions_ptr + tk);
             if (slk >= 0 && pk == p0 + k) {
-              int32_t rk = (requests == tokens)
-                               ? tk
-                               : find_request(offsets_ptr, static_cast<int32_t>(requests), tk);
+              int32_t rk = find_request(offsets_ptr, static_cast<int32_t>(requests), tk);
               // A group holds consecutive tokens of one request (one row of `offsets`); tokens of
               // two requests never share a group, even where their tables name the same pages.
               if (rk == r0) {
@@ -3735,9 +3729,7 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
 #endif
       } else {
         if (tid == 0) {
-          int32_t r0 = (requests == tokens)
-                           ? sub_t0
-                           : find_request(offsets_ptr, static_cast<int32_t>(requests), sub_t0);
+          int32_t r0 = find_request(offsets_ptr, static_cast<int32_t>(requests), sub_t0);
           const int32_t* tbl0 = tables_ptr + static_cast<int64_t>(r0) * pitch;
           int64_t sl0 = ld_g_i64(slots_ptr + sub_t0);
           bool w0 = (sl0 >= 0);
@@ -3766,9 +3758,7 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
               int64_t slk = ld_g_i64(slots_ptr + tk);
               int32_t pk = ld_g_i32(positions_ptr + tk);
               if (slk >= 0 && pk == p0 + k) {
-                int32_t rk = (requests == tokens)
-                                 ? tk
-                                 : find_request(offsets_ptr, static_cast<int32_t>(requests), tk);
+                int32_t rk = find_request(offsets_ptr, static_cast<int32_t>(requests), tk);
                 // A group holds consecutive tokens of one request (one row of `offsets`); tokens of
                 // two requests never share a group, even where their tables name the same pages.
                 if (rk == r0) {
@@ -5408,9 +5398,7 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
         (DSV41_PARTS == 1) ? static_cast<int64_t>(blockIdx.x)
                            : (static_cast<int64_t>(blockIdx.x) / DSV41_PARTS));
 #endif
-    const int32_t r0 = (requests == tokens)
-                           ? tok0
-                           : find_request(offsets_ptr, static_cast<int32_t>(requests), tok0);
+    const int32_t r0 = find_request(offsets_ptr, static_cast<int32_t>(requests), tok0);
     const int64_t sl0 = ld_g_i64(slots_ptr + tok0);
     const int32_t p0 = ld_g_i32(positions_ptr + tok0);
     meta->s_req = r0;
@@ -5464,9 +5452,7 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
 
     if (need_reinit) {
       if (tid == 0) {
-        const int32_t r0 = (requests == tokens)
-                               ? tok
-                               : find_request(offsets_ptr, static_cast<int32_t>(requests), tok);
+        const int32_t r0 = find_request(offsets_ptr, static_cast<int32_t>(requests), tok);
         const int64_t sl0 = ld_g_i64(slots_ptr + tok);
         const int32_t p0 = ld_g_i32(positions_ptr + tok);
         meta->s_req = r0;
@@ -6619,9 +6605,7 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_dedup_selection_g4_cu
   const int32_t want_gcnt = t_lim - t_base;
 
   if (tid == 0) {
-    int32_t r0 = (requests == tokens)
-                     ? t_base
-                     : find_request(offsets_ptr, static_cast<int32_t>(requests), t_base);
+    int32_t r0 = find_request(offsets_ptr, static_cast<int32_t>(requests), t_base);
     (void)tables_ptr;
     (void)pitch;
     int64_t sl0 = ld_g_i64(slots_ptr + t_base);
@@ -6645,9 +6629,7 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_dedup_selection_g4_cu
         int64_t slk = ld_g_i64(slots_ptr + tk);
         int32_t pk = ld_g_i32(positions_ptr + tk);
         if (slk >= 0 && pk == p0 + k) {
-          int32_t rk = (requests == tokens)
-                           ? tk
-                           : find_request(offsets_ptr, static_cast<int32_t>(requests), tk);
+          int32_t rk = find_request(offsets_ptr, static_cast<int32_t>(requests), tk);
           // A group holds consecutive tokens of one request (one row of `offsets`); tokens of
           // two requests never share a group, even where their tables name the same pages.
           if (rk == r0) {

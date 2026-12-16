@@ -229,6 +229,17 @@ pub struct EngramLookupSource<'a> {
     pub first: usize,
 }
 
+/// Returns `true` only when `history` holds per-token preceding ids (`[tokens, ngram - 1]`) for
+/// multi-token verification (`tokens != requests`).
+///
+/// Prefill CUDA graph buckets with `tokens <= max_running_requests` have `requests == tokens`
+/// while still passing per-request `[requests, ngram - 1]` history; plain 1-token-per-request
+/// decode (`requests == tokens`) yields bit-exact identical hashes through the per-request path
+/// because each active token sits at `offsets[r]`.
+pub(super) fn uses_per_token_history(history_len: usize, tokens: usize, requests: usize) -> bool {
+    history_len == tokens && tokens != requests
+}
+
 /// Starts the step's Engram n-gram hashes (`hash`, written to `hash.out`: the same body as
 /// [`EngramHash`]'s kernel, so the same bits) and then the multi-layer MXFP8 lookup of every
 /// layer's rows (`out`, `[layers * tokens, cols * dim]` BF16) as one launch beside the forward
@@ -262,7 +273,7 @@ pub fn start_engram_hash_lookup<'a>(
             ("heads", Value::from(heads)),
             (
                 "per_token_history",
-                Value::Bool(hash.history.len() == tokens),
+                Value::Bool(uses_per_token_history(hash.history.len(), tokens, requests)),
             ),
         ],
     )?;
@@ -552,9 +563,7 @@ impl Kernel<EngramHash> for EngramHashKernel {
         let requests = a.offsets.len() - 1;
         let (layers, ngram) = (a.multipliers.shape()[0], a.multipliers.shape()[1]);
         let heads = a.primes.shape()[2];
-        // Verification steps lend per-token preceding history `[tokens, ngram - 1]`; prefill
-        // lends per-request history `[requests, ngram - 1]` (decode has `tokens == requests`).
-        let per_token_history = a.history.len() == tokens;
+        let per_token_history = uses_per_token_history(a.history.len(), tokens, requests);
 
         if capability_at_least(10, 0)?
             && (2..=8).contains(&ngram)
@@ -782,4 +791,26 @@ pub(super) fn register() {
     register::kernel::<EngramHash>("", EngramHashKernel);
     register::kernel::<EngramLookup>("", EngramLookupKernel);
     register::kernel::<EngramGate>("", EngramGateKernel);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::uses_per_token_history;
+
+    #[test]
+    fn per_token_history_rejects_prefill_buckets_where_requests_eq_tokens() {
+        // Prefill CUDA graph buckets with `tokens <= max_running_requests` have
+        // `requests == tokens` while still lending per-request `[requests, ngram - 1]` history.
+        for n in [16, 32, 64, 128, 256] {
+            assert!(!uses_per_token_history(n, n, n));
+        }
+        // Larger prefill buckets (`requests < tokens`) also use per-request history.
+        assert!(!uses_per_token_history(256, 512, 256));
+        assert!(!uses_per_token_history(1, 44, 1));
+        // Speculative verification (`K >= 1`, `tokens = (K + 1) * requests > requests`) lends
+        // per-token `[tokens, ngram - 1]` history.
+        assert!(uses_per_token_history(6, 6, 1));
+        assert!(uses_per_token_history(192, 192, 32));
+        assert!(uses_per_token_history(288, 288, 48));
+    }
 }
