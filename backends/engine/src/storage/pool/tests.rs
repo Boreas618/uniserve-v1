@@ -2084,3 +2084,295 @@ fn dual_arena_e4m3_clone_copies_written_and_scales_on_gpu() {
         );
     });
 }
+
+/// Child helper invoked by [`dual_arena_sync_traces_raw_page_offsets_under_live_device_ledger`]
+/// with `HLSE_DEVICE_LEDGER=1` (pure CPU, zero GPU opened).
+#[test]
+#[ignore = "[hw:helper] child helper invoked by dual_arena_sync_traces_raw_page_offsets_under_live_device_ledger"]
+fn dual_arena_sync_live_device_ledger_child() {
+    if std::env::var("HLSE_TEST_DUAL_SYNC_LEDGER_CHILD").as_deref() != Ok("1") {
+        return;
+    }
+    use proto::config::WriteProtection;
+    use storage::runtime::Page;
+    use tensor::DType;
+
+    let stream_raw = 0x8888_0001usize;
+    let field = |name: &str, dtype: DType, dims: Vec<usize>| StateField {
+        name: name.to_owned(),
+        dtype,
+        dims,
+    };
+    let kv = ContextLayout::appended_planes(
+        "kv",
+        (0, 0),
+        2,
+        vec![
+            field("keys", DType::BF16, vec![2, 128]),
+            field("values", DType::BF16, vec![2, 128]),
+        ],
+    );
+    let unit = super::layout::MAX_ALIGN;
+
+    // 1. Homogeneous pure-attention dual arena (`clears_placed_pages() == false`):
+    //    `prepare_sync_entries` must emit raw untranslated `(arena, 0)` in `trace_fills` (NOT
+    //    `mut_va_start + 0`) for both `reset=true` placements and `imported=true` pages, and
+    //    `TraceState` must record raw `(arena, 0)` so `trace_forward_pages` matches `trace_fills`.
+    let pure_layout = std::sync::Arc::new(
+        super::CacheLayout::new(std::slice::from_ref(&kv), 16, DType::BF16).unwrap(),
+    );
+    assert!(!pure_layout.clears_placed_pages());
+    let app_block = pure_layout.appended().next().unwrap().1.block_bytes();
+    let mut pure = KvStorage::meta(super::KvCacheConfig {
+        layout: std::sync::Arc::clone(&pure_layout),
+        units: 4,
+        unit_bytes: unit,
+        slots: 2,
+        width: 4,
+        segments: None,
+        step: StepCounts::default(),
+        queue_depth: 2,
+        write_protection: WriteProtection::Always,
+    })
+    .unwrap();
+    pure.set_regions(super::CacheRegions {
+        arena: 9,
+        arena_ro: Some(8),
+        host: vec![None],
+    })
+    .unwrap();
+    assert!(pure.mutable_base_offset() > 0);
+
+    let rw_placed = Page {
+        arena: 9,
+        offset: 0,
+        bytes: app_block,
+    };
+    let rw_imported = Page {
+        arena: 9,
+        offset: app_block,
+        bytes: app_block,
+    };
+    let prepared_pure = pure
+        .prepare_sync_entries(
+            [
+                super::tables::PendingEntry {
+                    slot: 1,
+                    class: 0,
+                    position: 0,
+                    pages: std::slice::from_ref(&rw_placed),
+                    writable: true,
+                    reset: true,
+                    imported: false,
+                },
+                super::tables::PendingEntry {
+                    slot: 1,
+                    class: 0,
+                    position: 1,
+                    pages: std::slice::from_ref(&rw_imported),
+                    writable: false,
+                    reset: false,
+                    imported: true,
+                },
+            ],
+            false,
+        )
+        .expect("pure dual-arena prepare_sync_entries succeeds");
+
+    assert!(
+        prepared_pure.trace_places.is_empty(),
+        "homogeneous pure-attention arena does not emit Place"
+    );
+    assert_eq!(prepared_pure.trace_fills.len(), 2);
+    assert_eq!(
+        prepared_pure.trace_fills[0].range,
+        pure.traced_arena(&rw_placed),
+        "placed page fill must use raw untranslated offset 0, not mut_va_start"
+    );
+    assert_eq!(
+        prepared_pure.trace_fills[1].range,
+        pure.traced_arena(&rw_imported),
+        "imported page fill must use raw untranslated offset"
+    );
+
+    // Feed fills + subsequent forward partial write & read through live `DeviceLedger` (0 refusals).
+    platform::trace::try_issue_batch(stream_raw, &prepared_pure.trace_fills)
+        .expect("fills accepted by live DeviceLedger");
+    platform::trace::try_issue_batch(
+        stream_raw,
+        &[
+            platform::trace::IssueOp {
+                range: pure.traced_arena(&rw_placed),
+                write: true,
+                fill: false,
+                moved: false,
+                lease: 0,
+            },
+            platform::trace::IssueOp {
+                range: pure.traced_arena(&rw_placed),
+                write: false,
+                fill: false,
+                moved: false,
+                lease: 0,
+            },
+            platform::trace::IssueOp {
+                range: pure.traced_arena(&rw_imported),
+                write: false,
+                fill: false,
+                moved: false,
+                lease: 0,
+            },
+        ],
+    )
+    .expect("forward reads of placed and imported dual-arena pages must pass live DeviceLedger");
+
+    // Verify `TraceState` stored untranslated `raw_page` (`offset = 0`, not `mut_va_start`).
+    let pending = pure
+        .trace
+        .take_pending_reads(1, 0)
+        .expect("pending reads recorded");
+    assert_eq!(pending, vec![rw_placed, rw_imported]);
+    let writable = pure
+        .trace
+        .writable_blocks(1, 0)
+        .expect("writable blocks recorded");
+    assert_eq!(writable.get(&0), Some(&vec![rw_placed]));
+
+    // 2. Hybrid dual arena (`clears_placed_pages() == true`: attention + overwritten):
+    //    Verify `Overwritten` placement emits `trace_fills` with raw offset AND `TraceState`
+    //    records raw offset `0` for `Appended` pages in `MutableArena`.
+    let gdn = ContextLayout::overwritten(
+        "gdn",
+        0,
+        vec![vec![field("recurrent", DType::F32, vec![4, 16, 16])]],
+    );
+    let hybrid_layout =
+        std::sync::Arc::new(super::CacheLayout::new(&[kv, gdn], 16, DType::BF16).unwrap());
+    assert!(hybrid_layout.clears_placed_pages());
+    let gdn_block = hybrid_layout.overwritten().next().unwrap().1.bytes;
+    let mut hybrid = KvStorage::meta(super::KvCacheConfig {
+        layout: std::sync::Arc::clone(&hybrid_layout),
+        units: 4,
+        unit_bytes: unit,
+        slots: 2,
+        width: 4,
+        segments: None,
+        step: StepCounts { pages: 4 },
+        queue_depth: 2,
+        write_protection: WriteProtection::Always,
+    })
+    .unwrap();
+    hybrid
+        .set_regions(super::CacheRegions {
+            arena: 6,
+            arena_ro: Some(5),
+            host: vec![None, None],
+        })
+        .unwrap();
+    assert!(hybrid.mutable_base_offset() > 0);
+
+    let gdn_page = Page {
+        arena: 6,
+        offset: 0,
+        bytes: gdn_block,
+    };
+    let prepared_gdn = hybrid
+        .prepare_sync_entries(
+            [super::tables::PendingEntry {
+                slot: 1,
+                class: 1,
+                position: 0,
+                pages: std::slice::from_ref(&gdn_page),
+                writable: true,
+                reset: true,
+                imported: false,
+            }],
+            false,
+        )
+        .expect("hybrid overwritten prepare_sync_entries succeeds");
+    assert_eq!(prepared_gdn.trace_fills.len(), 1);
+    assert_eq!(
+        prepared_gdn.trace_fills[0].range,
+        hybrid.traced_arena(&gdn_page)
+    );
+    platform::trace::try_issue_batch(stream_raw, &prepared_gdn.trace_fills)
+        .expect("overwritten page fill accepted by live DeviceLedger");
+    platform::trace::try_issue(
+        stream_raw,
+        hybrid.traced_arena(&gdn_page),
+        (false, false),
+        false,
+        0,
+    )
+    .expect("copy_states read of placed overwritten page must pass live DeviceLedger");
+
+    // Verify `TraceState` and `trace_places`/`trace_fills` for hybrid `Appended` page in
+    // `MutableArena` all use raw offset `0` (not `mut_va_start`), and pass live `DeviceLedger`.
+    let hybrid_kv = Page {
+        arena: 6,
+        offset: 0,
+        bytes: app_block,
+    };
+    let prepared_hybrid_kv = hybrid
+        .prepare_sync_entries(
+            [super::tables::PendingEntry {
+                slot: 1,
+                class: 0,
+                position: 0,
+                pages: std::slice::from_ref(&hybrid_kv),
+                writable: true,
+                reset: true,
+                imported: false,
+            }],
+            false,
+        )
+        .expect("hybrid appended meta prepare succeeds");
+    assert_eq!(
+        prepared_hybrid_kv.trace_places,
+        vec![hybrid.traced_arena(&hybrid_kv)],
+        "hybrid appended trace_places must use raw offset 0, not mut_va_start"
+    );
+    assert_eq!(prepared_hybrid_kv.trace_fills.len(), 1);
+    assert_eq!(
+        prepared_hybrid_kv.trace_fills[0].range,
+        hybrid.traced_arena(&hybrid_kv),
+        "hybrid appended trace_fills must use raw offset 0, not mut_va_start"
+    );
+    platform::trace::try_place_batch(&prepared_hybrid_kv.trace_places)
+        .expect("hybrid place accepted by live DeviceLedger");
+    platform::trace::try_issue_batch(stream_raw, &prepared_hybrid_kv.trace_fills)
+        .expect("hybrid fill accepted by live DeviceLedger");
+    platform::trace::try_issue(
+        stream_raw,
+        hybrid.traced_arena(&hybrid_kv),
+        (false, false),
+        false,
+        0,
+    )
+    .expect("hybrid forward read after clear must pass live DeviceLedger");
+    let hybrid_pending = hybrid
+        .trace
+        .take_pending_reads(1, 0)
+        .expect("hybrid pending reads recorded");
+    assert_eq!(hybrid_pending, vec![hybrid_kv]);
+}
+
+#[test]
+fn dual_arena_sync_traces_raw_page_offsets_under_live_device_ledger() {
+    let exe = std::env::current_exe().expect("current test binary");
+    let status = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "storage::pool::tests::dual_arena_sync_live_device_ledger_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(platform::ledger::ENV, "1")
+        .env("HLSE_TEST_DUAL_SYNC_LEDGER_CHILD", "1")
+        .status()
+        .expect("spawn dual_arena_sync live ledger child");
+    assert!(
+        status.success(),
+        "dual_arena_sync_live_device_ledger_child failed: {status}"
+    );
+}

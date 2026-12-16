@@ -926,7 +926,7 @@ impl Slots {
         let index = match free {
             Some(index) => index,
             None => {
-                let block = PinnedBuffer::carve(device.stream.device(), bytes)?;
+                let block = PinnedBuffer::carve_read_only(device.stream.device(), bytes)?;
                 device.turns.push(Turn::new(block));
                 device.turns.len() - 1
             }

@@ -73,7 +73,7 @@ impl InputBuffer {
     ) -> Result<Self> {
         let mut buffer = Self::over(Some(device), columns, values, slots)?;
         for _ in 0..slots {
-            let memory = PinnedBuffer::new(background, device, buffer.slot_bytes())?;
+            let memory = PinnedBuffer::read_only(background, device, buffer.slot_bytes())?;
             buffer.push(Memory::Pinned(Arc::new(memory)), false);
         }
         Ok(buffer)
@@ -135,7 +135,7 @@ impl InputBuffer {
         let bytes = self.slot_bytes();
         let (memory, carved) = match self.device {
             Some(device) => (
-                Memory::Pinned(Arc::new(PinnedBuffer::carve(device, bytes)?)),
+                Memory::Pinned(Arc::new(PinnedBuffer::carve_read_only(device, bytes)?)),
                 true,
             ),
             None => (Memory::Host(vec![0; bytes]), false),
@@ -148,7 +148,9 @@ impl InputBuffer {
     fn grow_background(&mut self, background: &platform::Background) -> Result<usize> {
         let bytes = self.slot_bytes();
         let memory = match self.device {
-            Some(device) => Memory::Pinned(Arc::new(PinnedBuffer::new(background, device, bytes)?)),
+            Some(device) => Memory::Pinned(Arc::new(PinnedBuffer::read_only(
+                background, device, bytes,
+            )?)),
             None => Memory::Host(vec![0; bytes]),
         };
         Ok(self.push(memory, false))

@@ -106,7 +106,7 @@ impl Staging {
         let library = Library::load(background, &handle, SCATTER_U32_PTX)?;
         let scatter = library.kernel("scatter_u32")?;
         Ok(Self {
-            memory: Arc::new(PinnedBuffer::new(background, device, bytes)?),
+            memory: Arc::new(PinnedBuffer::read_only(background, device, bytes)?),
             scatter,
             head: 0,
             held: VecDeque::new(),

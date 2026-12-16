@@ -338,23 +338,31 @@ pub(super) struct Cuda {
     /// their launching context holds no region of its own and launches nothing, so a runner built
     /// over them takes no serving stream.
     pub(super) load_planning: bool,
-    /// The memory trace's lease of `region`, which these graphs' forwards hold and which is
-    /// given back when the graphs drop.
-    pub(super) lease: platform::trace::TraceId,
 }
 
 impl Cuda {
     /// States, in the memory trace and live ledger, a forward these graphs issued on their stream
-    /// over their region, holding their lease: called before the point recorded behind it.
+    /// over their region, holding `region`'s own traced lease: called before the point recorded
+    /// behind it.
     pub(super) fn traced_forward(&self) -> Result<()> {
         // A forward writes some of its region's bytes, which fills it for no reader, and reads
         // the device tables written on its stream.
-        platform::trace::try_step(
-            self.stream.raw(),
-            platform::trace::Range::Address(self.region.ptr().address()),
-            self.lease.id(),
-        )?;
+        platform::trace::try_step(&self.stream, &self.region)?;
         Ok(())
+    }
+}
+
+impl Drop for Cuda {
+    fn drop(&mut self) {
+        let region = std::mem::replace(&mut self.region, Lease::empty());
+        if region.bytes() == 0 || platform::reclaim::discarding() {
+            return;
+        }
+        // Keep both `region`'s trace lease and its backing owner alive until `self.stream` passes
+        // every forward/replay issued over it, so `Lease` returns its `TraceId` strictly after
+        // stream completion and strictly before the owner unmaps.
+        let mut pending = platform::Event::recording(&self.stream);
+        pending.hold(region);
     }
 }
 

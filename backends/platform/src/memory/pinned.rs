@@ -560,6 +560,20 @@ impl PinnedReservation {
     /// [`Error::InvalidArgument`] when `bytes == 0` or overflows alignment; [`Error::PinnedReserve`]
     /// when this reservation's slab has no contiguous free span of `bytes`.
     pub fn carve(&self, bytes: usize) -> Result<PinnedBuffer> {
+        self.carve_with(bytes, crate::regions::RegionAccess::ReadWrite)
+    }
+
+    /// As [`Self::carve`], declaring the carved buffer host-written and device-read-only so the
+    /// live device ledger allows GPU H2D reads while refusing GPU writes (`Rule::ReadOnly`).
+    pub fn carve_read_only(&self, bytes: usize) -> Result<PinnedBuffer> {
+        self.carve_with(bytes, crate::regions::RegionAccess::ReadOnly)
+    }
+
+    fn carve_with(
+        &self,
+        bytes: usize,
+        access: crate::regions::RegionAccess,
+    ) -> Result<PinnedBuffer> {
         if bytes == 0 {
             return Err(Error::invalid("allocation size must be positive"));
         }
@@ -574,6 +588,7 @@ impl PinnedReservation {
                 offset,
                 aligned,
                 bytes,
+                access,
             ));
         }
         Err(Error::PinnedReserve {
@@ -703,7 +718,13 @@ unsafe impl Send for PinnedBuffer {}
 unsafe impl Sync for PinnedBuffer {}
 
 impl PinnedBuffer {
-    fn from_slab(slab: Arc<Slab>, offset: usize, aligned: usize, len: usize) -> Self {
+    fn from_slab(
+        slab: Arc<Slab>,
+        offset: usize,
+        aligned: usize,
+        len: usize,
+        access: crate::regions::RegionAccess,
+    ) -> Self {
         debug_assert!(offset + aligned <= slab.capacity);
         // SAFETY: `offset < slab.capacity` within the single contiguous backing allocation.
         let raw_ptr = unsafe { slab.pointer.as_ptr().add(offset) };
@@ -712,7 +733,7 @@ impl PinnedBuffer {
         crate::trace::map_range(
             crate::trace::Range::Address(pointer.as_ptr() as u64),
             len as u64,
-            crate::regions::RegionAccess::ReadWrite,
+            access,
         );
         Self {
             slab,
@@ -727,8 +748,33 @@ impl PinnedBuffer {
     /// Carves `bytes` of device-mapped page-locked host storage from `device`'s NUMA-local
     /// general slab pool, allocating another slab (`cuMemHostAlloc`) when the pool has no room.
     pub fn new(background: &Background, device: DeviceId, bytes: usize) -> Result<Self> {
+        Self::allocate(
+            background,
+            device,
+            bytes,
+            crate::regions::RegionAccess::ReadWrite,
+        )
+    }
+
+    /// As [`Self::new`], declaring the buffer host-written and device-read-only (for H2D staging
+    /// rings and input buffers populated by the CPU and only read by GPU copies or kernels).
+    pub fn read_only(background: &Background, device: DeviceId, bytes: usize) -> Result<Self> {
+        Self::allocate(
+            background,
+            device,
+            bytes,
+            crate::regions::RegionAccess::ReadOnly,
+        )
+    }
+
+    fn allocate(
+        background: &Background,
+        device: DeviceId,
+        bytes: usize,
+        access: crate::regions::RegionAccess,
+    ) -> Result<Self> {
         let (aligned, key) = Self::request(device, bytes)?;
-        let (carved, total_bytes) = Self::carve_from_general(&DOMAINS, key, aligned, bytes);
+        let (carved, total_bytes) = Self::carve_from_general(&DOMAINS, key, aligned, bytes, access);
         if let Some(carved) = carved {
             return Ok(carved);
         }
@@ -749,7 +795,7 @@ impl PinnedBuffer {
             .or_default()
             .general_slabs
             .push(Arc::clone(&slab));
-        Ok(Self::from_slab(slab, offset, aligned, bytes))
+        Ok(Self::from_slab(slab, offset, aligned, bytes, access))
     }
 
     /// Carves `bytes` exclusively from the current thread's active [`PinnedReservation`] scope(s)
@@ -761,6 +807,20 @@ impl PinnedBuffer {
     /// [`Error::PinnedReserve`] when no [`StagingGuard`] for `device` is active on this thread
     /// (`reserved == 0`) or when the active reservation(s) have no contiguous free span of `bytes`.
     pub fn carve(device: DeviceId, bytes: usize) -> Result<Self> {
+        Self::carve_with(device, bytes, crate::regions::RegionAccess::ReadWrite)
+    }
+
+    /// As [`Self::carve`], declaring the carved buffer host-written and device-read-only (for
+    /// per-step H2D staging populated by the CPU and only read by GPU copies or kernels).
+    pub fn carve_read_only(device: DeviceId, bytes: usize) -> Result<Self> {
+        Self::carve_with(device, bytes, crate::regions::RegionAccess::ReadOnly)
+    }
+
+    fn carve_with(
+        device: DeviceId,
+        bytes: usize,
+        access: crate::regions::RegionAccess,
+    ) -> Result<Self> {
         if bytes == 0 {
             return Err(Error::invalid("allocation size must be positive"));
         }
@@ -781,6 +841,7 @@ impl PinnedBuffer {
                         offset,
                         aligned,
                         bytes,
+                        access,
                     ));
                 }
             }
@@ -808,7 +869,12 @@ impl PinnedBuffer {
     }
 
     /// Carves `aligned` bytes from `slabs` using best-fit.
-    fn carve_from_slabs(slabs: &[Arc<Slab>], aligned: usize, bytes: usize) -> Option<Self> {
+    fn carve_from_slabs(
+        slabs: &[Arc<Slab>],
+        aligned: usize,
+        bytes: usize,
+        access: crate::regions::RegionAccess,
+    ) -> Option<Self> {
         // Order candidate slabs by smallest fitting free run so small carves pack into small gaps
         // instead of fragmenting large contiguous slabs.
         let mut candidates: Vec<(usize, usize)> = slabs
@@ -824,6 +890,7 @@ impl PinnedBuffer {
                     offset,
                     aligned,
                     bytes,
+                    access,
                 ));
             }
         }
@@ -836,6 +903,7 @@ impl PinnedBuffer {
         key: DomainKey,
         aligned: usize,
         bytes: usize,
+        access: crate::regions::RegionAccess,
     ) -> (Option<Self>, usize) {
         let (existing, total_bytes): (Vec<Arc<Slab>>, usize) = {
             let guard = lock(domains);
@@ -848,7 +916,7 @@ impl PinnedBuffer {
             }
         };
         (
-            Self::carve_from_slabs(&existing, aligned, bytes),
+            Self::carve_from_slabs(&existing, aligned, bytes, access),
             total_bytes,
         )
     }
@@ -952,7 +1020,13 @@ mod tests {
         let alloc = |bytes: usize| -> PinnedBuffer {
             let aligned = bytes.next_multiple_of(SLAB_ALIGNMENT);
             let off = slab.try_alloc(aligned).expect("fits in slab");
-            PinnedBuffer::from_slab(Arc::clone(&slab), off, aligned, bytes)
+            PinnedBuffer::from_slab(
+                Arc::clone(&slab),
+                off,
+                aligned,
+                bytes,
+                crate::regions::RegionAccess::ReadWrite,
+            )
         };
 
         let mut s1 = alloc(300);
@@ -1309,7 +1383,13 @@ mod tests {
         .expect("first checkout succeeds");
         let slab = slab.unwrap();
         let off = slab.try_alloc(64 * 1024).expect("carve 64 KiB");
-        let held_buf = PinnedBuffer::from_slab(Arc::clone(&slab), off, 64 * 1024, 64 * 1024);
+        let held_buf = PinnedBuffer::from_slab(
+            Arc::clone(&slab),
+            off,
+            64 * 1024,
+            64 * 1024,
+            crate::regions::RegionAccess::ReadWrite,
+        );
         checkin_in(&domains, key, slab);
 
         // Even with 64 KiB persistently held, 3 MiB + 256 KiB still fits with zero allocations.
@@ -1336,6 +1416,7 @@ mod tests {
             big_off,
             2 * 1024 * 1024,
             2 * 1024 * 1024,
+            crate::regions::RegionAccess::ReadWrite,
         );
         checkin_in(&domains, key, slab3);
 
@@ -1388,5 +1469,149 @@ mod tests {
         })
         .expect("re-warm for DeviceId(2) sees existing slabs");
         assert_eq!(allocs, 4);
+    }
+
+    /// Child helper invoked by [`pinned_read_only_staging_and_reuse_under_live_device_ledger`] with
+    /// `HLSE_DEVICE_LEDGER=1` (pure CPU, zero GPU opened).
+    #[test]
+    #[ignore = "[hw:helper] child helper invoked by pinned_read_only_staging_and_reuse_under_live_device_ledger"]
+    fn pinned_read_only_live_device_ledger_child() {
+        if std::env::var("HLSE_TEST_PINNED_RO_LEDGER_CHILD").as_deref() != Ok("1") {
+            return;
+        }
+        use crate::ledger::{DeviceRuleError, Rule};
+        use crate::trace::{self, Range};
+
+        let stream_raw = 0x7777_0001usize;
+        let domains: Mutex<BTreeMap<DomainKey, DomainPool>> = Mutex::new(BTreeMap::new());
+        let reservation = mock_reservation(
+            &domains,
+            DeviceId(0),
+            DomainKey::NumaNode(0),
+            4096,
+            |_, _, bytes| Ok(mock_slab(bytes)),
+        );
+        let guard = reservation.enter();
+
+        // 1. Host-written H2D staging (`carve_read_only`) allows GPU reads on the base lease and
+        //    on sub-slices while refusing GPU writes with `Rule::ReadOnly`.
+        let ro_buf = Arc::new(PinnedBuffer::carve_read_only(DeviceId(0), 1024).expect("ro carve"));
+        let ro_addr = ro_buf.address();
+        let ro_lease = ro_buf.lease();
+        let ro_sub = ro_lease.slice(256, 256).expect("sub-slice");
+
+        trace::try_issue(
+            stream_raw,
+            Range::Address(ro_addr),
+            (false, false),
+            false,
+            ro_lease.trace_id(),
+        )
+        .expect("GPU read of host-written read_only PinnedBuffer must pass");
+        trace::try_issue(
+            stream_raw,
+            Range::Address(ro_addr + 256),
+            (false, false),
+            false,
+            ro_sub.trace_id(),
+        )
+        .expect("GPU read of read_only PinnedBuffer sub-slice must pass");
+
+        let write_err = trace::try_issue(
+            stream_raw,
+            Range::Address(ro_addr),
+            (true, true),
+            false,
+            ro_lease.trace_id(),
+        )
+        .expect_err("GPU write into read_only PinnedBuffer must be refused");
+        assert!(
+            matches!(
+                write_err,
+                Error::Ledger(DeviceRuleError {
+                    op: "issue",
+                    rule: Rule::ReadOnly,
+                })
+            ),
+            "expected Rule::ReadOnly, got {write_err:?}"
+        );
+
+        let point = trace::try_record(stream_raw).expect("record read_only point");
+        trace::try_observe(point).expect("observe read_only point");
+        drop(ro_sub);
+        drop(ro_lease);
+        drop(ro_buf);
+
+        // 2. Re-carving the exact same slab address as `ReadWrite` (D2H) must enforce `Unwritten`
+        //    on reads before a filling GPU write and pass after the filling write.
+        let rw_buf = Arc::new(PinnedBuffer::carve(DeviceId(0), 1024).expect("rw carve"));
+        assert_eq!(rw_buf.address(), ro_addr, "slab must reuse freed offset");
+        let rw_lease = rw_buf.lease();
+
+        let unwritten_err = trace::try_issue(
+            stream_raw,
+            Range::Address(ro_addr),
+            (false, false),
+            false,
+            rw_lease.trace_id(),
+        )
+        .expect_err("unwritten read of ReadWrite PinnedBuffer must refuse Unwritten");
+        assert!(
+            matches!(
+                unwritten_err,
+                Error::Ledger(DeviceRuleError {
+                    op: "issue",
+                    rule: Rule::Unwritten,
+                })
+            ),
+            "expected Rule::Unwritten, got {unwritten_err:?}"
+        );
+
+        trace::try_issue(
+            stream_raw,
+            Range::Address(ro_addr),
+            (true, true),
+            false,
+            rw_lease.trace_id(),
+        )
+        .expect("filling GPU write to ReadWrite PinnedBuffer must pass");
+        trace::try_issue(
+            stream_raw,
+            Range::Address(ro_addr),
+            (false, false),
+            false,
+            rw_lease.trace_id(),
+        )
+        .expect("read after filling GPU write must pass");
+
+        let point2 = trace::try_record(stream_raw).expect("record rw point");
+        trace::try_observe(point2).expect("observe rw point");
+        drop(rw_lease);
+        drop(rw_buf);
+
+        // Verify unmap after dropping all leases left zero pending refusals.
+        trace::try_record(stream_raw).expect("clean unmap leaves zero pending refusals");
+        drop(guard);
+        drop(reservation.take_slab());
+    }
+
+    #[test]
+    fn pinned_read_only_staging_and_reuse_under_live_device_ledger() {
+        let exe = std::env::current_exe().expect("current test binary");
+        let status = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "memory::pinned::tests::pinned_read_only_live_device_ledger_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(crate::ledger::ENV, "1")
+            .env("HLSE_TEST_PINNED_RO_LEDGER_CHILD", "1")
+            .status()
+            .expect("spawn pinned_read_only live ledger child");
+        assert!(
+            status.success(),
+            "pinned_read_only_live_device_ledger_child failed: {status}"
+        );
     }
 }

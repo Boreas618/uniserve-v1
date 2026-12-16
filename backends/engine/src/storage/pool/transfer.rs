@@ -48,12 +48,10 @@ impl KvStorage {
         };
         self.reclaim_work()?;
 
-        // The memory trace states each non-alias move as a read of its source and a write of its
-        // target on the batch's stream.
-        for ((from, to), &(_, _, _, _, alias)) in moves.iter().zip(&translated) {
-            if alias {
-                continue;
-            }
+        // The memory trace states each move (including zero-copy alias repoints) as a read of its
+        // source and a filling write of its target on the batch's stream so `DeviceModel` enforces
+        // ordering on `from` and tracks `to` as initialized.
+        for (from, to) in moves {
             platform::trace::try_issue(
                 stream.raw(),
                 self.traced_arena(from),

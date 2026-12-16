@@ -123,7 +123,7 @@ impl KvStorage {
         }
         let tokens = rows.tokens();
         let mut seen_blocks: HashSet<(u32, u8, u32)> = HashSet::new();
-        let mut seen_pages: HashSet<u64> = HashSet::new();
+        let mut seen_pages: HashSet<(u32, u64)> = HashSet::new();
         let mut issue_ops: Vec<platform::trace::IssueOp> = Vec::new();
 
         for call in &rows.calls {
@@ -163,7 +163,7 @@ impl KvStorage {
                 let writable = tables.writable(call.slot, class, block);
                 for page in tables.pages(call.slot, class, block) {
                     let range = self.traced_arena(page);
-                    seen_pages.insert(page.offset);
+                    seen_pages.insert((page.arena, page.offset));
                     if writable {
                         issue_ops.push(platform::trace::IssueOp {
                             range,
@@ -194,7 +194,7 @@ impl KvStorage {
                     }
                     for page in pages {
                         let range = self.traced_arena(page);
-                        seen_pages.insert(page.offset);
+                        seen_pages.insert((page.arena, page.offset));
                         issue_ops.push(platform::trace::IssueOp {
                             range,
                             write: true,
@@ -216,7 +216,7 @@ impl KvStorage {
             if let Some(pending) = self.trace.take_pending_reads(call.slot, class) {
                 issue_ops.reserve(pending.len());
                 for page in pending {
-                    if seen_pages.insert(page.offset) {
+                    if seen_pages.insert((page.arena, page.offset)) {
                         issue_ops.push(platform::trace::IssueOp {
                             range: self.traced_arena(&page),
                             write: false,

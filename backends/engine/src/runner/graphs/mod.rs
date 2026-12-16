@@ -2280,7 +2280,7 @@ impl Graphs {
         }
         let buf = match reused {
             Some(held) => held,
-            None => Arc::new(platform::PinnedBuffer::carve(
+            None => Arc::new(platform::PinnedBuffer::carve_read_only(
                 cuda.stream.device(),
                 staging_bytes,
             )?),
@@ -2333,19 +2333,12 @@ impl Graphs {
         markers: Option<Arc<crate::profiling::markers::Markers>>,
         stream_owner: Option<Arc<update::StreamGuard>>,
     ) -> Cuda {
-        // The graphs' recordings give back their leases only after their last replay (`ops`),
-        // so the trace's lease of the region returns behind the graphs' stream.
-        let lease = platform::trace::TraceId::grant(platform::trace::Range::Address(
-            region.ptr().address(),
-        ))
-        .behind(stream.clone());
         Cuda {
             launching,
             stream,
             replays_on,
             markers,
             stream_owner,
-            lease,
             region,
             done: CudaEvent::new(EventFlags::default()),
             planning: RefCell::new(None),

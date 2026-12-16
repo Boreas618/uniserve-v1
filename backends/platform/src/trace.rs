@@ -759,8 +759,11 @@ pub fn try_entry_batch(stream: usize, arena: u64, entries: &[EntryWrite]) -> cra
 }
 
 /// Records and checks one table-reading forward step (`issue ... tables=1`) on `stream` over
-/// `range`, holding traced `lease` (`0` for none).
-pub fn try_step(stream: usize, range: Range, lease: u64) -> crate::Result<()> {
+/// `region`, holding `region`'s own traced lease.
+pub fn try_step(stream: &crate::Stream, region: &crate::Lease) -> crate::Result<()> {
+    let stream_raw = stream.raw();
+    let range = Range::Address(region.raw_address());
+    let lease = region.trace_id();
     let batch = BATCH.with(Cell::get);
     let op = IssueOp {
         range,
@@ -772,7 +775,7 @@ pub fn try_step(stream: usize, range: Range, lease: u64) -> crate::Result<()> {
     apply_model(
         "issue",
         |line| {
-            let _ = write!(line, " s={stream:#x}");
+            let _ = write!(line, " s={stream_raw:#x}");
             match batch {
                 Some((rank, number)) => {
                     let _ = write!(line, " rank={rank} batch={number}");
@@ -786,7 +789,7 @@ pub fn try_step(stream: usize, range: Range, lease: u64) -> crate::Result<()> {
                 let _ = write!(line, " lease={lease}");
             }
         },
-        |ledger, ranges| ledger.issue(ranges, stream, batch, op, true),
+        |ledger, ranges| ledger.issue(ranges, stream_raw, batch, op, true),
     )
 }
 
@@ -1259,25 +1262,19 @@ fn unmapped(range: Range, dropped: bool) {
     }
 }
 
-/// A traced lease handle for a directly addressed range's mapping, returned to the trace/ledger
-/// when dropped: what a holder of work over the range keeps for as long as that work may run.
-pub struct TraceId {
+/// A traced lease handle bound inside a [`crate::Lease`], returned to the trace/ledger strictly
+/// before the lease's backing owner drops and unmaps its mapping.
+pub(crate) struct TraceId {
     id: u64,
-    /// The stream the holder's work runs on, for a trace lease returned only once the device
-    /// passed that work ([`TraceId::behind`]).
-    behind: Option<crate::Stream>,
 }
 
 impl TraceId {
     /// Takes a trace lease of `range` (no-op id 0 when neither trace nor ledger is active).
-    pub fn grant(range: Range) -> Self {
+    pub(crate) fn grant(range: Range) -> Self {
         let process = process();
         let (file_active, run_ledger) = process.begin_device_op();
         if !(file_active && file_wants("grant")) && !run_ledger {
-            return Self {
-                id: 0,
-                behind: None,
-            };
+            return Self { id: 0 };
         }
         let id = fresh();
         apply_model_infallible(
@@ -1287,23 +1284,11 @@ impl TraceId {
             },
             |ledger, ranges| ledger.grant(ranges, id, range),
         );
-        Self { id, behind: None }
-    }
-
-    /// Returns this trace lease, when dropped, only once the device passed everything issued on
-    /// `stream` by then: a point recorded there at the drop is observed on the reclaimer before
-    /// the return is stated, as a captured graph's recording returns the leases of the memory it
-    /// addresses only after its last replay.
-    pub fn behind(self, stream: crate::Stream) -> Self {
-        let mut lease = self;
-        if lease.id != 0 {
-            lease.behind = Some(stream);
-        }
-        lease
+        Self { id }
     }
 
     /// The lease's number, which a use holding it states (0 in an untraced process).
-    pub fn id(&self) -> u64 {
+    pub(crate) fn id(&self) -> u64 {
         self.id
     }
 }
@@ -1320,29 +1305,10 @@ fn return_trace_lease(id: u64) {
 
 impl Drop for TraceId {
     fn drop(&mut self) {
-        if self.id == 0 {
+        if self.id == 0 || crate::reclaim::discarding() {
             return;
         }
-        let id = self.id;
-        let Some(stream) = self.behind.take() else {
-            return return_trace_lease(id);
-        };
-        let Ok(point) = crate::Point::record_blocking(&stream) else {
-            // A stream that takes no record never passes the holder's work: the lease stays out.
-            return;
-        };
-        // Park behind `point` via non-blocking reclaimer polling (`reclaim::park`) so the single
-        // reclaimer thread never CPU-spins or head-of-line blocks unrelated drops; if `point`
-        // faults, `reclaim::park` quarantines this holder so the lease is never returned.
-        struct ReturnLeaseOnDrop(u64);
-        impl Drop for ReturnLeaseOnDrop {
-            fn drop(&mut self) {
-                if !crate::reclaim::discarding() {
-                    return_trace_lease(self.0);
-                }
-            }
-        }
-        crate::reclaim::park(vec![point], ReturnLeaseOnDrop(id));
+        return_trace_lease(self.id);
     }
 }
 

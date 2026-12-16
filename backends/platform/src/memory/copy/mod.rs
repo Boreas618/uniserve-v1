@@ -173,7 +173,7 @@ pub fn copy_from_host<A: Access>(
     stream: &Stream,
 ) -> Result<Event<Recording>> {
     copy_from_host_staged(to, from, stream, |bytes| {
-        crate::PinnedBuffer::new(background, stream.device(), bytes)
+        crate::PinnedBuffer::read_only(background, stream.device(), bytes)
     })
 }
 
@@ -191,7 +191,7 @@ pub fn copy_from_host_reserved<A: Access>(
     stream: &Stream,
 ) -> Result<Event<Recording>> {
     copy_from_host_staged(to, from, stream, |bytes| {
-        crate::PinnedBuffer::carve(stream.device(), bytes)
+        crate::PinnedBuffer::carve_read_only(stream.device(), bytes)
     })
 }
 

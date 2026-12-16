@@ -375,7 +375,7 @@ impl SmCopier {
                 std::mem::size_of::<SmCopyDesc>()
             )));
         }
-        let host_ring = Arc::new(PinnedBuffer::new(background, device, ring_bytes)?);
+        let host_ring = Arc::new(PinnedBuffer::read_only(background, device, ring_bytes)?);
         Ok(Self {
             device,
             kernel,

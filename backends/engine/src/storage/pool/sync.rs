@@ -97,11 +97,19 @@ pub(crate) fn scan_dtype_non_finite(bytes: &[u8], dtype: DType) -> (usize, Optio
 #[derive(Default)]
 pub(super) struct ApplyScratch {
     entries: Vec<TableEntry>,
+    /// Untranslated `(arena, raw_offset)` table entries mirrored into [`super::trace::TraceState`]
+    /// when `platform::trace::wants("issue")` is active so `Range::Page` offsets match
+    /// `PageTable::pages` and `move_pages`/`copy_states` in dual-arena mode.
+    trace_entries: Vec<TableEntry>,
     resets: Vec<(u8, usize)>,
     raised: Vec<(u8, usize)>,
     cleared_rw: Vec<(u64, u64)>,
     cleared_ro: Vec<(u64, u64)>,
+    /// Raw `(arena, offset)` pages explicitly cleared by `fill_u8(0)` in mixed/hybrid arenas.
     cleared_pages: Vec<Page>,
+    /// Raw `(arena, offset)` pages initialized by segment creation zeroing (`!clears` or
+    /// overwritten classes) or external Transfer Server writes (`entry.imported`).
+    filled_pages: Vec<Page>,
     byte_runs: Vec<(u64, u64)>,
     index_runs: Vec<(u8, usize, usize)>,
 }
@@ -110,11 +118,13 @@ impl ApplyScratch {
     /// Clears all scratch vectors while retaining their heap capacities.
     fn clear(&mut self) {
         self.entries.clear();
+        self.trace_entries.clear();
         self.resets.clear();
         self.raised.clear();
         self.cleared_rw.clear();
         self.cleared_ro.clear();
         self.cleared_pages.clear();
+        self.filled_pages.clear();
         self.byte_runs.clear();
         self.index_runs.clear();
     }
@@ -135,8 +145,8 @@ pub(crate) struct PreparedTableSync {
     reset_scales: Vec<Lease>,
     raised_flags: Vec<Lease>,
     in_flight_guard: Option<InFlightWorkGuard>,
-    trace_places: Vec<platform::trace::Range>,
-    trace_fills: Vec<platform::trace::IssueOp>,
+    pub(super) trace_places: Vec<platform::trace::Range>,
+    pub(super) trace_fills: Vec<platform::trace::IssueOp>,
     trace_entries: Option<(u64, Vec<platform::trace::EntryWrite>)>,
     table_writes: Option<PreparedTableWrites>,
 }
@@ -180,6 +190,8 @@ impl PreparedTableSync {
             // Drop records the event and hands lease/guard retirement to `cuda-reclaim-pa`,
             // matching `KvStorage::retain_work` without holding `Mutex<KvStorage>`.
             drop(filled.record()?);
+        } else if !self.trace_fills.is_empty() {
+            platform::trace::try_issue_batch(stream.raw(), &self.trace_fills)?;
         }
 
         if let Some((base, entries)) = self.trace_entries
@@ -298,8 +310,8 @@ impl KvStorage {
             if usize::from(entry.class) >= classes {
                 continue;
             }
-            let page = match entry.pages {
-                [] => None,
+            let (raw_page, page) = match entry.pages {
+                [] => (None, None),
                 [single] => {
                     if self.arena.is_dual() && entry.writable && arena_ro == Some(single.arena) {
                         return Err(Error::Invalid(format!(
@@ -309,11 +321,14 @@ impl KvStorage {
                         )));
                     }
                     let translated = self.arena.translate_page(single, arena_rw, arena_ro)?;
-                    Some(Page {
-                        arena: single.arena,
-                        offset: translated,
-                        bytes: single.bytes,
-                    })
+                    (
+                        Some(*single),
+                        Some(Page {
+                            arena: single.arena,
+                            offset: translated,
+                            bytes: single.bytes,
+                        }),
+                    )
                 }
                 many => {
                     return Err(Error::Invalid(format!(
@@ -327,41 +342,61 @@ impl KvStorage {
                 }
             };
 
-            if let Some(page) = page
+            if let (Some(raw_page), Some(page)) = (raw_page, page)
                 && (entry.imported || entry.reset)
-                && let layout::Class::Appended(appended) =
-                    &self.config.layout.classes[usize::from(entry.class)]
-                && let Some(per_page) = self.per_page.iter().find(|p| p.class == entry.class)
             {
-                let align = per_page.align;
-                if entry.imported {
-                    for layer in 0..appended.layers {
-                        let offset = appended.layer_offset(layer);
-                        scratch
-                            .raised
-                            .push((entry.class, ((page.offset + offset) / align) as usize));
-                    }
-                }
-                if entry.reset {
-                    for layer in 0..appended.layers {
-                        let offset = appended.layer_offset(layer);
-                        scratch
-                            .resets
-                            .push((entry.class, ((page.offset + offset) / align) as usize));
-                    }
-                    // The whole block is cleared: every page of it lies inside it.
-                    if clears {
-                        if self.arena.is_dual() && arena_ro == Some(page.arena) {
-                            scratch
-                                .cleared_ro
-                                .push((page.offset, page.offset + page.bytes));
-                        } else {
-                            scratch
-                                .cleared_rw
-                                .push((page.offset, page.offset + page.bytes));
+                match &self.config.layout.classes[usize::from(entry.class)] {
+                    layout::Class::Appended(appended) => {
+                        if let Some(per_page) =
+                            self.per_page.iter().find(|p| p.class == entry.class)
+                        {
+                            let align = per_page.align;
+                            if entry.imported {
+                                for layer in 0..appended.layers {
+                                    let offset = appended.layer_offset(layer);
+                                    scratch.raised.push((
+                                        entry.class,
+                                        ((page.offset + offset) / align) as usize,
+                                    ));
+                                }
+                                if trace_issues {
+                                    scratch.filled_pages.push(raw_page);
+                                }
+                            }
+                            if entry.reset {
+                                for layer in 0..appended.layers {
+                                    let offset = appended.layer_offset(layer);
+                                    scratch.resets.push((
+                                        entry.class,
+                                        ((page.offset + offset) / align) as usize,
+                                    ));
+                                }
+                                // The whole block is cleared: every page of it lies inside it.
+                                if clears {
+                                    if self.arena.is_dual() && arena_ro == Some(page.arena) {
+                                        scratch
+                                            .cleared_ro
+                                            .push((page.offset, page.offset + page.bytes));
+                                    } else {
+                                        scratch
+                                            .cleared_rw
+                                            .push((page.offset, page.offset + page.bytes));
+                                    }
+                                    if trace_places || trace_issues {
+                                        scratch.cleared_pages.push(raw_page);
+                                    }
+                                } else if trace_issues {
+                                    // Homogeneous single-dtype arenas zero every segment at
+                                    // creation/wake; witness initialization for `DeviceModel`
+                                    // without clearing on every placement.
+                                    scratch.filled_pages.push(raw_page);
+                                }
+                            }
                         }
-                        if trace_places || trace_issues {
-                            scratch.cleared_pages.push(page);
+                    }
+                    layout::Class::Overwritten(_) => {
+                        if trace_issues {
+                            scratch.filled_pages.push(raw_page);
                         }
                     }
                 }
@@ -388,6 +423,15 @@ impl KvStorage {
                 page,
                 writable: entry.writable,
             });
+            if trace_issues {
+                scratch.trace_entries.push(TableEntry {
+                    slot: entry.slot,
+                    class: entry.class,
+                    position: entry.position,
+                    page: raw_page,
+                    writable: entry.writable,
+                });
+            }
         }
 
         let mut cleared_rw = Vec::new();
@@ -395,18 +439,35 @@ impl KvStorage {
         let mut reset_flags = Vec::new();
         let mut reset_scales = Vec::new();
         let mut raised_flags = Vec::new();
-        let mut places = Vec::new();
-        let mut fills = Vec::new();
+        let places = if trace_places && !scratch.cleared_pages.is_empty() {
+            scratch
+                .cleared_pages
+                .iter()
+                .map(|page| self.traced_arena(page))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let fills = if trace_issues
+            && (!scratch.cleared_pages.is_empty() || !scratch.filled_pages.is_empty())
+        {
+            scratch
+                .cleared_pages
+                .iter()
+                .chain(&scratch.filled_pages)
+                .map(|page| platform::trace::IssueOp {
+                    range: self.traced_arena(page),
+                    write: true,
+                    fill: true,
+                    moved: false,
+                    lease: 0,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         if has_stream {
-            if trace_places && !scratch.cleared_pages.is_empty() {
-                places = scratch
-                    .cleared_pages
-                    .iter()
-                    .map(|page| self.traced_arena(page))
-                    .collect();
-            }
-
             if !scratch.cleared_rw.is_empty() {
                 byte_runs_into(&mut scratch.cleared_rw, &mut scratch.byte_runs);
                 cleared_rw.reserve(scratch.byte_runs.len());
@@ -420,19 +481,6 @@ impl KvStorage {
                 for &(start, end) in &scratch.byte_runs {
                     cleared_ro.push(self.arena.write_lease_at(start, end - start)?);
                 }
-            }
-            if trace_issues && !scratch.cleared_pages.is_empty() {
-                fills = scratch
-                    .cleared_pages
-                    .iter()
-                    .map(|page| platform::trace::IssueOp {
-                        range: self.traced_arena(page),
-                        write: true,
-                        fill: true,
-                        moved: false,
-                        lease: 0,
-                    })
-                    .collect();
             }
 
             if !scratch.resets.is_empty() {
@@ -463,7 +511,7 @@ impl KvStorage {
             .prepare_apply_entries(&scratch.entries, has_stream)?;
 
         if trace_issues {
-            for &entry in &scratch.entries {
+            for &entry in &scratch.trace_entries {
                 if self.per_page(entry.class).is_ok() {
                     self.trace.record_entry(entry);
                 }
