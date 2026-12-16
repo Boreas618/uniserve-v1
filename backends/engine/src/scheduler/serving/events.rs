@@ -2254,4 +2254,157 @@ mod tests {
             );
         }
     }
+
+    /// Regression test for constrained decoding under speculative decoding (`draft_tokens = 3`)
+    /// and pipelined execution (`call_window = 2`):
+    /// 1. Constrained requests wait (`holds`) for any in-flight sampling step to commit before
+    ///    launching the next step so `GrammarMatcher` advances before the next `ban_masks` is built.
+    /// 2. Constrained requests clamp decode/verify width to 1 token (`bound = 1`) even on a
+    ///    speculating group with only `"verify"` (`stride = 4`) captured, co-scheduling cleanly
+    ///    while unconstrained sibling requests continue running full `1 + drafts = 4` verify steps.
+    #[test]
+    fn constrained_request_clamps_speculative_verify_to_one_token_and_waits_for_in_flight_commit() {
+        use proto::request::{Event, FinishReason, RequestId, SamplingParams};
+
+        let (mut sched, mut pool, submitted, out_rx) = make_scheduler();
+        sched.policy.config.draft_tokens = 3;
+        sched.groups[0].capacity.call_window = 2;
+        sched.groups[0].capacity.eos_token_ids = vec![0];
+        sched.groups[0].capacity.functions.remove("decode");
+        sched.groups[0]
+            .capacity
+            .functions
+            .insert("verify".to_owned(), 16);
+        sched.groups[0].capacity.buckets = CapturedShapes::from(vec![
+            Shape::prefill(16, 64, StepMode::PREFILL_GREEDY),
+            Shape::prefill(16, 64, StepMode::PREFILL_OUTPUT),
+            Shape::verify(16, 64, true),
+            Shape::verify(16, 64, false),
+        ]);
+        sched.served_shapes = Scheduler::compute_served_shapes(&sched.groups);
+
+        let vocab = Arc::new(crate::grammar::VocabIndex::new(
+            vec![
+                b"<eos>".to_vec(),      // 0: EOS
+                b"{\"ok\":".to_vec(),   // 1
+                b" true}".to_vec(),     // 2
+                b" false}".to_vec(),    // 3
+                b" \"bad\"}".to_vec(),  // 4
+                b"plain text".to_vec(), // 5
+            ],
+            vec![0],
+        ));
+        sched.set_vocab_index(vocab);
+
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}},
+            "required": ["ok"],
+            "additionalProperties": false
+        });
+        let grammar = crate::grammar::compile_json_schema(&schema).unwrap();
+        let grammar_bytes = rmp_serde::to_vec(&grammar).unwrap();
+
+        let constrained_id = RequestId(801);
+        let mut constrained_req = test_generation_request(constrained_id, vec![5], 8);
+        constrained_req.sampling = SamplingParams {
+            temperature: 0.0,
+            grammar: Some(grammar_bytes),
+            ..Default::default()
+        };
+        sched.arrive(
+            proto::request::Request::Generation(Box::new(constrained_req)),
+            std::num::NonZeroU32::new(64).unwrap(),
+            false,
+            Vec::new(),
+        );
+
+        let is_banned =
+            |mask: &[u32], tok: u32| (mask[(tok / 32) as usize] & (1u32 << (tok % 32))) != 0;
+
+        // Step 0 (prefill) launches; while it is in flight (even with call_window = 2), the
+        // constrained request MUST NOT pipeline a second step with stale state S_0.
+        let b0 = step_until_batch(&mut sched, &mut pool, &submitted);
+        assert_eq!(b0.shape.mode, StepMode::PREFILL_OUTPUT);
+        assert!(!is_banned(&b0.columns.ban_masks[0], 1));
+        assert!(is_banned(&b0.columns.ban_masks[0], 2));
+        for _ in 0..4 {
+            answer_pool(&mut pool);
+            sched.step();
+            answer_pool(&mut pool);
+        }
+        assert!(
+            submitted.lock().unwrap().is_empty(),
+            "constrained request must hold while its sampling step is in flight (no stale-mask pipelining)"
+        );
+        sched.update(b0, Ok(ok_token_output(1)));
+
+        // Step 1 (verify on speculating group): clamped to 1 token (`query_offsets = [0, 1]`),
+        // with fresh S_1 mask banning token 1 (preventing `{"ok":{"ok":` repetition) and allowing
+        // only ` true}` (2) / ` false}` (3).
+        let b1 = step_until_batch(&mut sched, &mut pool, &submitted);
+        assert_eq!(b1.function.as_ref(), "verify");
+        assert_eq!(b1.shape.mode, StepMode::DECODE_SAMPLED);
+        assert_eq!(
+            b1.columns.rows.query_offsets,
+            vec![0, 1],
+            "constrained row in speculative verify batch must clamp to 1 token (bound = 1)"
+        );
+        assert!(is_banned(&b1.columns.ban_masks[0], 0));
+        assert!(is_banned(&b1.columns.ban_masks[0], 1));
+        assert!(!is_banned(&b1.columns.ban_masks[0], 2));
+        assert!(!is_banned(&b1.columns.ban_masks[0], 3));
+        sched.update(b1, Ok(ok_token_output(2)));
+
+        // Step 2 (verify): still clamped to 1 token, grammar now accepting -> only EOS (0) unbanned.
+        let b2 = step_until_batch(&mut sched, &mut pool, &submitted);
+        assert_eq!(b2.function.as_ref(), "verify");
+        assert_eq!(b2.columns.rows.query_offsets, vec![0, 1]);
+        assert!(!is_banned(&b2.columns.ban_masks[0], 0));
+        assert!(is_banned(&b2.columns.ban_masks[0], 2));
+        sched.update(b2, Ok(ok_token_output(0)));
+
+        // Verify exact emitted sequence [1, 2] + EOS (zero repeated tokens).
+        let mut emitted = Vec::new();
+        let mut finish = None;
+        while let Ok(out) = out_rx.try_recv() {
+            if let crate::scheduler::Output::Events(events) = out {
+                for (req_id, ev) in events {
+                    if req_id != constrained_id {
+                        continue;
+                    }
+                    match ev {
+                        Event::TextToken { id: tok, .. } => emitted.push(tok),
+                        Event::Finished {
+                            reason,
+                            completion_tokens,
+                            ..
+                        } => finish = Some((reason, completion_tokens)),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert_eq!(emitted, vec![1, 2]);
+        assert_eq!(finish, Some((FinishReason::Eos, 3)));
+
+        // Unconstrained request on the exact same speculating scheduler still runs full 4-token verify!
+        let plain_id = RequestId(802);
+        let plain_req = test_generation_request(plain_id, vec![5], 8);
+        sched.arrive(
+            proto::request::Request::Generation(Box::new(plain_req)),
+            std::num::NonZeroU32::new(64).unwrap(),
+            false,
+            Vec::new(),
+        );
+        let p0 = step_until_batch(&mut sched, &mut pool, &submitted);
+        sched.update(p0, Ok(ok_token_output(5)));
+        let p1 = step_until_batch(&mut sched, &mut pool, &submitted);
+        assert_eq!(p1.function.as_ref(), "verify");
+        assert_eq!(
+            p1.columns.rows.query_offsets,
+            vec![0, 4],
+            "unconstrained request on the same speculating scheduler must keep full 1+drafts=4 verify width"
+        );
+    }
 }

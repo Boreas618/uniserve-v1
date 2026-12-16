@@ -416,12 +416,16 @@ impl Scheduler {
         if forward.is_none() || view.in_flight == 0 || issued < view.prompt {
             return false;
         }
-        let several = entry
-            .input
-            .sampling
-            .bad_words_ids
-            .iter()
-            .any(|word| word.len() > 1);
+        // Multi-token `bad_words_ids` and stateful constrained-decoding grammars depend on the
+        // exact token committed by the previous step, so their next step waits until any in-flight
+        // sampling step lands and advances the state before computing the next ban mask.
+        let several = entry.grammar.is_some()
+            || entry
+                .input
+                .sampling
+                .bad_words_ids
+                .iter()
+                .any(|word| word.len() > 1);
         // Walk the request's actual in-flight steps in issue order, starting at `view.computed`.
         // Every step whose end reaches or passes `view.prompt` commits at least one token (the
         // chunk ending the prompt commits 1; every decode or variable-width verification step
@@ -492,7 +496,16 @@ impl Scheduler {
             return answer;
         }
         let issued = view.computed.saturating_add(view.in_flight);
+        let constrained = self
+            .requests
+            .get(&id)
+            .is_some_and(|entry| entry.grammar.is_some());
         let drafts = u32::try_from(self.policy.config.draft_tokens).unwrap_or(u32::MAX);
+        // Device-proposed speculative drafts are not visible on the host when staging a step's
+        // grammar ban mask, so constrained requests decode one token per step (`bound = 1`,
+        // co-scheduled inside the active `verify` or `decode` batch) rather than applying state
+        // S_0's ban mask across speculative draft positions.
+        let effective_drafts = if constrained { 0 } else { drafts };
         let count = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
         let waiting = Waiting {
             prompt: count(view.prompt),
@@ -502,7 +515,7 @@ impl Scheduler {
             uncomputed: if issued < view.prompt {
                 count(view.prompt - issued)
             } else {
-                1 + drafts
+                1 + effective_drafts
             },
             media: None,
         };
@@ -596,7 +609,11 @@ impl Scheduler {
             } else if issued < view.prompt {
                 capacity.ingest_function()
             } else {
-                let width = positions.unwrap_or(if drafts > 0 { 1 + drafts } else { 1 });
+                let width = positions.unwrap_or(if effective_drafts > 0 {
+                    1 + effective_drafts
+                } else {
+                    1
+                });
                 progress_for(width)
             }
         };
@@ -606,9 +623,16 @@ impl Scheduler {
             // one of the group's own batch functions.
             Some(Some(forward)) => {
                 let named = forward.function();
-                let positions = if resumed { 1 } else { forward.positions() };
+                let clamp_single = constrained && issued >= view.prompt;
+                let positions = if resumed || clamp_single {
+                    1
+                } else {
+                    forward.positions()
+                };
                 let function = if resumed {
                     step(Some(1))?
+                } else if clamp_single {
+                    progress_for(1)?
                 } else if capacity.is_ingest(named) || capacity.is_progress(named) {
                     named
                 } else {
@@ -621,8 +645,8 @@ impl Scheduler {
                 Some((step(None)?.to_owned(), count(view.prompt - issued)))
             }
             None => {
-                let verifies = drafts > 0 && capacity.verify_function().is_some();
-                let width = if verifies { 1 + drafts } else { 1 };
+                let verifies = effective_drafts > 0 && capacity.verify_function().is_some();
+                let width = if verifies { 1 + effective_drafts } else { 1 };
                 Some((step(Some(width))?.to_owned(), width))
             }
         };

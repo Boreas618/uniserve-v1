@@ -916,7 +916,18 @@ fn write_logits_columns(
         parameters.extend_from_slice(stated);
         biased.push(columns.biased.get(row).copied().unwrap_or(false));
         banned.push(columns.banned.get(row).cloned().unwrap_or_default());
-        ban_masks.push(columns.ban_masks.get(row).cloned().unwrap_or_default());
+        let row_ban_mask = columns.ban_masks.get(row).cloned().unwrap_or_default();
+        // A single-state grammar ban mask is valid only for position 0 (`logit % stride == 0`)
+        // of a row; applying state S_0's mask to trailing speculative positions `1..stride`
+        // forces repeated S_0 tokens and corrupts structured outputs.
+        if stride > 1 && logit % stride > 0 && !row_ban_mask.is_empty() {
+            return Err(Error::Invariant(format!(
+                "row {row} carries a single-state grammar ban mask across multi-token strided \
+                 logit {logit} (stride {stride}, span {})",
+                spans[row].1
+            )));
+        }
+        ban_masks.push(row_ban_mask);
     }
     {
         let encoded = layout.slice_mut::<f32>(block, Column::Parameters, logits * width)?;
@@ -1350,6 +1361,41 @@ mod tests {
         assert_eq!(
             read(&layout, &mut block, Column::Progress, PROGRESS_FIELDS),
             [16, 0, 0, 1, 0, u32::MAX]
+        );
+    }
+
+    /// A strided verification batch (`stride = 4`) accepts a constrained row clamped to 1 token
+    /// (`span = 1`) alongside an unconstrained 4-token speculative row, applying the grammar ban
+    /// mask solely to position 0 of the constrained row; any multi-token strided row carrying a
+    /// single-state grammar ban mask is explicitly refused with `Error::Invariant`.
+    #[test]
+    fn strided_verify_accepts_single_token_grammar_row_and_refuses_multi_token_mask() {
+        let bucket = Bucket::step("verify", crate::batch::StepMode::DECODE_SAMPLED, 2, 8);
+        let layout = Layout::of([&bucket]).unwrap();
+        let mut block = vec![0; layout.bytes() as usize];
+
+        // Row 0: constrained 1-token row with grammar mask; Row 1: unconstrained 4-token row.
+        let mut mixed = progress(&[1, 4]);
+        mixed.ban_masks = vec![vec![0b1010_0101], Vec::new()];
+        let staged = fill((&layout, 16, 32, BOUND), &mixed, &bucket, &mut block)
+            .expect("bound=1 constrained row co-schedules cleanly inside stride=4 verify batch");
+        assert_eq!(staged, vec![0b1010_0101]);
+        let adj = read(&layout, &mut block, Column::Adjustments, 16);
+        // Logit 0 (row 0, pos 0) uses ban mask 0; logits 1..3 (inactive tail of row 0) and
+        // logits 4..7 (unconstrained row 1) carry NO_SLOT.
+        assert_eq!(adj[1], 0);
+        for logit in 1..8 {
+            assert_eq!(adj[2 * logit + 1], NO_SLOT, "logit {logit}");
+        }
+
+        // Invalid: 4-token row carrying a single-state grammar ban mask must fail loudly.
+        let mut bad = progress(&[4, 4]);
+        bad.ban_masks = vec![vec![0b1010_0101], Vec::new()];
+        let err = fill((&layout, 16, 32, BOUND), &bad, &bucket, &mut block)
+            .expect_err("multi-token strided row with single-state ban mask must be refused");
+        assert!(
+            matches!(err, Error::Invariant(_)),
+            "expected Error::Invariant, got {err:?}"
         );
     }
 }
