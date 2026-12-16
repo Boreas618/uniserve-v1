@@ -180,9 +180,12 @@ fn function_flags(function: &str) -> u8 {
 // ---------------------------------------------------------------------------
 
 /// Largest default prefill token tier captured as a CUDA graph when
-/// `cuda_graph_config.prefill_token_sizes` is omitted. Larger prepared prefill tiers execute
-/// eagerly without multiplying graph pool memory while keeping scheduler token ceilings full.
-pub const DEFAULT_PREFILL_GRAPH_MAX_TOKENS: u32 = 512;
+/// `cuda_graph_config.prefill_token_sizes` is omitted. Every captured graph reuses the single
+/// shared `cuda.region` already sized for the widest prepared prefill tier (`8192`), so capturing
+/// through `4096` adds zero activation scratch while keeping `<= 4096`-token prefills off eager
+/// launch (and off per-layer host exchange barriers on expert unions). Larger prepared tiers
+/// (`8192`+) stay eager by default unless explicitly listed in `prefill_token_sizes`.
+pub const DEFAULT_PREFILL_GRAPH_MAX_TOKENS: u32 = 4096;
 
 /// Default decode/verification row sizes when `cuda_graph_config.decode_batch_sizes` is omitted,
 /// sized for `stride` tokens per row (`1` for plain decode, `drafts + 1` for speculative
@@ -232,9 +235,10 @@ pub fn default_decode_rows() -> Vec<u32> {
 }
 
 /// Default prefill token sizes prepared when `cuda_graph_config.prefill_token_sizes` is omitted:
-/// power-of-two ladder `[16..=8192]` matching the default batched-token budget. Hot tiers up to
-/// [`DEFAULT_PREFILL_GRAPH_MAX_TOKENS`] are captured as CUDA graphs by [`GraphRunner::warm_up`];
-/// larger compute-bound prefills execute eagerly rather than clamping the scheduler to 512 tokens.
+/// power-of-two ladder `[16..=8192]` matching the default batched-token budget. Tiers up to
+/// [`DEFAULT_PREFILL_GRAPH_MAX_TOKENS`] (`4096`) are captured as CUDA graphs by
+/// [`GraphRunner::warm_up`]; larger prepared prefills (`8192`+) execute eagerly rather than
+/// clamping the scheduler ceiling.
 pub fn default_prefill_tokens() -> Vec<u32> {
     (4..=13).map(|exp| 1u32 << exp).collect()
 }

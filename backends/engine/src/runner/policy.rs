@@ -742,11 +742,13 @@ mod tests {
         let decode_1 = Bucket::decode(1, true);
         let prefill_512 = Bucket::step("prefill", crate::batch::StepMode::PREFILL_GREEDY, 8, 512);
         let prefill_2048 = Bucket::step("prefill", crate::batch::StepMode::PREFILL_GREEDY, 8, 2048);
+        let prefill_4096 = Bucket::step("prefill", crate::batch::StepMode::PREFILL_GREEDY, 8, 4096);
         let prefill_8192 = Bucket::step("prefill", crate::batch::StepMode::PREFILL_GREEDY, 8, 8192);
         let buckets = [
             decode_1.clone(),
             prefill_512.clone(),
             prefill_2048.clone(),
+            prefill_4096.clone(),
             prefill_8192.clone(),
         ];
 
@@ -764,12 +766,16 @@ mod tests {
         assert!(policy.captures(&decode_1));
         assert!(policy.captures(&prefill_512));
         assert!(
-            !policy.captures(&prefill_2048),
-            "default omitted prefill tiers above 512 must stay eager"
+            policy.captures(&prefill_2048),
+            "default omitted prefill tiers up to 4096 must be captured for CUDA graph replay"
+        );
+        assert!(
+            policy.captures(&prefill_4096),
+            "default omitted prefill tiers up to 4096 must be captured for CUDA graph replay"
         );
         assert!(
             !policy.captures(&prefill_8192),
-            "default omitted prefill tiers above 512 must stay eager"
+            "default omitted prefill tiers above 4096 must stay eager"
         );
         assert!(
             policy.serves(&prefill_8192.shape()),
@@ -783,6 +789,11 @@ mod tests {
             Decision::Replay(shape(&prefill_512).unwrap())
         );
         let d4096 = policy.run("prefill", 4096, &requests, 21).unwrap();
-        assert_eq!(d4096.of("prefill", 21).unwrap(), Decision::Execute);
+        assert_eq!(
+            d4096.of("prefill", 21).unwrap(),
+            Decision::Replay(shape(&prefill_4096).unwrap())
+        );
+        let d6144 = policy.run("prefill", 6144, &requests, 22).unwrap();
+        assert_eq!(d6144.of("prefill", 22).unwrap(), Decision::Execute);
     }
 }

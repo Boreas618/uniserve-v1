@@ -85,10 +85,12 @@ pub const fn key_bf16(index_head_dim: usize) -> usize {
 }
 
 /// Byte budget for the full-context Level-1 indexer `scores` scratch buffer per chunk.
-/// Computes dynamic query chunk rows (`budget / (capacity * sizeof(u32))`) following vLLM's
-/// `dense_logits_rows` pattern so context scales to 1M+ without hardcoded context caps, while
-/// keeping decode batches up to BS=64 unchunked at 1M (`capacity = 1,048,576` -> 64 rows = 256 MiB).
-const INDEX_SCORES_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+/// Computes dynamic query chunk rows (`budget / (capacity * sizeof(u32))`) so context scales to
+/// 1M+ without hardcoded context caps, while keeping decode/verify batches up to 256 tokens/rank
+/// unchunked at 1M (`capacity = 1,048,576` -> 256 rows = 1 GiB, `524,288` -> 512 rows = 1 GiB,
+/// restoring single-chunk `Window #2` overlap on layer 20 for `c=64/128` verify and cutting
+/// `prefill/4096` full-context indexer launches 4x inside the existing MoE scratch peak).
+const INDEX_SCORES_BUDGET_BYTES: usize = 1024 * 1024 * 1024;
 
 /// Where one layer's window key and optional compressed source lie in the 16-plane layout.
 #[derive(Clone, Copy, Debug)]
@@ -1320,8 +1322,9 @@ impl Indexer {
         }
 
         // Full-context indexing (layers 2, 8, 14, and candidate-source layer 20): dynamically size
-        // the query chunk from `INDEX_SCORES_BUDGET_BYTES` so `scores` scratch stays <= 256 MiB
-        // across any context length (including 1M), while keeping decode batches unchunked.
+        // the query chunk from `INDEX_SCORES_BUDGET_BYTES` so `scores` scratch stays <= 1 GiB
+        // across any context length (including 1M), keeping decode/verify batches unchunked and
+        // cutting large-prefill chunk launches 4x.
         let score_row_bytes = source
             .capacity
             .saturating_mul(std::mem::size_of::<u32>())
