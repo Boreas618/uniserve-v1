@@ -7901,6 +7901,197 @@ fn alone_shortage_defers_while_unshared_ro_store_copy_drains() {
     );
 }
 
+/// Regression for 1P1D prefill-node `Cause::Size` refusals when `kv_ro` is transiently
+/// `DonorPinned` by an in-flight same-epoch P/D standing handoff lend (`drain = false`):
+/// 1. A cross-epoch `drain = true` standing lend or a lend on another worker group must NOT
+///    cause `dual_donor_releasing_for_group(0)` to return `true`.
+/// 2. A same-epoch P/D standing lend on group 0 (`drain = false, home = 0`) MUST defer an alone
+///    prefill request hitting `Shortage` on `kv_rw` with zero `Grow` spin until
+///    `Completion::Returned` arrives, which clears `donor_pinned(1)`, wakes `DeferShortage`, and
+///    automatically launches `Output::ExpandArena(kv_ro -> kv_rw)`.
+#[test]
+fn alone_shortage_defers_while_unshared_ro_handoff_standing_lend_drains() {
+    use storage::runtime::OwnerId;
+
+    const SEG_UNITS: u32 = 4;
+    let (mut sched, mut pool, out_rx, submitted) =
+        make_dual_host_tier_scheduler_capturing(SEG_UNITS);
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    // Mark `kv_ro` (arena 1) `DonorPinned` so `below_reach(0)` is `false`.
+    assert!(sched.expand_arena(0, PAGE));
+    let flight_id = out_rx
+        .try_iter()
+        .find_map(|out| match out {
+            crate::scheduler::Output::ExpandArena {
+                target: 0,
+                donor: 1,
+                flight_id,
+                ..
+            } => Some(flight_id),
+            _ => None,
+        })
+        .expect("RoToRw flight emitted");
+    sched.apply(Message::CancelExpand {
+        target: 0,
+        flight_id,
+        free_units: None,
+        donor_pinned: true,
+    });
+    sched.step();
+    assert!(sched.arenas.expand.donor_pinned(1));
+
+    // A cross-epoch `drain = true` lend or a lend on another group must NOT keep group 0 deferred.
+    let drain_owner = OwnerId(700);
+    let other_group_owner = OwnerId(701);
+    sched.handoff.standing.insert(
+        drain_owner,
+        crate::scheduler::handoff::StandingLend {
+            request: ProtoRequestId(700),
+            home: 0,
+            drain: true,
+            detaching: false,
+        },
+    );
+    sched.handoff.standing.insert(
+        other_group_owner,
+        crate::scheduler::handoff::StandingLend {
+            request: ProtoRequestId(701),
+            home: 1,
+            drain: false,
+            detaching: false,
+        },
+    );
+    assert!(
+        !sched.dual_donor_releasing_for_group(0),
+        "drain lends and other-group lends must not mark group 0 dual donor as transiently releasing"
+    );
+    sched.handoff.standing.remove(&drain_owner);
+    sched.handoff.standing.remove(&other_group_owner);
+
+    // Fill `kv_rw` (arena 0) and record an active same-epoch P/D standing handoff lend on group 0.
+    let held_rw: Vec<Page> = (0..u64::from(SEG_UNITS))
+        .map(|i| Page {
+            arena: 0,
+            offset: i * PAGE,
+            bytes: PAGE,
+        })
+        .collect();
+    push_completion(
+        &mut pool,
+        PoolRequestId(0),
+        Completion::Upcall {
+            question: 1,
+            migrate: false,
+            arena: Some(0),
+            demands: Vec::new(),
+            held: Some(held_rw),
+        },
+    );
+    sched.step();
+    let _ = drain_requests(&mut pool);
+
+    let handoff_owner = OwnerId(702);
+    sched.handoff.standing.insert(
+        handoff_owner,
+        crate::scheduler::handoff::StandingLend {
+            request: ProtoRequestId(702),
+            home: 0,
+            drain: false,
+            detaching: false,
+        },
+    );
+
+    let prompt: Vec<u32> = (1..=64).collect();
+    sched.apply(Message::AddRequest(
+        gen_request(1, prompt),
+        NonZeroU32::new(64).unwrap(),
+        Vec::new(),
+    ));
+    sched.step();
+    let mut saw_grow = false;
+    for _ in 0..4 {
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Attach { .. } => {
+                    push_completion(&mut pool, id, Completion::Attached { slot: 0 });
+                }
+                PoolRequest::Grow { .. } => {
+                    saw_grow = true;
+                    push_completion(
+                        &mut pool,
+                        id,
+                        Completion::Shortage {
+                            owner: None,
+                            rollback_pages: Vec::new(),
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+        sched.step();
+        if saw_grow {
+            break;
+        }
+    }
+    assert!(
+        saw_grow,
+        "admitted alone prompt must submit PoolRequest::Grow"
+    );
+    let _ = std::mem::take(&mut *submitted.lock().unwrap());
+    let _ = out_rx.try_iter().count();
+
+    assert!(
+        sched.serving.view(ProtoRequestId(1)).is_some(),
+        "alone prompt fitting dual reach must NOT be refused with Size while P/D standing lend drains"
+    );
+    assert!(
+        sched.serving.is_shortage_waiting(ProtoRequestId(1)),
+        "alone prompt must defer cleanly while same-epoch P/D standing lend holds kv_ro"
+    );
+    assert!(sched.group_room_pending(0));
+
+    let _ = drain_requests(&mut pool);
+    for _ in 0..5 {
+        sched.step();
+        assert!(sched.serving.is_shortage_waiting(ProtoRequestId(1)));
+        let reqs = drain_requests(&mut pool);
+        assert!(
+            !reqs
+                .iter()
+                .any(|(_, req)| matches!(req, PoolRequest::Grow { .. })),
+            "shortage-parked alone request must not spin Grow while P/D standing lend drains: {reqs:?}"
+        );
+    }
+
+    // Returning the P/D standing lend (`Completion::Returned`) clears `donor_pinned(1)`, wakes
+    // `DeferShortage`, and automatically starts `RoToRw` expansion.
+    push_completion(
+        &mut pool,
+        PoolRequestId(0),
+        Completion::Returned {
+            owner: handoff_owner,
+        },
+    );
+    sched.step();
+    assert!(!sched.arenas.expand.donor_pinned(1));
+    assert!(!sched.dual_donor_releasing_for_group(0));
+    assert!(!sched.serving.is_shortage_waiting(ProtoRequestId(1)));
+    assert!(sched.arenas.is_expanding(0));
+    assert!(
+        out_rx.try_iter().any(|out| matches!(
+            out,
+            crate::scheduler::Output::ExpandArena {
+                target: 0,
+                donor: 1,
+                ..
+            }
+        )),
+        "automatic wake after standing lend return must emit Output::ExpandArena(kv_ro -> kv_rw)"
+    );
+}
+
 /// Regression for `#982`: when a remote cross-host P/D `StandingLend` (`BufferPool::borrows`)
 /// pins `kv_ro`'s tail with zero local pages past the bound (`allocator.census_past == 0`),
 /// `CancelExpand { donor_pinned: true }` must keep `donor_pinned(ro) == true` even when unrelated

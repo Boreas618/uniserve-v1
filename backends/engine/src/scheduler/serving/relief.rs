@@ -1969,13 +1969,15 @@ impl Scheduler {
 
     /// Whether any unshared dual-arena immutable donor (`kv_ro`) on group `index` that sits above
     /// its single-segment floor is currently running a `BoundMode::Compact` shrink or is
-    /// `DonorPinned` while a transient `Store`/`Clone` copy reading it drains (whose completion
-    /// emits deterministic `DonorFreed` and `WakeShortage` wakeups).
+    /// `DonorPinned` while a transient `Store`/`Clone` copy or same-epoch P/D standing handoff
+    /// lend reading it drains (whose completion emits deterministic `DonorFreed` and
+    /// `WakeShortage` wakeups).
     ///
     /// Keeps `alone` shortage checks from prematurely refusing a request that fits in the dual
     /// arena's reach while a transient `kv_ro` pin is actively draining, without masking genuinely
-    /// pinned or minimum-floor donors (`outgrow[uncached]`) or matching unrelated `Reclaim` /
-    /// `hold_shrink` bounds or routine background `offer()` stores on an unpinned donor.
+    /// pinned or minimum-floor donors (`outgrow[uncached]`), cross-epoch drain lends (which could
+    /// AB-BA deadlock a successor waiting on this GPU), or unrelated `Reclaim` / `hold_shrink`
+    /// bounds or routine background `offer()` stores on an unpinned donor.
     pub(super) fn dual_donor_releasing_for_group(&self, index: usize) -> bool {
         let Some(group) = self.groups.get(index) else {
             return false;
@@ -1988,6 +1990,11 @@ impl Scheduler {
             .copied()
             .unwrap_or(0)
             > 0;
+        let has_handoff_lend = self
+            .handoff
+            .standing
+            .values()
+            .any(|lend| !lend.drain && lend.home == index);
         for &class in &self.arenas.contexts {
             let Some(&region) = group.regions(class).first() else {
                 continue;
@@ -2011,6 +2018,7 @@ impl Scheduler {
                 continue;
             }
             if store_bytes
+                || has_handoff_lend
                 || self
                     .tier
                     .store_copies
