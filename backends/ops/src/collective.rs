@@ -204,6 +204,10 @@ impl DeferredSymmetric {
         }
     }
 
+    pub(crate) fn into_parts(self) -> (SymmetricHeap, String, Reservation) {
+        (self.heap, self.name, self.reservation)
+    }
+
     /// Communicator team identifier of the heap this reservation targets.
     pub fn team_id(&self) -> usize {
         self.heap.team_id()

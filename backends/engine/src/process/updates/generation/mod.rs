@@ -914,6 +914,7 @@ fn remodel(
         .flatten()
         .all(|profiled| profiled.fits);
     if fits {
+        commit_profiled_symmetric(background, workers, &profiles)?;
         return Ok(Some(Plan::Model(models, profiles)));
     }
     tracing::info!(
@@ -1093,6 +1094,63 @@ pub(crate) fn profile(
             })
         },
     )
+}
+
+/// Commits every newly introduced or resized symmetric buffer recorded during [`profile`] across
+/// all ranks concurrently on background threads (off the serving worker threads), in canonical
+/// `(name, reservation)` order, before capture or eager execution of the new generation begins.
+fn commit_profiled_symmetric(
+    background: &Background,
+    workers: &[Arc<Worker>],
+    profiles: &[Vec<Option<Profiled>>],
+) -> Result<()> {
+    let per_worker: Vec<Vec<ops::collective::DeferredSymmetric>> = profiles
+        .iter()
+        .map(|worker_profiles| {
+            worker_profiles
+                .iter()
+                .flatten()
+                .flat_map(|profiled| {
+                    profiled
+                        .instances
+                        .0
+                        .graphs()
+                        .take_deferred_profile_symmetric()
+                })
+                .collect()
+        })
+        .collect();
+    if per_worker.iter().all(Vec::is_empty) {
+        return Ok(());
+    }
+    map_in_slot(
+        background,
+        workers.iter().zip(per_worker),
+        "committing hot-update symmetric buffers",
+        |background, rank, (worker, deferred)| {
+            if deferred.is_empty() {
+                return Ok(());
+            }
+            let context = worker
+                .device()
+                .map(platform::PrimaryContext::retain)
+                .transpose()
+                .with_context(|| {
+                    format!("retaining device context for worker {rank} symmetric commit")
+                })?;
+            let _current = context
+                .as_ref()
+                .map(platform::PrimaryContext::enter)
+                .transpose()
+                .with_context(|| {
+                    format!("entering device context for worker {rank} symmetric commit")
+                })?;
+            ops::collective::commit_symmetric(background, deferred).with_context(|| {
+                format!("committing hot-update symmetric buffers for worker {rank}")
+            })
+        },
+    )?;
+    Ok(())
 }
 
 /// One device's loaded module images, keyed by compile key.

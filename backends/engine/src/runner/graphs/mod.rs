@@ -1826,6 +1826,11 @@ impl Graphs {
         context.set_expert_load(self.preparing.expert_load());
         let (table, prints, copies, shadow) = self.meta_forward(&context, runner, bucket, true)?;
         let written = context.take_written_layouts();
+        // Retain symmetric buffer reservations recorded by this meta forward on `self.profile` so
+        // `commit_symmetric` (during generation preparation or `capture`) materializes any newly
+        // introduced or resized buffers even when `has_table_for` skips `profile_for`.
+        self.profile
+            .record_deferred_symmetric(context.take_deferred_symmetric());
         // The context ran this one forward: its peak is the bucket's.
         let reached = context.peak();
         self.keep_profile(

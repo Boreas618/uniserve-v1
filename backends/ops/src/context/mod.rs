@@ -653,6 +653,23 @@ impl Context {
         std::mem::take(&mut self.recorder().written_layouts)
     }
 
+    /// Merges symmetric buffer reservations recorded on another meta context into this context's
+    /// deferred set so a later [`Self::take_deferred_symmetric`] returns them in canonical order.
+    pub fn record_deferred_symmetric(
+        &self,
+        entries: impl IntoIterator<Item = crate::collective::DeferredSymmetric>,
+    ) {
+        let mut distributed = self.distributed();
+        for entry in entries {
+            let (heap, name, reservation) = entry.into_parts();
+            let team_id = heap.team_id();
+            distributed
+                .deferred_symmetric
+                .entry((name, reservation, team_id))
+                .or_insert(heap);
+        }
+    }
+
     /// Drains and returns the symmetric buffer reservations the forwards of this meta context
     /// recorded ([`crate::collective::symmetric`]), in canonical `(name, reservation)` order, for
     /// [`crate::collective::commit_symmetric`] to make.
