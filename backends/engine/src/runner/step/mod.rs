@@ -450,9 +450,18 @@ impl StepFlight {
 
     fn take_landed(
         &mut self,
-        id: crate::batch::BatchId,
+        batch: &ScheduleOutput,
     ) -> Option<Result<Event<Completed, BatchOutput>>> {
-        let pos = self.flights.iter().position(|(held, _)| *held == id)?;
+        // Expert-join batches carry the union round in `batch.id` (a separate namespace from
+        // scheduler `BatchId`s) and empty carrier batches never enter `self.flights`.
+        if batch.shape.is_expert_join() || (batch.requests.is_empty() && batch.columns.calls() == 0)
+        {
+            return None;
+        }
+        let pos = self
+            .flights
+            .iter()
+            .position(|(held, _)| *held == batch.id)?;
         let (_, landed) = self.flights.remove(pos)?;
         Some(lock(&landed.0).take().unwrap_or(Err(Error::State(
             "a step's settling turn came before its lander landed it",

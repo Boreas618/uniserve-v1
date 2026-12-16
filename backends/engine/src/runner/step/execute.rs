@@ -1464,7 +1464,12 @@ impl Runner for ModelRunner {
         batch: &ScheduleOutput,
         tables: &PageTable,
     ) -> Result<Event<Completed, BatchOutput>> {
-        if let Some(landed) = self.flight.take_landed(batch.id) {
+        // Expert-join batches carry the union round in `batch.id` rather than a scheduler
+        // `BatchId` and never enter `self.flight.flights`; route them straight to `join_step`.
+        if batch.shape.is_expert_join() {
+            return self.join_step(batch, Instant::now());
+        }
+        if let Some(landed) = self.flight.take_landed(batch) {
             return landed;
         }
         self.serve(batch, tables)
@@ -2371,5 +2376,54 @@ mod tests {
             },
         );
         assert!(too_large.is_err());
+    }
+
+    /// An `expert_join` carries the union round in `batch.id`, which can numerically equal an
+    /// in-flight real batch's scheduler `BatchId` (e.g. round 5 while `prefill` batch 5 is still
+    /// executing on the lander thread). `StepFlight::take_landed` must ignore `expert_join` and
+    /// empty carriers so they never steal an unlanded real batch's `StepFlight` entry.
+    #[test]
+    fn expert_join_round_matching_in_flight_batch_id_never_steals_step_flight() {
+        let mut flight = StepFlight::new(None);
+        let landed = Arc::new(Landed::default());
+        flight
+            .flights
+            .push_back((crate::batch::BatchId(5), Arc::clone(&landed)));
+
+        let mut real_prefill = dummy_batch(1, 1, "prefill");
+        real_prefill.id = crate::batch::BatchId(5);
+        real_prefill.shape = BatchShape::step("prefill", StepMode::PREFILL_GREEDY, 1, 1);
+
+        let expert_join_round_5 = ScheduleOutput {
+            id: crate::batch::BatchId(5),
+            group: storage::runtime::GroupId(0),
+            function: std::borrow::Cow::Borrowed("prefill"),
+            kernels: 1,
+            schedule: 1,
+            revision: 1,
+            copy_budget: 0,
+            shape: BatchShape::expert_join_as("prefill"),
+            requests: Vec::new(),
+            columns: Columns::default(),
+            media: Vec::new(),
+            new_slots: Vec::new(),
+        };
+
+        // While real prefill batch 5 is still unlanded on GPU, an expert_join for round 5 must
+        // not touch `StepFlight`.
+        assert!(flight.take_landed(&expert_join_round_5).is_none());
+        assert_eq!(flight.flights.len(), 1);
+
+        // Once the lander settles real prefill batch 5, `take_landed` returns its output cleanly.
+        let completed = Event::pending(BatchOutput::default(), Vec::new(), Vec::new())
+            .wait()
+            .unwrap();
+        *lock(&landed.0) = Some(Ok(completed));
+
+        let settled = flight
+            .take_landed(&real_prefill)
+            .expect("real prefill batch 5 must remain in StepFlight until its own settling turn");
+        assert!(settled.is_ok());
+        assert!(flight.flights.is_empty());
     }
 }
