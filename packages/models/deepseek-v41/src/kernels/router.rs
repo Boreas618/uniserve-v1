@@ -2,13 +2,15 @@
 //! `route_align` / split `route` + deterministic bitmask `align`), on the forward's stream or
 //! started beside it ([`start_router`]) concurrently with `SharedUpSwigluQuant`.
 
-use hlse::compute::{self, Arg, Grid, Source, Started};
+use hlse::compute::{self, Arg, Grid, Source, Started, collective};
 use hlse::kernel::{Kernel, Op, listed};
+use hlse::mesh::Axis;
 use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, register};
 
 use super::{
-    Grouping, ROUTER_COUNTERS, ROUTER_PARTIALS, ROUTER_RECORD_TOKENS, supports_tcgen05_sm10x,
+    Grouping, MEGA_MOE_MAX_TOKENS, MegaMoeInputOffsets, ROUTER_COUNTERS, ROUTER_PARTIALS,
+    ROUTER_RECORD_TOKENS, supports_tcgen05_sm10x,
 };
 
 /// Strongly-typed phase selector for [`RouterOverlap`] matching the native dispatch table in
@@ -34,6 +36,10 @@ pub enum RouterPhase {
     /// Main-stream `gate + route` writing unpacked `(ids, weights)` directly into
     /// `(routes, aligned)` for `DEP` (`collective::dispatch`) without an intermediate pack/unpack.
     IdsWeights = 8,
+    /// Main-stream `gate + route` writing `(i64 topk_idx, f32 topk_weights)` directly into
+    /// DeepGEMM MegaMoE's `sym.unicast` with `live` padding-row masking (unlocked past the 320-tok
+    /// bitmask align cap up to `ROUTER_PARTIALS / experts.next_multiple_of(128)`).
+    MegaStage = 9,
 }
 
 impl RouterPhase {
@@ -49,6 +55,7 @@ impl RouterPhase {
             6 => Ok(Self::RoutesOnly),
             7 => Ok(Self::RouteRecord),
             8 => Ok(Self::IdsWeights),
+            9 => Ok(Self::MegaStage),
             other => Err(Error::new(format!("unknown router_overlap phase {other}"))),
         }
     }
@@ -188,6 +195,10 @@ fn router_call(a: RouterOverlapArgs<'_>, phase: RouterPhase) -> Option<Vec<Arg<'
         Arg::from(block_count),
         Arg::from(grouping.tile),
         Arg::from(phase as usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
         Arg::from(a.scale),
     ])
 }
@@ -303,6 +314,109 @@ pub(crate) fn router_route_align_is_overlapped(
         && matches!(top, 3 | 6)
         && grouping.tile == 16
         && bias.dtype() == DType::F32)
+}
+
+/// Maximum tokens served by `RouterPhase::MegaStage` (`phase = 9`), matching `MEGA_MOE_MAX_TOKENS`
+/// (`8192`): `router_overlap_sm100.cu` automatically chunks `tokens` above
+/// `ROUTER_PARTIALS / experts.next_multiple_of(128)` so every rank in an `Axis::Experts` union
+/// issues the exact same collective count across decode, verify, and 4K/8K prefill.
+pub(crate) const fn router_mega_stage_max_tokens(experts: usize) -> usize {
+    if experts == 0 {
+        return 0;
+    }
+    MEGA_MOE_MAX_TOKENS
+}
+
+/// Whether `RouterPhase::MegaStage` (`phase = 9`) can compute gate + top-k routing and write
+/// `(i64 topk_idx, f32 topk_weights)` directly into DeepGEMM MegaMoE's `sym.unicast` buffer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn router_mega_stage_fits(
+    tokens: usize,
+    hidden: usize,
+    experts: usize,
+    top: usize,
+    first: usize,
+    held: usize,
+    x: &Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+) -> Result<bool> {
+    if tokens == 0
+        || tokens > router_mega_stage_max_tokens(experts)
+        || held == 0
+        || held > 512
+        || experts == 0
+        || experts > 512
+        || experts < top
+        || first + held > experts
+        || !matches!(top, 3 | 6)
+    {
+        return Ok(false);
+    }
+    let shape_ok = (tokens <= 8 && hidden == 5120 && matches!(experts, 128 | 384))
+        || (tokens > 8 && hidden >= 64 && hidden.is_multiple_of(64) && experts.is_multiple_of(8));
+    Ok(shape_ok
+        && supports_tcgen05_sm10x()?
+        && x.dtype() == DType::Bf16
+        && weight.dtype() == DType::Bf16
+        && bias.dtype() == DType::F32)
+}
+
+/// Launches `RouterPhase::MegaStage` (`phase = 9`): fused SM100 PDL gate + top-k writing
+/// `(i64 topk_idx, f32 topk_weights)` directly into `sym.unicast` with `live` padding-row masking.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_router_mega_stage(
+    x: &Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+    sym: &mut collective::Symmetric,
+    live: Option<&Tensor>,
+    offsets: MegaMoeInputOffsets,
+    first: usize,
+    held: usize,
+    top: usize,
+    scale: f32,
+) -> Result<()> {
+    let tokens = x.len();
+    let hidden = x.width();
+    let experts = weight.len();
+    if tokens == 0 || held == 0 {
+        return Ok(());
+    }
+    let (mut partials, mut counters) = router_scratch();
+    let live_arg = match live {
+        Some(t) => Arg::Read(t),
+        None => Arg::from(0usize),
+    };
+    let mut args = vec![
+        Arg::Read(x),
+        Arg::Read(weight),
+        Arg::Read(bias),
+        Arg::from(0usize), // logits (unused; m <= 8 uses partials)
+        Arg::from(0usize), // routes (unused; phase=9 writes into sym_unicast)
+        Arg::from(0usize), // aligned (unused; offsets into sym_unicast passed below)
+        Arg::Write(&mut partials),
+        Arg::Write(&mut counters),
+        Arg::from(tokens),
+        Arg::from(hidden),
+        Arg::from(experts),
+        Arg::from(top),
+        Arg::from(first),
+        Arg::from(held),
+        Arg::from(0usize),
+        Arg::from(-2i64),
+        Arg::from(16usize),
+        Arg::from(RouterPhase::MegaStage as usize),
+        Arg::Write(&mut sym.unicast),
+        live_arg,
+        Arg::from(offsets.input_topk_idx_bytes),
+        Arg::from(offsets.input_topk_weights_bytes),
+        Arg::from(scale),
+    ];
+    let module = compute::module(ROUTER_OVERLAP_SM100, &[])?;
+    collective::launch(Axis::Experts, &module, Grid::linear(1), &mut args)?;
+    drop((partials, counters));
+    Ok(())
 }
 
 pub(super) fn register() {

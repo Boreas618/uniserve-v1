@@ -2,7 +2,7 @@
 
 use std::cell::{OnceCell, RefCell};
 
-use hlse::compute::Started;
+use hlse::compute::{Started, collective};
 use hlse::context::AxisRange;
 use layers::nn::{Embedding, RmsNorm, distribution, sample};
 use layers::ops::{Accept, AcceptArgs, KEYS, KvWrite, KvWriteArgs, VALUES};
@@ -14,7 +14,10 @@ use crate::config::Config;
 use crate::dspark::{Captures, Dspark, ProposeStep};
 use crate::engram::{Engram, EngramPlan, Hashing, exchange_engram_lookups};
 use crate::hyper::{Connection, HcMixes, NormQuant, Streams};
-use crate::kernels::{ENGRAM_LATE_LEAD, capability_at_least};
+use crate::kernels::{
+    ENGRAM_LATE_LEAD, MEGA_MOE_STAGED_ACTS, MEGA_MOE_STAGED_TOPK, MegaMoeInputOffsets,
+    capability_at_least,
+};
 use crate::linear::{BlockScaled, Head};
 use crate::moe::Experts;
 
@@ -111,12 +114,14 @@ impl StreamCarry {
 }
 
 /// Output of [`Block::forward_attn`] handed to [`Block::forward_ffn`]: the post-attention residual
-/// streams and the normalized/quantized FFN input.
+/// streams and the normalized/quantized FFN input (or pre-staged MegaMoE symmetric buffer when
+/// `hc_post_reduce_norm_quant` wrote activations/scales directly into `sym.unicast`).
 struct AttnOut {
     h_mid: Tensor,
     x: Tensor,
     x_codes: Tensor,
     x_scales: Tensor,
+    mega_staged: Option<(collective::Symmetric, MegaMoeInputOffsets)>,
 }
 
 /// Optional Engram input for a block: already collected from the symmetric mailbox, pre-exchanged
@@ -196,24 +201,60 @@ impl Block {
             true,
         )?;
         drop(inp);
-        let (h_mid, x, x_codes, x_scales) = if self.attn.reduces() {
-            streams.all_reduce_write_and_read_norm_quant(
+        let (h_mid, x, x_codes, x_scales, mega_staged) = if self.attn.reduces() {
+            let (h_mid, x, x_codes, x_scales) = streams.all_reduce_write_and_read_norm_quant(
                 f,
                 h_in,
                 &attn_spread,
                 &self.ffn_norm,
                 false,
                 false,
-            )?
+            )?;
+            (h_mid, x, x_codes, x_scales, None)
         } else {
-            streams.write_and_read_norm_quant_opts(
-                &f.into_rows()?,
-                h_in,
-                &attn_spread,
-                &self.ffn_norm,
-                false,
-                false,
-            )?
+            let rows = f.into_rows()?;
+            let staged = if self.ffn.is_mega_moe() {
+                if let Some((mut sym, offsets)) =
+                    self.ffn.mega_moe_staging(h_in.len(), h_in.width())?
+                {
+                    let live = hlse::compute::live_rows()?;
+                    let live_opt = live.is_bound().then_some(&live);
+                    let res = streams.write_and_read_norm_stage_mega(
+                        &rows,
+                        h_in,
+                        &attn_spread,
+                        &self.ffn_norm,
+                        &mut sym,
+                        live_opt,
+                        offsets,
+                    )?;
+                    drop(live);
+                    res.map(|(h_mid, x)| (h_mid, x, sym, offsets))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((h_mid, x, sym, offsets)) = staged {
+                (
+                    h_mid,
+                    x,
+                    Tensor::unbound(),
+                    Tensor::unbound(),
+                    Some((sym, offsets)),
+                )
+            } else {
+                let (h_mid, x, x_codes, x_scales) = streams.write_and_read_norm_quant_opts(
+                    &rows,
+                    h_in,
+                    &attn_spread,
+                    &self.ffn_norm,
+                    false,
+                    false,
+                )?;
+                (h_mid, x, x_codes, x_scales, None)
+            }
         };
         drop((engram_h, attn_spread));
         Ok(AttnOut {
@@ -221,6 +262,7 @@ impl Block {
             x,
             x_codes,
             x_scales,
+            mega_staged,
         })
     }
 
@@ -236,14 +278,31 @@ impl Block {
             x,
             x_codes,
             x_scales,
+            mega_staged,
         } = attn;
         let mut ffn_spread = streams.spread(&self.ffn_connection, &h_mid)?;
         let ffn_started = streams.start_spread(&self.ffn_connection, &h_mid, &mut ffn_spread)?;
-        let f = self
-            .ffn
-            .forward_quantized_local(&x, &x_codes, &x_scales, move || {
-                ffn_started.map_or(Ok(()), Started::wait)
-            })?;
+        let f = if let Some((mut sym, offsets)) = mega_staged {
+            let live = hlse::compute::live_rows()?;
+            let topk_staged = self.ffn.try_stage_mega_routes(
+                &x,
+                &mut sym,
+                offsets,
+                live.is_bound().then_some(&live),
+            )?;
+            drop(live);
+            let staged_flags =
+                MEGA_MOE_STAGED_ACTS | if topk_staged { MEGA_MOE_STAGED_TOPK } else { 0 };
+            self.ffn
+                .forward_mega_staged(&x, None, None, sym, staged_flags, move || {
+                    ffn_started.map_or(Ok(()), Started::wait)
+                })?
+        } else {
+            self.ffn
+                .forward_quantized_local(&x, &x_codes, &x_scales, move || {
+                    ffn_started.map_or(Ok(()), Started::wait)
+                })?
+        };
         drop((x, x_codes, x_scales));
         match tail {
             BlockTail::NextNormQuant {

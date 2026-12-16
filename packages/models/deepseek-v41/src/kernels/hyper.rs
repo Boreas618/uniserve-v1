@@ -15,8 +15,8 @@ use super::{
     LAMPORT_DATA_IN_BYTES, LAMPORT_DATA_SLOT_BYTES, LAMPORT_EMPTY, LAMPORT_FLAG_INPUT_F32,
     LAMPORT_FLAG_SKIP_PUBLISH, LAMPORT_FLAG_SWIZZLE_SCALES, LAMPORT_MAX_ROUTES,
     LAMPORT_RINGS_BYTES, LAMPORT_RINGS_LOCAL_BYTES, LAMPORT_ROW_WIDTH, LAMPORT_TWO_SHOT_BYTES,
-    LAMPORT_TWO_SHOT_LOCAL_BYTES, Param, capability_at_least, device_sms, launch,
-    supports_tcgen05_sm10x, warps,
+    LAMPORT_TWO_SHOT_LOCAL_BYTES, MegaMoeInputOffsets, Param, capability_at_least, device_sms,
+    launch, supports_tcgen05_sm10x, warps,
 };
 
 /// The Lamport rings' symmetric buffer name (layout constants in `super`).
@@ -671,6 +671,28 @@ operator! {
     }
 }
 
+/// Selects the 1-wave Blackwell `hc_post_reduce_norm_quant*` kernel and optional cluster size:
+/// - `tokens <= sms`: `Cluster=4` (160 thr/CTA, 6 CTAs/SM -> up to `4*sms <= 6*sms` CTAs).
+/// - `tokens * 2 <= 3 * sms`: `Cluster=2` (320 thr/CTA, 3 CTAs/SM -> up to `3*sms` CTAs = 1 wave).
+/// - `tokens <= 3 * sms`: contiguous zero-hole 2-pass `hc_post_reduce_norm_quant_sm100`
+///   (320 thr/CTA, 3 CTAs/SM -> up to `3*sms` = 444 tokens on GB200 in 1 wave).
+/// - `tokens > 3 * sms`: 1-CTA/token streaming kernel (160 thr/CTA, 6 CTAs/SM -> 1 wave up to
+///   `6 * sms` tokens without 2-wave cluster gang-scheduling stalls).
+pub(crate) fn hc_post_reduce_norm_quant_tier(
+    tokens: usize,
+    sms: usize,
+) -> (&'static str, Option<usize>) {
+    if tokens <= sms {
+        ("hc_post_reduce_norm_quant_cluster_sm100", Some(4))
+    } else if tokens * 2 <= 3 * sms {
+        ("hc_post_reduce_norm_quant_cluster_sm100", Some(2))
+    } else if tokens <= 3 * sms {
+        ("hc_post_reduce_norm_quant_sm100", None)
+    } else {
+        ("hc_post_reduce_norm_quant_stream_sm100", None)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn launch_hc_post_reduce_norm_quant(
     f: &Tensor,
@@ -704,33 +726,14 @@ fn launch_hc_post_reduce_norm_quant(
             )));
         }
     }
-    // Partition `dim = 5120` across a `cluster in {2, 4}` CTA cluster on Blackwell so every
-    // warp executes a single contiguous 512B pass with zero stride holes and zero SMEM staging
-    // while staying inside a single resident SM wave:
-    // - `tokens <= sms`: `Cluster=4` (160 thr/CTA, 6 CTAs/SM -> up to 4*sms <= 6*sms CTAs).
-    // - `tokens * 2 <= 3 * sms`: `Cluster=2` (320 thr/CTA, 3 CTAs/SM -> up to 3*sms CTAs = 1 wave).
-    // - Above `3 * sms / 2`: 1-CTA/token streaming kernel (160 thr/CTA, 6 CTAs/SM -> 1 wave up to
-    //   `6 * sms` tokens without 2-wave cluster gang-scheduling stalls).
     let sms = device_sms()?;
-    let cluster = if tokens <= sms {
-        Some(4usize)
-    } else if tokens * 2 <= 3 * sms {
-        Some(2usize)
-    } else {
-        None
-    };
+    let (kernel, cluster) = hc_post_reduce_norm_quant_tier(tokens, sms);
     let mut fields = vec![
-        (
-            "kernel",
-            Value::Text(if cluster.is_some() {
-                "hc_post_reduce_norm_quant_cluster_sm100"
-            } else {
-                "hc_post_reduce_norm_quant_stream_sm100"
-            }),
-        ),
+        ("kernel", Value::Text(kernel)),
         ("swizzle_scales", Value::Bool(swizzle_scales)),
         ("skip_x_out", Value::Bool(skip_x_out)),
         ("add_f32", Value::Bool(has_add)),
+        ("mega_stage", Value::Bool(false)),
     ];
     if let Some(c) = cluster {
         fields.push(("cluster", Value::from(c)));
@@ -753,6 +756,65 @@ fn launch_hc_post_reduce_norm_quant(
     ]);
     let grid = Grid::linear(tokens * cluster.unwrap_or(1));
     compute::launch(&module, grid, &mut args)
+}
+
+/// Fused `hc_post + hc_reduce + rms_norm + quantize` writing quantized MXFP8 activations, row-major
+/// UE8M0 scales, and UTCCP-swizzled `shared_l1_sf` directly into DeepGEMM MegaMoE's symmetric
+/// `sym.unicast` buffer with `live` padding-row masking (eliminating temporary `codes`/`scales`
+/// tensors and `mega_moe_stage_inputs` activation copies).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_hc_post_reduce_norm_stage_mega(
+    f: &Tensor,
+    residual: &Tensor,
+    weights: &Tensor,
+    gamma: &Tensor,
+    eps: f32,
+    h_out: &mut Tensor,
+    x_out: &mut Tensor,
+    sym: &mut collective::Symmetric,
+    live: Option<&Tensor>,
+    offsets: MegaMoeInputOffsets,
+) -> Result<()> {
+    let tokens = f.len();
+    if tokens == 0 {
+        return Ok(());
+    }
+    let sms = device_sms()?;
+    let (kernel, cluster) = hc_post_reduce_norm_quant_tier(tokens, sms);
+    let mut fields = vec![
+        ("kernel", Value::Text(kernel)),
+        ("swizzle_scales", Value::Bool(false)),
+        ("skip_x_out", Value::Bool(false)),
+        ("add_f32", Value::Bool(false)),
+        ("mega_stage", Value::Bool(true)),
+    ];
+    if let Some(c) = cluster {
+        fields.push(("cluster", Value::from(c)));
+    }
+    let module = compute::module(HC_ROPE_QUANT_SM100, &fields)?;
+    let live_arg = match live {
+        Some(t) => Arg::Read(t),
+        None => Arg::from(0usize),
+    };
+    let mut args = vec![
+        Arg::Read(f),
+        Arg::Read(residual),
+        Arg::Read(weights),
+        Arg::Read(gamma),
+        Arg::Write(h_out),
+        Arg::Write(x_out),
+        Arg::Write(&mut sym.unicast),
+        live_arg,
+        Arg::from(offsets.input_token_bytes),
+        Arg::from(offsets.input_sf_bytes),
+        Arg::from(offsets.shared_l1_sf_bytes),
+        Arg::from(offsets.shared_sf_tokens),
+        Arg::from(offsets.block_m),
+        Arg::from(offsets.sf_block_m),
+        Arg::from(eps),
+    ];
+    let grid = Grid::linear(tokens * cluster.unwrap_or(1));
+    collective::launch(Axis::Experts, &module, grid, &mut args)
 }
 
 struct HcPostReduceNormQuantKernel;
@@ -1442,10 +1504,10 @@ pub(crate) fn narrow_spread_split(tokens: usize, width: usize) -> Result<(usize,
 }
 
 /// Maximum tokens served by the auxiliary-stream hyper-connection spread (`hc_mix_bt16_sm100`
-/// and `hc_mix_weights_warp_sm100`): covers decode and 4-token speculative verify batches up to
-/// 80 concurrent requests (`320` tokens = 20 token tiles of 16, keeping the FP32 weight matrix
-/// L2-resident while aux CTAs finish ahead of the join).
-pub(crate) const SPREAD_OVERLAP_MAX_TOKENS: usize = 320;
+/// and `hc_mix_weights_warp_sm100`): covers decode and `K=5` speculative verify batches up to
+/// `c=256+` DEP4 (`512` tokens = 32 token tiles of 16 -> `<= 64` CTAs `<= sms / 2`, keeping exact
+/// FP32 precision and finishing behind Attention/MegaMoE without main-stream cliffs).
+pub(crate) const SPREAD_OVERLAP_MAX_TOKENS: usize = 512;
 
 /// Whether `tokens` rows of `x` take the non-TMEM auxiliary-stream spread: Blackwell, four
 /// hyper-connection streams (24 mixes), a hidden width of whole 128-channel runs, and at most

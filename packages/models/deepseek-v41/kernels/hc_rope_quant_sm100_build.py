@@ -108,6 +108,7 @@ def compile(request):
         )
         skip_x_out = 1 if bool(request.fields.get("skip_x_out", False)) else 0
         add_f32 = 1 if bool(request.fields.get("add_f32", False)) else 0
+        mega_stage = 1 if bool(request.fields.get("mega_stage", False)) else 0
         unit = cuda.Unit(
             source=source,
             standard="c++20",
@@ -116,6 +117,7 @@ def compile(request):
                 "HLSE_SWIZZLE_SCALES": swizzle_scales,
                 "HLSE_SKIP_X_OUT": skip_x_out,
                 "HLSE_ADD_F32": add_f32,
+                "HLSE_MEGA_STAGE": mega_stage,
             },
         )
         signature = {"f_ptr": "*bf16"}
@@ -128,11 +130,30 @@ def compile(request):
                 "gamma_ptr": "*bf16",
                 "h_out_ptr": "*bf16",
                 "x_out_ptr": "*bf16",
-                "codes_ptr": "*fp8e4nv",
-                "scales_ptr": "*u8",
-                "eps": "fp32",
             }
         )
+        if mega_stage:
+            signature.update(
+                {
+                    "sym_unicast": "*u8",
+                    "live_ptr": "*u32",
+                    "input_token_bytes": "i64",
+                    "input_sf_bytes": "i64",
+                    "shared_l1_sf_bytes": "i64",
+                    "shared_sf_tokens": "i64",
+                    "block_m": "i64",
+                    "sf_block_m": "i64",
+                    "eps": "fp32",
+                }
+            )
+        else:
+            signature.update(
+                {
+                    "codes_ptr": "*fp8e4nv",
+                    "scales_ptr": "*u8",
+                    "eps": "fp32",
+                }
+            )
         cuda.cubin(
             request,
             unit,
@@ -152,6 +173,7 @@ def compile(request):
         )
         skip_x_out = 1 if bool(request.fields.get("skip_x_out", False)) else 0
         add_f32 = 1 if bool(request.fields.get("add_f32", False)) else 0
+        mega_stage = 1 if bool(request.fields.get("mega_stage", False)) else 0
         unit = cuda.Unit(
             source=source,
             standard="c++20",
@@ -161,6 +183,7 @@ def compile(request):
                 "HLSE_SWIZZLE_SCALES": swizzle_scales,
                 "HLSE_SKIP_X_OUT": skip_x_out,
                 "HLSE_ADD_F32": add_f32,
+                "HLSE_MEGA_STAGE": mega_stage,
             },
         )
         signature = {"f_ptr": "*bf16"}
@@ -173,11 +196,30 @@ def compile(request):
                 "gamma_ptr": "*bf16",
                 "h_out_ptr": "*bf16",
                 "x_out_ptr": "*bf16",
-                "codes_ptr": "*fp8e4nv",
-                "scales_ptr": "*u8",
-                "eps": "fp32",
             }
         )
+        if mega_stage:
+            signature.update(
+                {
+                    "sym_unicast": "*u8",
+                    "live_ptr": "*u32",
+                    "input_token_bytes": "i64",
+                    "input_sf_bytes": "i64",
+                    "shared_l1_sf_bytes": "i64",
+                    "shared_sf_tokens": "i64",
+                    "block_m": "i64",
+                    "sf_block_m": "i64",
+                    "eps": "fp32",
+                }
+            )
+        else:
+            signature.update(
+                {
+                    "codes_ptr": "*fp8e4nv",
+                    "scales_ptr": "*u8",
+                    "eps": "fp32",
+                }
+            )
         cuda.cubin(
             request,
             unit,
@@ -198,6 +240,7 @@ def compile(request):
         )
         skip_x_out = 1 if bool(request.fields.get("skip_x_out", False)) else 0
         add_f32 = 1 if bool(request.fields.get("add_f32", False)) else 0
+        mega_stage = 1 if bool(request.fields.get("mega_stage", False)) else 0
         unit = cuda.Unit(
             source=source,
             standard="c++20",
@@ -206,6 +249,7 @@ def compile(request):
                 "HLSE_SWIZZLE_SCALES": swizzle_scales,
                 "HLSE_SKIP_X_OUT": skip_x_out,
                 "HLSE_ADD_F32": add_f32,
+                "HLSE_MEGA_STAGE": mega_stage,
             },
         )
         signature = {"f_ptr": "*bf16"}
@@ -218,11 +262,30 @@ def compile(request):
                 "gamma_ptr": "*bf16",
                 "h_out_ptr": "*bf16",
                 "x_out_ptr": "*bf16",
-                "codes_ptr": "*fp8e4nv",
-                "scales_ptr": "*u8",
-                "eps": "fp32",
             }
         )
+        if mega_stage:
+            signature.update(
+                {
+                    "sym_unicast": "*u8",
+                    "live_ptr": "*u32",
+                    "input_token_bytes": "i64",
+                    "input_sf_bytes": "i64",
+                    "shared_l1_sf_bytes": "i64",
+                    "shared_sf_tokens": "i64",
+                    "block_m": "i64",
+                    "sf_block_m": "i64",
+                    "eps": "fp32",
+                }
+            )
+        else:
+            signature.update(
+                {
+                    "codes_ptr": "*fp8e4nv",
+                    "scales_ptr": "*u8",
+                    "eps": "fp32",
+                }
+            )
         cuda.cubin(
             request,
             unit,

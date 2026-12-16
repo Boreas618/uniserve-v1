@@ -654,18 +654,38 @@ mod tests {
             ROUTED_MAX_EXPERTS
         );
 
-        // High-concurrency 4-token speculative verify overlap caps uniformly cover up to c80
-        // (`320` tokens = `10 * 32` router bitmask words = `5 * 64` SharedDown M-tiles).
+        // High-concurrency speculative verify overlap caps: router bitmask align and shared-expert
+        // overlap cover up to c80 (`320` tokens); auxiliary `hc_spread` overlap extends to `512`
+        // tokens (32 tiles of 16 -> `<= 64` CTAs `<= sms / 2`) to eliminate the `c=192` main-stream
+        // spread cliff without changing FP32 precision.
         const {
             assert!(ENGRAM_SHARDED_MAX_ROWS == 320);
             assert!(ENGRAM_SHARDED_MAX_ROWS >= ENGRAM_FUSED_WKV_MAX_ROWS);
-            assert!(hyper::SPREAD_OVERLAP_MAX_TOKENS == 320);
+            assert!(hyper::SPREAD_OVERLAP_MAX_TOKENS == 512);
             assert!(router::ROUTER_ROUTE_ALIGN_MAX_TOKENS == 320);
+            assert!(router::router_mega_stage_max_tokens(384) == MEGA_MOE_MAX_TOKENS);
+            assert!(router::router_mega_stage_max_tokens(128) == MEGA_MOE_MAX_TOKENS);
             assert!(shared::SHARED_DOWN_OVERLAP_MAX_TOKENS == 320);
             assert!(shared::SHARED_DOWN_OVERLAP_MAX_TOKENS == 5 * SHARED_OVERLAP_TCGEN05_BM);
             assert!(moe::SHARED_UP_DSMEM_MAX_ROWS == 320);
             assert!(BLOCK_LINEAR_MAX_ROWS == 512);
         }
+        assert_eq!(
+            hyper::hc_post_reduce_norm_quant_tier(148, 148),
+            ("hc_post_reduce_norm_quant_cluster_sm100", Some(4))
+        );
+        assert_eq!(
+            hyper::hc_post_reduce_norm_quant_tier(222, 148),
+            ("hc_post_reduce_norm_quant_cluster_sm100", Some(2))
+        );
+        assert_eq!(
+            hyper::hc_post_reduce_norm_quant_tier(384, 148),
+            ("hc_post_reduce_norm_quant_sm100", None)
+        );
+        assert_eq!(
+            hyper::hc_post_reduce_norm_quant_tier(512, 148),
+            ("hc_post_reduce_norm_quant_stream_sm100", None)
+        );
         let router_overlap = include_str!("../../kernels/router_overlap_sm100.cu");
         assert_eq!(
             eval_cuda_expr(cuda_constexpr_rhs(router_overlap, "kMaxAlignWords")) * 32,

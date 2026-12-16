@@ -13,7 +13,7 @@
 //! Shares [`HyperStreams`] and [`SinkhornConfig`] with [`layers::nn`] while dispatching
 //! DeepSeek-V4.1's custom Blackwell `sm_100a` fused Sinkhorn/RMSNorm/MXFP8 kernels.
 
-use hlse::compute::Started;
+use hlse::compute::{Started, collective};
 use layers::nn::{Embedding, HyperStreams, RmsNorm, SinkhornConfig};
 use layers::ops::{AllReduce, AllReduceArgs};
 use layers::prelude::*;
@@ -26,7 +26,9 @@ use crate::kernels::{
     HcPostArgs, HcPostReduceNormQuant, HcPostReduceNormQuantArgs, HcReduce, HcReduceArgs,
     HcReduceNormQuant, HcReduceNormQuantArgs, LamportAllGatherI32, LamportAllGatherI32Args,
     LamportAllReduce, LamportAllReduceArgs, LamportReduceArgmax, LamportReduceArgmaxArgs,
-    lamport_hc_fits, launch_add_bf16_f32, narrow_spread_split, spread_is_overlapped, start_hc_mix,
+    MEGA_MOE_MAX_TOKENS, MegaMoeInputOffsets, capability_at_least, lamport_hc_fits,
+    launch_add_bf16_f32, launch_hc_post_reduce_norm_stage_mega, narrow_spread_split,
+    spread_is_overlapped, start_hc_mix,
 };
 use crate::linear::quantize;
 
@@ -470,6 +472,57 @@ impl Streams {
         let (x_out, codes, scales) =
             self.read_norm_quant_opts(&h_out, Some(spread), norm, skip_x_out, swizzle_scales)?;
         Ok((h_out, x_out, codes, scales))
+    }
+
+    /// Fused `hc_post + hc_reduce + rms_norm + quantize` writing FP8 activations, row-major UE8M0
+    /// scales, and UTCCP-swizzled `shared_l1_sf` directly into DeepGEMM MegaMoE's symmetric
+    /// `sym.unicast` buffer with `live` padding-row masking. Returns `Ok(None)` when the fused
+    /// Blackwell `sm_100a` kernel preconditions do not hold so the caller falls back cleanly to
+    /// [`Self::write_and_read_norm_quant_opts`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_and_read_norm_stage_mega(
+        &self,
+        f: &Tensor,
+        h: &Tensor,
+        spread: &HcMixes,
+        norm: &RmsNorm,
+        sym: &mut collective::Symmetric,
+        live: Option<&Tensor>,
+        offsets: MegaMoeInputOffsets,
+    ) -> Result<Option<(Tensor, Tensor)>> {
+        let (tokens, width) = (h.len(), h.width());
+        if tokens == 0
+            || tokens > MEGA_MOE_MAX_TOKENS
+            || self.config.streams.streams != 4
+            || width != 5120
+            || !matches!(f.dtype(), DType::Bf16 | DType::F32)
+            || h.dtype() != DType::Bf16
+            || norm.weight().dtype() != DType::Bf16
+            || !capability_at_least(10, 0)?
+        {
+            return Ok(None);
+        }
+        let cast_f = if f.dtype() == DType::F32 {
+            Some(f.to_dtype(DType::Bf16)?)
+        } else {
+            None
+        };
+        let f_bf16 = cast_f.as_ref().unwrap_or(f);
+        let mut h_out = h.like();
+        let mut x_out = Tensor::temporary(&[tokens, width], DType::Bf16);
+        launch_hc_post_reduce_norm_stage_mega(
+            f_bf16,
+            h,
+            &spread.weights,
+            norm.weight(),
+            norm.eps(),
+            &mut h_out,
+            &mut x_out,
+            sym,
+            live,
+            offsets,
+        )?;
+        Ok(Some((h_out, x_out)))
     }
 
     /// Fused `AllReduce + hc_post + hc_reduce + rms_norm + quantize` over a rank-local sublayer

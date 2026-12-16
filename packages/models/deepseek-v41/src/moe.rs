@@ -34,11 +34,12 @@ use crate::kernels::{
     SharedUpSwigluQuant, SharedUpSwigluQuantArgs, SwigluQuant, SwigluQuantArgs,
     capability_at_least, device_sms, expert_down_joins_before, launch_add_bf16_f32,
     launch_align_dispatched, launch_combine_masked, launch_mega_moe, launch_pack_dispatched_routes,
-    launch_pack_quantize_dispatched, launch_remap_routes, launch_unpack_routes, mega_moe_buffer,
-    mega_moe_input_offsets, routed_record_len, router_is_overlapped, router_records,
-    router_route_align_is_overlapped, router_scratch, shared_down_is_overlapped,
-    shared_is_overlapped, start_router, start_shared_down, start_shared_expert,
-    supports_deep_gemm_mega_moe, supports_down_accum, supports_routed_experts, supports_sm100_moe,
+    launch_pack_quantize_dispatched, launch_remap_routes, launch_router_mega_stage,
+    launch_unpack_routes, mega_moe_buffer, mega_moe_input_offsets, routed_record_len,
+    router_is_overlapped, router_mega_stage_fits, router_records, router_route_align_is_overlapped,
+    router_scratch, shared_down_is_overlapped, shared_is_overlapped, start_router,
+    start_shared_down, start_shared_expert, supports_deep_gemm_mega_moe, supports_down_accum,
+    supports_routed_experts, supports_sm100_moe,
 };
 use crate::linear::{BlockScaled, quantize};
 
@@ -812,6 +813,55 @@ impl Experts {
         };
         let offsets = mega_moe_input_offsets(sym.ranks as usize, held, tokens, hidden, self.top);
         Ok(Some((sym, offsets)))
+    }
+
+    /// Computes local top-k routing and writes `(i64 topk_idx, f32 topk_weights)` directly into
+    /// DeepGEMM MegaMoE's `sym.unicast` buffer with `live` padding-row masking via
+    /// `RouterPhase::MegaStage` (`phase = 9`, unlocked up to
+    /// `ROUTER_PARTIALS / experts.next_multiple_of(128)` = `2730` tokens for 384 experts).
+    /// Returns `Ok(true)` when top-k metadata is fully staged so `forward_mega_staged` can set
+    /// `MEGA_MOE_STAGED_TOPK`, or `Ok(false)` to fall back to `route_ids_weights` +
+    /// `mega_moe_stage_topk_kernel`.
+    pub fn try_stage_mega_routes(
+        &self,
+        x: &Tensor,
+        sym: &mut collective::Symmetric,
+        offsets: MegaMoeInputOffsets,
+        live: Option<&Tensor>,
+    ) -> Result<bool> {
+        if !self.identity_slots {
+            return Ok(false);
+        }
+        let tokens = x.len();
+        let hidden = x.width();
+        let experts = self.gate.len();
+        let held = self.held.len();
+        if !router_mega_stage_fits(
+            tokens,
+            hidden,
+            experts,
+            self.top,
+            self.held.start,
+            held,
+            x,
+            &self.gate,
+            &self.bias,
+        )? {
+            return Ok(false);
+        }
+        launch_router_mega_stage(
+            x,
+            &self.gate,
+            &self.bias,
+            sym,
+            live,
+            offsets,
+            self.held.start,
+            held,
+            self.top,
+            self.scale,
+        )?;
+        Ok(true)
     }
 
     /// Executes a DeepGEMM MegaMoE layer whose inputs were already written directly into

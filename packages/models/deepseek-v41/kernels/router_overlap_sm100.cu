@@ -65,16 +65,20 @@ typedef struct hlse_router_overlap_call {
   int64_t capacity;       // i64
   int64_t block_count;    // i64
   int64_t block_m;        // i64
-  int64_t phase;          // i64 (0=started full, 2=sync, 3=started route, 4=tcgen05 gate, 5=started gate reduce, 6=sync without align)
-  float scale;            // fp32
+  int64_t phase;              // i64 (0=started full, 2=sync, 3=started route, 4=tcgen05 gate, 5=started gate reduce, 6=sync without align, 8=ids+weights, 9=mega stage into sym_unicast)
+  void* sym_unicast;          // *u8  MegaMoE symmetric unicast region (phase=9)
+  const uint32_t* live_ptr;   // *u32 optional [1] live token count (phase=9)
+  int64_t topk_idx_bytes;     // i64  byte offset into sym_unicast for i64 topk_idx (phase=9)
+  int64_t topk_weights_bytes; // i64  byte offset into sym_unicast for f32 topk_weights (phase=9)
+  float scale;                // fp32
   char error[512];
 } hlse_router_overlap_call;
 
-static_assert(offsetof(hlse_router_overlap_call, scale) == 144,
+static_assert(offsetof(hlse_router_overlap_call, scale) == 176,
               "scale offset must match router_overlap_build.py");
-static_assert(offsetof(hlse_router_overlap_call, error) == 148,
+static_assert(offsetof(hlse_router_overlap_call, error) == 180,
               "error offset must match router_overlap_build.py");
-static_assert(sizeof(hlse_router_overlap_call) == 664,
+static_assert(sizeof(hlse_router_overlap_call) == 696,
               "call struct size must match router_overlap_build.py");
 
 namespace {
@@ -4254,6 +4258,259 @@ DEFINE_ROUTE_ALIGN_REDUX_1W_E128(router_route_align_sk_redux_1w_e128_16t_t6_mw10
 DEFINE_ROUTE_ALIGN_REDUX_1W_E128(router_route_align_sk_redux_1w_e128_16t_t3_mw10, 3, 16, kMaxAlignWords)
 #undef DEFINE_ROUTE_ALIGN_REDUX_1W_E128
 
+// Compact (< 1 KiB SMEM, zero alignment bitmask) split-K reduce + top-k direct staging into
+// DeepGEMM MegaMoE's `input_topk_idx_buffer` (i64) and `input_topk_weights_buffer` (f32) with
+// `live_ptr` padding-row masking (`-1, 0.0f`), supporting arbitrary `tokens` up to
+// `kMaxPartialFloats / n_pad` (eliminating the `320`-token cliff and `mega_moe_stage_inputs`).
+__device__ __forceinline__ bool router_is_live_tok(
+    const uint32_t* __restrict__ live_ptr, int32_t tok, int32_t tokens) {
+  if (live_ptr == nullptr) return tok < tokens;
+  uint32_t raw_live = 0u;
+  asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(raw_live) : "l"(live_ptr) : "memory");
+  const uint32_t eff_live =
+      (raw_live < static_cast<uint32_t>(tokens)) ? raw_live : static_cast<uint32_t>(tokens);
+  return static_cast<uint32_t>(tok) < eff_live;
+}
+
+template <int kTop, int kTokPerCta, bool kE384>
+__device__ __forceinline__ void router_route_mega_sk_4w_impl(
+    const float* __restrict__ data_ptr,
+    const float* __restrict__ bias_ptr,
+    const uint32_t* __restrict__ live_ptr,
+    int64_t* __restrict__ dst_idx_ptr,
+    float* __restrict__ dst_weights_ptr,
+    int32_t tokens,
+    int32_t experts,
+    int32_t stride_n,
+    int32_t splits,
+    int32_t tok_base,
+    int32_t total_tokens,
+    float scale) {
+  constexpr int kCand = (kE384 ? 3 : 4) * kTop;
+  __shared__ uint32_t s_cand_val[kTokPerCta][kCand];
+  __shared__ int32_t s_cand_e[kTokPerCta][kCand];
+  __shared__ float s_cand_sc[kTokPerCta][kCand];
+
+  const int tid = threadIdx.x;
+  const int sub_tok = tid >> 7;
+  const int sub_tid = tid & 127;
+  const int sub_warp = sub_tid >> 5;
+  const int lane = tid & 31;
+  const int tok = static_cast<int>(blockIdx.x) * kTokPerCta + sub_tok;
+  const int e0 = sub_tid * 4;
+
+  const float4 bv = (e0 < experts)
+                        ? __ldg(reinterpret_cast<const float4*>(bias_ptr) + sub_tid)
+                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+  ROUTER_PDL_WAIT();
+
+  if (tok < tokens && (!kE384 || sub_warp < 3)) {
+    float sc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint32_t val[4] = {0u, 0u, 0u, 0u};
+    if (e0 < experts) {
+      const int64_t sp_stride = static_cast<int64_t>(tokens) * stride_n;
+      const float* row_base = data_ptr + static_cast<int64_t>(tok) * stride_n + e0;
+      const float4 sum = router_reduce_splits_f4(row_base, sp_stride, splits);
+      sc[0] = router_softplus_sqrt(sum.x);
+      sc[1] = router_softplus_sqrt(sum.y);
+      sc[2] = router_softplus_sqrt(sum.z);
+      sc[3] = router_softplus_sqrt(sum.w);
+      val[0] = f32_to_ordered_u32_nz(sc[0] + bv.x);
+      val[1] = f32_to_ordered_u32_nz(sc[1] + bv.y);
+      val[2] = f32_to_ordered_u32_nz(sc[2] + bv.z);
+      val[3] = f32_to_ordered_u32_nz(sc[3] + bv.w);
+    }
+#pragma unroll
+    for (int s = 0; s < kTop; ++s) {
+      const uint32_t lmax = max(max(val[0], val[1]), max(val[2], val[3]));
+      const uint32_t best = router_redux_max_u32(lmax);
+      const uint32_t wmask = __ballot_sync(0xFFFFFFFFu, lmax == best);
+      const int wl = __ffs(static_cast<int>(wmask)) - 1;
+      int32_t win_e = 0;
+      float win_sc = 0.0f;
+      if (lane == wl) {
+        if (val[0] == best)      { win_e = e0 + 0; win_sc = sc[0]; val[0] = 0u; }
+        else if (val[1] == best) { win_e = e0 + 1; win_sc = sc[1]; val[1] = 0u; }
+        else if (val[2] == best) { win_e = e0 + 2; win_sc = sc[2]; val[2] = 0u; }
+        else                     { win_e = e0 + 3; win_sc = sc[3]; val[3] = 0u; }
+      }
+      win_e = __shfl_sync(0xFFFFFFFFu, win_e, wl);
+      win_sc = __shfl_sync(0xFFFFFFFFu, win_sc, wl);
+      if (lane == s) {
+        s_cand_val[sub_tok][sub_warp * kTop + s] = best;
+        s_cand_e[sub_tok][sub_warp * kTop + s] = win_e;
+        s_cand_sc[sub_tok][sub_warp * kTop + s] = win_sc;
+      }
+    }
+  }
+  __syncthreads();
+
+  if (tok < tokens && sub_warp == 0) {
+    uint32_t my_val = (lane < kCand) ? s_cand_val[sub_tok][lane] : 0u;
+    int32_t my_ce = (lane < kCand) ? s_cand_e[sub_tok][lane] : 0;
+    float my_csc = (lane < kCand) ? s_cand_sc[sub_tok][lane] : 0.0f;
+    int32_t my_chosen = 0;
+    float my_sc = 0.0f;
+    float wsum = 0.0f;
+#pragma unroll
+    for (int s = 0; s < kTop; ++s) {
+      const uint32_t best = router_redux_max_u32(my_val);
+      const uint32_t wmask = __ballot_sync(0xFFFFFFFFu, my_val == best);
+      const int wl = __ffs(static_cast<int>(wmask)) - 1;
+      const int32_t we = __shfl_sync(0xFFFFFFFFu, my_ce, wl);
+      const float ws = __shfl_sync(0xFFFFFFFFu, my_csc, wl);
+      if (lane == wl) my_val = 0u;
+      if (lane == s) { my_chosen = we; my_sc = ws; }
+      wsum += ws;
+    }
+    if (lane < kTop) {
+      const bool is_live = router_is_live_tok(live_ptr, tok_base + tok, total_tokens);
+      const float inv_scale = scale / (wsum + 1e-20f);
+      const int64_t off = static_cast<int64_t>(tok) * kTop + lane;
+      dst_idx_ptr[off] = is_live ? static_cast<int64_t>(my_chosen) : -1ll;
+      dst_weights_ptr[off] = is_live ? (my_sc * inv_scale) : 0.0f;
+    }
+  }
+
+  __syncthreads();
+  ROUTER_PDL_RELEASE();
+}
+
+template <int kTop, int kTokPerCta>
+__device__ __forceinline__ void router_route_mega_sk_1w_e128_impl(
+    const float* __restrict__ data_ptr,
+    const float* __restrict__ bias_ptr,
+    const uint32_t* __restrict__ live_ptr,
+    int64_t* __restrict__ dst_idx_ptr,
+    float* __restrict__ dst_weights_ptr,
+    int32_t tokens,
+    int32_t experts,
+    int32_t stride_n,
+    int32_t splits,
+    int32_t tok_base,
+    int32_t total_tokens,
+    float scale) {
+  const int tid = threadIdx.x;
+  const int sub_tok = tid >> 5;
+  const int lane = tid & 31;
+  const int tok = static_cast<int>(blockIdx.x) * kTokPerCta + sub_tok;
+  const int e0 = lane * 4;
+
+  const float4 bv = (e0 < experts)
+                        ? __ldg(reinterpret_cast<const float4*>(bias_ptr) + lane)
+                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+  ROUTER_PDL_WAIT();
+
+  if (tok < tokens) {
+    float sc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint32_t val[4] = {0u, 0u, 0u, 0u};
+    if (e0 < experts) {
+      const int64_t sp_stride = static_cast<int64_t>(tokens) * stride_n;
+      const float* row_base = data_ptr + static_cast<int64_t>(tok) * stride_n + e0;
+      const float4 sum = router_reduce_splits_f4(row_base, sp_stride, splits);
+      sc[0] = router_softplus_sqrt(sum.x);
+      sc[1] = router_softplus_sqrt(sum.y);
+      sc[2] = router_softplus_sqrt(sum.z);
+      sc[3] = router_softplus_sqrt(sum.w);
+      val[0] = f32_to_ordered_u32_nz(sc[0] + bv.x);
+      val[1] = f32_to_ordered_u32_nz(sc[1] + bv.y);
+      val[2] = f32_to_ordered_u32_nz(sc[2] + bv.z);
+      val[3] = f32_to_ordered_u32_nz(sc[3] + bv.w);
+    }
+    int32_t my_chosen = 0;
+    float my_sc = 0.0f;
+    float wsum = 0.0f;
+#pragma unroll
+    for (int s = 0; s < kTop; ++s) {
+      const uint32_t lmax = max(max(val[0], val[1]), max(val[2], val[3]));
+      const uint32_t best = router_redux_max_u32(lmax);
+      const uint32_t wmask = __ballot_sync(0xFFFFFFFFu, lmax == best);
+      const int wl = __ffs(static_cast<int>(wmask)) - 1;
+      int32_t win_e = 0;
+      float win_sc = 0.0f;
+      if (lane == wl) {
+        if (val[0] == best)      { win_e = e0 + 0; win_sc = sc[0]; val[0] = 0u; }
+        else if (val[1] == best) { win_e = e0 + 1; win_sc = sc[1]; val[1] = 0u; }
+        else if (val[2] == best) { win_e = e0 + 2; win_sc = sc[2]; val[2] = 0u; }
+        else                     { win_e = e0 + 3; win_sc = sc[3]; val[3] = 0u; }
+      }
+      win_e = __shfl_sync(0xFFFFFFFFu, win_e, wl);
+      win_sc = __shfl_sync(0xFFFFFFFFu, win_sc, wl);
+      if (lane == s) {
+        my_chosen = win_e;
+        my_sc = win_sc;
+      }
+      wsum += win_sc;
+    }
+    if (lane < kTop) {
+      const bool is_live = router_is_live_tok(live_ptr, tok_base + tok, total_tokens);
+      const float inv_scale = scale / (wsum + 1e-20f);
+      const int64_t off = static_cast<int64_t>(tok) * kTop + lane;
+      dst_idx_ptr[off] = is_live ? static_cast<int64_t>(my_chosen) : -1ll;
+      dst_weights_ptr[off] = is_live ? (my_sc * inv_scale) : 0.0f;
+    }
+  }
+
+  __syncthreads();
+  ROUTER_PDL_RELEASE();
+}
+
+#define DEFINE_ROUTE_MEGA_4W(NAME, KTOP, KTPC, KE384)                                          \
+  extern "C" __global__ void __launch_bounds__((KTPC) * 128, ((KTPC) == 1 ? 4 : 1)) NAME(      \
+      const float* __restrict__ data_ptr,                                                      \
+      const float* __restrict__ bias_ptr,                                                      \
+      const uint32_t* __restrict__ live_ptr,                                                   \
+      int64_t* __restrict__ dst_idx_ptr,                                                       \
+      float* __restrict__ dst_weights_ptr,                                                     \
+      int32_t tokens,                                                                          \
+      int32_t experts,                                                                         \
+      int32_t stride_n,                                                                        \
+      int32_t splits,                                                                          \
+      int32_t tok_base,                                                                        \
+      int32_t total_tokens,                                                                    \
+      float scale) {                                                                           \
+    HLSE_PDL_CONSTANT(bias_ptr);                                                               \
+    router_route_mega_sk_4w_impl<KTOP, KTPC, KE384>(                                           \
+        data_ptr, bias_ptr, live_ptr, dst_idx_ptr, dst_weights_ptr, tokens, experts, stride_n, \
+        splits, tok_base, total_tokens, scale);                                                \
+  }
+
+DEFINE_ROUTE_MEGA_4W(router_route_mega_sk_4w_1t_t6_e384, 6, 1, true)
+DEFINE_ROUTE_MEGA_4W(router_route_mega_sk_4w_1t_t6_e512, 6, 1, false)
+DEFINE_ROUTE_MEGA_4W(router_route_mega_sk_4w_1t_t3_e384, 3, 1, true)
+DEFINE_ROUTE_MEGA_4W(router_route_mega_sk_4w_1t_t3_e512, 3, 1, false)
+DEFINE_ROUTE_MEGA_4W(router_route_mega_sk_4w_4t_t6_e384, 6, 4, true)
+DEFINE_ROUTE_MEGA_4W(router_route_mega_sk_4w_4t_t6_e512, 6, 4, false)
+DEFINE_ROUTE_MEGA_4W(router_route_mega_sk_4w_4t_t3_e384, 3, 4, true)
+DEFINE_ROUTE_MEGA_4W(router_route_mega_sk_4w_4t_t3_e512, 3, 4, false)
+#undef DEFINE_ROUTE_MEGA_4W
+
+#define DEFINE_ROUTE_MEGA_1W_E128(NAME, KTOP, KTPC)                                            \
+  extern "C" __global__ void __launch_bounds__((KTPC) * 32, 4) NAME(                           \
+      const float* __restrict__ data_ptr,                                                      \
+      const float* __restrict__ bias_ptr,                                                      \
+      const uint32_t* __restrict__ live_ptr,                                                   \
+      int64_t* __restrict__ dst_idx_ptr,                                                       \
+      float* __restrict__ dst_weights_ptr,                                                     \
+      int32_t tokens,                                                                          \
+      int32_t experts,                                                                         \
+      int32_t stride_n,                                                                        \
+      int32_t splits,                                                                          \
+      int32_t tok_base,                                                                        \
+      int32_t total_tokens,                                                                    \
+      float scale) {                                                                           \
+    HLSE_PDL_CONSTANT(bias_ptr);                                                               \
+    router_route_mega_sk_1w_e128_impl<KTOP, KTPC>(                                             \
+        data_ptr, bias_ptr, live_ptr, dst_idx_ptr, dst_weights_ptr, tokens, experts, stride_n, \
+        splits, tok_base, total_tokens, scale);                                                \
+  }
+
+DEFINE_ROUTE_MEGA_1W_E128(router_route_mega_sk_1w_e128_4t_t6, 6, 4)
+DEFINE_ROUTE_MEGA_1W_E128(router_route_mega_sk_1w_e128_4t_t3, 3, 4)
+#undef DEFINE_ROUTE_MEGA_1W_E128
+
 // ============================================================================
 // 7b. Low-Batch (`1 <= M <= 8`) Early-Release Cluster Split-K Router MMA +
 //     One-Cluster Fused Gate-Route (`sgl-nvidia-mega` `gate_route` + `gate_route_early`)
@@ -4589,6 +4846,7 @@ template <int kExperts, int kTop>
 __device__ __forceinline__ void router_gate_route_cluster_impl(
     const float* __restrict__ logits,
     const float* __restrict__ bias,
+    const uint32_t* __restrict__ live_ptr,
     int32_t* __restrict__ routes,
     int32_t* __restrict__ aligned,
     int32_t tokens,
@@ -4720,7 +4978,13 @@ __device__ __forceinline__ void router_gate_route_cluster_impl(
     }
     if (lane < kTop) {
       const float inv_scale = scale / (wsum + 1e-20f);
-      if (unpack_out) {
+      if (block_count == -2) {
+        const bool is_live = router_is_live_tok(live_ptr, row, tokens);
+        const int64_t off = static_cast<int64_t>(row) * kTop + lane;
+        reinterpret_cast<int64_t*>(routes)[off] =
+            is_live ? static_cast<int64_t>(my_chosen) : -1ll;
+        reinterpret_cast<float*>(aligned)[off] = is_live ? (my_sc * inv_scale) : 0.0f;
+      } else if (unpack_out) {
         st_relaxed_gpu_i32(routes + static_cast<int64_t>(row) * kTop + lane, my_chosen);
         st_relaxed_gpu_i32(aligned + static_cast<int64_t>(row) * kTop + lane,
                            __float_as_int(my_sc * inv_scale));
@@ -4868,6 +5132,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) router_mma_cluster_e128_k51
   extern "C" __global__ void __launch_bounds__((KEXP), 1) NAME(                          \
       const float* __restrict__ logits,                                                  \
       const float* __restrict__ bias,                                                    \
+      const uint32_t* __restrict__ live_ptr,                                             \
       int32_t* __restrict__ routes,                                                      \
       int32_t* __restrict__ aligned,                                                     \
       int32_t tokens,                                                                    \
@@ -4877,10 +5142,10 @@ extern "C" __global__ void __launch_bounds__(128, 4) router_mma_cluster_e128_k51
       int32_t block_count,                                                               \
       float scale,                                                                       \
       int32_t record) {                                                                  \
-    HLSE_PDL_CONSTANT(bias);                                                         \
+    HLSE_PDL_CONSTANT(bias);                                                             \
     router_gate_route_cluster_impl<KEXP, KTOP>(                                          \
-        logits, bias, routes, aligned, tokens, first, held, capacity, block_count, scale, \
-        record);                                                                         \
+        logits, bias, live_ptr, routes, aligned, tokens, first, held, capacity,          \
+        block_count, scale, record);                                                     \
   }
 
 DEFINE_GATE_ROUTE_CLUSTER(router_gate_route_cluster_e384_t6, 384, 6)
@@ -4957,6 +5222,16 @@ void ensure_route_align_max_shared(int device) {
         reinterpret_cast<const void*>(router_route_align_sk_redux_1w_e128_4t_t3_mw10),
         reinterpret_cast<const void*>(router_route_align_sk_redux_1w_e128_16t_t6_mw10),
         reinterpret_cast<const void*>(router_route_align_sk_redux_1w_e128_16t_t3_mw10),
+        reinterpret_cast<const void*>(router_route_mega_sk_4w_1t_t6_e384),
+        reinterpret_cast<const void*>(router_route_mega_sk_4w_1t_t6_e512),
+        reinterpret_cast<const void*>(router_route_mega_sk_4w_1t_t3_e384),
+        reinterpret_cast<const void*>(router_route_mega_sk_4w_1t_t3_e512),
+        reinterpret_cast<const void*>(router_route_mega_sk_4w_4t_t6_e384),
+        reinterpret_cast<const void*>(router_route_mega_sk_4w_4t_t6_e512),
+        reinterpret_cast<const void*>(router_route_mega_sk_4w_4t_t3_e384),
+        reinterpret_cast<const void*>(router_route_mega_sk_4w_4t_t3_e512),
+        reinterpret_cast<const void*>(router_route_mega_sk_1w_e128_4t_t6),
+        reinterpret_cast<const void*>(router_route_mega_sk_1w_e128_4t_t3),
     };
     bool all_ok = true;
     for (const void* fn : kFns) {
@@ -6045,10 +6320,71 @@ cudaError_t launch_route_and_align(const hlse_router_overlap_call* call,
       static_cast<const int32_t*>(routes), aligned, tokens, first, held, capacity, block_count);
 }
 
+// Compact split-K reduce + top-k direct staging into DeepGEMM MegaMoE's symmetric input slots
+// (`phase == 9`). Supports arbitrary `tokens` fitting in `kMaxPartialFloats`.
+cudaError_t launch_route_mega_sk(const hlse_router_overlap_call* call,
+                                 const float* data_ptr,
+                                 int32_t stride_n,
+                                 int32_t splits,
+                                 int32_t tok_base,
+                                 int32_t total_tokens,
+                                 int device,
+                                 cudaStream_t stream) {
+  const auto* bias = static_cast<const float*>(call->bias);
+  auto* sym_base = static_cast<uint8_t*>(call->sym_unicast);
+  auto* dst_idx = reinterpret_cast<int64_t*>(sym_base + call->topk_idx_bytes);
+  auto* dst_weights = reinterpret_cast<float*>(sym_base + call->topk_weights_bytes);
+  const int32_t tokens = static_cast<int32_t>(call->tokens);
+  const int32_t experts = static_cast<int32_t>(call->experts);
+  const int32_t top = static_cast<int32_t>(call->top);
+  const float scale = call->scale;
+
+  ensure_route_align_max_shared(device);
+
+  using MegaSkFn = void (*)(const float*, const float*, const uint32_t*, int64_t*, float*,
+                            int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, float);
+  MegaSkFn fn = nullptr;
+  dim3 grid(1, 1, 1);
+  int threads = 128;
+
+  if (experts <= 128) {
+    threads = 128;
+    grid = dim3(static_cast<unsigned>((tokens + 3) / 4), 1, 1);
+    fn = (top == 6) ? router_route_mega_sk_1w_e128_4t_t6
+                    : router_route_mega_sk_1w_e128_4t_t3;
+  } else if (tokens <= 128) {
+    threads = 128;
+    grid = dim3(static_cast<unsigned>(tokens), 1, 1);
+    if (top == 6) {
+      fn = (experts <= 384) ? router_route_mega_sk_4w_1t_t6_e384
+                            : router_route_mega_sk_4w_1t_t6_e512;
+    } else {
+      fn = (experts <= 384) ? router_route_mega_sk_4w_1t_t3_e384
+                            : router_route_mega_sk_4w_1t_t3_e512;
+    }
+  } else {
+    threads = 512;
+    grid = dim3(static_cast<unsigned>((tokens + 3) / 4), 1, 1);
+    if (top == 6) {
+      fn = (experts <= 384) ? router_route_mega_sk_4w_4t_t6_e384
+                            : router_route_mega_sk_4w_4t_t6_e512;
+    } else {
+      fn = (experts <= 384) ? router_route_mega_sk_4w_4t_t3_e384
+                            : router_route_mega_sk_4w_4t_t3_e512;
+    }
+  }
+  return launch_pdl(
+      fn, grid, threads, 0, stream,
+      data_ptr, bias, call->live_ptr, dst_idx, dst_weights,
+      tokens, experts, stride_n, splits, tok_base, total_tokens, scale);
+}
+
 // `route_only` (phase 6) writes `routes` without the `Grouping` tile layout wherever the selected
 // kernel can skip it. `record` (phase 7) writes the 8-row routed chain's route record into
 // `aligned` from the one-cluster gate_route; only the `m <= 8` cluster path takes it (the caller
-// checks `record_fits` first).
+// checks `record_fits` first). `mega_stage` (phase 9) writes `(i64 topk_idx, f32 topk_weights)`
+// directly into `sym_unicast` (`call->routes + {topk_idx_bytes, topk_weights_bytes}`) with
+// `live_ptr` padding-row masking.
 cudaError_t launch_router_pipeline(const hlse_router_overlap_call* call,
                                    const RouterDeviceScratch* scratch,
                                    cudaStream_t stream,
@@ -6056,7 +6392,10 @@ cudaError_t launch_router_pipeline(const hlse_router_overlap_call* call,
                                    bool allow_tcgen05,
                                    bool route_only,
                                    bool record = false,
-                                   bool unpack_out = false) {
+                                   bool unpack_out = false,
+                                   bool mega_stage = false,
+                                   int32_t tok_base = 0,
+                                   int32_t total_tokens = 0) {
   const auto* x = static_cast<const __nv_bfloat16*>(call->x);
   const auto* w = static_cast<const __nv_bfloat16*>(call->weight);
   const auto* bias = static_cast<const float*>(call->bias);
@@ -6076,7 +6415,7 @@ cudaError_t launch_router_pipeline(const hlse_router_overlap_call* call,
   //    early-release cluster split-K `router_mma` (`2.6 KiB` SMEM, zero TMEM, zero global
   //    split-K partials, zero `cudaMemsetAsync`) + one-cluster fused `gate_route` (`1` CTA/token,
   //    `st.async` DSMEM gather, bitmap `aligned` build, post-top-k PDL release).
-  if (m <= 8 && k == 5120 && (n == 384 || n == 128) && (top == 6 || top == 3)) {
+  if (m <= 8 && tok_base == 0 && k == 5120 && (n == 384 || n == 128) && (top == 6 || top == 3)) {
     float* logit_buf = (call->logits != nullptr) ? call->logits : scratch->partials;
     if (logit_buf != nullptr) {
       cudaError_t err = cudaSuccess;
@@ -6090,11 +6429,19 @@ cudaError_t launch_router_pipeline(const hlse_router_overlap_call* call,
         }
         auto route_fn = (top == 6) ? router_gate_route_cluster_e384_t6
                                    : router_gate_route_cluster_e384_t3;
+        int32_t* eff_routes = mega_stage
+            ? reinterpret_cast<int32_t*>(
+                  static_cast<uint8_t*>(call->sym_unicast) + call->topk_idx_bytes)
+            : routes;
+        int32_t* eff_aligned = mega_stage
+            ? reinterpret_cast<int32_t*>(
+                  static_cast<uint8_t*>(call->sym_unicast) + call->topk_weights_bytes)
+            : ((route_only && !unpack_out) ? nullptr : aligned);
+        const int32_t eff_bc = mega_stage ? -2 : (unpack_out ? -1 : block_count);
         return launch_pdl_cluster(
             route_fn, dim3(static_cast<unsigned>(m), 1u, 1u), 384, m, stream,
-            static_cast<const float*>(logit_buf), bias, routes,
-            (route_only && !unpack_out) ? nullptr : aligned,
-            m, first, held, capacity, unpack_out ? -1 : block_count, scale, record ? 1 : 0);
+            static_cast<const float*>(logit_buf), bias, call->live_ptr, eff_routes, eff_aligned,
+            m, first, held, capacity, eff_bc, scale, record ? 1 : 0);
       } else {
         err = launch_pdl_cluster(
             router_mma_cluster_e128_k5120_w4_c5,
@@ -6105,11 +6452,19 @@ cudaError_t launch_router_pipeline(const hlse_router_overlap_call* call,
         }
         auto route_fn = (top == 6) ? router_gate_route_cluster_e128_t6
                                    : router_gate_route_cluster_e128_t3;
+        int32_t* eff_routes = mega_stage
+            ? reinterpret_cast<int32_t*>(
+                  static_cast<uint8_t*>(call->sym_unicast) + call->topk_idx_bytes)
+            : routes;
+        int32_t* eff_aligned = mega_stage
+            ? reinterpret_cast<int32_t*>(
+                  static_cast<uint8_t*>(call->sym_unicast) + call->topk_weights_bytes)
+            : ((route_only && !unpack_out) ? nullptr : aligned);
+        const int32_t eff_bc = mega_stage ? -2 : (unpack_out ? -1 : block_count);
         return launch_pdl_cluster(
             route_fn, dim3(static_cast<unsigned>(m), 1u, 1u), 128, m, stream,
-            static_cast<const float*>(logit_buf), bias, routes,
-            (route_only && !unpack_out) ? nullptr : aligned,
-            m, first, held, capacity, unpack_out ? -1 : block_count, scale, record ? 1 : 0);
+            static_cast<const float*>(logit_buf), bias, call->live_ptr, eff_routes, eff_aligned,
+            m, first, held, capacity, eff_bc, scale, record ? 1 : 0);
       }
     }
   }
@@ -6188,6 +6543,11 @@ cudaError_t launch_router_pipeline(const hlse_router_overlap_call* call,
         if (tc_err != cudaSuccess) {
           return tc_err;
         }
+        if (mega_stage) {
+          return launch_route_mega_sk(
+              call, scratch->partials, n_pad, splits, tok_base,
+              total_tokens > 0 ? total_tokens : m, device, stream);
+        }
         return launch_route_align_multi_sk(
             call, scratch->partials, n_pad, splits, scratch->done_cnt + 1, device, stream,
             route_only, unpack_out);
@@ -6260,6 +6620,11 @@ cudaError_t launch_router_pipeline(const hlse_router_overlap_call* call,
     if (status != cudaSuccess) {
       return status;
     }
+    if (mega_stage) {
+      return launch_route_mega_sk(
+          call, scratch->partials, n_pad, splits, tok_base,
+          total_tokens > 0 ? total_tokens : m, device, stream);
+    }
     return launch_route_align_multi_sk(
         call, scratch->partials, n_pad, splits, scratch->done_cnt + 1, device, stream,
         route_only, unpack_out);
@@ -6288,7 +6653,9 @@ extern "C" int32_t hlse_launch(hlse_router_overlap_call* call, void* raw_stream)
   if (call->tokens <= 0 || call->held <= 0) {
     return 0;
   }
-  if (call->tokens > kMaxAlignTokens || call->experts <= 0 || call->experts > 512 ||
+  const int64_t max_tokens_for_phase =
+      (call->phase == 9) ? 8192 : static_cast<int64_t>(kMaxAlignTokens);
+  if (call->experts <= 0 || call->experts > 512 || call->tokens > max_tokens_for_phase ||
       (call->hidden % 32) != 0 || call->held > 512 ||
       call->first < 0 || call->first + call->held > call->experts ||
       (call->top != 3 && call->top != 6) || call->experts < call->top ||
@@ -6381,29 +6748,69 @@ extern "C" int32_t hlse_launch(hlse_router_overlap_call* call, void* raw_stream)
                : fail(call->error, sizeof(call->error), cudaGetErrorString(status));
   }
 
-  if (call->phase == 2 || call->phase == 6 || call->phase == 8) {
+  if (call->phase == 2 || call->phase == 6 || call->phase == 8 || call->phase == 9) {
     // Phase 6 writes packed `routes` without `aligned`; phase 8 writes unpacked `(ids, weights)`
-    // directly into `(call->routes, call->aligned)` for `DEP` (`collective::dispatch`).
-    if (call->phase == 8) {
+    // directly into `(call->routes, call->aligned)` for `DEP` (`collective::dispatch`); phase 9
+    // writes `(i64 topk_idx, f32 topk_weights)` directly into `sym_unicast` (`call->routes +
+    // {topk_idx_bytes, topk_weights_bytes}`) with `live_ptr` masking for DeepGEMM MegaMoE.
+    if (call->phase == 8 || call->phase == 9) {
       const bool bias_aligned = (reinterpret_cast<uintptr_t>(call->bias) & 15u) == 0u;
       const bool low_batch_ok = call->tokens <= 8 && call->hidden == 5120 &&
                                 (call->experts == 384 || call->experts == 128);
       const bool mid_batch_ok = call->tokens > 8 && (call->hidden % 64) == 0 &&
                                 (call->experts & 7) == 0 && bias_aligned;
-      if (call->routes == nullptr || call->aligned == nullptr ||
-          (!low_batch_ok && !mid_batch_ok)) {
+      const bool ptr_ok = (call->phase == 9)
+                              ? (call->sym_unicast != nullptr)
+                              : (call->routes != nullptr && call->aligned != nullptr);
+      if (!ptr_ok || (!low_batch_ok && !mid_batch_ok)) {
         return fail(call->error, sizeof(call->error),
-                    "router_overlap_sm100 phase=8 shape or alignment unsupported");
+                    "router_overlap_sm100 phase=8/9 shape or alignment unsupported");
       }
     }
+    if (call->phase == 9) {
+      const int64_t n_pad_128 = ((call->experts + 127) / 128) * 128;
+      int64_t max_chunk =
+          static_cast<int64_t>(kMaxPartialFloats / static_cast<size_t>(n_pad_128));
+      if (max_chunk > 64) {
+        max_chunk = (max_chunk / 64) * 64;
+      }
+      if (call->tokens <= max_chunk) {
+        const cudaError_t status = launch_router_pipeline(
+            call, scratch_ptr, stream, device, true, false, false, false, true, 0,
+            static_cast<int32_t>(call->tokens));
+        return status == cudaSuccess
+                   ? 0
+                   : fail(call->error, sizeof(call->error), cudaGetErrorString(status));
+      }
+      const int32_t total_tok = static_cast<int32_t>(call->tokens);
+      const auto* x_base = static_cast<const uint8_t*>(call->x);
+      for (int64_t off = 0; off < call->tokens; off += max_chunk) {
+        const int64_t chunk = (call->tokens - off < max_chunk) ? (call->tokens - off) : max_chunk;
+        hlse_router_overlap_call sub = *call;
+        sub.x = x_base + off * call->hidden * static_cast<int64_t>(sizeof(__nv_bfloat16));
+        sub.tokens = chunk;
+        sub.topk_idx_bytes = call->topk_idx_bytes + off * call->top * static_cast<int64_t>(sizeof(int64_t));
+        sub.topk_weights_bytes =
+            call->topk_weights_bytes + off * call->top * static_cast<int64_t>(sizeof(float));
+        const cudaError_t status = launch_router_pipeline(
+            &sub, scratch_ptr, stream, device, true, false, false, false, true,
+            static_cast<int32_t>(off), total_tok);
+        if (status != cudaSuccess) {
+          return fail(call->error, sizeof(call->error), cudaGetErrorString(status));
+        }
+      }
+      return 0;
+    }
     const cudaError_t status = launch_router_pipeline(
-        call, scratch_ptr, stream, device, true, call->phase == 6, false, call->phase == 8);
+        call, scratch_ptr, stream, device, true, call->phase == 6, false, call->phase == 8,
+        false);
     return status == cudaSuccess
                ? 0
                : fail(call->error, sizeof(call->error), cudaGetErrorString(status));
   }
 
-  return fail(call->error, sizeof(call->error), "router_overlap_sm100 takes phase 0, 2, 3, 4, 5, 6, 7 or 8");
+  return fail(call->error, sizeof(call->error),
+              "router_overlap_sm100 takes phase 0, 2, 3, 4, 5, 6, 7, 8 or 9");
 }
 
 /// The module's plan entry (`hlse_plan.h`): the host work a launch does first on the current
