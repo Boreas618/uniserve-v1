@@ -33,6 +33,9 @@
 #ifndef HLSE_SKIP_X_OUT
 #define HLSE_SKIP_X_OUT 0
 #endif
+#ifndef HLSE_CLUSTER
+#define HLSE_CLUSTER 2
+#endif
 
 // Programmatic dependent launch. A grid may start as soon as its predecessor releases it, while
 // that predecessor and earlier kernels of the step still run; only the wait guarantees that every
@@ -227,6 +230,28 @@ __device__ __forceinline__ float4 dsv41_ld_f32x4(const void* p) {
                  : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
                  : "l"(p));
     return v;
+}
+
+[[maybe_unused]] __device__ __forceinline__ float4 dsv41_ld_cs_f4(const void* p) {
+    float4 v;
+    asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                 : "l"(p));
+    return v;
+}
+
+[[maybe_unused]] __device__ __forceinline__ uint4 dsv41_ld_cs_u4(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+}
+
+[[maybe_unused]] __device__ __forceinline__ void dsv41_st_cs_u4(void* p, uint4 v) {
+    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                 :
+                 : "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
 }
 
 __device__ __forceinline__ uint32_t dsv41_e2m1_nibble(float v) {
@@ -1070,10 +1095,12 @@ extern "C" __global__ void __launch_bounds__(128) hc_post_bf16_sm100(
 
 #ifdef HLSE_KERNEL_HC_POST_REDUCE_NORM_QUANT
 // Mega-fused `hc_post(BF16) + hc_reduce + rms_norm + quantize` for `hc = 4`, `dim = 5120`.
-// Grid: [tokens, 1, 1], Block: 320 threads (10 warps, MIN_CTAS=4, 16 cols/thread, 2 threads = 32-ch
-// quant with 1 warp-shuffle and coalesced 128-bit `uint4` FP8 stores).
+// Grid: [tokens, 1, 1], Block: 320 threads (10 warps, 3 CTAs/SM = 444 resident CTAs on GB200,
+// 16 cols/thread, 2 threads = 32-ch quant with 1 warp-shuffle and coalesced 128-bit `uint4` FP8
+// stores, 0 spills). Uses streaming `.cs` loads/stores on dead `f`/`add_f32`/`residual` and
+// write-once `h_out` while keeping `x_out`/`codes`/`scales` L2-allocating for the next GEMM.
 // Preserves exact BF16 rounding boundaries between h_out, hc_reduce, rms_norm, and quantize.
-extern "C" __global__ void __launch_bounds__(320, 4) hc_post_reduce_norm_quant_sm100(
+extern "C" __global__ void __launch_bounds__(320, 3) hc_post_reduce_norm_quant_sm100(
     const __nv_bfloat16* __restrict__ f_ptr,
 #if HLSE_ADD_F32
     const float* __restrict__ add_f32_ptr,
@@ -1093,9 +1120,8 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_post_reduce_norm_quant_s
     const int warp = tid >> 5;    // 0..9
     const int lane = tid & 31;    // 0..31
 
-    // Preload static RMSNorm gains into SMEM (`10 KiB`, 0 extra live registers across the main
-    // loop so 320 threads x 4 CTAs/SM stays at 48 regs / 0 spills) and L2-prefetch branch +
-    // residual streams before `ACQBULK`.
+    // Preload static RMSNorm gains into SMEM (`10 KiB`) and L2-prefetch branch + residual streams
+    // before `ACQBULK`.
     __shared__ uint4 s_gamma[2][320];
     {
         const int64_t branch = tok * 5120 + tid * 16;
@@ -1117,9 +1143,6 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_post_reduce_norm_quant_s
             gamma_ptr);
     }
 
-    // The mix weights and branch output come from upstream grids; stage the 24 CTA-uniform
-    // mix weights in SMEM strictly after `DSV41_PDL_WAIT()` so `ptxas` never hoists them above
-    // `ACQBULK` and 320 threads x 4 CTAs/SM stays strictly 0-spill.
     // Dependency wait: read only weights/constants above; touch step-written buffers only below.
     DSV41_PDL_WAIT();
 
@@ -1129,17 +1152,17 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_post_reduce_norm_quant_s
     }
     __syncthreads();
 
-    uint4 x_bf16[2];
+    __shared__ uint4 s_x_bf16[2][320];
     float sq = 0.0f;
 
-    #pragma unroll
+    #pragma unroll 1
     for (int p = 0; p < 2; ++p) {
         const int c8 = tid * 16 + p * 8;
-        uint4 rf = dsv41_ld_u4(f_ptr + tok * 5120 + c8);
+        uint4 rf = dsv41_ld_cs_u4(f_ptr + tok * 5120 + c8);
 #if HLSE_ADD_F32
         {
-            const float4 s0 = dsv41_ld_f4(add_f32_ptr + tok * 5120 + c8);
-            const float4 s1 = dsv41_ld_f4(add_f32_ptr + tok * 5120 + c8 + 4);
+            const float4 s0 = dsv41_ld_cs_f4(add_f32_ptr + tok * 5120 + c8);
+            const float4 s1 = dsv41_ld_cs_f4(add_f32_ptr + tok * 5120 + c8 + 4);
             const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&rf);
             const float2 f0 = __bfloat1622float2(b2[0]);
             const float2 f1 = __bfloat1622float2(b2[1]);
@@ -1154,10 +1177,10 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_post_reduce_norm_quant_s
             rf = *reinterpret_cast<const uint4*>(sum2);
         }
 #endif
-        const uint4 rh0 = dsv41_ld_u4(residual_ptr + (tok * 4 + 0) * 5120 + c8);
-        const uint4 rh1 = dsv41_ld_u4(residual_ptr + (tok * 4 + 1) * 5120 + c8);
-        const uint4 rh2 = dsv41_ld_u4(residual_ptr + (tok * 4 + 2) * 5120 + c8);
-        const uint4 rh3 = dsv41_ld_u4(residual_ptr + (tok * 4 + 3) * 5120 + c8);
+        const uint4 rh0 = dsv41_ld_cs_u4(residual_ptr + (tok * 4 + 0) * 5120 + c8);
+        const uint4 rh1 = dsv41_ld_cs_u4(residual_ptr + (tok * 4 + 1) * 5120 + c8);
+        const uint4 rh2 = dsv41_ld_cs_u4(residual_ptr + (tok * 4 + 2) * 5120 + c8);
+        const uint4 rh3 = dsv41_ld_cs_u4(residual_ptr + (tok * 4 + 3) * 5120 + c8);
         const __nv_bfloat162* bf = reinterpret_cast<const __nv_bfloat162*>(&rf);
         const __nv_bfloat162* bh0 = reinterpret_cast<const __nv_bfloat162*>(&rh0);
         const __nv_bfloat162* bh1 = reinterpret_cast<const __nv_bfloat162*>(&rh1);
@@ -1188,8 +1211,8 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_post_reduce_norm_quant_s
                 xa[2 * j + 0] += rd * r2.x;
                 xa[2 * j + 1] += rd * r2.y;
             }
-            *reinterpret_cast<uint4*>(h_out_ptr + (tok * 4 + d) * 5120 + c8) =
-                *reinterpret_cast<const uint4*>(out2);
+            dsv41_st_cs_u4(
+                h_out_ptr + (tok * 4 + d) * 5120 + c8, *reinterpret_cast<const uint4*>(out2));
         }
 
         __nv_bfloat162 xb[4];
@@ -1199,7 +1222,7 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_post_reduce_norm_quant_s
             float2 xf = __bfloat1622float2(xb[j]);
             sq = fmaf(xf.x, xf.x, fmaf(xf.y, xf.y, sq));
         }
-        x_bf16[p] = *reinterpret_cast<const uint4*>(xb);
+        s_x_bf16[p][tid] = *reinterpret_cast<const uint4*>(xb);
     }
 
     #pragma unroll
@@ -1226,8 +1249,9 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_post_reduce_norm_quant_s
     for (int p = 0; p < 2; ++p) {
         const int c8 = tid * 16 + p * 8;
         const uint4 rg = s_gamma[p][tid];
+        const uint4 xv = s_x_bf16[p][tid];
         const __nv_bfloat162* bg = reinterpret_cast<const __nv_bfloat162*>(&rg);
-        const __nv_bfloat162* bx = reinterpret_cast<const __nv_bfloat162*>(&x_bf16[p]);
+        const __nv_bfloat162* bx = reinterpret_cast<const __nv_bfloat162*>(&xv);
         __nv_bfloat162 x2[4];
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -1272,43 +1296,234 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_post_reduce_norm_quant_s
 }
 #endif
 
+#ifdef HLSE_KERNEL_HC_POST_REDUCE_NORM_QUANT_CLUSTER
+// Cluster-split contiguous `hc_post(BF16) + hc_reduce + rms_norm + quantize` for `hc = 4`,
+// `dim = 5120`, `HLSE_CLUSTER in {2, 4}`:
+// - `CLUSTER = 4`: 160 threads/CTA (5 warps), 1,280 ch/CTA x 4 CTAs = 5,120 ch.
+// - `CLUSTER = 2`: 320 threads/CTA (10 warps), 2,560 ch/CTA x 2 CTAs = 5,120 ch.
+// Every warp reads/writes 512 contiguous bytes (`uint4` per thread, zero 16B stride holes),
+// executes a single pass with zero `s_gamma`/`s_x_bf16` SMEM staging, exchanges one FP32 `sq`
+// partial across the cluster via hardware DSMEM (`ld.shared::cluster.f32`), and keeps `h_out`
+// L2-allocating so the immediately following `hc_spread` hits GB200's 126 MB L2 cache.
+extern "C" __global__ void __cluster_dims__(HLSE_CLUSTER, 1, 1)
+    __launch_bounds__(640 / HLSE_CLUSTER, (HLSE_CLUSTER == 4) ? 6 : 3)
+        hc_post_reduce_norm_quant_cluster_sm100(
+            const __nv_bfloat16* __restrict__ f_ptr,
+#if HLSE_ADD_F32
+            const float* __restrict__ add_f32_ptr,
+#endif
+            const __nv_bfloat16* __restrict__ residual_ptr,
+            const float* __restrict__ weights_ptr,
+            const __nv_bfloat16* __restrict__ gamma_ptr,
+            __nv_bfloat16* __restrict__ h_out_ptr,
+            __nv_bfloat16* __restrict__ x_out_ptr,
+            uint8_t* __restrict__ codes_ptr,
+            uint8_t* __restrict__ scales_ptr,
+            float eps) {
+    HLSE_PDL_CONSTANT(gamma_ptr);
+    static_assert(HLSE_CLUSTER == 2 || HLSE_CLUSTER == 4, "HLSE_CLUSTER must be 2 or 4");
+    static constexpr int CLUSTER = HLSE_CLUSTER;
+    static constexpr int THR = 640 / CLUSTER;
+    static constexpr int WARPS = THR / 32;
+    static constexpr int CH_PER_CTA = 5120 / CLUSTER;
+    static constexpr int SC_PER_CTA = 160 / CLUSTER;
+
+    const int64_t tok = static_cast<int64_t>(blockIdx.x / CLUSTER);
+    const int cta_rank = static_cast<int>(blockIdx.x % CLUSTER);
+    const int n_rows = static_cast<int>(gridDim.x / CLUSTER);
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int c8 = cta_rank * CH_PER_CTA + tid * 8;
+
+    // Preload immutable RMSNorm gain directly into registers and L2-prefetch branch + residual
+    // rows behind the predecessor kernel's tail before `ACQBULK`.
+    const uint4 rg_pre = dsv41_ld_nc_pin_u4(gamma_ptr + c8);
+    dsv41_pin_before_wait(rg_pre.x ^ rg_pre.y ^ rg_pre.z ^ rg_pre.w, gamma_ptr);
+    {
+        const int64_t branch = tok * 5120 + c8;
+        asm volatile("prefetch.global.L2 [%0];" : : "l"(f_ptr + branch));
+#if HLSE_ADD_F32
+        asm volatile("prefetch.global.L2 [%0];" : : "l"(add_f32_ptr + branch));
+#endif
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            asm volatile("prefetch.global.L2 [%0];"
+                         : : "l"(residual_ptr + (tok * 4 + s) * 5120 + c8));
+        }
+    }
+
+    DSV41_PDL_WAIT();
+
+    __shared__ float s_w[24];
+    __shared__ float s_sq[WARPS];
+    __shared__ float s_cta_sq;
+    __shared__ float s_rstd;
+
+    if (tid < 24) {
+        s_w[tid] = dsv41_ld_f32(weights_ptr + tok * 24 + tid);
+    }
+    __syncthreads();
+
+    uint4 rf = dsv41_ld_cs_u4(f_ptr + tok * 5120 + c8);
+#if HLSE_ADD_F32
+    {
+        const float4 s0 = dsv41_ld_cs_f4(add_f32_ptr + tok * 5120 + c8);
+        const float4 s1 = dsv41_ld_cs_f4(add_f32_ptr + tok * 5120 + c8 + 4);
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&rf);
+        const float2 f0 = __bfloat1622float2(b2[0]);
+        const float2 f1 = __bfloat1622float2(b2[1]);
+        const float2 f2 = __bfloat1622float2(b2[2]);
+        const float2 f3 = __bfloat1622float2(b2[3]);
+        __nv_bfloat162 sum2[4] = {
+            __floats2bfloat162_rn(f0.x + s0.x, f0.y + s0.y),
+            __floats2bfloat162_rn(f1.x + s0.z, f1.y + s0.w),
+            __floats2bfloat162_rn(f2.x + s1.x, f2.y + s1.y),
+            __floats2bfloat162_rn(f3.x + s1.z, f3.y + s1.w),
+        };
+        rf = *reinterpret_cast<const uint4*>(sum2);
+    }
+#endif
+    const uint4 rh0 = dsv41_ld_cs_u4(residual_ptr + (tok * 4 + 0) * 5120 + c8);
+    const uint4 rh1 = dsv41_ld_cs_u4(residual_ptr + (tok * 4 + 1) * 5120 + c8);
+    const uint4 rh2 = dsv41_ld_cs_u4(residual_ptr + (tok * 4 + 2) * 5120 + c8);
+    const uint4 rh3 = dsv41_ld_cs_u4(residual_ptr + (tok * 4 + 3) * 5120 + c8);
+    const __nv_bfloat162* bf = reinterpret_cast<const __nv_bfloat162*>(&rf);
+    const __nv_bfloat162* bh0 = reinterpret_cast<const __nv_bfloat162*>(&rh0);
+    const __nv_bfloat162* bh1 = reinterpret_cast<const __nv_bfloat162*>(&rh1);
+    const __nv_bfloat162* bh2 = reinterpret_cast<const __nv_bfloat162*>(&rh2);
+    const __nv_bfloat162* bh3 = reinterpret_cast<const __nv_bfloat162*>(&rh3);
+
+    float xa[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (int d = 0; d < 4; ++d) {
+        const float c0w = s_w[8 + 0 * 4 + d];
+        const float c1w = s_w[8 + 1 * 4 + d];
+        const float c2w = s_w[8 + 2 * 4 + d];
+        const float c3w = s_w[8 + 3 * 4 + d];
+        const float pd = s_w[4 + d];
+        const float rd = s_w[d];
+        __nv_bfloat162 out2[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 af = __bfloat1622float2(bf[j]);
+            const float2 a0 = __bfloat1622float2(bh0[j]);
+            const float2 a1 = __bfloat1622float2(bh1[j]);
+            const float2 a2 = __bfloat1622float2(bh2[j]);
+            const float2 a3 = __bfloat1622float2(bh3[j]);
+            const float o0 = c0w * a0.x + c1w * a1.x + c2w * a2.x + c3w * a3.x + pd * af.x;
+            const float o1 = c0w * a0.y + c1w * a1.y + c2w * a2.y + c3w * a3.y + pd * af.y;
+            out2[j] = __floats2bfloat162_rn(o0, o1);
+            const float2 r2 = __bfloat1622float2(out2[j]);
+            xa[2 * j + 0] += rd * r2.x;
+            xa[2 * j + 1] += rd * r2.y;
+        }
+        dsv41_st_cs_u4(
+            h_out_ptr + (tok * 4 + d) * 5120 + c8, *reinterpret_cast<const uint4*>(out2));
+    }
+
+    __nv_bfloat162 xb[4];
+    float sq = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        xb[j] = __floats2bfloat162_rn(xa[2 * j + 0], xa[2 * j + 1]);
+        const float2 xf = __bfloat1622float2(xb[j]);
+        sq = fmaf(xf.x, xf.x, fmaf(xf.y, xf.y, sq));
+    }
+
+    #pragma unroll
+    for (int d = 16; d >= 1; d >>= 1) {
+        sq += __shfl_xor_sync(0xFFFFFFFFu, sq, d);
+    }
+    if (lane == 0) s_sq[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float sv = (lane < WARPS) ? s_sq[lane] : 0.0f;
+        #pragma unroll
+        for (int d = (WARPS > 8 ? 8 : 4); d >= 1; d >>= 1) {
+            sv += __shfl_xor_sync(0xFFFFFFFFu, sv, d);
+        }
+        if (lane == 0) s_cta_sq = sv;
+    }
+    asm volatile(
+        "barrier.cluster.arrive.aligned;\n"
+        "barrier.cluster.wait.aligned;\n"
+        : : : "memory");
+    if (warp == 0) {
+        float cv = 0.0f;
+        if (lane < CLUSTER) {
+            uint32_t local_addr, rem_addr;
+            asm volatile("{ .reg .u64 u; cvta.to.shared.u64 u, %1; cvt.u32.u64 %0, u; }"
+                         : "=r"(local_addr)
+                         : "l"(&s_cta_sq));
+            asm volatile("mapa.shared::cluster.u32 %0, %1, %2;"
+                         : "=r"(rem_addr)
+                         : "r"(local_addr), "r"(lane));
+            asm volatile("ld.shared::cluster.f32 %0, [%1];"
+                         : "=f"(cv)
+                         : "r"(rem_addr));
+        }
+        if constexpr (CLUSTER >= 4) {
+            cv += __shfl_xor_sync(0xFFFFFFFFu, cv, 2);
+        }
+        cv += __shfl_xor_sync(0xFFFFFFFFu, cv, 1);
+        if (lane == 0) {
+            s_rstd = rsqrtf(cv * (1.0f / 5120.0f) + eps);
+        }
+    }
+    __syncthreads();
+    const float rstd = s_rstd;
+
+    const __nv_bfloat162* bg = reinterpret_cast<const __nv_bfloat162*>(&rg_pre);
+    __nv_bfloat162 y2[4];
+    float amax = 1e-4f;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 fg = __bfloat1622float2(bg[j]);
+        const float2 fx = __bfloat1622float2(xb[j]);
+        y2[j] = __floats2bfloat162_rn(fx.x * rstd * fg.x, fx.y * rstd * fg.y);
+        const float2 fy = __bfloat1622float2(y2[j]);
+        amax = fmaxf(amax, fmaxf(fabsf(fy.x), fabsf(fy.y)));
+    }
+    if constexpr (HLSE_SKIP_X_OUT == 0) {
+        *reinterpret_cast<uint4*>(x_out_ptr + tok * 5120 + c8) =
+            *reinterpret_cast<const uint4*>(y2);
+    }
+
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2, 4));
+    const uint8_t exp_code = dsv41_e8m0_pow2_ceil(amax * (1.0f / 448.0f));
+    const float inv_scale = __uint_as_float(static_cast<uint32_t>(254u - exp_code) << 23);
+
+    uint16_t packed[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 fy = __bfloat1622float2(y2[j]);
+        packed[j] = dsv41_pack_e4m3x2(fy.x * inv_scale, fy.y * inv_scale);
+    }
+    *reinterpret_cast<uint2*>(codes_ptr + tok * 5120 + c8) =
+        *reinterpret_cast<const uint2*>(packed);
+    if ((tid & 3) == 0) {
+        const int c = cta_rank * SC_PER_CTA + (tid >> 2);
+        if constexpr (HLSE_SWIZZLE_SCALES != 0) {
+            dsv41_store_sf_swizzled(scales_ptr, static_cast<int>(tok), c, n_rows, 160, exp_code);
+        } else {
+            scales_ptr[tok * 160 + c] = exp_code;
+        }
+    }
+    asm volatile(
+        "barrier.cluster.arrive.aligned;\n"
+        "barrier.cluster.wait.aligned;\n"
+        : : : "memory");
+    DSV41_PDL_RELEASE();
+}
+#endif
+
 #ifdef HLSE_KERNEL_HC_POST_REDUCE_NORM_QUANT_STREAM
 // HBM-roofline `hc_post(BF16) + hc_reduce + rms_norm + quantize` for `hc = 4`, `dim = 5120`,
-// large batches (`tokens >= 256`): 160 threads (5 warps, 4 vectorized uint4 passes/thread)
-// fits 8 CTAs/SM = 1,216 resident CTAs on GB200 (1 single wave at M=512 vs 3 waves at 640 thr),
-// and uses `ld/st.global.cs` streaming hints on dead `f`/`residual` and bulk outputs (+0.40 ms @ BS=128).
-namespace {
-
-__device__ __forceinline__ float4 dsv41_ld_cs_f4(const void* p) {
-    float4 v;
-    asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];"
-                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
-                 : "l"(p));
-    return v;
-}
-
-__device__ __forceinline__ uint4 dsv41_ld_cs_u4(const void* p) {
-    uint4 v;
-    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(p));
-    return v;
-}
-
-__device__ __forceinline__ void dsv41_st_cs_u4(void* p, uint4 v) {
-    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
-                 :
-                 : "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
-}
-
-__device__ __forceinline__ void dsv41_st_cs_u2(void* p, uint2 v) {
-    asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};"
-                 :
-                 : "l"(p), "r"(v.x), "r"(v.y));
-}
-
-}  // namespace
-
+// large batches: 160 threads (5 warps, 4 vectorized uint4 passes/thread) fits 6-8 CTAs/SM and
+// uses `ld/st.global.cs` on dead `f`/`residual` and write-once `h_out` while keeping `x_out` and
+// `codes` L2-allocating for the immediate next GEMM.
 extern "C" __global__ void __launch_bounds__(160, 6) hc_post_reduce_norm_quant_stream_sm100(
     const __nv_bfloat16* __restrict__ f_ptr,
 #if HLSE_ADD_F32
@@ -1472,7 +1687,8 @@ extern "C" __global__ void __launch_bounds__(160, 6) hc_post_reduce_norm_quant_s
             amax = fmaxf(amax, fmaxf(fabsf(fy.x), fabsf(fy.y)));
         }
         if constexpr (HLSE_SKIP_X_OUT == 0) {
-            dsv41_st_cs_u4(x_out_ptr + tok * 5120 + c8, *reinterpret_cast<const uint4*>(x2));
+            *reinterpret_cast<uint4*>(x_out_ptr + tok * 5120 + c8) =
+                *reinterpret_cast<const uint4*>(x2);
         }
 
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1, 4));
@@ -1485,7 +1701,8 @@ extern "C" __global__ void __launch_bounds__(160, 6) hc_post_reduce_norm_quant_s
             packed[j] = dsv41_pack_e4m3x2(
                 y[2 * j + 0] * inv_scale, y[2 * j + 1] * inv_scale);
         }
-        dsv41_st_cs_u2(codes_ptr + tok * 5120 + c8, *reinterpret_cast<const uint2*>(packed));
+        *reinterpret_cast<uint2*>(codes_ptr + tok * 5120 + c8) =
+            *reinterpret_cast<const uint2*>(packed);
         if ((tid & 3) == 0) {
             const int c = c8 >> 5;
             if constexpr (HLSE_SWIZZLE_SCALES != 0) {

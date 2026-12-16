@@ -77,6 +77,9 @@
 #ifndef DSV41_CLUSTER_REDUCE
 #define DSV41_CLUSTER_REDUCE 0
 #endif
+#ifndef DSV41_SPLITKV
+#define DSV41_SPLITKV 0
+#endif
 
 namespace {
 
@@ -5283,7 +5286,9 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
     float factor,
     float low,
     float high) {
+#if !DSV41_SPLITKV
   (void)partial_ptr;
+#endif
   HLSE_PDL_CONSTANT(sink_ptr);
   HLSE_PDL_CONSTANT(freq_ptr);
   static_assert(
@@ -5295,7 +5300,15 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
       DSV41_PARTS == 2 || DSV41_PARTS == 4,
       "dsv41_attend_h64_k64_cuda CLUSTER_REDUCE requires PARTS in {2, 4}");
 #endif
+#if DSV41_SPLITKV
+  static_assert(
+      DSV41_PARTS == 1 && DSV41_CLUSTER_REDUCE == 0 && DSV41_TOPK == 512,
+      "dsv41_attend_h64_k64_cuda SPLITKV requires PARTS=1, CLUSTER_REDUCE=0, TOPK=512");
+#endif
   constexpr int kBN = 64;
+#if DSV41_SPLITKV
+  constexpr int64_t kBpt = ((DSV41_WINDOW + kBN - 1) / kBN) + ((DSV41_TOPK + kBN - 1) / kBN);
+#endif
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -5331,7 +5344,20 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
   const uint32_t mb_pfull = smem_u32(&s_mbars[12]);
   const uint32_t mb_qstaged = smem_u32(&s_mbars[13]);
 
+#if DSV41_SPLITKV
+  const int64_t split_ctas = static_cast<int64_t>(gridDim.x);
+  const int64_t total_units = tokens * kBpt;
+  const int64_t cta_id = static_cast<int64_t>(blockIdx.x);
+  const int64_t u_cta_lo = (cta_id * total_units) / split_ctas;
+  const int64_t u_cta_hi = ((cta_id + 1) * total_units) / split_ctas;
+  const int64_t max_parts = (((kBpt - 1) * split_ctas + total_units - 1) / total_units) + 1;
+  const bool has_cta_work = (u_cta_lo < u_cta_hi);
+  const int32_t tok_lo = has_cta_work ? static_cast<int32_t>(u_cta_lo / kBpt) : 0;
+  const int32_t tok_hi = has_cta_work ? static_cast<int32_t>((u_cta_hi - 1) / kBpt) : -1;
+#else
   const int64_t total_work = tokens * DSV41_PARTS;
+  const bool has_cta_work = (static_cast<int64_t>(blockIdx.x) < total_work);
+#endif
 
   // PDL prologue: preload immutable checkpoint constants (`freq_ptr` + YaRN, `sink_ptr[0..63]`)
   // and initialize CTA-local mbarriers before `griddepcontrol.wait`.
@@ -5345,7 +5371,7 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
   if (tid < 64) {
     s_sink[tid] = __ldg(sink_ptr + tid);
   }
-  if (blockIdx.x < total_work && tid == 32) {
+  if (has_cta_work && tid == 32) {
     mbar_init(mb_kfull_base + 0u, 8);
     mbar_init(mb_kfull_base + 8u, 8);
     mbar_init(mb_kfull_base + 16u, 8);
@@ -5374,10 +5400,14 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
     asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 512;" : : "r"(a));
     asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
   }
-  if (blockIdx.x < total_work && tid == 32) {
+  if (has_cta_work && tid == 32) {
+#if DSV41_SPLITKV
+    const int32_t tok0 = tok_lo;
+#else
     const int32_t tok0 = static_cast<int32_t>(
         (DSV41_PARTS == 1) ? static_cast<int64_t>(blockIdx.x)
                            : (static_cast<int64_t>(blockIdx.x) / DSV41_PARTS));
+#endif
     const int32_t r0 = (requests == tokens)
                            ? tok0
                            : find_request(offsets_ptr, static_cast<int32_t>(requests), tok0);
@@ -5415,11 +5445,24 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
   constexpr uint32_t IDESC_PV_W = (4u << 24) | (32u << 17) | (1u << 16) | (1u << 4);
   const float scale_log2 = scale * kLog2e;
 
+#if DSV41_SPLITKV
+  for (int32_t tok = tok_lo; tok <= tok_hi; ++tok) {
+    const int64_t tok_u0 = static_cast<int64_t>(tok) * kBpt;
+    const int32_t b_lo = static_cast<int32_t>(max(u_cta_lo, tok_u0) - tok_u0);
+    const int32_t b_hi = static_cast<int32_t>(min(u_cta_hi, tok_u0 + kBpt) - tok_u0);
+    const int64_t c_first = ((tok_u0 + 1) * split_ctas - 1) / total_units;
+    const int64_t c_last = ((tok_u0 + kBpt) * split_ctas - 1) / total_units;
+    const int32_t n_parts = static_cast<int32_t>(c_last - c_first + 1);
+    const int32_t p_idx = static_cast<int32_t>(cta_id - c_first);
+    const bool need_reinit = (tok > tok_lo);
+#else
   for (int64_t work = blockIdx.x; work < total_work; work += gridDim.x) {
     const int32_t tok = static_cast<int32_t>((DSV41_PARTS == 1) ? work : (work / DSV41_PARTS));
     const int part = (DSV41_PARTS == 1) ? 0 : static_cast<int>(work % DSV41_PARTS);
+    const bool need_reinit = (work > blockIdx.x);
+#endif
 
-    if (work > blockIdx.x) {
+    if (need_reinit) {
       if (tid == 0) {
         const int32_t r0 = (requests == tokens)
                                ? tok
@@ -5487,11 +5530,18 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
     constexpr int32_t sp_blocks = 0;
 #endif
     const int32_t total_blocks = win_blocks + sp_blocks;
+#if DSV41_SPLITKV
+    const int32_t act_hi = min(b_hi, total_blocks);
+    const int32_t nb_my = (act_hi > b_lo) ? (act_hi - b_lo) : 0;
+    const bool has_work = (nb_my > 0);
+    const bool has_sparse_tma = has_work && (nent > 0) && (act_hi > win_blocks);
+#else
     const int32_t nb_my =
         (part < total_blocks) ? ((total_blocks - 1 - part) / DSV41_PARTS + 1) : 0;
     const bool has_work = (nb_my > 0);
 #if DSV41_TOPK != 0
     const bool has_sparse_tma = has_work && (nent > 0);
+#endif
 #endif
     const int32_t win_base_pg = wstart / DSV41_PAGE;
 
@@ -5518,7 +5568,11 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
         bool qstaged_waited = false;
 
         for (int32_t bi = 0; bi < nb_my; ++bi) {
+#if DSV41_SPLITKV
+          const int32_t block = b_lo + bi;
+#else
           const int32_t block = part + bi * DSV41_PARTS;
+#endif
 #if DSV41_TOPK != 0
           const bool is_win = (block < win_blocks);
           if (is_win) {
@@ -6067,6 +6121,96 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
 #if DSV41_CLUSTER_REDUCE
       c_m_ln2 = (has_work && my_l > 0.0f) ? (my_m * kLn2) : -1e30f;
       c_l = has_work ? my_l : 0.0f;
+#elif DSV41_SPLITKV
+      if (n_parts > 1) {
+        if (has_work) {
+          float4 (*s_part)[128] = reinterpret_cast<float4 (*)[128]>(s_k0);
+          float2* s_part_ml = reinterpret_cast<float2*>(s_p);
+          if (lane < 16) {
+            s_part_ml[gh] = make_float2((my_l > 0.0f) ? (my_m * kLn2) : -1e30f, my_l);
+          }
+          const int sc_base = half * 8;
+#pragma unroll 1
+          for (int cg = 0; cg < 8; ++cg) {
+            uint32_t rv[32];
+            tcgen05_ld_x32(rv, tmem + 0u + static_cast<uint32_t>(cg * 32) + warp_row);
+            asm volatile("tcgen05.wait::ld.sync.aligned;");
+            const int c4_base = (sc_base + cg) * 8;
+#pragma unroll
+            for (int q = 0; q < 8; ++q) {
+              s_part[gh][(c4_base + q) ^ (gh & 7)] = make_float4(
+                  __uint_as_float(rv[4 * q + 0]), __uint_as_float(rv[4 * q + 1]),
+                  __uint_as_float(rv[4 * q + 2]), __uint_as_float(rv[4 * q + 3]));
+            }
+          }
+          g4_tcgen05_fence_before();
+        }
+      } else {
+        // Unsplit token inside SPLITKV: stage quantized MXFP8 codes + scales into dead `s_k0`
+        // for 12-warp coalesced `STG.E.128` flush (zero stack spills in SPLITKV mode).
+        uint4 (*s_epi_codes)[32] = reinterpret_cast<uint4 (*)[32]>(s_k0);
+        uint64_t (*s_epi_scales)[2] = reinterpret_cast<uint64_t (*)[2]>(s_k0 + 32768);
+        const float sink_val = s_sink[gh];
+        const float inv_l = (has_work && my_l > 0.0f)
+                                ? (1.0f / (my_l + __expf(sink_val - my_m * kLn2)))
+                                : 0.0f;
+        const int sc_base = half * 8;
+        uint64_t ec_pack = 0ull;
+#pragma unroll 1
+        for (int cg = 0; cg < 8; ++cg) {
+          uint32_t rv[32];
+          if (has_work) {
+            tcgen05_ld_x32(rv, tmem + 0u + static_cast<uint32_t>(cg * 32) + warp_row);
+            asm volatile("tcgen05.wait::ld.sync.aligned;");
+          }
+          const int sc_idx = sc_base + cg;
+          float* fv = reinterpret_cast<float*>(rv);
+          float amax = 1e-4f;
+          if (sc_idx >= 14) {
+            const int pb = (sc_idx - 14) * 16;
+#pragma unroll
+            for (int p = 0; p < 16; ++p) {
+              float x0 = has_work ? (fv[2 * p + 0] * inv_l) : 0.0f;
+              float x1 = has_work ? (fv[2 * p + 1] * inv_l) : 0.0f;
+              __nv_bfloat162 b2 = __floats2bfloat162_rn(x0, x1);
+              float2 f = __bfloat1622float2(b2);
+              float c = s_cos[0][pb + p];
+              float neg_s = s_sin[0][pb + p];
+              __nv_bfloat162 r2 =
+                  __floats2bfloat162_rn(f.x * c - f.y * neg_s, f.x * neg_s + f.y * c);
+              float2 rf = __bfloat1622float2(r2);
+              fv[2 * p + 0] = rf.x;
+              fv[2 * p + 1] = rf.y;
+              amax = fmaxf(amax, fmaxf(fabsf(rf.x), fabsf(rf.y)));
+            }
+          } else {
+#pragma unroll
+            for (int p = 0; p < 16; ++p) {
+              float x0 = has_work ? (fv[2 * p + 0] * inv_l) : 0.0f;
+              float x1 = has_work ? (fv[2 * p + 1] * inv_l) : 0.0f;
+              __nv_bfloat162 b2 = __floats2bfloat162_rn(x0, x1);
+              float2 f = __bfloat1622float2(b2);
+              fv[2 * p + 0] = f.x;
+              fv[2 * p + 1] = f.y;
+              amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
+            }
+          }
+          const uint8_t ec = dsv41_e8m0_pow2_ceil(amax * (1.0f / 448.0f));
+          const float inv = dsv41_inv_e8m0(ec);
+          ec_pack |= static_cast<uint64_t>(ec) << (cg * 8);
+#pragma unroll
+          for (int p = 0; p < 8; ++p) {
+            const uint16_t lo = dsv41_pack_e4m3x2(fv[4 * p + 0] * inv, fv[4 * p + 1] * inv);
+            const uint16_t hi = dsv41_pack_e4m3x2(fv[4 * p + 2] * inv, fv[4 * p + 3] * inv);
+            rv[p] = static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+          }
+          const int c16_0 = sc_idx * 2;
+          s_epi_codes[gh][c16_0 ^ (gh & 15)] = make_uint4(rv[0], rv[1], rv[2], rv[3]);
+          s_epi_codes[gh][(c16_0 + 1) ^ (gh & 15)] = make_uint4(rv[4], rv[5], rv[6], rv[7]);
+        }
+        s_epi_scales[gh][half] = ec_pack;
+        if (has_work) g4_tcgen05_fence_before();
+      }
 #else
       const float sink_val = s_sink[gh];
       const float inv_l = (has_work && my_l > 0.0f)
@@ -6115,14 +6259,15 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
         }
         const uint8_t ec = dsv41_e8m0_pow2_ceil(amax * (1.0f / 448.0f));
         const float inv = dsv41_inv_e8m0(ec);
-        uint16_t pk[16];
 #pragma unroll
-        for (int p = 0; p < 16; ++p) {
-          pk[p] = dsv41_pack_e4m3x2(fv[2 * p + 0] * inv, fv[2 * p + 1] * inv);
+        for (int p = 0; p < 8; ++p) {
+          const uint16_t lo = dsv41_pack_e4m3x2(fv[4 * p + 0] * inv, fv[4 * p + 1] * inv);
+          const uint16_t hi = dsv41_pack_e4m3x2(fv[4 * p + 2] * inv, fv[4 * p + 3] * inv);
+          rv[p] = static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
         }
         uint4* oc4 = reinterpret_cast<uint4*>(out_codes_ptr + head_g * 512 + sc_idx * 32);
-        oc4[0] = *reinterpret_cast<const uint4*>(&pk[0]);
-        oc4[1] = *reinterpret_cast<const uint4*>(&pk[8]);
+        oc4[0] = make_uint4(rv[0], rv[1], rv[2], rv[3]);
+        oc4[1] = make_uint4(rv[4], rv[5], rv[6], rv[7]);
         out_scales_ptr[head_g * 16 + sc_idx] = ec;
       }
       if (has_work) g4_tcgen05_fence_before();
@@ -6344,7 +6489,48 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
     __syncthreads();
 #else
     __syncthreads();
-    if (tid == 32) {
+#if DSV41_SPLITKV
+    if (n_parts > 1) {
+      float* part_base =
+          partial_ptr + (static_cast<int64_t>(tok) * max_parts + p_idx) * 64 * kPartialStride;
+      if (has_work) {
+        const float4 (*s_part)[128] = reinterpret_cast<const float4 (*)[128]>(s_k0);
+        const float2* s_part_ml = reinterpret_cast<const float2*>(s_p);
+        if (warp < 12) {
+          for (int idx = tid; idx < 8192; idx += 384) {
+            const int gh = idx >> 7;
+            const int c4 = idx & 127;
+            *reinterpret_cast<float4*>(part_base + gh * kPartialStride + c4 * 4) =
+                s_part[gh][c4 ^ (gh & 7)];
+          }
+        }
+        if (tid < 64) {
+          *reinterpret_cast<float2*>(part_base + tid * kPartialStride + DSV41_DIM) =
+              s_part_ml[tid];
+        }
+      } else if (tid < 64) {
+        *reinterpret_cast<float2*>(part_base + tid * kPartialStride + DSV41_DIM) =
+            make_float2(-1e30f, 0.0f);
+      }
+    } else {
+      const uint4 (*s_epi_codes)[32] = reinterpret_cast<const uint4 (*)[32]>(s_k0);
+      const uint4* s_epi_scales_u4 = reinterpret_cast<const uint4*>(s_k0 + 32768);
+      if (warp < 12) {
+        const int64_t tok_base = static_cast<int64_t>(tok) * 64;
+        for (int idx = tid; idx < 2048; idx += 384) {
+          const int gh = idx >> 5;
+          const int c16 = idx & 31;
+          *reinterpret_cast<uint4*>(out_codes_ptr + (tok_base + gh) * 512 + c16 * 16) =
+              s_epi_codes[gh][c16 ^ (gh & 15)];
+        }
+      }
+      if (tid < 64) {
+        *reinterpret_cast<uint4*>(out_scales_ptr + (static_cast<int64_t>(tok) * 64 + tid) * 16) =
+            s_epi_scales_u4[tid];
+      }
+    }
+#endif
+    if (tid == 384) {
       mbar_inval(mb_kfull_base + 0u);
       mbar_inval(mb_kfull_base + 8u);
       mbar_inval(mb_kfull_base + 16u);
@@ -6940,6 +7126,174 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_attend_reduce_inv_qua
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
 }
 #endif  // HLSE_KERNEL_ATTEND_REDUCE_INV_QUANT_TOK
+
+#ifdef HLSE_KERNEL_ATTEND_H64_SPLITKV_REDUCE
+// Exact FP32 reduction + inverse partial-RoPE + MXFP8 quant for static-even-split-KV
+// `dsv41_attend_h64_k64_cuda` (`DSV41_SPLITKV=1`). Grid `[tokens, 4, 1]` = 16 heads/CTA,
+// 1 warp/head, 16 channels/lane. Unsplit tokens (`n_parts <= 1`) early-exit immediately.
+extern "C" __global__ void __launch_bounds__(512, 2) dsv41_attend_h64_splitkv_reduce_cuda(
+    const float* __restrict__ partial_ptr,
+    const float* __restrict__ sink_ptr,
+    const int32_t* __restrict__ positions_ptr,
+    const float* __restrict__ freq_ptr,
+    uint8_t* __restrict__ codes_ptr,
+    uint8_t* __restrict__ scales_ptr,
+    int64_t tokens,
+    int64_t split_ctas,
+    float factor,
+    float low,
+    float high) {
+  HLSE_PDL_CONSTANT(sink_ptr);
+  HLSE_PDL_CONSTANT(freq_ptr);
+  static_assert(DSV41_HEADS == 64 && DSV41_DIM == 512, "requires HEADS=64, DIM=512");
+  constexpr int64_t kBpt = ((DSV41_WINDOW + 63) / 64) + ((DSV41_TOPK + 63) / 64);
+
+  const int64_t tok = static_cast<int64_t>(blockIdx.x);
+  const int64_t total_units = tokens * kBpt;
+  const int64_t tok_u0 = tok * kBpt;
+  const int64_t c_first = ((tok_u0 + 1) * split_ctas - 1) / total_units;
+  const int64_t c_last = ((tok_u0 + kBpt) * split_ctas - 1) / total_units;
+  const int32_t n_parts = static_cast<int32_t>(c_last - c_first + 1);
+  if (n_parts <= 1) {
+    asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
+    return;
+  }
+
+  const int64_t max_parts = (((kBpt - 1) * split_ctas + total_units - 1) / total_units) + 1;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int head = static_cast<int>(blockIdx.y) * 16 + warp;
+  const int64_t head_g = tok * 64 + head;
+
+  // Preload immutable `sink` (all 16 heads) and `freq` + YaRN (warp 0) before PDL wait.
+  float sink_pre = (lane == 0) ? __ldg(sink_ptr + head) : 0.0f;
+  float freq_pre = 0.0f;
+  if (warp == 0) {
+    freq_pre = __ldg(freq_ptr + lane);
+    if constexpr (DSV41_YARN != 0) {
+      freq_pre = dsv41_yarn_freq(freq_pre, lane, factor, low, high);
+    }
+  }
+
+  asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
+  asm volatile("griddepcontrol.wait;" : : : "memory");
+
+  __shared__ float s_cos[32];
+  __shared__ float s_sin[32];
+
+  const int64_t part_stride = 64 * static_cast<int64_t>(kPartialStride);
+  const float* base =
+      partial_ptr + (tok * max_parts) * part_stride + static_cast<int64_t>(head) * kPartialStride;
+
+  float mp = -1e30f;
+  float lp = 0.0f;
+  if (lane < n_parts) {
+    float2 ml = ld_g_f2(reinterpret_cast<const float2*>(base + lane * part_stride + DSV41_DIM));
+    lp = ml.y;
+    mp = (lp > 0.0f) ? ml.x : -1e30f;
+  }
+  if (warp == 0) {
+    float pos = static_cast<float>(max(0, ld_g_i32(positions_ptr + tok)));
+    float s, c;
+    dsv41_sincosf(pos * freq_pre, &s, &c);
+    s_cos[lane] = c;
+    s_sin[lane] = -s;
+  }
+
+  float mx = (lane == 0) ? fmaxf(sink_pre, mp) : mp;
+#pragma unroll
+  for (int d = 16; d >= 1; d >>= 1) {
+    mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, d));
+  }
+  float w_lane = (lane < n_parts && lp > 0.0f) ? __expf(mp - mx) : 0.0f;
+  float denom = (lane < n_parts) ? (lp * w_lane) : 0.0f;
+  if (lane == 0) denom += __expf(sink_pre - mx);
+#pragma unroll
+  for (int d = 16; d >= 1; d >>= 1) {
+    denom += __shfl_xor_sync(0xFFFFFFFFu, denom, d);
+  }
+  float inv = __shfl_sync(0xFFFFFFFFu, (lane == 0) ? (1.0f / denom) : 0.0f, 0);
+  w_lane *= inv;
+
+  const int c16 = lane * 16;
+  float a[16] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  for (int p = 0; p < n_parts; ++p) {
+    float w = __shfl_sync(0xFFFFFFFFu, w_lane, p);
+    if (w != 0.0f) {
+      const float* row = base + static_cast<int64_t>(p) * part_stride + c16;
+      float4 q0 = ld_g_f4(reinterpret_cast<const float4*>(row + 0));
+      float4 q1 = ld_g_f4(reinterpret_cast<const float4*>(row + 4));
+      float4 q2 = ld_g_f4(reinterpret_cast<const float4*>(row + 8));
+      float4 q3 = ld_g_f4(reinterpret_cast<const float4*>(row + 12));
+      a[0] = fmaf(q0.x, w, a[0]);
+      a[1] = fmaf(q0.y, w, a[1]);
+      a[2] = fmaf(q0.z, w, a[2]);
+      a[3] = fmaf(q0.w, w, a[3]);
+      a[4] = fmaf(q1.x, w, a[4]);
+      a[5] = fmaf(q1.y, w, a[5]);
+      a[6] = fmaf(q1.z, w, a[6]);
+      a[7] = fmaf(q1.w, w, a[7]);
+      a[8] = fmaf(q2.x, w, a[8]);
+      a[9] = fmaf(q2.y, w, a[9]);
+      a[10] = fmaf(q2.z, w, a[10]);
+      a[11] = fmaf(q2.w, w, a[11]);
+      a[12] = fmaf(q3.x, w, a[12]);
+      a[13] = fmaf(q3.y, w, a[13]);
+      a[14] = fmaf(q3.z, w, a[14]);
+      a[15] = fmaf(q3.w, w, a[15]);
+    }
+  }
+
+  float2 f[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    f[j] = __bfloat1622float2(__floats2bfloat162_rn(a[2 * j], a[2 * j + 1]));
+  }
+
+  __syncthreads();
+
+  if (lane >= 28) {
+    const int pb = (lane - 28) * 8;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      float c = s_cos[pb + j];
+      float ns = s_sin[pb + j];
+      f[j] = __bfloat1622float2(
+          __floats2bfloat162_rn(f[j].x * c - f[j].y * ns, f[j].x * ns + f[j].y * c));
+    }
+  }
+
+  float amax = 1e-4f;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    amax = fmaxf(amax, fmaxf(fabsf(f[j].x), fabsf(f[j].y)));
+  }
+  amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1, 2));
+  uint8_t exp_code = dsv41_e8m0_pow2_ceil(amax * (1.0f / 448.0f));
+  float inv_scale = dsv41_inv_e8m0(exp_code);
+
+  uint16_t pk[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    pk[j] = dsv41_pack_e4m3x2(f[j].x * inv_scale, f[j].y * inv_scale);
+  }
+  reinterpret_cast<uint4*>(codes_ptr)[head_g * 32 + lane] = *reinterpret_cast<const uint4*>(pk);
+
+  uint32_t b0 = exp_code;
+  uint32_t b1 = __shfl_down_sync(0xFFFFFFFFu, b0, 2);
+  uint32_t b2 = __shfl_down_sync(0xFFFFFFFFu, b0, 4);
+  uint32_t b3 = __shfl_down_sync(0xFFFFFFFFu, b0, 6);
+  uint32_t w4 = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+  uint32_t q1 = __shfl_down_sync(0xFFFFFFFFu, w4, 8);
+  uint32_t q2 = __shfl_down_sync(0xFFFFFFFFu, w4, 16);
+  uint32_t q3 = __shfl_down_sync(0xFFFFFFFFu, w4, 24);
+  if (lane == 0) {
+    *reinterpret_cast<uint4*>(scales_ptr + head_g * 16) = make_uint4(w4, q1, q2, q3);
+  }
+}
+#endif  // HLSE_KERNEL_ATTEND_H64_SPLITKV_REDUCE
 
 // ============================================================================
 // 5. DSpark Non-Causal Block Attention + Fused Inverse-RoPE + MXFP8 Quant

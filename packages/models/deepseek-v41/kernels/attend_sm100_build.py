@@ -204,6 +204,7 @@ def compile(request):
                 f"tensor memory, not {request.target.name}"
             )
         cluster_reduce = bool(request.fields.get("CLUSTER_REDUCE", False))
+        splitkv = bool(request.fields.get("SPLITKV", False))
         parts = base_defs["DSV41_PARTS"]
         if not fuse_quant or base_defs["DSV41_HEADS"] != 64:
             raise SystemExit(
@@ -215,12 +216,21 @@ def compile(request):
                 "attend_h64_k64_cuda CLUSTER_REDUCE requires PARTS in (2, 4), "
                 f"got PARTS={parts}"
             )
+        if splitkv and (
+            cluster_reduce or parts != 1 or base_defs["DSV41_TOPK"] != 512
+        ):
+            raise SystemExit(
+                "attend_h64_k64_cuda SPLITKV requires CLUSTER_REDUCE=False, "
+                f"PARTS=1, TOPK=512, got CLUSTER_REDUCE={cluster_reduce}, "
+                f"PARTS={parts}, TOPK={base_defs['DSV41_TOPK']}"
+            )
         unit = cuda.Unit(
             source=source,
             standard="c++20",
             definitions={
                 **base_defs,
                 "DSV41_CLUSTER_REDUCE": 1 if cluster_reduce else 0,
+                "DSV41_SPLITKV": 1 if splitkv else 0,
                 "HLSE_KERNEL_ATTEND_H64_K64": 1,
             },
         )
@@ -355,6 +365,41 @@ def compile(request):
                     else "dsv41_attend_reduce_inv_quant_cuda"
                 ),
                 16 if is_tok else 4,
+                signature,
+                shared=0,
+                pdl=True,
+            ),
+        )
+        return
+
+    if kernel == "attend_h64_splitkv_reduce_cuda":
+        unit = cuda.Unit(
+            source=source,
+            standard="c++20",
+            definitions={
+                **base_defs,
+                "HLSE_KERNEL_ATTEND_H64_SPLITKV_REDUCE": 1,
+            },
+        )
+        signature = {
+            "partial_ptr": "*fp32",
+            "sink_ptr": "*fp32",
+            "positions_ptr": "*i32",
+            "freq_ptr": "*fp32",
+            "codes_ptr": "*fp8e4nv",
+            "scales_ptr": "*u8",
+            "tokens": "i64",
+            "split_ctas": "i64",
+            "factor": "fp32",
+            "low": "fp32",
+            "high": "fp32",
+        }
+        cuda.cubin(
+            request,
+            unit,
+            cuda.Kernel(
+                "dsv41_attend_h64_splitkv_reduce_cuda",
+                16,
                 signature,
                 shared=0,
                 pdl=True,

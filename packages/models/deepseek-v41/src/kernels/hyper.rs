@@ -704,25 +704,38 @@ fn launch_hc_post_reduce_norm_quant(
             )));
         }
     }
-    // For large batches (`tokens >= 256`), the 160-thread streaming kernel fits 8 CTAs/SM
-    // (1,216 resident CTAs -> 1 wave at M=512) with `ld/st.global.cs` (+0.40 ms across 82L);
-    // below 256 tokens, keep the 320-thread 4-CTA/SM low-latency kernel. The bound is fitted
-    // on the 128K Pareto points (it splits 64 requests of 4 tokens from 32); no general rule
-    // is derived.
-    let kernel = if tokens >= 256 {
-        "hc_post_reduce_norm_quant_stream_sm100"
+    // Partition `dim = 5120` across a `cluster in {2, 4}` CTA cluster on Blackwell so every
+    // warp executes a single contiguous 512B pass with zero stride holes and zero SMEM staging
+    // while staying inside a single resident SM wave:
+    // - `tokens <= sms`: `Cluster=4` (160 thr/CTA, 6 CTAs/SM -> up to 4*sms <= 6*sms CTAs).
+    // - `tokens * 2 <= 3 * sms`: `Cluster=2` (320 thr/CTA, 3 CTAs/SM -> up to 3*sms CTAs = 1 wave).
+    // - Above `3 * sms / 2`: 1-CTA/token streaming kernel (160 thr/CTA, 6 CTAs/SM -> 1 wave up to
+    //   `6 * sms` tokens without 2-wave cluster gang-scheduling stalls).
+    let sms = device_sms()?;
+    let cluster = if tokens <= sms {
+        Some(4usize)
+    } else if tokens * 2 <= 3 * sms {
+        Some(2usize)
     } else {
-        "hc_post_reduce_norm_quant_sm100"
+        None
     };
-    let module = compute::module(
-        HC_ROPE_QUANT_SM100,
-        &[
-            ("kernel", Value::Text(kernel)),
-            ("swizzle_scales", Value::Bool(swizzle_scales)),
-            ("skip_x_out", Value::Bool(skip_x_out)),
-            ("add_f32", Value::Bool(has_add)),
-        ],
-    )?;
+    let mut fields = vec![
+        (
+            "kernel",
+            Value::Text(if cluster.is_some() {
+                "hc_post_reduce_norm_quant_cluster_sm100"
+            } else {
+                "hc_post_reduce_norm_quant_stream_sm100"
+            }),
+        ),
+        ("swizzle_scales", Value::Bool(swizzle_scales)),
+        ("skip_x_out", Value::Bool(skip_x_out)),
+        ("add_f32", Value::Bool(has_add)),
+    ];
+    if let Some(c) = cluster {
+        fields.push(("cluster", Value::from(c)));
+    }
+    let module = compute::module(HC_ROPE_QUANT_SM100, &fields)?;
     let mut args = Vec::with_capacity(if has_add { 10 } else { 9 });
     args.push(Arg::Read(f));
     if let Some(add) = add_f32 {
@@ -738,7 +751,8 @@ fn launch_hc_post_reduce_norm_quant(
         Arg::Write(scales),
         Arg::from(eps),
     ]);
-    compute::launch(&module, Grid::linear(tokens), &mut args)
+    let grid = Grid::linear(tokens * cluster.unwrap_or(1));
+    compute::launch(&module, grid, &mut args)
 }
 
 struct HcPostReduceNormQuantKernel;

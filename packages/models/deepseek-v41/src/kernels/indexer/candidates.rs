@@ -149,7 +149,7 @@ fn launch_index_score_candidates(
         && (source.key_off * 2).is_multiple_of(16)
         && (width * 2).is_multiple_of(16)
         && q_count >= min_g4_q
-        && total_tokens <= 4 * requests
+        && (total_tokens <= 4 * requests || requests.saturating_mul(max_g4_splits) >= 2 * sms)
     {
         let total_groups = if requests == total_tokens {
             total_tokens.div_ceil(4)

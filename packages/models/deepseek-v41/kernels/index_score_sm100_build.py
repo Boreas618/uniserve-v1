@@ -159,6 +159,7 @@ def compile(request):
             "max_blocks": "i64",
             "scale": "fp32",
             "splits": "i64",
+            "chunked": "i64",
         }
         # CONS_WARPS=16 (22w, 1 CTA/SM, STAGES=8, ACC_BUFS=2): 152,736 B.
         # CONS_WARPS=8  (14w, 2 CTAs/SM, STAGES=3, ACC_BUFS=1): 68,688 B.

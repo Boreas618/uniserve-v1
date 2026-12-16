@@ -2142,7 +2142,8 @@ dsv41_index_score_full_blkmax_mc_sm100(
     int64_t capacity,
     int64_t max_blocks,
     float scale,
-    int64_t splits) {
+    int64_t splits,
+    int64_t chunked) {
   static_assert(DSV41_HEADS == 32 && DSV41_INDEX == 128, "requires 32 heads x 128 index_dim");
   static_assert(HLSE_CONS_WARPS == 8 || HLSE_CONS_WARPS == 16,
                 "HLSE_CONS_WARPS must be 8 or 16");
@@ -2179,7 +2180,7 @@ dsv41_index_score_full_blkmax_mc_sm100(
   const int warp = tid >> 5;
   const int lane = tid & 31;
   const bool per_token_rows = (requests == tokens);
-  const bool chunked_groups = (tokens > 4 * requests);
+  const bool chunked_groups = (chunked != 0);
   const int32_t toks_i = static_cast<int32_t>(tokens);
   const int32_t reqs_i = static_cast<int32_t>(requests);
   const int32_t num_groups = per_token_rows ? ((reqs_i + 3) >> 2) : reqs_i;

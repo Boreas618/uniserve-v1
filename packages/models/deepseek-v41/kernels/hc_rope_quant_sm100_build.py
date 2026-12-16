@@ -140,6 +140,58 @@ def compile(request):
         )
         return
 
+    if kernel == "hc_post_reduce_norm_quant_cluster_sm100":
+        cluster = int(request.fields.get("cluster", 2))
+        if cluster not in (2, 4):
+            raise SystemExit(
+                "hc_post_reduce_norm_quant_cluster_sm100 requires cluster in "
+                f"(2, 4), got {cluster}"
+            )
+        swizzle_scales = (
+            1 if bool(request.fields.get("swizzle_scales", False)) else 0
+        )
+        skip_x_out = 1 if bool(request.fields.get("skip_x_out", False)) else 0
+        add_f32 = 1 if bool(request.fields.get("add_f32", False)) else 0
+        unit = cuda.Unit(
+            source=source,
+            standard="c++20",
+            definitions={
+                "HLSE_KERNEL_HC_POST_REDUCE_NORM_QUANT_CLUSTER": 1,
+                "HLSE_CLUSTER": cluster,
+                "HLSE_SWIZZLE_SCALES": swizzle_scales,
+                "HLSE_SKIP_X_OUT": skip_x_out,
+                "HLSE_ADD_F32": add_f32,
+            },
+        )
+        signature = {"f_ptr": "*bf16"}
+        if add_f32:
+            signature["add_f32_ptr"] = "*fp32"
+        signature.update(
+            {
+                "residual_ptr": "*bf16",
+                "weights_ptr": "*fp32",
+                "gamma_ptr": "*bf16",
+                "h_out_ptr": "*bf16",
+                "x_out_ptr": "*bf16",
+                "codes_ptr": "*fp8e4nv",
+                "scales_ptr": "*u8",
+                "eps": "fp32",
+            }
+        )
+        cuda.cubin(
+            request,
+            unit,
+            cuda.Kernel(
+                kernel,
+                20 // cluster,
+                signature,
+                shared=0,
+                pdl=True,
+                num_ctas=cluster,
+            ),
+        )
+        return
+
     if kernel == "hc_post_reduce_norm_quant_stream_sm100":
         swizzle_scales = (
             1 if bool(request.fields.get("swizzle_scales", False)) else 0

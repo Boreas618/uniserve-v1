@@ -103,13 +103,37 @@ impl Op for IndexScoreFullBlockMax {
     }
 }
 
+/// Decide whether `dsv41_index_score_full_blkmax_mc_sm100` should split `[q_offset, q_offset + q_count)`
+/// into 4-token chunks instead of request-aligned groups.
+///
+/// Request-aligned groups avoid straggler chunks that straddle two requests (e.g., `K=5` speculative
+/// verify with 6 tokens/request) and preserve full split-K parallelism whenever the active requests
+/// can saturate the `2 * sms` wave at `max_splits = 64`. Few-request prefill chunks fall back to
+/// 4-token chunked groups so they still saturate all SMs.
+pub(crate) fn blkmax_use_chunked(
+    requests: usize,
+    tokens: usize,
+    q_count: usize,
+    sms: usize,
+) -> bool {
+    if tokens <= 4 * requests {
+        return false;
+    }
+    let total_groups = requests.max(1);
+    let active_groups = if q_count >= tokens {
+        total_groups
+    } else {
+        total_groups
+            .saturating_mul(q_count)
+            .div_ceil(tokens.max(1))
+            .clamp(1, total_groups)
+    };
+    let wave = (2 * sms).max(1);
+    active_groups.saturating_mul(64) < wave
+}
+
 /// Compute `(splits, grid_blocks)` for `dsv41_index_score_full_blkmax_mc_sm100` targeting a
 /// `2 * sms` wave (`2 CTAs/SM`).
-///
-/// On Decode/Verify (`tokens <= 4 * requests`), groups match request boundaries (or 4-token groups
-/// when `requests == tokens`). On Prefill (`tokens > 4 * requests`), the kernel switches to
-/// `chunked_groups` of 4 contiguous tokens (`q_count.div_ceil(4)` groups) so few-request prefill
-/// chunks saturate all SMs instead of clamping `active_groups` to `requests`.
 pub(crate) fn blkmax_launch_grid(
     requests: usize,
     tokens: usize,
@@ -117,7 +141,7 @@ pub(crate) fn blkmax_launch_grid(
     sms: usize,
 ) -> (usize, usize) {
     let wave = (2 * sms).max(1);
-    if tokens > 4 * requests {
+    if blkmax_use_chunked(requests, tokens, q_count, sms) {
         let active_groups = q_count.div_ceil(4).max(1);
         let splits = (wave / active_groups).clamp(1, 64);
         let grid_blocks = (active_groups * splits).clamp(1, wave);
@@ -181,6 +205,7 @@ fn launch_index_score_full_blkmax(a: IndexScoreFullBlockMaxShardedArgs<'_>) -> R
     // `2 * sms` split-K parallelism) beats 22-warp 1-CTA/SM across all BS=1..64 (-37% at BS=64,
     // -36% at BS=32 on GB200).
     let cons_warps = 8usize;
+    let chunked = blkmax_use_chunked(requests, tokens, q_count, sms);
     let (splits, grid_blocks) = blkmax_launch_grid(requests, tokens, q_count, sms);
     let total_pages = src_plane.len();
     let mut tmap_ws = Tensor::temporary(&[(grid_blocks + 1) * 128], DType::U8);
@@ -222,6 +247,7 @@ fn launch_index_score_full_blkmax(a: IndexScoreFullBlockMaxShardedArgs<'_>) -> R
         Arg::from(max_blocks),
         Arg::from(scale),
         Arg::from(splits),
+        Arg::from(usize::from(chunked)),
     ];
     compute::launch(
         &module,
@@ -822,5 +848,13 @@ mod tests {
         assert_eq!(blkmax_launch_grid(1, 512, 128, sms), (9, 288));
         // Tiny 64-token single-request prefill: active_groups=16, splits=18, 288 CTAs.
         assert_eq!(blkmax_launch_grid(1, 64, 64, sms), (18, 288));
+
+        // K=5 speculative verify (`6` tokens/req): request-aligned when requests saturate the wave,
+        // avoiding cross-request straggler chunks and raising split-K parallelism by 1.5x.
+        assert_eq!(blkmax_launch_grid(16, 96, 96, sms), (18, 288));
+        assert_eq!(blkmax_launch_grid(32, 192, 192, sms), (9, 288));
+        assert_eq!(blkmax_launch_grid(48, 288, 288, sms), (6, 288));
+        // Single-request K=5 still chunks to saturate beyond 64 splits.
+        assert_eq!(blkmax_launch_grid(1, 6, 6, sms), (64, 128));
     }
 }

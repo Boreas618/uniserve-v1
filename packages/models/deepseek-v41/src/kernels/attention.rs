@@ -780,6 +780,108 @@ fn launch_attend_inv_quant(
         let (factor, low, high) = a.rotation.yarn.unwrap_or((1.0, 0.0, 1.0));
         let has_yarn = a.rotation.yarn.is_some();
 
+        // Static even split-KV for unsharded 64-head sparse attention (`attend_h64_k64_cuda`):
+        // in the 2-wave straggler regime (`sms < tokens < 2 * sms`), `PARTS=1` runs 1 full wave
+        // plus a small 2nd wave (`2 * bpt` blocks/SM). Balancing `tokens * bpt` KV blocks evenly
+        // across all `sms` CTAs eliminates the idle SMs (`tokens = 192`: 20 -> 13 blocks/SM,
+        // 74.6 -> 43.5 us = -1.24 ms/step) while keeping `partial` compact (`max_parts == 2`).
+        // At `tokens >= 2 * sms` (e.g., 384), FP32 partial HBM traffic outweighs the smaller
+        // relative wave imbalance, so those buckets stay on zero-HBM `PARTS=1`.
+        let bpt = a.positions.div_ceil(64) + topk.div_ceil(64);
+        let use_h64_splitkv = use_h64
+            && topk == 512
+            && parts == 1
+            && tokens > sms
+            && tokens < 2 * sms
+            && tokens.div_ceil(sms) * bpt >= (tokens * bpt).div_ceil(sms) + 4;
+
+        if use_h64_splitkv {
+            let split_ctas = sms;
+            let total_units = tokens * bpt;
+            let max_parts = ((bpt - 1) * split_ctas).div_ceil(total_units) + 1;
+            let mut partial = Tensor::temporary(&[tokens, max_parts, heads, dim + 4], DType::F32);
+            let fields = vec![
+                ("kernel", Value::Text(kernel_name)),
+                ("HEADS", Value::from(heads)),
+                ("DIM", Value::from(dim)),
+                ("WINDOW", Value::from(a.positions)),
+                ("TOPK", Value::from(topk)),
+                ("RATIO", Value::from(ratio)),
+                ("PARTS", Value::from(1usize)),
+                ("PAGE", Value::from(page_size)),
+                ("YARN", Value::Bool(has_yarn)),
+                ("FUSE_QUANT", Value::Bool(true)),
+                ("ROPE_Q", Value::Bool(rope_q)),
+                ("SPLITKV", Value::Bool(true)),
+            ];
+            let module = compute::module(ATTEND_SM100, &fields)?;
+            let mut args = vec![
+                Arg::Read(a.query),
+                Arg::Read(list_arg),
+                Arg::Read(a.win_plane),
+                Arg::Read(a.src_plane),
+                Arg::Read(a.place.tables),
+                Arg::Read(a.place.slots),
+                Arg::Read(a.sink),
+                Arg::Read(a.place.positions),
+                Arg::Read(a.place.offsets),
+                Arg::Read(a.rotation.freq),
+                Arg::Write(a.codes),
+                Arg::Write(a.scales),
+                Arg::Write(&mut partial),
+                Arg::from(requests),
+                Arg::from(tokens),
+                Arg::from(width),
+                Arg::from(pitch),
+                Arg::from(shared_stride(&[a.win_plane, a.src_plane])?),
+                Arg::from(a.window),
+                Arg::from(entry),
+                Arg::from(a.scale),
+                Arg::from(factor),
+                Arg::from(low),
+                Arg::from(high),
+            ];
+            compute::launch(
+                &module,
+                Grid {
+                    blocks: [split_ctas, 1, 1],
+                },
+                &mut args,
+            )?;
+
+            let reduce_mod = compute::module(
+                ATTEND_SM100,
+                &[
+                    ("kernel", Value::Text("attend_h64_splitkv_reduce_cuda")),
+                    ("HEADS", Value::from(heads)),
+                    ("DIM", Value::from(dim)),
+                    ("WINDOW", Value::from(a.positions)),
+                    ("TOPK", Value::from(topk)),
+                    ("YARN", Value::Bool(has_yarn)),
+                ],
+            )?;
+            let mut rargs = vec![
+                Arg::Read(&partial),
+                Arg::Read(a.sink),
+                Arg::Read(a.place.positions),
+                Arg::Read(a.rotation.freq),
+                Arg::Write(a.codes),
+                Arg::Write(a.scales),
+                Arg::from(tokens),
+                Arg::from(split_ctas),
+                Arg::from(factor),
+                Arg::from(low),
+                Arg::from(high),
+            ];
+            return compute::launch(
+                &reduce_mod,
+                Grid {
+                    blocks: [tokens, 4, 1],
+                },
+                &mut rargs,
+            );
+        }
+
         if parts == 1 || cluster_reduce {
             let mut partial = Tensor::temporary(&[1], DType::F32);
             let mut fields = vec![
