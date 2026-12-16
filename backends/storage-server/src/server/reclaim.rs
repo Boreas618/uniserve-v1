@@ -23,7 +23,7 @@ use hlse_core::device_storage::{
 };
 use hlse_core::machine::Machine as _;
 
-use super::ledger::{Answer, GPUS, Input, refused};
+use super::ledger::{Answer, Input, refused};
 use super::plans::Plans;
 use super::succession::{EmptyWitness, MustBeEmpty};
 use super::tensors::ReserveError;
@@ -3434,7 +3434,7 @@ impl Server {
         };
 
         let mut gpus: BTreeSet<LocationId> = BTreeSet::new();
-        for gpu in 0..GPUS {
+        for gpu in self.store.names.gpu_ids() {
             if epochs
                 .iter()
                 .any(|&epoch| self.store.tally().exclusive_bytes(dep_id, gpu, epoch) > 0)

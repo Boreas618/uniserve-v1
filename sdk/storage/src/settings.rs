@@ -38,6 +38,10 @@ pub struct Settings {
     pub connector: Option<connector::Settings>,
 }
 
+/// Default percentage of host available memory (`MemAvailable`) reserved for the OS and other
+/// processes when no explicit `host_reserve_gib` is configured.
+pub const DEFAULT_HOST_RESERVE_PERCENT: u8 = 5;
+
 /// A Storage Server's own settings (a deployment's `storage_config`), each with its documented
 /// default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,11 +51,14 @@ pub struct ServerSettings {
     /// one, which the server's readiness record states as `peer`); local connections only when
     /// unset.
     pub tcp: Option<service::Endpoint>,
-    /// Host storage, in GiB, that new host storage (a host region, the host copy of an epoch's
-    /// weights) leaves available to the host's other processes: storage the host's available
-    /// storage less this reserve cannot hold is refused (SGLang's host KV cache keeps 10 GiB the
-    /// same way). Default 10.
-    pub host_reserve_gib: u64,
+    /// Optional explicit host storage reserve, in GiB, that new host storage leaves available to
+    /// the host's other processes. When unset (`None`), the reserve is derived dynamically as
+    /// `host_reserve_percent`% of live host `MemAvailable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_reserve_gib: Option<u64>,
+    /// Percentage of live host `MemAvailable` reserved for the OS and other processes when
+    /// `host_reserve_gib` is unset (`0..=100`). Default 5.
+    pub host_reserve_percent: u8,
     /// The host's transfer calibration (JSON), which `storage-server calibrate` writes: the
     /// GPUs the Transfer Server copies on, each link's bandwidth and per-copy cost, the device
     /// storage its CUDA context takes on each GPU, and the rate of copies from other hosts. The
@@ -117,7 +124,8 @@ impl Default for ServerSettings {
     fn default() -> Self {
         Self {
             tcp: None,
-            host_reserve_gib: 10,
+            host_reserve_gib: None,
+            host_reserve_percent: DEFAULT_HOST_RESERVE_PERCENT,
             transfer_calibration: None,
             transfer_chunk_us: 1000,
             transfer_progress_ms: 100,
@@ -137,9 +145,13 @@ impl Default for ServerSettings {
 }
 
 impl ServerSettings {
-    /// Host storage new host storage leaves available to the host's other processes, in bytes.
-    pub fn host_reserve_bytes(&self) -> u64 {
-        self.host_reserve_gib << 30
+    /// Host storage new host storage leaves available to the host's other processes, in bytes,
+    /// given the host's live `available` memory (`MemAvailable`).
+    pub fn host_reserve_bytes(&self, available: u64) -> u64 {
+        match self.host_reserve_gib {
+            Some(gib) => gib.saturating_mul(1 << 30),
+            None => available.saturating_mul(u64::from(self.host_reserve_percent.min(100))) / 100,
+        }
     }
 
     /// How long one chunk of the Transfer Server's copies lasts.
@@ -190,6 +202,7 @@ impl ServerSettings {
         let Self {
             tcp,
             host_reserve_gib: _,
+            host_reserve_percent: _,
             transfer_calibration,
             transfer_chunk_us: _,
             transfer_progress_ms: _,
@@ -271,7 +284,7 @@ mod tests {
         let settings = Settings {
             server: ServerSettings {
                 tcp: Some("10.0.0.2:0".parse().unwrap()),
-                host_reserve_gib: 4,
+                host_reserve_gib: Some(4),
                 ..ServerSettings::default()
             },
             connector: Some(connector::Settings {
@@ -294,7 +307,7 @@ mod tests {
     fn a_running_server_takes_what_it_reads_when_it_acts() {
         let serving = ServerSettings::default();
         let taken = ServerSettings {
-            host_reserve_gib: 4,
+            host_reserve_gib: Some(4),
             transfer_chunk_us: 500,
             transfer_progress_ms: 50,
             transfer_deadline_s: 30,

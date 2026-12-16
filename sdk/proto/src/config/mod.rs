@@ -48,6 +48,7 @@ pub use serving::{
     VIDEO_JOBS, VideoJobs, WriteProtection, chunked_body_bytes, dialable, request_buffer_bytes,
     switched_off, video_body_bytes,
 };
+pub use storage::settings::DEFAULT_HOST_RESERVE_PERCENT;
 pub use values::positive;
 pub use worker_group::{
     DEFAULT_BLOCK, WorkerGroupConfig, WorkerGroupId, WorkerGroupRole, WorkerRank,

@@ -29,7 +29,7 @@ pub(in crate::server) fn bound(path: &Path) -> (UnixListener, SocketLock) {
 pub(in crate::server) fn server_on(listener: UnixListener) -> Server {
     let settings = ::storage::Settings {
         server: ::storage::ServerSettings {
-            host_reserve_gib: 0,
+            host_reserve_gib: Some(0),
             ..::storage::ServerSettings::default()
         },
         connector: None,

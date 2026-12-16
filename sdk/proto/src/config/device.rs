@@ -293,9 +293,14 @@ pub struct BuilderConfig {
     pub environments: Option<PathBuf>,
     /// The compile jobs the host runs at once, and the compiler processes each job may run.
     pub max_jobs: NonZeroUsize,
-    /// The host memory, in bytes, compile jobs leave free.
-    #[serde(with = "values::bytes")]
-    pub host_reserve: u64,
+    /// Optional explicit host memory, in bytes, compile jobs leave free. When unset (`None`),
+    /// derived dynamically as a proportion of live host `MemAvailable`.
+    #[serde(
+        default,
+        with = "values::optional_bytes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub host_reserve: Option<u64>,
     /// The host memory one compile job of each toolchain reserves before it starts.
     pub peak_memory: PeakMemory,
     /// Wall-clock deadline enforced on each build job and sanitizer module compilation
@@ -307,16 +312,22 @@ pub struct BuilderConfig {
 /// The default wall-clock timeout of a build job (`builder_config.timeout`): five minutes.
 pub const DEFAULT_BUILDER_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Default compile job concurrency derived from the host's available CPU parallelism.
+fn default_max_jobs() -> NonZeroUsize {
+    std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN)
+}
+
 impl Default for BuilderConfig {
-    /// No read-only root, the deployment's writable root, the user's environments root, four
-    /// jobs at once, 8 GiB of the host's memory left free, and a five-minute job timeout.
+    /// No read-only root, the deployment's writable root, the user's environments root, host CPU
+    /// parallelism for `max_jobs`, dynamic proportional host memory reserve, and a five-minute
+    /// job timeout.
     fn default() -> Self {
         Self {
             read_only_roots: Vec::new(),
             writable_root: None,
             environments: None,
-            max_jobs: positive(4),
-            host_reserve: 8 << 30,
+            max_jobs: default_max_jobs(),
+            host_reserve: None,
             peak_memory: PeakMemory::default(),
             timeout: DEFAULT_BUILDER_TIMEOUT,
         }

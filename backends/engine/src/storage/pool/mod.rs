@@ -134,8 +134,8 @@ pub struct KvCacheConfig {
 
 impl KvCacheConfig {
     /// The step pages of this config (at their meta/nominal VA offset), partitioned into
-    /// [`step::STEP_CHUNK_SLOTS`]-slot VMM chunks so `fixed_bytes()` matches the full reserved
-    /// chunked VMM footprint.
+    /// VMM-aligned chunks sized by [`step::slots_per_step_chunk`] so `fixed_bytes()` matches the
+    /// full reserved chunked VMM footprint.
     fn step_pages(&self) -> StepPages {
         let region = u64::from(self.units) * self.unit_bytes;
         let step_start = match self.write_protection {

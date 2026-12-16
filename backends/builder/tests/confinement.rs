@@ -126,7 +126,7 @@ fn jobs(root: &Path, tree: &Path, modules: &Path, config: &BuilderConfig) -> Job
 /// The configuration of jobs that reserve no host memory, so they start on any host.
 fn unreserved() -> BuilderConfig {
     BuilderConfig {
-        host_reserve: 0,
+        host_reserve: Some(0),
         ..BuilderConfig::default()
     }
 }

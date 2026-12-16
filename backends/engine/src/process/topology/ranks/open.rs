@@ -452,7 +452,7 @@ fn initial_dual_targets(
 }
 
 /// Initial leading step-page VMM chunks to back during `Arena::open`: `Some(1)` (one
-/// [`STEP_CHUNK_SLOTS`]-slot chunk) whenever a rank opens beside a live predecessor, replaces a
+/// VMM-aligned step-page chunk) whenever a rank opens beside a live predecessor, replaces a
 /// predecessor, or starts on standby, and `None` (all chunks) on a cold start.
 fn initial_step_chunks(standing_by: bool, replaces: bool, coexisting: bool) -> Option<usize> {
     (standing_by || replaces || coexisting).then_some(1)

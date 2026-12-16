@@ -37,9 +37,14 @@ fn names_no_device(visible: Option<&std::ffi::OsStr>) -> bool {
 pub enum DeviceAttribute {
     /// Largest row pitch, in bytes, accepted by pitched copies.
     MaxPitch = sys::CU_DEVICE_ATTRIBUTE_MAX_PITCH,
+    /// Number of threads per warp (`CU_DEVICE_ATTRIBUTE_WARP_SIZE`).
+    WarpSize = sys::CU_DEVICE_ATTRIBUTE_WARP_SIZE,
     /// Shared memory one block may use without opting into more, in bytes: the limit a kernel's
     /// dynamic shared memory may reach before its function attribute must raise it.
     MaxSharedMemoryPerBlock = sys::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK,
+    /// Maximum shared memory per block available via opt-in
+    /// (`CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN`), in bytes.
+    MaxSharedMemoryPerBlockOptin = sys::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
     MultiprocessorCount = sys::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
     /// The multiprocessors' peak clock, in kHz.
     ClockRate = sys::CU_DEVICE_ATTRIBUTE_CLOCK_RATE,
@@ -64,32 +69,6 @@ pub enum DeviceAttribute {
     /// The host NUMA node closest to the device, or -1 when the host has no
     /// NUMA affinity for it.
     HostNumaId = sys::CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID,
-}
-
-/// An operand format of the tensor cores' dense products, whose rate the hardware description
-/// states ([`dense_per_clock`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TensorFormat {
-    /// BF16 operands accumulated in FP32.
-    Bf16,
-    /// NVFP4 operands (E2M1 codes with FP8 block scales) accumulated in FP32.
-    Nvfp4,
-}
-
-/// The dense multiply-adds one multiprocessor's tensor cores retire a clock in `format`, by
-/// compute capability: the per-SM hardware rate the driver does not report. Each value follows the
-/// compute-capability tensor-core specification (two FLOPs per multiply-add): `sm_80` retires 1024
-/// BF16 FMAs/SM/clock, `sm_90` retires 2048 BF16 FMAs/SM/clock, and `sm_100` retires 4096 BF16
-/// FMAs/SM/clock and 16384 NVFP4 FMAs/SM/clock. `None` for a format or compute capability not in
-/// the table.
-pub const fn dense_per_clock(capability: (i32, i32), format: TensorFormat) -> Option<u64> {
-    match (capability, format) {
-        ((8, 0), TensorFormat::Bf16) => Some(1024),
-        ((9, 0), TensorFormat::Bf16) => Some(2048),
-        ((10, 0), TensorFormat::Bf16) => Some(4096),
-        ((10, 0), TensorFormat::Nvfp4) => Some(16384),
-        _ => None,
-    }
 }
 
 /// Device storage reported by `cuMemGetInfo`, in bytes.
@@ -241,6 +220,39 @@ impl DeviceId {
             .ok_or_else(|| crate::Error::invalid(format!("{self} reports {attribute:?} {value}")))
     }
 
+    /// The device's warp size (`WarpSize`), read without creating a context.
+    ///
+    /// # Errors
+    ///
+    /// The driver's failure, and [`crate::Error::InvalidArgument`] for a size that is not positive.
+    pub fn warp_size(self) -> Result<u32> {
+        let size = self.attribute(DeviceAttribute::WarpSize)?;
+        u32::try_from(size)
+            .ok()
+            .filter(|size| *size > 0)
+            .ok_or_else(|| crate::Error::invalid(format!("{self} reports warp size {size}")))
+    }
+
+    /// Maximum dynamic shared memory one block may opt into (`MaxSharedMemoryPerBlockOptin`), in
+    /// bytes, read without creating a context.
+    ///
+    /// # Errors
+    ///
+    /// The driver's failure, and [`crate::Error::InvalidArgument`] for a size that is not positive.
+    pub fn max_shared_memory_per_block_optin(self) -> Result<u64> {
+        self.positive(DeviceAttribute::MaxSharedMemoryPerBlockOptin)
+    }
+
+    /// The multiprocessors' peak clock in Hz (`ClockRate * 1000`), read without creating a context.
+    ///
+    /// # Errors
+    ///
+    /// The driver's failure, and [`crate::Error::InvalidArgument`] for a clock that is not
+    /// positive.
+    pub fn clock_hz(self) -> Result<u64> {
+        Ok(self.positive(DeviceAttribute::ClockRate)? * 1000)
+    }
+
     /// The device memory's peak bandwidth in bytes per second: two transfers a memory clock
     /// (double data rate, as the driver's memory clock is stated for every GDDR and HBM device)
     /// over the bus's width, `2 · MemoryClockRate · GlobalMemoryBusWidth / 8`, read without
@@ -254,24 +266,6 @@ impl DeviceId {
         let clock_hz = self.positive(DeviceAttribute::MemoryClockRate)? * 1000;
         let bus_bits = self.positive(DeviceAttribute::GlobalMemoryBusWidth)?;
         Ok(2 * clock_hz * bus_bits / 8)
-    }
-
-    /// The device's peak dense tensor-core throughput in `format`, in multiply-adds per second:
-    /// its multiprocessors at their peak clock (`ClockRate`), each retiring
-    /// [`dense_per_clock`]'s multiply-adds a clock. `None` for a format or an architecture the
-    /// table does not describe.
-    ///
-    /// # Errors
-    ///
-    /// The driver's failure, and [`crate::Error::InvalidArgument`] for a clock or a count that is
-    /// not positive.
-    pub fn tensor_throughput(self, format: TensorFormat) -> Result<Option<u64>> {
-        let Some(per_clock) = dense_per_clock(self.compute_capability()?, format) else {
-            return Ok(None);
-        };
-        let clock_hz = self.positive(DeviceAttribute::ClockRate)? * 1000;
-        let multiprocessors = u64::from(self.multiprocessors()?);
-        Ok(Some(multiprocessors * clock_hz * per_clock))
     }
 
     pub fn uuid(self) -> Result<DeviceUuid> {

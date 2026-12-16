@@ -511,7 +511,7 @@ fn a_crossing_whose_copy_the_peer_reports_lost_keeps_its_destination_held() {
 fn a_crossing_s_destination_is_given_again_only_after_its_end_is_reported() {
     let settings = ::storage::Settings {
         server: ::storage::ServerSettings {
-            host_reserve_gib: 0,
+            host_reserve_gib: Some(0),
             transfer_deadline_s: 1,
             ..::storage::ServerSettings::default()
         },

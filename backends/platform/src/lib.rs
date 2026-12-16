@@ -79,7 +79,6 @@ pub use background::{Admission, Background, Reclaim};
 pub use context::{DeviceGuard, PrimaryContext};
 pub use device::{
     Device, DeviceAttribute, DeviceId, DevicePtr, DeviceRange, DeviceUuid, MemoryInfo,
-    TensorFormat, dense_per_clock,
 };
 pub use error::{Error, Result};
 pub use graph::{

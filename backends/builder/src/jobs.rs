@@ -391,7 +391,7 @@ pub struct Jobs {
     /// The jobs the host runs at once, and the compiler processes each job may run.
     max_jobs: usize,
     /// The host memory in bytes the jobs leave free.
-    host_reserve: u64,
+    host_reserve: Option<u64>,
     /// The memory one job of each toolchain reserves (and the per-job RSS ceiling).
     peak_memory: PeakMemory,
     /// Wall-clock deadline enforced on each compile subprocess (`builder_config.timeout`,
@@ -945,6 +945,7 @@ impl Jobs {
     ) -> Result<T> {
         let needed = self
             .host_reserve
+            .unwrap_or(0)
             .saturating_add(peak(&self.peak_memory, kind).unwrap_or(0));
         with_slot(
             SlotBudget {

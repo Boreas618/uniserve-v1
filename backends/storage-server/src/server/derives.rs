@@ -523,7 +523,7 @@ impl Server {
             (failure, _, _) => {
                 if fabric.is_some() {
                     let device_release = target_loc
-                        .filter(|&loc| loc < super::ledger::GPUS)
+                        .filter(|&loc| super::ledger::Names::is_gpu(loc))
                         .map(|loc| (loc, bytes));
                     self.storage_released(storage, device_release);
                 }

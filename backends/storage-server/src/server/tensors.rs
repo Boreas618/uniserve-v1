@@ -384,9 +384,10 @@ impl Server {
 
     /// What the host admits of new host storage now ([`Self::admit_host`]).
     pub(super) fn host_storage(&self) -> io::Result<HostStorage> {
+        let available = platform::host::available_memory()?;
         Ok(HostStorage {
-            available: platform::host::available_memory()?,
-            reserve: self.settings.server.host_reserve_bytes(),
+            available,
+            reserve: self.settings.server.host_reserve_bytes(available),
             unnamed: self.sessions.unnamed_bytes(),
             // Every host storage the server holds was admitted as it was created: what it has yet
             // to allocate of what it promises counts here. A host storage promises its bytes,

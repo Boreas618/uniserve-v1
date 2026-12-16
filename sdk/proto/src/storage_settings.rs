@@ -20,6 +20,7 @@ impl From<&storage::Settings> for StorageSettings {
                 .map(ToString::to_string)
                 .unwrap_or_default(),
             host_reserve_gib: server.host_reserve_gib,
+            host_reserve_percent: Some(u32::from(server.host_reserve_percent)),
             transfer_calibration: path(&server.transfer_calibration),
             transfer_chunk_us: server.transfer_chunk_us,
             transfer_progress_ms: server.transfer_progress_ms,
@@ -127,6 +128,10 @@ impl TryFrom<&StorageSettings> for storage::Settings {
             server: storage::ServerSettings {
                 tcp,
                 host_reserve_gib: message.host_reserve_gib,
+                host_reserve_percent: message
+                    .host_reserve_percent
+                    .map(|p| u8::try_from(p).unwrap_or(100))
+                    .unwrap_or(storage::settings::DEFAULT_HOST_RESERVE_PERCENT),
                 transfer_calibration: path(&message.transfer_calibration),
                 transfer_chunk_us: message.transfer_chunk_us,
                 transfer_progress_ms: message.transfer_progress_ms,
@@ -159,7 +164,8 @@ mod tests {
         let settings = storage::Settings {
             server: storage::ServerSettings {
                 tcp: Some("0.0.0.0:0".parse().unwrap()),
-                host_reserve_gib: 24,
+                host_reserve_gib: Some(24),
+                host_reserve_percent: 12,
                 transfer_calibration: Some("transfer.json".into()),
                 transfer_chunk_us: 2000,
                 transfer_progress_ms: 50,

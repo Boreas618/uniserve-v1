@@ -1808,15 +1808,25 @@ pub fn available_memory() -> Option<u64> {
     Some(kilobytes * 1024)
 }
 
+/// Effective host memory reserve in bytes for a compile or build job given live `available`
+/// memory (`MemAvailable`): honors an explicit `builder_config.host_reserve` override when stated,
+/// otherwise reserves `DEFAULT_HOST_RESERVE_PERCENT`% of `available`, always clamped to at most
+/// half of `available` on constrained hosts so budgets stay positive.
+pub fn effective_host_reserve(available: u64, host_reserve: Option<u64>) -> u64 {
+    let requested = host_reserve.unwrap_or_else(|| {
+        available.saturating_mul(u64::from(proto::config::DEFAULT_HOST_RESERVE_PERCENT)) / 100
+    });
+    requested.min(available / 2)
+}
+
 /// Resolves a child's resident memory ceiling in bytes: honors an explicit
 /// `builder_config.peak_memory.<kind>` override when stated, otherwise derives the per-slot share
-/// of host `MemAvailable` beyond `host_reserve` (clamping `host_reserve` to at most half of
-/// `available` on constrained hosts so the ceiling stays positive without fabricated constants;
-/// returns `0` when host memory cannot be measured).
-pub(crate) fn memory_limit(
+/// of host `MemAvailable` beyond [`effective_host_reserve`] (returns `0` when host memory cannot
+/// be measured).
+pub fn memory_limit(
     explicit: Option<u64>,
     available: Option<u64>,
-    host_reserve: u64,
+    host_reserve: Option<u64>,
     slots: usize,
 ) -> u64 {
     if let Some(limit) = explicit {
@@ -1825,7 +1835,7 @@ pub(crate) fn memory_limit(
     let Some(available) = available.filter(|&bytes| bytes > 0) else {
         return 0;
     };
-    let reserve = host_reserve.min(available / 2);
+    let reserve = effective_host_reserve(available, host_reserve);
     let slots = slots.max(1) as u64;
     (available.saturating_sub(reserve) / slots).max(1)
 }
@@ -2565,31 +2575,43 @@ mod tests {
 
         // Explicit override takes precedence regardless of host available memory or slot count.
         assert_eq!(
-            super::memory_limit(Some(64 << 20), Some(64 * GIB), 8 * GIB, 4),
+            super::memory_limit(Some(64 << 20), Some(64 * GIB), Some(8 * GIB), 4),
             64 << 20
         );
-        assert_eq!(super::memory_limit(Some(0), Some(64 * GIB), 8 * GIB, 4), 0);
+        assert_eq!(
+            super::memory_limit(Some(0), Some(64 * GIB), Some(8 * GIB), 4),
+            0
+        );
 
         // When unset (`None`), divides host headroom beyond `host_reserve` across active slots.
         assert_eq!(
-            super::memory_limit(None, Some(64 * GIB), 8 * GIB, 4),
+            super::memory_limit(None, Some(64 * GIB), Some(8 * GIB), 4),
             14 * GIB
         );
         assert_eq!(
-            super::memory_limit(None, Some(64 * GIB), 8 * GIB, 1),
+            super::memory_limit(None, Some(64 * GIB), Some(8 * GIB), 1),
             56 * GIB
+        );
+
+        // Proportional default reserve (5% of available) when `host_reserve` is `None`.
+        assert_eq!(
+            super::memory_limit(None, Some(100 * GIB), None, 1),
+            95 * GIB
         );
 
         // On constrained hosts where `available <= host_reserve`, clamps reserve to half of
         // `available` so the derived cap remains positive instead of collapsing to unlimited `0`.
-        assert_eq!(super::memory_limit(None, Some(8 * GIB), 8 * GIB, 4), GIB);
         assert_eq!(
-            super::memory_limit(None, Some(8 * GIB), 8 * GIB, 1),
+            super::memory_limit(None, Some(8 * GIB), Some(8 * GIB), 4),
+            GIB
+        );
+        assert_eq!(
+            super::memory_limit(None, Some(8 * GIB), Some(8 * GIB), 1),
             4 * GIB
         );
 
         // Unmeasurable host memory returns `0` without fabricating a chip-specific constant.
-        assert_eq!(super::memory_limit(None, None, 8 * GIB, 4), 0);
+        assert_eq!(super::memory_limit(None, None, Some(8 * GIB), 4), 0);
     }
 
     #[test]

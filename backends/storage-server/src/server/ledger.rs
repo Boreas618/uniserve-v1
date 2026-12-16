@@ -16,7 +16,8 @@
 //!
 //! The ledger states deployments, scopes, locations and claimants by number. [`Names`] holds
 //! what each number stands for: the names the protocol states, interned as the server first
-//! sees them. GPUs take the location numbers below [`GPUS`], which the ledger's quotas hold on;
+//! sees them. GPU location IDs lie below [`HOST_LOCATION_BASE`], while host NUMA locations start
+//! at [`HOST_LOCATION_BASE`].
 //! host locations take the numbers past them.
 //!
 //! The descriptor of every storage the ledger holds lives in the server's table of storages
@@ -44,9 +45,9 @@ use super::connections::Attachment;
 use super::holders::SegmentHolders;
 use super::{Server, quota};
 
-/// How many GPUs a host's ledger holds quotas on: the location numbers below it are GPUs, each
-/// given to a GPU's UUID as the server first sees it.
-pub(super) const GPUS: LocationId = 64;
+/// High-bit partition separating GPU `LocationId`s (`0..HOST_LOCATION_BASE`) from host NUMA
+/// `LocationId`s (`HOST_LOCATION_BASE..`), analogous to [`PARTS`] for `StorageId`.
+pub(super) const HOST_LOCATION_BASE: LocationId = 1 << 31;
 
 /// The first number of a rank's part of a host region in the server's table of storages: the
 /// ledger numbers its storages from 0 up, and never reaches it.
@@ -113,10 +114,14 @@ pub(super) struct Store {
 }
 
 impl Store {
-    /// Initializes an empty store with quota slots `0..GPUS` and change tracking enabled from
-    /// birth so every subsequent ledger mutation updates the derived quota tally automatically.
+    /// Initializes an empty store whose GPU quota slots cover every physical GPU discovered on the
+    /// host (via `/proc/driver/nvidia/gpus`, without opening a CUDA context) — and at least the
+    /// host's CPU parallelism so GPU-less hosts remain able to host synthetic multi-GPU tests —
+    /// with change tracking enabled from birth so every subsequent ledger mutation updates the
+    /// derived quota tally automatically.
     pub(super) fn new() -> Self {
-        let mut ledger = DeviceStorage::new((0..GPUS).collect());
+        let gpu_capacity = default_gpu_capacity();
+        let mut ledger = DeviceStorage::new((0..gpu_capacity).collect());
         ledger.track_changes();
         Self {
             storages: HashMap::new(),
@@ -124,7 +129,7 @@ impl Store {
             next_part: PARTS,
             ledger,
             ledger_version: 0,
-            names: Names::default(),
+            names: Names::with_gpu_capacity(gpu_capacity),
             tally: quota::Tally::default(),
             totals: BTreeMap::new(),
             weights_cache: HashMap::new(),
@@ -381,13 +386,43 @@ pub(super) struct Names {
     scopes: Vec<Scope>,
     /// GPUs by location number.
     gpus: Vec<[u8; 16]>,
-    /// Host locations (their NUMA nodes) by location number less [`GPUS`].
+    /// Number of GPU quota slots initialized in the backing ledger (`<= HOST_LOCATION_BASE`).
+    #[serde(default = "default_gpu_capacity")]
+    gpu_capacity: LocationId,
+    /// Host locations (their NUMA nodes) by location number less [`HOST_LOCATION_BASE`].
     hosts: Vec<Option<u32>>,
     /// Each deployment's claimants by the number the ledger knows them by.
     claimants: Vec<((DeploymentId, Claimant), ClaimantId)>,
 }
 
+fn default_gpu_capacity() -> LocationId {
+    let discovered = platform::host_devices().map_or(0, |devices| {
+        LocationId::try_from(devices.len()).unwrap_or(HOST_LOCATION_BASE - 1)
+    });
+    let min_slots = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min((HOST_LOCATION_BASE - 1) as usize) as LocationId;
+    discovered.max(min_slots).min(HOST_LOCATION_BASE - 1)
+}
+
 impl Names {
+    /// Creates an empty name table matching a ledger initialized with `gpu_capacity` GPU slots.
+    pub(super) fn with_gpu_capacity(gpu_capacity: LocationId) -> Self {
+        Self {
+            gpu_capacity: gpu_capacity.min(HOST_LOCATION_BASE),
+            ..Self::default()
+        }
+    }
+
+    /// Whether `id` denotes a GPU location rather than a host NUMA location.
+    pub(super) const fn is_gpu(id: LocationId) -> bool {
+        id < HOST_LOCATION_BASE
+    }
+
+    /// Iterates the `LocationId`s of every GPU registered on this server.
+    pub(super) fn gpu_ids(&self) -> std::ops::Range<LocationId> {
+        0..(self.gpus.len() as LocationId)
+    }
     /// Total interned entries across every table; grows monotonically as names are interned.
     pub(super) fn count(&self) -> usize {
         self.deployments.len()
@@ -438,7 +473,7 @@ impl Names {
     }
 
     /// The number of `location`, given to it when it has none; refused for a GPU past the
-    /// [`GPUS`] the ledger holds quotas on.
+    /// ledger's initialized GPU slot capacity.
     pub(super) fn location_id(
         &mut self,
         location: Location,
@@ -446,12 +481,17 @@ impl Names {
         match location {
             Location::Device { gpu } => {
                 let id = intern(&mut self.gpus, &gpu, |known| *known == gpu, |gpu| *gpu);
-                if id >= GPUS {
+                let capacity = if self.gpu_capacity == 0 {
+                    default_gpu_capacity()
+                } else {
+                    self.gpu_capacity
+                };
+                if id >= capacity {
                     self.gpus.pop();
                     return Err((
                         ErrorKind::Invalid,
                         format!(
-                            "GPU {} is past the {GPUS} GPUs a host's server holds quotas on",
+                            "GPU {} is past the {capacity} GPUs a host's server holds quotas on",
                             ::storage::protocol::gpu_name(&gpu)
                         ),
                     ));
@@ -465,7 +505,7 @@ impl Names {
                     |known| *known == numa_node,
                     |node| *node,
                 );
-                Ok(GPUS + id)
+                Ok(HOST_LOCATION_BASE + id)
             }
         }
     }
@@ -475,7 +515,7 @@ impl Names {
         match location {
             Location::Device { gpu } => self.find_gpu(gpu),
             Location::Host { numa_node } => {
-                position(&self.hosts, |known| known == numa_node).map(|id| GPUS + id)
+                position(&self.hosts, |known| known == numa_node).map(|id| HOST_LOCATION_BASE + id)
             }
         }
     }
@@ -493,11 +533,11 @@ impl Names {
 
     /// Location `id`.
     pub(super) fn location(&self, id: LocationId) -> Option<Location> {
-        if id < GPUS {
+        if Self::is_gpu(id) {
             let gpu = *self.gpus.get(id as usize)?;
             Some(Location::Device { gpu })
         } else {
-            let numa_node = *self.hosts.get((id - GPUS) as usize)?;
+            let numa_node = *self.hosts.get((id - HOST_LOCATION_BASE) as usize)?;
             Some(Location::Host { numa_node })
         }
     }

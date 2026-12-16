@@ -1038,7 +1038,7 @@ fn an_offload_the_host_cannot_hold_is_refused_and_moves_nothing() {
     // host copy, and whose Transfer Server is the stand-in that creates device storage.
     let settings = ::storage::Settings {
         server: ::storage::ServerSettings {
-            host_reserve_gib: u64::MAX,
+            host_reserve_gib: Some(u64::MAX),
             ..::storage::ServerSettings::default()
         },
         connector: None,

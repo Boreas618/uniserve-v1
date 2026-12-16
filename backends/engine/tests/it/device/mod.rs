@@ -48,7 +48,10 @@ impl Kernels {
     /// kernels made the process's base keyed for the device: every profile run after this names
     /// the modules the device compiles.
     pub(crate) fn open() -> TestResult<Self> {
-        let target = Target::arch(DEVICE.compute_capability()?)?;
+        let target = Target::arch(DEVICE.compute_capability()?)?.with_device_limits(
+            DEVICE.warp_size()?,
+            DEVICE.max_shared_memory_per_block_optin()?,
+        );
         let name = DEVICE.name()?;
         let tree = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let scratch = Path::new(env!("CARGO_TARGET_TMPDIR")).join("engine-device");

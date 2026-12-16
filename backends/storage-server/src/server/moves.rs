@@ -130,7 +130,7 @@ impl Server {
             let mut seen = std::collections::BTreeSet::new();
             let mut gpu_demands = Vec::new();
             for ((_, loc), tensor) in self.store.ledger().list_tensors() {
-                if *loc < super::ledger::GPUS {
+                if super::ledger::Names::is_gpu(*loc) {
                     continue;
                 }
                 if !tensor
@@ -145,7 +145,7 @@ impl Server {
                 }
                 if let Some(storage) = self.store.ledger().storage(tensor.storage)
                     && let Some(origin) = storage.origin
-                    && origin < super::ledger::GPUS
+                    && super::ledger::Names::is_gpu(origin)
                 {
                     gpu_demands.push((origin, storage.size));
                 }
@@ -348,7 +348,7 @@ impl Server {
                 // Storage the Transfer Server created that the server does not retain.
                 if fabric.is_some() {
                     let loc = copy.location();
-                    let device_release = (loc < super::ledger::GPUS).then_some((loc, bytes));
+                    let device_release = super::ledger::Names::is_gpu(loc).then_some((loc, bytes));
                     self.storage_released(copy.target(), device_release);
                 }
                 let reason = failure.unwrap_or("the device storage came without its descriptor");

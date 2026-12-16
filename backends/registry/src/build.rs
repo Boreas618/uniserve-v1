@@ -37,20 +37,17 @@ use crate::{Error, Result};
 /// past it fails, and so does the engine start it is part of.
 pub const BUILD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-/// The host memory a build leaves free for serving.
-const BUILD_RESERVE: u64 = 8 << 30;
-
-/// Computes the per-build memory cap from the host's currently available memory: keeps up to
-/// [`BUILD_RESERVE`] (capped at half of available memory on constrained hosts/containers so small
-/// cgroups do not collapse abruptly to 1 GiB) and splits the remainder between the concurrent
-/// module and device-slice builds, with a 1 GiB floor.
-fn build_memory_limit(available: u64) -> u64 {
-    let reserve = BUILD_RESERVE.min(available / 2);
-    (available.saturating_sub(reserve) / 2).max(1 << 30)
+/// Computes the per-build memory cap from the host's currently available memory using the shared
+/// [`builder::child::memory_limit`] formula across the two concurrent builds (module and device
+/// slice), honoring any explicit `builder_config.host_reserve` override or deriving the reserve
+/// proportionally from live `MemAvailable`.
+fn build_memory_limit(available: u64, host_reserve: Option<u64>) -> u64 {
+    builder::child::memory_limit(None, Some(available), host_reserve, 2)
 }
 
-/// The memory limit of one build of a root crate: half of what the host has available beyond
-/// [`BUILD_RESERVE`] when the build starts, as a module and its device slice build at once.
+/// The memory limit of one build of a root crate: half of what the host has available beyond the
+/// configured or proportional host reserve when the build starts, as a module and its device slice
+/// build at once.
 ///
 /// # Errors
 ///
@@ -64,7 +61,7 @@ fn build_memory() -> Result<u64> {
                 .to_owned(),
         )
     })?;
-    Ok(build_memory_limit(available))
+    Ok(build_memory_limit(available, None))
 }
 
 /// POSIX shell `build.rustc-wrapper` script that remaps each compiled wasm32 crate's own
@@ -1056,9 +1053,16 @@ mod tests {
     #[test]
     fn build_memory_limit_scales_proportionally_on_constrained_hosts() {
         const GIB: u64 = 1 << 30;
-        assert_eq!(super::build_memory_limit(64 * GIB), 28 * GIB);
-        assert_eq!(super::build_memory_limit(16 * GIB), 4 * GIB);
-        assert_eq!(super::build_memory_limit(8 * GIB), 2 * GIB);
-        assert_eq!(super::build_memory_limit(2 * GIB), GIB);
+        // Explicit override matches builder's reserve ceiling across 2 concurrent builds.
+        assert_eq!(super::build_memory_limit(64 * GIB, Some(8 * GIB)), 28 * GIB);
+        assert_eq!(super::build_memory_limit(16 * GIB, Some(8 * GIB)), 4 * GIB);
+        assert_eq!(super::build_memory_limit(8 * GIB, Some(8 * GIB)), 2 * GIB);
+        // Dynamic proportional default (5% reserve, split across 2 builds) scales smoothly.
+        assert_eq!(
+            super::build_memory_limit(100 * GIB, None),
+            47 * GIB + (512 << 20)
+        );
+        let expected_2g = (2 * GIB - (2 * GIB * 5 / 100)) / 2;
+        assert_eq!(super::build_memory_limit(2 * GIB, None), expected_2g);
     }
 }

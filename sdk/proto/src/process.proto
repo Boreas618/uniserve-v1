@@ -382,7 +382,7 @@ message StorageSettings {
   // The TCP endpoint the server accepts other hosts on (`host:port`); empty
   // for local connections only.
   string tcp = 1;
-  uint64 host_reserve_gib = 2;
+  optional uint64 host_reserve_gib = 2;
   uint64 transfer_chunk_us = 3;
   uint64 transfer_deadline_s = 4;
   uint64 put_deadline_s = 5;
@@ -412,6 +412,8 @@ message StorageSettings {
   // Per-peer device staging window bytes for remote transfers; unset derives
   // from device free memory / link calibration at startup.
   optional uint64 peer_staging_bytes = 22;
+  // Percentage of live host `MemAvailable` reserved when `host_reserve_gib` is unset.
+  optional uint32 host_reserve_percent = 23;
 }
 
 enum HandoffTransport {

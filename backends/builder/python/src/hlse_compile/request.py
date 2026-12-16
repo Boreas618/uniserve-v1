@@ -27,9 +27,11 @@ workspace holds, which is what the cache's key digests.
 
 from __future__ import annotations
 
+import ctypes
 import dataclasses
 import importlib.resources
 import json
+import os
 import pathlib
 import tomllib
 from typing import IO, Any
@@ -73,6 +75,10 @@ class Target:
     #: The 32-bit columns of tensor memory one multiprocessor has, for a
     #: target with tensor memory (``None`` otherwise).
     tensor_memory_columns: int | None = None
+    #: Dense BF16 tensor-core FMAs retired per multiprocessor per clock.
+    dense_bf16_per_clock: int | None = None
+    #: Dense NVFP4 tensor-core FMAs retired per multiprocessor per clock.
+    dense_nvfp4_per_clock: int | None = None
 
     def __str__(self) -> str:
         return self.name
@@ -81,10 +87,56 @@ class Target:
     def from_json(cls, data: dict[str, Any]) -> Target:
         return cls(**{**data, "families": tuple(data["families"])})
 
+    @staticmethod
+    def _query_driver_limits(capability: int) -> tuple[int, int] | None:
+        """Query live warp_size and opt-in shared_memory from libcuda."""
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+        if visible is not None:
+            first = visible.split(",", 1)[0].strip()
+            if not (
+                (first and first.isdigit())
+                or first.startswith("GPU-")
+                or first.startswith("MIG-")
+            ):
+                return None
+        try:
+            libcuda = ctypes.CDLL("libcuda.so.1")
+            if libcuda.cuInit(0) != 0:
+                return None
+            count = ctypes.c_int(0)
+            rc = libcuda.cuDeviceGetCount(ctypes.byref(count))
+            if rc != 0 or count.value <= 0:
+                return None
+            get_attr = libcuda.cuDeviceGetAttribute
+            for ordinal in range(count.value):
+                dev = ctypes.c_int(0)
+                if libcuda.cuDeviceGet(ctypes.byref(dev), ordinal) != 0:
+                    continue
+                major, minor = ctypes.c_int(0), ctypes.c_int(0)
+                if (
+                    get_attr(ctypes.byref(major), 75, dev) != 0
+                    or get_attr(ctypes.byref(minor), 76, dev) != 0
+                ):
+                    continue
+                if major.value * 10 + minor.value != capability:
+                    continue
+                warp, smem = ctypes.c_int(0), ctypes.c_int(0)
+                if (
+                    get_attr(ctypes.byref(warp), 10, dev) == 0
+                    and get_attr(ctypes.byref(smem), 97, dev) == 0
+                    and warp.value > 0
+                    and smem.value > 0
+                ):
+                    return (warp.value, smem.value)
+        except OSError:
+            return None
+        return None
+
     @classmethod
     def named(cls, name: str) -> Target:
         """The target ``name`` with its facts, for a compilation outside a
-        cache: the same description, ``targets.toml``, a request is passed.
+        cache: reads ``targets.toml`` and overrides ``warp_size`` and
+        ``shared_memory`` from the CUDA driver when a matching GPU is visible.
         """  # noqa: D205
         described = tomllib.loads(
             importlib.resources.files(__package__)
@@ -95,7 +147,11 @@ class Target:
             raise SystemExit(
                 f"no target {name!r}; the targets are {sorted(described)}"
             )
-        return cls.from_json({"name": name, **described[name]})
+        entry = dict(described[name])
+        live = cls._query_driver_limits(int(entry["capability"]))
+        if live is not None:
+            entry["warp_size"], entry["shared_memory"] = live
+        return cls.from_json({"name": name, **entry})
 
 
 @dataclasses.dataclass(frozen=True)

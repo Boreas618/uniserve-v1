@@ -236,7 +236,7 @@ mod tests {
         );
         assert_eq!(builder.writable_root, None);
         assert_eq!(builder.max_jobs.get(), 2);
-        assert_eq!(builder.host_reserve, 16 << 30);
+        assert_eq!(builder.host_reserve, Some(16 << 30));
         assert_eq!(builder.timeout, std::time::Duration::from_secs(600));
         assert_eq!(
             builder.peak_memory,
@@ -1035,7 +1035,7 @@ mod tests {
         let connector = settings.connector.unwrap();
         assert_eq!(connector.master.to_string(), "10.0.0.1:50051");
         assert_eq!(connector.segment_bytes(), 4 << 30);
-        assert_eq!(settings.server.host_reserve_gib, 4);
+        assert_eq!(settings.server.host_reserve_gib, Some(4));
         assert_eq!(settings.server.peer_staging_bytes, Some(128 << 20));
         assert_eq!(
             settings.server.tcp.map(|tcp| tcp.to_string()).as_deref(),

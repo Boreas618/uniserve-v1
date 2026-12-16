@@ -50,6 +50,14 @@ pub struct TargetConfig {
     pub dependent_launch: bool,
     /// Whether the tensor cores take FP8 operands.
     pub fp8: bool,
+    /// Dense BF16 tensor-core FMAs retired per multiprocessor per clock, when specified for the
+    /// architecture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dense_bf16_per_clock: Option<u64>,
+    /// Dense NVFP4 tensor-core FMAs retired per multiprocessor per clock, when specified for the
+    /// architecture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dense_nvfp4_per_clock: Option<u64>,
 }
 
 /// Every GPU target by name, parsed once from [`DESCRIPTION`].
@@ -64,19 +72,32 @@ fn described() -> &'static BTreeMap<String, TargetConfig> {
     })
 }
 
-/// A GPU target a module is compiled for, such as `sm_100a`.
+/// A GPU target a module is compiled for, such as `sm_100a`, optionally carrying live device
+/// limits queried directly from the CUDA driver (`warp_size`, `shared_memory`) so live builds do
+/// not rely on static table defaults for driver-queryable attributes.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct Target(String);
+pub struct Target {
+    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    warp_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared_memory: Option<u64>,
+}
 
 impl Target {
-    /// The target `name` of the description.
+    /// The target `name` of the description, using offline cross-compilation defaults for
+    /// driver-queryable attributes until [`Self::with_device_limits`] supplies live values.
     ///
     /// # Errors
     ///
     /// [`Error::Target`] when the description states no target of that name.
     pub fn named(name: &str) -> Result<Self> {
         if described().contains_key(name) {
-            return Ok(Self(name.to_owned()));
+            return Ok(Self {
+                name: name.to_owned(),
+                warp_size: None,
+                shared_memory: None,
+            });
         }
         Err(Error::Target(format!(
             "no GPU target is named {name}; the targets are {:?}",
@@ -105,7 +126,11 @@ impl Target {
         described()
             .iter()
             .find(|(_, facts)| facts.specific && Some(facts.capability) == capability)
-            .map(|(name, _)| Self(name.clone()))
+            .map(|(name, _)| Self {
+                name: name.clone(),
+                warp_size: None,
+                shared_memory: None,
+            })
             .ok_or_else(|| {
                 Error::Target(format!(
                     "no GPU target is the specific instruction set of compute capability \
@@ -115,25 +140,44 @@ impl Target {
             })
     }
 
-    pub fn as_str(&self) -> &str {
-        &self.0
+    /// Attaches live CUDA driver-queried `warp_size` and opt-in `shared_memory` limits to this
+    /// target so compile requests carry the physical device's exact attributes instead of static
+    /// table defaults.
+    #[must_use]
+    pub fn with_device_limits(mut self, warp_size: u32, shared_memory: u64) -> Self {
+        self.warp_size = Some(warp_size);
+        self.shared_memory = Some(shared_memory);
+        self
     }
 
-    /// The hardware facts of this target.
-    pub fn facts(&self) -> &'static TargetConfig {
+    pub fn as_str(&self) -> &str {
+        &self.name
+    }
+
+    /// The resolved hardware facts of this target, applying any live device-queried `warp_size`
+    /// and `shared_memory` limits over the offline architecture description.
+    pub fn facts(&self) -> TargetConfig {
         #[expect(
             clippy::expect_used,
             reason = "a target is constructed only from a name the description states"
         )]
-        described()
-            .get(&self.0)
+        let mut facts = described()
+            .get(&self.name)
             .expect("a target is one of the description's")
+            .clone();
+        if let Some(warp_size) = self.warp_size {
+            facts.warp_size = warp_size;
+        }
+        if let Some(shared_memory) = self.shared_memory {
+            facts.shared_memory = shared_memory;
+        }
+        facts
     }
 }
 
 impl fmt::Display for Target {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(&self.name)
     }
 }
 
@@ -173,5 +217,21 @@ mod tests {
         assert!(Target::arch((9, 10)).is_err());
         assert!(Target::arch((7, 5)).is_err());
         assert!(Target::named("sm_7").is_err());
+    }
+
+    #[test]
+    fn device_limits_override_offline_defaults_and_expose_dense_rates() {
+        let target = Target::arch((10, 0))
+            .unwrap()
+            .with_device_limits(64, 163_840);
+        let facts = target.facts();
+        assert_eq!(facts.warp_size, 64);
+        assert_eq!(facts.shared_memory, 163_840);
+        assert_eq!(facts.dense_bf16_per_clock, Some(4096));
+        assert_eq!(facts.dense_nvfp4_per_clock, Some(16384));
+
+        let sm90 = Target::arch((9, 0)).unwrap().facts();
+        assert_eq!(sm90.dense_bf16_per_clock, Some(2048));
+        assert_eq!(sm90.dense_nvfp4_per_clock, None);
     }
 }

@@ -29,7 +29,7 @@ use builder::{Build, Cache, Jobs, Key, Target};
 use hlse::compute::Properties;
 use ops::compute::{KernelCatalog, KernelHandle, StagedArtifact};
 use ops::{Image, LaunchRecord};
-use platform::{Background, DeviceId, TensorFormat};
+use platform::{Background, DeviceId};
 use proto::config::EngineArgs;
 
 /// Terminal state of an in-flight [`SingleFlight`] build slot.
@@ -742,14 +742,25 @@ pub(crate) fn start_in(
         for &ordinal in &launch.devices {
             let device = DeviceId(ordinal as i32);
             let capability = device.compute_capability()?;
-            let target =
-                Target::arch(capability).with_context(|| format!("the target of {device}"))?;
+            let target = Target::arch(capability)
+                .with_context(|| format!("the target of {device}"))?
+                .with_device_limits(
+                    device.warp_size()?,
+                    device.max_shared_memory_per_block_optin()?,
+                );
+            let facts = target.facts();
+            let multiprocessors = device.multiprocessors()?;
+            let clock_hz = device.clock_hz()?;
             let properties = (
                 (capability.0 as u32, capability.1 as u32),
-                device.multiprocessors()?,
+                multiprocessors,
                 device.memory_bandwidth()?,
-                device.tensor_throughput(TensorFormat::Bf16)?,
-                device.tensor_throughput(TensorFormat::Nvfp4)?,
+                facts
+                    .dense_bf16_per_clock
+                    .map(|per_clock| u64::from(multiprocessors) * clock_hz * per_clock),
+                facts
+                    .dense_nvfp4_per_clock
+                    .map(|per_clock| u64::from(multiprocessors) * clock_hz * per_clock),
             );
             models.insert((target, device.name()?, properties));
         }
@@ -869,12 +880,21 @@ pub(crate) fn properties() -> std::result::Result<Properties, String> {
     }
     let device = DeviceId(0);
     let described = device.compute_capability().and_then(|capability| {
+        let multiprocessors = device.multiprocessors()?;
+        let clock_hz = device.clock_hz()?;
+        let facts = Target::arch(capability).ok().map(|target| target.facts());
         Ok(Properties {
             capability: (capability.0 as u32, capability.1 as u32),
-            multiprocessors: device.multiprocessors()?,
+            multiprocessors,
             memory_bandwidth: device.memory_bandwidth()?,
-            bf16_throughput: device.tensor_throughput(TensorFormat::Bf16)?,
-            nvfp4_throughput: device.tensor_throughput(TensorFormat::Nvfp4)?,
+            bf16_throughput: facts
+                .as_ref()
+                .and_then(|f| f.dense_bf16_per_clock)
+                .map(|per_clock| u64::from(multiprocessors) * clock_hz * per_clock),
+            nvfp4_throughput: facts
+                .as_ref()
+                .and_then(|f| f.dense_nvfp4_per_clock)
+                .map(|per_clock| u64::from(multiprocessors) * clock_hz * per_clock),
         })
     });
     match described {

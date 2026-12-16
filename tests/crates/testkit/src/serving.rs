@@ -297,7 +297,7 @@ impl Drop for StorageServer {
 fn settings() -> ::storage::Settings {
     ::storage::Settings {
         server: ::storage::ServerSettings {
-            host_reserve_gib: 0,
+            host_reserve_gib: Some(0),
             ..::storage::ServerSettings::default()
         },
         connector: None,

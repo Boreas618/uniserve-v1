@@ -32,7 +32,7 @@ fn with_transfer_server() -> (Running, tempfile::TempDir) {
     .unwrap();
     let settings = ::storage::Settings {
         server: ::storage::ServerSettings {
-            host_reserve_gib: 0,
+            host_reserve_gib: Some(0),
             transfer_calibration: Some(path),
             ..::storage::ServerSettings::default()
         },

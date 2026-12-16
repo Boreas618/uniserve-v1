@@ -17,8 +17,11 @@
 #   capability is built for; a family target (`f`) is code every device of the
 #   family runs.
 # - `families`: the targets whose code runs on this one, itself first.
-# - `warp_size`: the threads of a warp.
-# - `shared_memory`: the largest shared memory one block may opt into, in bytes.
+# - `warp_size`: offline fallback threads per warp (live GPU builds query
+#   `CU_DEVICE_ATTRIBUTE_WARP_SIZE` directly from the CUDA driver).
+# - `shared_memory`: offline fallback opt-in shared memory per block in bytes
+#   (live GPU builds query `CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN`
+#   directly from the CUDA driver).
 # - `tensor_memory`: whether the architecture has tensor memory and the
 #   matrix instructions that read it (`tcgen05`).
 # - `tensor_memory_columns`: the 32-bit columns of tensor memory one
@@ -30,6 +33,10 @@
 # - `dependent_launch`: whether a kernel may launch dependent grids
 #   (programmatic dependent launch).
 # - `fp8`: whether the tensor cores take FP8 operands.
+# - `dense_bf16_per_clock`: dense BF16 tensor-core FMAs retired per SM per clock
+#   (two FLOPs per FMA; an ISA specification the driver does not report).
+# - `dense_nvfp4_per_clock`: dense NVFP4 tensor-core FMAs retired per SM per
+#   clock, when supported by the architecture.
 
 [sm_90a]
 backend = "cuda"
@@ -42,6 +49,7 @@ tensor_memory = false
 warpgroup_mma = true
 dependent_launch = true
 fp8 = true
+dense_bf16_per_clock = 2048
 
 [sm_100a]
 backend = "cuda"
@@ -55,6 +63,8 @@ tensor_memory_columns = 512
 warpgroup_mma = false
 dependent_launch = true
 fp8 = true
+dense_bf16_per_clock = 4096
+dense_nvfp4_per_clock = 16384
 
 [sm_100f]
 backend = "cuda"
@@ -68,6 +78,8 @@ tensor_memory_columns = 512
 warpgroup_mma = false
 dependent_launch = true
 fp8 = true
+dense_bf16_per_clock = 4096
+dense_nvfp4_per_clock = 16384
 
 [sm_120a]
 backend = "cuda"

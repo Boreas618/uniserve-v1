@@ -129,7 +129,7 @@ impl Running {
     ) -> Self {
         let settings = ::storage::Settings {
             server: ::storage::ServerSettings {
-                host_reserve_gib,
+                host_reserve_gib: Some(host_reserve_gib),
                 ..::storage::ServerSettings::default()
             },
             connector: None,
@@ -542,7 +542,7 @@ pub(crate) fn with_stand_in() -> Running {
 pub(crate) fn with_stand_in_gpus(gpus: &[[u8; 16]]) -> Running {
     let settings = ::storage::Settings {
         server: ::storage::ServerSettings {
-            host_reserve_gib: 0,
+            host_reserve_gib: Some(0),
             transfer_calibration: Some(stand_in_record()),
             ..::storage::ServerSettings::default()
         },
@@ -610,7 +610,7 @@ pub(crate) fn with_transfer_handoff(
 
     let settings = ::storage::Settings {
         server: ::storage::ServerSettings {
-            host_reserve_gib: 0,
+            host_reserve_gib: Some(0),
             child_restart_s,
             transfer_calibration: Some(stand_in_record()),
             ..::storage::ServerSettings::default()
@@ -662,7 +662,7 @@ pub(crate) fn with_stand_in_configured(
 ) -> Running {
     let settings = ::storage::Settings {
         server: ::storage::ServerSettings {
-            host_reserve_gib: 0,
+            host_reserve_gib: Some(0),
             transfer_calibration: Some(stand_in_record()),
             ..::storage::ServerSettings::default()
         },
@@ -1614,7 +1614,7 @@ fn a_running_server_takes_the_settings_it_reads_when_it_acts() {
     let mut operator = Client::connect(&server.socket, Role::Operator).unwrap();
     // The trace the test's server records is a setting it serves with, kept by the change.
     let lowered = ::storage::ServerSettings {
-        host_reserve_gib: 0,
+        host_reserve_gib: Some(0),
         transfer_deadline_s: 5,
         shoot_down_s: 5,
         server_trace: Some(trace_directory()),

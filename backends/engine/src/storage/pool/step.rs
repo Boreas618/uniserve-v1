@@ -11,24 +11,44 @@
 //!
 //! ## Chunk-of-slots-major VMM layout
 //!
-//! Step pages are partitioned into [`STEP_CHUNK_SLOTS`]-slot chunks in virtual address order, with
-//! each chunk starting and ending on a [`MAX_ALIGN`] (2 MiB) VMM boundary. Within each chunk,
-//! layer fields are packed in descending alignment order (so 2 MiB recurrent state fields sit back
-//! to back with zero inter-field padding, followed by smaller conv state fields and a single
-//! 2 MiB tail pad per chunk).
+//! Step pages are partitioned into VMM-aligned chunks in virtual address order, with each chunk
+//! starting and ending on a [`MAX_ALIGN`] (2 MiB) VMM boundary. The number of request slots per
+//! chunk (`slots_per_chunk`) is derived directly from hardware VMM granularity and the model's
+//! per-slot spare byte footprint (`ceil(MAX_ALIGN / bytes_per_slot).clamp(1, slots)`): small
+//! per-slot states pack into a single 2 MiB granule without alignment waste, while large
+//! multi-layer recurrent states map one slot per chunk instead of over-committing multiple slots.
+//! Within each chunk, layer fields are packed in descending alignment order (so 2 MiB recurrent
+//! state fields sit back to back with zero inter-field padding, followed by smaller conv state
+//! fields and a single 2 MiB tail pad per chunk).
 //!
-//! Because all fields for slots `[c · STEP_CHUNK_SLOTS, (c + 1) · STEP_CHUNK_SLOTS)` live inside
+//! Because all fields for slots `[c · slots_per_chunk, (c + 1) · slots_per_chunk)` live inside
 //! chunk `c`, reserving the full virtual address span once keeps every `spares[field, slot, spare]`
 //! byte offset and CUDA Graph pointer permanently fixed while allowing physical VMM backing to be
 //! mapped incrementally as a contiguous prefix of chunks `0..mapped_chunks`.
 
 use super::layout::{CacheLayout, MAX_ALIGN};
 
-/// Number of request slots grouped into each 2 MiB-aligned VMM step-page chunk.
+/// Derives how many request slots belong in each [`MAX_ALIGN`]-aligned VMM step-page chunk from
+/// the VMM allocation granularity and the model's per-slot spare footprint.
 ///
-/// Grouping slots per chunk keeps each chunk [`MAX_ALIGN`]-aligned while bounding per-chunk
-/// demand-page allocation and zeroing latency.
-pub(crate) const STEP_CHUNK_SLOTS: u32 = 8;
+/// - When one slot's spares already span at least one [`MAX_ALIGN`] granule, returns `1` so
+///   demand mapping never over-commits multiple slots' worth of VRAM for a single active request.
+/// - When one slot's spares are smaller than [`MAX_ALIGN`], packs `ceil(MAX_ALIGN / slot_bytes)`
+///   slots per chunk (clamped to `slots`) so each chunk fills a full VMM granule without tail
+///   padding waste.
+pub(crate) fn slots_per_step_chunk(layout: &CacheLayout, spares_per_slot: u32, slots: u32) -> u32 {
+    let bytes_per_slot: u64 = layout
+        .fields
+        .iter()
+        .map(|page| page.bytes.saturating_mul(u64::from(spares_per_slot)))
+        .sum();
+    if bytes_per_slot == 0 {
+        return slots.max(1);
+    }
+    u32::try_from(MAX_ALIGN.div_ceil(bytes_per_slot))
+        .unwrap_or(u32::MAX)
+        .clamp(1, slots.max(1))
+}
 
 /// The step-page chunks of a worker group's request slots that every rank of the group maps.
 ///
@@ -154,8 +174,9 @@ impl StepPages {
     /// after `region` bytes of the region's memory.
     ///
     /// When `slots > 0` and `counts.pages` is a positive multiple of `slots`, partitions slots into
-    /// [`STEP_CHUNK_SLOTS`]-slot chunks so each chunk is independently mappable as a VMM segment.
-    /// Otherwise emits a single chunk covering all `counts.pages` spare pages.
+    /// [`slots_per_step_chunk`]-slot chunks so each chunk is independently mappable as a VMM
+    /// segment aligned to [`MAX_ALIGN`]. Otherwise emits a single chunk covering all
+    /// `counts.pages` spare pages.
     pub(crate) fn chunked(
         layout: &CacheLayout,
         counts: StepCounts,
@@ -191,7 +212,7 @@ impl StepPages {
 
         let (chunk_slots, chunk_pages, spans) = if slots > 0 && counts.pages.is_multiple_of(slots) {
             let spares_per_slot = counts.pages / slots;
-            let step_slots = STEP_CHUNK_SLOTS.min(slots);
+            let step_slots = slots_per_step_chunk(layout, spares_per_slot, slots);
             let step_pages = step_slots * spares_per_slot;
             let mut spans = Vec::with_capacity(slots.div_ceil(step_slots) as usize);
             let mut first_slot = 0u32;
@@ -456,18 +477,51 @@ mod tests {
     }
 
     /// Chunk-of-slots-major layout places every spare page of every field of a slot inside the
-    /// slot's own 2 MiB-aligned chunk, so a chunk maps and releases on its own: the pages of the
-    /// slots of each chunk lie in that chunk alone, and no two pages overlap.
+    /// slot's own 2 MiB-aligned chunk, with `slots_per_chunk` derived from `MAX_ALIGN` and the
+    /// model's per-slot spare footprint:
+    /// - small per-slot states pack into one 2 MiB VMM granule instead of wasting alignment padding
+    /// - medium per-slot states (`256 KiB/slot`) derive 8 slots/chunk (`ceil(2 MiB / 256 KiB)`)
+    /// - no two pages overlap and every page lies inside its slot's own chunk.
     #[test]
     fn chunked_step_pages_keep_each_slot_inside_its_own_chunk() {
-        let layout = layout();
+        // Tiny state (`1.5 KiB/page * 3 spares = 4.5 KiB/slot << 2 MiB`): all 20 slots fit inside
+        // a single 2 MiB VMM granule with zero alignment waste.
+        let tiny = layout();
+        let tiny_pages = StepPages::chunked(&tiny, StepCounts { pages: 60 }, 20, 16u64 << 20);
+        assert_eq!(tiny_pages.chunk_slots(), 20);
+        assert_eq!(tiny_pages.chunks().len(), 1);
+        assert_eq!(tiny_pages.bytes(), MAX_ALIGN);
+
+        // Medium state (`256 KiB/slot`: `64 KiB` + `64 KiB` per page × 2 spares):
+        // `ceil(2 MiB / 256 KiB) = 8` slots/chunk -> 20 slots split into 8, 8, and 4 slots.
+        let medium = CacheLayout::new(
+            &[ContextLayout::overwritten(
+                "state",
+                0,
+                vec![vec![
+                    StateField {
+                        name: "a".to_owned(),
+                        dtype: DType::BF16,
+                        dims: vec![1, 32 * 1024],
+                    },
+                    StateField {
+                        name: "b".to_owned(),
+                        dtype: DType::BF16,
+                        dims: vec![1, 32 * 1024],
+                    },
+                ]],
+            )],
+            16,
+            DType::BF16,
+        )
+        .unwrap();
         let slots = 20u32;
-        let spares_per_slot = 3u32;
+        let spares_per_slot = 2u32;
         let total_pages = slots * spares_per_slot;
         let region = 16u64 << 20;
-        let pages = StepPages::chunked(&layout, StepCounts { pages: total_pages }, slots, region);
+        let pages = StepPages::chunked(&medium, StepCounts { pages: total_pages }, slots, region);
 
-        // 20 slots at 8 slots/chunk => chunks of 8, 8, and 4 slots.
+        assert_eq!(pages.chunk_slots(), 8);
         assert_eq!(pages.chunks().len(), 3);
         assert_eq!(
             pages
@@ -475,7 +529,7 @@ mod tests {
                 .iter()
                 .map(|c| (c.first_slot, c.slot_count, c.first_page, c.page_count))
                 .collect::<Vec<_>>(),
-            vec![(0, 8, 0, 24), (8, 8, 24, 24), (16, 4, 48, 12)]
+            vec![(0, 8, 0, 16), (8, 8, 16, 16), (16, 4, 32, 8)]
         );
         for chunk in pages.chunks() {
             assert_eq!(chunk.offset % MAX_ALIGN, 0);
@@ -494,10 +548,10 @@ mod tests {
         assert_eq!(pages.chunk_of_slot(17), Some(2));
         assert_eq!(pages.chunk_of_slot(20), Some(2));
 
-        let spares = pages.spares(&layout, total_pages).unwrap();
-        assert_eq!(spares.len(), layout.fields.len() * total_pages as usize);
+        let spares = pages.spares(&medium, total_pages).unwrap();
+        assert_eq!(spares.len(), medium.fields.len() * total_pages as usize);
         let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(spares.len());
-        for (f, field) in layout.fields.iter().enumerate() {
+        for (f, field) in medium.fields.iter().enumerate() {
             for slot_1based in 1..=slots {
                 let s = slot_1based - 1;
                 let chunk = &pages.chunks()[pages.chunk_of_slot(slot_1based).unwrap()];
@@ -550,8 +604,9 @@ mod tests {
     }
 
     /// Validates multi-layer recurrent + conv chunked step-page layout (`slots = 128`,
-    /// `spares = 3`, 30×(`48 KiB` conv + `2 MiB` recurrent)): 16 VMM-aligned chunks where mapping
-    /// only one chunk defers 15/16 of the reserved step-page footprint.
+    /// `spares = 3`, 30×(`48 KiB` conv + `2 MiB` recurrent)): because one slot's spares already
+    /// exceed `MAX_ALIGN` (184.2 MiB > 2 MiB), `slots_per_step_chunk` derives 1 slot/chunk (128
+    /// VMM-aligned chunks of 186 MiB each), deferring 127/128 of the reserved step-page footprint.
     #[test]
     fn multi_layer_recurrent_chunked_step_pages_bounds_initial_prefix_footprint() {
         let layout = multi_layer_recurrent_layout();
@@ -567,12 +622,13 @@ mod tests {
             region,
         );
 
-        assert_eq!(pages.chunks().len(), 16);
-        assert_eq!(pages.chunks()[0].length, 1474 << 20);
-        assert_eq!(pages.bytes(), (16 * 1474) << 20);
+        assert_eq!(pages.chunk_slots(), 1);
+        assert_eq!(pages.chunks().len(), 128);
+        assert_eq!(pages.chunks()[0].length, 186 << 20);
+        assert_eq!(pages.bytes(), (128 * 186) << 20);
         let saved_coexisting = pages.bytes() - pages.chunks()[0].length;
-        assert_eq!(saved_coexisting, (15 * 1474) << 20);
-        assert!(saved_coexisting > 21u64 << 30);
+        assert_eq!(saved_coexisting, (127 * 186) << 20);
+        assert!(saved_coexisting > 23u64 << 30);
 
         // `slot_spare_offset` must match the flattened `spares()` table for every `(slot, spare, field)`
         // and reject out-of-range indices cleanly.

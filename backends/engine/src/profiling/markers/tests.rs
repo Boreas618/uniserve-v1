@@ -419,7 +419,12 @@ fn jobs(device: DeviceId) -> builder::Jobs {
         &proto::config::BuilderConfig::default(),
         root.join("slots"),
         root.join("pins"),
-        builder::Target::arch(device.compute_capability().unwrap()).unwrap(),
+        builder::Target::arch(device.compute_capability().unwrap())
+            .unwrap()
+            .with_device_limits(
+                device.warp_size().unwrap(),
+                device.max_shared_memory_per_block_optin().unwrap(),
+            ),
         device.name().unwrap(),
     )
     .unwrap()
