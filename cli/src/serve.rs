@@ -196,7 +196,7 @@ fn update(stream: UnixSocket, name: &str, address: &str, digest: Option<&str>) -
 
 /// Sends `submit` on `stream` and prints each report until the change ended: its record, or
 /// `None` when it was refused before a revision was written.
-fn exchange(mut stream: UnixSocket, submit: &Submit) -> Result<Option<Record>> {
+pub(crate) fn exchange(mut stream: UnixSocket, submit: &Submit) -> Result<Option<Record>> {
     rpc::send_submit(&mut stream, submit, "submitting the package to the daemon")?;
     let ended = rpc::read_reports(stream, |report| match report {
         Report::Phase { phase } => {

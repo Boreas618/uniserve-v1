@@ -19,6 +19,7 @@
 
 mod cli;
 mod live_gate;
+mod rollback;
 mod rpc;
 mod serve;
 mod stats;
@@ -84,6 +85,7 @@ fn main() -> Result<std::process::ExitCode> {
     match cli.command {
         Command::Serve(args) => serve::run(*args, &cli.log),
         Command::Stats(args) => stats::run(&args),
+        Command::Rollback(args) => rollback::run(&args),
         Command::LiveGate(args) => Ok(live_gate::run(&args)),
         Command::Engine(args) => {
             engine::command::run(&args, &cli.log.levels()).map(|()| std::process::ExitCode::SUCCESS)

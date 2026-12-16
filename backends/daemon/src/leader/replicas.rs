@@ -628,6 +628,9 @@ pub(crate) struct Replicas {
     failover: std::sync::Mutex<
         Option<tokio::sync::mpsc::UnboundedSender<super::failover::FailoverRequest>>,
     >,
+    /// Post-commit serving-loss notification sender shared with every current and future replica.
+    serving_loss:
+        std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<super::replica::ServingLoss>>>,
     /// Leader-owned cumulative per-scheduler cache view (confirmed + expected blocks), synced to
     /// every serving engine's read-only router mirror.
     pub(super) cache_view: Arc<CacheView>,
@@ -725,6 +728,7 @@ impl Replicas {
                 wal,
                 replay_buffer,
                 failover: std::sync::Mutex::new(None),
+                serving_loss: std::sync::Mutex::new(None),
                 cache_view: Arc::new(CacheView::default()),
             }
         });
@@ -870,6 +874,19 @@ impl Replicas {
         rx
     }
 
+    /// Enables post-commit serving-loss notifications across every existing and future replica in
+    /// this registry, returning the receiver consumed by [`crate::node::serve::Node`].
+    pub(crate) fn enable_serving_loss(
+        &self,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<super::replica::ServingLoss> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        *service::lock(&self.serving_loss) = Some(tx.clone());
+        for replica in self.list() {
+            replica.set_serving_loss(tx.clone());
+        }
+        rx
+    }
+
     /// Retains at least `span` of scheduler reports on every serving replica's observer.
     pub(super) fn retain_observer_span(&self, span: Duration) {
         for replica in self.list() {
@@ -940,6 +957,9 @@ impl Replicas {
         );
         if let Some(tx) = service::lock(&self.failover).clone() {
             replica.set_failover(tx);
+        }
+        if let Some(tx) = service::lock(&self.serving_loss).clone() {
+            replica.set_serving_loss(tx);
         }
         replica
     }

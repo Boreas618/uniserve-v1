@@ -56,6 +56,12 @@ pub(super) const START: &str = "start";
 /// The submitter a revision records for a package a command submitted.
 const OPERATOR: &str = "operator";
 
+/// The submitter a revision records for an operator-initiated `hlse rollback`.
+const ROLLBACK: &str = "rollback";
+
+/// The submitter a revision records for an automatic post-commit stall/fault rollback.
+const WATCHDOG_ROLLBACK: &str = "watchdog-rollback";
+
 /// Why a change ended when the command that submitted it ended first.
 const INTERRUPTED: &str = "the command that submitted the change ended before it converged";
 
@@ -610,6 +616,100 @@ impl Node {
         self.apply_address(address, true, &submission).await
     }
 
+    /// Rolls the serving deployment back to `revision` (or to the most recent earlier converged
+    /// revision not marked unavailable when `revision` is `None`), converging through the normal
+    /// [`Self::apply_with_locks`] -> `core::Updater` path while preserving the target revision's
+    /// locked checkpoints and cached `module_keys`.
+    pub(crate) async fn submit_rollback(
+        &self,
+        revision: Option<u64>,
+        held: CancellationToken,
+        connection: Option<OwnedFd>,
+    ) -> Result<Record, String> {
+        let submission = Submission {
+            held,
+            connection,
+            executed: false,
+            previous: None,
+        };
+        let force = revision.is_some();
+        Box::pin(self.rollback(revision, ROLLBACK, force, Some(&submission)))
+            .await
+            .map_err(|refused| refused.message)
+    }
+
+    /// Resolves and applies a rollback target from [`Self::revisions`] through
+    /// [`Self::apply_resolved`].
+    async fn rollback(
+        &self,
+        requested: Option<u64>,
+        submitter: &str,
+        force: bool,
+        submission: Option<&Submission>,
+    ) -> Result<Record, ChangeError> {
+        let live = self.live().ok_or_else(|| {
+            ChangeError::new("the deployment does not serve: no rollback applies until it does")
+        })?;
+        let (target_number, package, checkpoints) = if let Some(target) = requested {
+            let revisions = Arc::clone(&self.revisions);
+            let (package, record) = revised(move || {
+                let target = revisions.rollback_target(Some(target), |_| false)?;
+                revisions.load(target)
+            })
+            .await?;
+            crate::config::validate(&package.config, &package.stated).map_err(|error| {
+                ChangeError::new(format!("revision {target} is invalid: {error:#}"))
+            })?;
+            let checkpoints =
+                crate::leader::prepare::resolve_checkpoints(&package.config, &record.checkpoints)
+                    .await
+                    .map_err(ChangeError::state)?;
+            (target, package, checkpoints)
+        } else {
+            let revisions = Arc::clone(&self.revisions);
+            let candidates = revised(move || revisions.rollback_candidates()).await?;
+            let mut chosen = None;
+            for (number, package, record) in candidates {
+                if crate::config::validate(&package.config, &package.stated).is_err() {
+                    continue;
+                }
+                let Ok(checkpoints) = crate::leader::prepare::resolve_checkpoints(
+                    &package.config,
+                    &record.checkpoints,
+                )
+                .await
+                else {
+                    continue;
+                };
+                if let Ok(prepared) = crate::leader::prepare::prepare_engine(
+                    &package.config,
+                    &package.stated,
+                    &checkpoints,
+                    crate::leader::prepare::installed_media,
+                ) && live.leader.updater().is_engine_unavailable(&prepared)
+                {
+                    continue;
+                }
+                chosen = Some((number, package, checkpoints));
+                break;
+            }
+            let Some(chosen) = chosen else {
+                let current = self.revisions.current().ok().flatten().unwrap_or(0);
+                return Err(ChangeError::new(format!(
+                    "no earlier converged revision is available to roll back to from revision \
+                     {current}"
+                )));
+            };
+            chosen
+        };
+        info!(
+            target_revision = target_number,
+            submitter, "rolling deployment back to stored converged revision"
+        );
+        Box::pin(self.apply_resolved(package, checkpoints, submitter, None, force, submission))
+            .await
+    }
+
     /// Reads the package at `address` with this image's configuration, checks it names this
     /// daemon's deployment, and validates it.
     async fn read_and_validate_package(&self, address: String) -> Result<Package, String> {
@@ -1020,6 +1120,12 @@ impl Node {
             failovers,
             status_stop.clone(),
         ));
+        let serving_losses = leader.enable_serving_loss();
+        tokio::spawn(Arc::clone(&self).watch_serving_loss(
+            Arc::clone(&leader),
+            serving_losses,
+            status_stop.clone(),
+        ));
         let span_leader = Arc::downgrade(&leader);
         self.recorder.store().read_spans(Some(Arc::new(move || {
             let leader = span_leader.upgrade();
@@ -1370,6 +1476,89 @@ impl Node {
         }
     }
 
+    /// Watches post-commit serving engine losses emitted by replicas outside an in-flight update.
+    /// When `update_config.post_commit_stall_rollback_count > 0` and consecutive losses on the
+    /// same serving revision reach that threshold without an intervening completed healthy
+    /// request, marks the broken serving epoch's digest unavailable through `core::Updater`
+    /// (`Input::Adopt`) and rolls back to the most recent earlier converged revision via the
+    /// normal [`Self::rollback`] -> [`Self::apply_with_locks`] path.
+    async fn watch_serving_loss(
+        self: Arc<Self>,
+        leader: Arc<Leader>,
+        mut losses: tokio::sync::mpsc::UnboundedReceiver<crate::leader::replica::ServingLoss>,
+        stop: CancellationToken,
+    ) {
+        let mut tracker = StallRollbackTracker::default();
+        loop {
+            let loss = tokio::select! {
+                () = stop.cancelled() => return,
+                loss = losses.recv() => match loss {
+                    Some(loss) => loss,
+                    None => return,
+                },
+            };
+            if matches!(
+                *service::lock(&self.serving),
+                Serving::Stopping | Serving::Switching
+            ) {
+                continue;
+            }
+            if leader.updater().in_flight().is_some() {
+                continue;
+            }
+            let threshold = leader
+                .serving_config()
+                .service
+                .update
+                .post_commit_stall_rollback_count;
+            let Some(current_rev) = self.revisions.current().ok().flatten() else {
+                continue;
+            };
+            let (ended, failed) = self.recorder.requests().counts();
+            let healthy = ended.saturating_sub(failed);
+            if !tracker.record_loss(current_rev, healthy, threshold) {
+                continue;
+            }
+            warn!(
+                replica = loss.replica_ordinal,
+                epoch = loss.epoch,
+                revision = current_rev,
+                threshold,
+                reason = %loss.reason,
+                "post-commit consecutive serving losses reached rollback threshold; rolling back \
+                 to last known good revision"
+            );
+            if let Some(status) = leader.epochs().get(loss.epoch) {
+                leader.updater().mark_unavailable(
+                    loss.epoch,
+                    &status.engine_config,
+                    format!(
+                        "rolled back automatically after {threshold} consecutive post-commit \
+                         serving loss(es) on revision {current_rev}: {}",
+                        loss.reason
+                    ),
+                );
+            }
+            match Box::pin(self.rollback(None, WATCHDOG_ROLLBACK, false, None)).await {
+                Ok(record) => {
+                    info!(
+                        from_revision = current_rev,
+                        to_revision = record.revision,
+                        result = ?record.result,
+                        "automatic post-commit stall rollback completed"
+                    );
+                }
+                Err(error) => {
+                    warn!(
+                        revision = current_rev,
+                        reason = %error.message,
+                        "automatic post-commit stall rollback did not apply"
+                    );
+                }
+            }
+        }
+    }
+
     /// Calls the deployment's controllers while it serves, until `stop`, lending them the
     /// lifecycle events after the event `from` ([`controllers::run`], which states in `lent_to`
     /// the last event they were lent), and submits what each proposes
@@ -1571,6 +1760,19 @@ impl Node {
             crate::leader::prepare::resolve_checkpoints(&package.config, &Locks::default())
                 .await
                 .map_err(ChangeError::state)?;
+        self.apply_resolved(package, checkpoints, submitter, expected, force, submission)
+            .await
+    }
+
+    async fn apply_resolved(
+        &self,
+        package: Package,
+        checkpoints: crate::leader::prepare::Checkpoints,
+        submitter: &str,
+        expected: Option<u64>,
+        force: bool,
+        submission: Option<&Submission>,
+    ) -> Result<Record, ChangeError> {
         // A package that steers the epoch update in flight is an input of that update: it takes
         // no turn of its own, which the update's change holds until the update ended.
         if let Some(record) = Box::pin(self.steer(&package, submitter)).await? {
@@ -2020,4 +2222,75 @@ async fn stop_daemon(daemon: Option<Daemon>) -> Result<()> {
     })
     .await
     .context("the daemon's stop did not complete")?
+}
+
+/// Counts consecutive post-commit serving losses on one revision without an intervening completed
+/// healthy request, triggering automatic rollback once `threshold` (`> 0`) is reached.
+#[derive(Debug, Default)]
+struct StallRollbackTracker {
+    revision: u64,
+    healthy_baseline: u64,
+    consecutive_losses: u32,
+    triggered: bool,
+}
+
+impl StallRollbackTracker {
+    /// Records one post-commit serving loss on `revision` observed at cumulative
+    /// `healthy_requests` completed. Returns `true` exactly once when `threshold > 0` consecutive
+    /// losses occur without an intervening completed healthy request.
+    fn record_loss(&mut self, revision: u64, healthy_requests: u64, threshold: u32) -> bool {
+        if threshold == 0 {
+            return false;
+        }
+        if self.revision != revision || healthy_requests > self.healthy_baseline {
+            self.revision = revision;
+            self.healthy_baseline = healthy_requests;
+            self.consecutive_losses = 0;
+            self.triggered = false;
+        }
+        if self.triggered {
+            return false;
+        }
+        self.consecutive_losses = self.consecutive_losses.saturating_add(1);
+        if self.consecutive_losses >= threshold {
+            self.triggered = true;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod stall_rollback_tests {
+    use super::StallRollbackTracker;
+
+    #[test]
+    fn disabled_when_threshold_is_zero() {
+        let mut tracker = StallRollbackTracker::default();
+        assert!(!tracker.record_loss(2, 10, 0));
+        assert!(!tracker.record_loss(2, 10, 0));
+    }
+
+    #[test]
+    fn triggers_once_after_threshold_consecutive_losses_without_healthy_progress() {
+        let mut tracker = StallRollbackTracker::default();
+        assert!(!tracker.record_loss(2, 50, 2));
+        assert!(tracker.record_loss(2, 50, 2));
+        // Duplicate notifications from sibling replicas on the same revision do not re-trigger.
+        assert!(!tracker.record_loss(2, 50, 2));
+        // Moving to a new revision resets the counter.
+        assert!(!tracker.record_loss(3, 50, 2));
+        assert!(tracker.record_loss(3, 50, 2));
+    }
+
+    #[test]
+    fn healthy_request_completion_resets_consecutive_loss_counter() {
+        let mut tracker = StallRollbackTracker::default();
+        assert!(!tracker.record_loss(2, 10, 2));
+        // A healthy request completed before the next loss -> counter resets.
+        assert!(!tracker.record_loss(2, 11, 2));
+        // A second loss with no healthy request in between now reaches threshold 2.
+        assert!(tracker.record_loss(2, 11, 2));
+    }
 }

@@ -460,6 +460,7 @@ How an update keeps and judges what it replaces ([admin](admin.md#updates)); whe
 | `baseline` | `"60s"` | Span of serving steps before a preparation or switch that the baseline step times are read from |
 | `baseline_batches` | `20` | Fewest batches of one batch-size range that make a baseline in that range |
 | `trace` | Unset | Directory the leader records its convergence trace in, for `tools/verification/convergence` |
+| `post_commit_stall_rollback_count` | `0` | Consecutive post-commit engine losses (`Stalled`, fatal `Fault`, or unexpected process exit on a serving revision without an intervening completed healthy request) before the leader marks that serving revision's engine digest unavailable and rolls back automatically to the most recent earlier converged revision (`0` disables automatic post-commit rollback) |
 
 ### `device_config`
 

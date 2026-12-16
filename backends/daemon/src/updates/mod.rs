@@ -101,9 +101,13 @@ pub(crate) struct Carried {
 
 /// The digest of what `target` moves a deployment to: its build configuration and the options
 /// its generation's graphs are captured with, the root package's module among them.
-pub(crate) fn target_digest(target: &Epoch) -> String {
-    let engine = &target.engine;
+/// The digest identifying an engine configuration for unavailable-target tracking.
+pub(crate) fn engine_digest(engine: &proto::config::EngineConfig) -> String {
     trace::digest_of(&(engine.build_identity(), engine.graph_options()))
+}
+
+pub(crate) fn target_digest(target: &Epoch) -> String {
+    engine_digest(&target.engine)
 }
 
 /// One event of a wake as the model's `advance` input states it.
@@ -1978,6 +1982,32 @@ impl Updater {
     /// Why `target` may not be applied without `force`: a rollback marked it unavailable.
     pub(crate) fn unavailable(&self, target: &Epoch) -> Option<Unavailable> {
         self.lock().unavailable.get(&target_digest(target)).cloned()
+    }
+
+    /// Whether `engine`'s configuration digest is currently marked unavailable.
+    pub(crate) fn is_engine_unavailable(&self, engine: &proto::config::EngineConfig) -> bool {
+        self.lock().unavailable.contains_key(&engine_digest(engine))
+    }
+
+    /// Marks `engine`'s configuration digest unavailable through the verified
+    /// `hlse_core::updater::Updater` (`core::Input::Adopt`), preventing future automatic rollbacks
+    /// or non-forced updates from selecting a revision that repeatedly stalled after commit.
+    pub(crate) fn mark_unavailable(
+        &self,
+        epoch: u64,
+        engine: &proto::config::EngineConfig,
+        reason: String,
+    ) {
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |elapsed| elapsed.as_secs_f64());
+        let mark = Unavailable {
+            digest: engine_digest(engine),
+            epoch,
+            reason,
+            at,
+        };
+        self.adopt_records(Vec::new(), vec![mark]);
     }
 
     /// Every target a rollback marked unavailable.

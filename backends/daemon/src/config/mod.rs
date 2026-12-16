@@ -677,6 +677,11 @@ pub struct UpdateConfig {
     /// one file per daemon process (`crate::updates::trace`), which
     /// `tools/verification/convergence` checks against its model. Unset, nothing is recorded.
     pub trace: Option<PathBuf>,
+    /// Consecutive post-commit engine losses (`Stalled`, fatal `Fault`, or `ProcessExit` on a
+    /// serving revision without an intervening completed healthy request) before the leader
+    /// automatically rolls back to the most recent earlier converged revision (`0` disables
+    /// automatic post-commit rollback).
+    pub post_commit_stall_rollback_count: u32,
 }
 
 /// The default `update_config.trial`: half a minute of serving on the new, within which a fault
@@ -701,6 +706,7 @@ impl Default for UpdateConfig {
             baseline_batches: BASELINE_BATCHES,
             share: 1.0,
             trace: None,
+            post_commit_stall_rollback_count: 0,
         }
     }
 }

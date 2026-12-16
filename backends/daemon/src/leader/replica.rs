@@ -430,9 +430,24 @@ pub(crate) struct Replica {
     failover: std::sync::Mutex<
         Option<tokio::sync::mpsc::UnboundedSender<super::failover::FailoverRequest>>,
     >,
+    /// Post-commit serving engine loss notification sender attached by
+    /// [`super::replicas::Replicas`].
+    serving_loss: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<ServingLoss>>>,
     /// Weak reference back to the deployment's [`Router`] (`Replicas`) for notifying cache-view
     /// attachment whenever this replica installs a new serving `EngineClient`.
     routes: std::sync::Weak<dyn Router>,
+}
+
+/// Notification emitted when a committed serving engine ends outside an in-flight update
+/// (for example after a watchdog `Stalled`, fatal `Fault`, or unexpected process exit).
+#[derive(Debug, Clone)]
+pub(crate) struct ServingLoss {
+    /// Ordinal of the replica that lost its serving engine.
+    pub(crate) replica_ordinal: usize,
+    /// Serving epoch that experienced the loss.
+    pub(crate) epoch: u64,
+    /// Human-readable loss reason reported by the watchdog or engine supervision.
+    pub(crate) reason: String,
 }
 
 /// How long a replica's engine may take a program: building the target's modules compiles them.
@@ -550,6 +565,7 @@ impl Replica {
             replay_buffer,
             fraction_ledger: std::sync::Mutex::new(FractionLedger::default()),
             failover: std::sync::Mutex::new(None),
+            serving_loss: std::sync::Mutex::new(None),
             routes,
         });
         match client {
@@ -582,6 +598,12 @@ impl Replica {
         tx: tokio::sync::mpsc::UnboundedSender<super::failover::FailoverRequest>,
     ) {
         *service::lock(&self.failover) = Some(tx);
+    }
+
+    /// Attaches the post-commit serving-loss notification channel used when a committed serving
+    /// engine stalls or faults outside an in-flight update.
+    pub(super) fn set_serving_loss(&self, tx: tokio::sync::mpsc::UnboundedSender<ServingLoss>) {
+        *service::lock(&self.serving_loss) = Some(tx);
     }
 
     /// Closes this replica's request hold with `reason` (for example when no healthy free GPU can
@@ -2619,6 +2641,18 @@ impl Replica {
         // The failure domain's rules decide the replacement of an epoch that serves; an epoch
         // being prepared or on trial keeps no standby, and starts again at fresh numbers.
         let relaunches = if self.serves_serving_epoch() {
+            if let Some(epoch) = service::lock(&self.serving)
+                .0
+                .as_ref()
+                .map(|args| args.epoch)
+                && let Some(tx) = service::lock(&self.serving_loss).clone()
+            {
+                let _ = tx.send(ServingLoss {
+                    replica_ordinal: self.ordinal,
+                    epoch,
+                    reason: loss.reason.clone(),
+                });
+            }
             match self.replace_lost(fault_host.as_deref(), &failure).await {
                 Replacement::Promoted(promoted) => {
                     tracing::info!(

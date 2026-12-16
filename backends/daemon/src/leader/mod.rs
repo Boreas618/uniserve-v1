@@ -110,6 +110,14 @@ impl Leader {
         self.replicas.enable_failover()
     }
 
+    /// Enables post-commit serving-loss notifications across all current and future replicas and
+    /// returns the receiver consumed by [`crate::node::serve::Node`].
+    pub(crate) fn enable_serving_loss(
+        &self,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<replica::ServingLoss> {
+        self.replicas.enable_serving_loss()
+    }
+
     /// States `revision`, the revision the deployment converged to, to every replica's running
     /// engine, whose reports then carry it ([`Replica::serve_revision`]).
     pub(crate) async fn serve_revision(&self, revision: u64) {

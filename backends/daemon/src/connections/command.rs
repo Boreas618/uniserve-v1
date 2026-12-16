@@ -51,6 +51,13 @@ pub enum Submit {
         last_s: f64,
         every_s: f64,
     },
+    /// Roll the serving deployment back to a previously converged revision (`hlse rollback`):
+    /// `revision` names a specific stored revision number, or `None` for the most recent earlier
+    /// converged revision not marked unavailable.
+    Rollback {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<u64>,
+    },
 }
 
 /// What the daemon responds: lines until [`Report::Ended`].
@@ -358,97 +365,120 @@ async fn respond(stream: UnixStream, node: Arc<Node>) {
             }
         }
         Ok(Submit::Package { address, image }) => {
-            let held = CancellationToken::new();
-            let watched = held.clone();
-            let watcher = tokio::spawn(async move {
-                let mut rest = Vec::new();
-                let _ = tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut rest).await;
-                watched.cancel();
-            });
-            let submitted = node.submit_package(address, image, sysroot, held.clone(), connection);
-            tokio::pin!(submitted);
-            let mut phases = node.phases();
-            let mut traffic = node.traffic();
-            let mut last = None;
-            let mut switched: Option<(std::time::Instant, i64)> = None;
-            let mut second = tokio::time::interval(Duration::from_secs(1));
-            let ended = loop {
-                let changed = async {
-                    match phases.as_mut() {
-                        Some(phases) => phases.changed().await.is_ok(),
-                        None => std::future::pending().await,
-                    }
-                };
-                let waited = async {
-                    match traffic.as_mut() {
-                        Some(traffic) => traffic.changed().await.is_ok(),
-                        None => std::future::pending().await,
-                    }
-                };
-                tokio::select! {
-                    ended = &mut submitted => break ended,
-                    alive = waited => {
-                        if !alive {
-                            traffic = None;
-                            continue;
-                        }
-                        let wait = traffic.as_mut().map(|traffic| *traffic.borrow_and_update());
-                        if let Some(phase) = wait.and_then(traffic_line) {
-                            let _ = write(&mut writer, &Report::Phase { phase }).await;
-                        }
-                    }
-                    _ = second.tick() => {
-                        if switched.is_some()
-                            && let Some(line) = node.probe_line_completed(Duration::from_secs(1))
-                        {
-                            let _ = write(&mut writer, &Report::Metrics { line }).await;
-                        }
-                    }
-                    alive = changed => {
-                        if !alive {
-                            phases = None;
-                            continue;
-                        }
-                        let phase = phases
-                            .as_mut()
-                            .and_then(|phases| *phases.borrow_and_update())
-                            .map(|(_, phase)| phase);
-                        if let Some(phase) = phase && last != Some(phase) {
-                            last = Some(phase);
-                            if phase == proto::admin::Stage::Switching && switched.is_none() {
-                                let at = i64::try_from(crate::clock::now_unix_nanos())
-                                    .unwrap_or(i64::MAX);
-                                switched = Some((std::time::Instant::now(), at));
-                            }
-                            let report = Report::Phase {
-                                phase: phase.name().to_owned(),
-                            };
-                            let _ = write(&mut writer, &report).await;
-                        }
-                    }
-                }
-            };
-            watcher.abort();
-            if let Some((at, nanos)) = switched {
-                let lines = node.probe_comparison(nanos, at.elapsed() * 2);
-                if !lines.is_empty() {
-                    let _ = write(&mut writer, &Report::Comparison { lines }).await;
-                }
-            }
-            match ended {
-                Ok(record) => Report::Ended {
-                    record: Some(Box::new(record)),
-                    refused: None,
-                },
-                Err(refused) => Report::Ended {
-                    record: None,
-                    refused: Some(refused),
-                },
-            }
+            follow_submission(&node, reader, &mut writer, |held| {
+                node.submit_package(address, image, sysroot, held, connection)
+            })
+            .await
+        }
+        Ok(Submit::Rollback { revision }) => {
+            follow_submission(&node, reader, &mut writer, |held| {
+                node.submit_rollback(revision, held, connection)
+            })
+            .await
         }
     };
     let _ = write(&mut writer, &ended).await;
     node.on_ended();
+}
+
+/// Streams update phases, probe readings, and before/after comparison lines to `writer` while
+/// driving `run` to completion, cancelling `held` if the command disconnects first.
+async fn follow_submission<F>(
+    node: &Arc<Node>,
+    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    run: impl FnOnce(CancellationToken) -> F,
+) -> Report
+where
+    F: std::future::Future<Output = Result<Record, String>>,
+{
+    let held = CancellationToken::new();
+    let watched = held.clone();
+    let watcher = tokio::spawn(async move {
+        let mut rest = Vec::new();
+        let _ = tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut rest).await;
+        watched.cancel();
+    });
+    let submitted = run(held);
+    tokio::pin!(submitted);
+    let mut phases = node.phases();
+    let mut traffic = node.traffic();
+    let mut last = None;
+    let mut switched: Option<(std::time::Instant, i64)> = None;
+    let mut second = tokio::time::interval(Duration::from_secs(1));
+    let ended = loop {
+        let changed = async {
+            match phases.as_mut() {
+                Some(phases) => phases.changed().await.is_ok(),
+                None => std::future::pending().await,
+            }
+        };
+        let waited = async {
+            match traffic.as_mut() {
+                Some(traffic) => traffic.changed().await.is_ok(),
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            ended = &mut submitted => break ended,
+            alive = waited => {
+                if !alive {
+                    traffic = None;
+                    continue;
+                }
+                let wait = traffic.as_mut().map(|traffic| *traffic.borrow_and_update());
+                if let Some(phase) = wait.and_then(traffic_line) {
+                    let _ = write(writer, &Report::Phase { phase }).await;
+                }
+            }
+            _ = second.tick() => {
+                if switched.is_some()
+                    && let Some(line) = node.probe_line_completed(Duration::from_secs(1))
+                {
+                    let _ = write(writer, &Report::Metrics { line }).await;
+                }
+            }
+            alive = changed => {
+                if !alive {
+                    phases = None;
+                    continue;
+                }
+                let phase = phases
+                    .as_mut()
+                    .and_then(|phases| *phases.borrow_and_update())
+                    .map(|(_, phase)| phase);
+                if let Some(phase) = phase && last != Some(phase) {
+                    last = Some(phase);
+                    if phase == proto::admin::Stage::Switching && switched.is_none() {
+                        let at = i64::try_from(crate::clock::now_unix_nanos())
+                            .unwrap_or(i64::MAX);
+                        switched = Some((std::time::Instant::now(), at));
+                    }
+                    let report = Report::Phase {
+                        phase: phase.name().to_owned(),
+                    };
+                    let _ = write(writer, &report).await;
+                }
+            }
+        }
+    };
+    watcher.abort();
+    if let Some((at, nanos)) = switched {
+        let lines = node.probe_comparison(nanos, at.elapsed() * 2);
+        if !lines.is_empty() {
+            let _ = write(writer, &Report::Comparison { lines }).await;
+        }
+    }
+    match ended {
+        Ok(record) => Report::Ended {
+            record: Some(Box::new(record)),
+            refused: None,
+        },
+        Err(refused) => Report::Ended {
+            record: None,
+            refused: Some(refused),
+        },
+    }
 }
 
 /// The line a command reports for an update's wait for real traffic ([`TrafficWait`]): that the

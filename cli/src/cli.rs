@@ -70,6 +70,10 @@ pub(crate) enum Command {
     /// each interval of `--every` seconds, oldest first; every metric the deployment's probes
     /// wrote when no NAME is given.
     Stats(Box<StatsArgs>),
+    /// Roll a serving deployment back to a previously converged revision stored on its leader
+    /// daemon: the revision named by `--revision`, or the most recent earlier converged revision
+    /// not marked unavailable when omitted.
+    Rollback(Box<RollbackArgs>),
     /// Gate a serving deployment on the device-interface checkers (`permission_map`,
     /// `device_model`) reported through the leader daemon's `/admin/query` socket.
     LiveGate(Box<LiveGateArgs>),
@@ -148,6 +152,18 @@ pub(crate) struct StatsArgs {
     pub every: f64,
 }
 
+/// `hlse rollback`'s arguments.
+#[derive(Debug, Args)]
+pub(crate) struct RollbackArgs {
+    /// The deployment: a package path/address (as `serve` takes) or the deployment's name.
+    #[arg(value_name = "ADDRESS")]
+    pub address: String,
+    /// Specific stored converged revision number to roll back to (defaults to the most recent
+    /// earlier converged revision not marked unavailable).
+    #[arg(long, value_name = "REV")]
+    pub revision: Option<u64>,
+}
+
 /// `hlse live-gate`'s arguments.
 #[derive(Debug, Args)]
 pub(crate) struct LiveGateArgs {
@@ -223,6 +239,10 @@ mod tests {
             ),
             (vec!["hlse", "stats", "qwen3", "--last", "300"], "stats"),
             (
+                vec!["hlse", "rollback", "qwen3", "--revision", "4"],
+                "rollback",
+            ),
+            (
                 vec!["hlse", "live-gate", "--admin", "/tmp/admin.sock"],
                 "live-gate",
             ),
@@ -231,6 +251,7 @@ mod tests {
             let name = match cli.command {
                 Command::Serve(_) => "serve",
                 Command::Stats(_) => "stats",
+                Command::Rollback(_) => "rollback",
                 Command::LiveGate(_) => "live-gate",
                 Command::Engine(_) => "engine",
                 Command::StorageServer(_) => "storage-server",

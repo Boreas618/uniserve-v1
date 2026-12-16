@@ -409,6 +409,103 @@ impl Revisions {
         Ok((package, record))
     }
 
+    /// Selects the stored revision to roll back to from the current serving revision.
+    ///
+    /// - When `requested` is `Some(target)`, requires `target` to differ from the current
+    ///   revision and to have converged (`Status::Converged`).
+    /// - When `requested` is `None`, scans stored revisions strictly below `current` in
+    ///   descending order and selects the most recent `Status::Converged` revision whose package
+    ///   differs from the current serving package and is not rejected by `is_unavailable`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when there is no serving revision, `requested` is invalid or did not converge, or
+    /// no earlier eligible converged revision exists.
+    pub fn rollback_target(
+        &self,
+        requested: Option<u64>,
+        is_unavailable: impl Fn(&Package) -> bool,
+    ) -> anyhow::Result<u64> {
+        let current = self
+            .current()?
+            .context("the deployment has no serving revision to roll back from")?;
+        if let Some(target) = requested {
+            ensure!(
+                target != current,
+                "revision {target} is already the serving revision"
+            );
+            let record = self
+                .record(target)
+                .with_context(|| format!("revision {target} is not stored"))?;
+            ensure!(
+                record.result == Status::Converged,
+                "revision {target} cannot be rolled back to because its result is {:?}",
+                record.result
+            );
+            return Ok(target);
+        }
+
+        let (current_package, _) = self.load(current)?;
+        for number in self.numbers()?.into_iter().rev() {
+            if number >= current {
+                continue;
+            }
+            let Ok(record) = self.record(number) else {
+                continue;
+            };
+            if record.result != Status::Converged {
+                continue;
+            }
+            let Ok((candidate, _)) = self.load(number) else {
+                continue;
+            };
+            if crate::package::same(&current_package, &candidate) {
+                continue;
+            }
+            if is_unavailable(&candidate) {
+                continue;
+            }
+            return Ok(number);
+        }
+
+        anyhow::bail!(
+            "no earlier converged revision is available to roll back to from revision {current}"
+        )
+    }
+
+    /// Returns all earlier `Status::Converged` revisions strictly below `current`, ordered from
+    /// newest to oldest, whose stored package differs from the current serving package.
+    ///
+    /// # Errors
+    ///
+    /// Fails when there is no serving revision or the current revision cannot be loaded.
+    pub fn rollback_candidates(&self) -> anyhow::Result<Vec<(u64, Package, Record)>> {
+        let current = self
+            .current()?
+            .context("the deployment has no serving revision to roll back from")?;
+        let (current_package, _) = self.load(current)?;
+        let mut candidates = Vec::new();
+        for number in self.numbers()?.into_iter().rev() {
+            if number >= current {
+                continue;
+            }
+            let Ok(record) = self.record(number) else {
+                continue;
+            };
+            if record.result != Status::Converged {
+                continue;
+            }
+            let Ok((candidate, record)) = self.load(number) else {
+                continue;
+            };
+            if crate::package::same(&current_package, &candidate) {
+                continue;
+            }
+            candidates.push((number, candidate, record));
+        }
+        Ok(candidates)
+    }
+
     /// Revision `number` refreshed to this executable image's built-in packages, used after a
     /// daemon `exec` so the newly executed image serves the revision with the built-in packages
     /// of its own sysroot (`builder::sysroot`) and records them on the revision.
@@ -1583,5 +1680,93 @@ mod tests {
             leftovers.is_empty(),
             "no stray temporary files may remain: {leftovers:?}"
         );
+    }
+
+    #[test]
+    fn rollback_target_selects_latest_distinct_converged_and_skips_unavailable() {
+        let state = tempfile::tempdir().unwrap();
+        let revisions = Revisions::open(state.path().join("qwen3")).unwrap();
+        let locks = proto::checkpoint::Locks::default();
+
+        let make_pkg = |model: &str| {
+            let mut pkg = package(&format!("model = \"{model}\"\n"));
+            pkg.config.engine.builtins = Some(proto::config::Package {
+                directory: "/srv/hlse/packages/builtins".to_owned(),
+                digest: "builtins-digest".to_owned(),
+                kernels: proto::config::Kernels::new(),
+            });
+            pkg
+        };
+
+        let good_a = make_pkg("model-a");
+        let r1 = revisions
+            .begin(&good_a, "start", None, &[], false, &locks)
+            .unwrap();
+        revisions.converged(r1, 0.1, (None, None)).unwrap();
+
+        let bad_unavail = make_pkg("model-b");
+        let r2 = revisions
+            .begin(&bad_unavail, "operator", Some(&good_a), &[], false, &locks)
+            .unwrap();
+        revisions.converged(r2, 0.1, (None, None)).unwrap();
+
+        let rolled_back = make_pkg("model-c");
+        let r3 = revisions
+            .begin(
+                &rolled_back,
+                "operator",
+                Some(&bad_unavail),
+                &[],
+                false,
+                &locks,
+            )
+            .unwrap();
+        revisions
+            .ended(r3, Status::RolledBack, "trial failed".to_owned(), 0.2)
+            .unwrap();
+
+        let current_bad = make_pkg("model-d");
+        let r4 = revisions
+            .begin(
+                &current_bad,
+                "operator",
+                Some(&bad_unavail),
+                &[],
+                false,
+                &locks,
+            )
+            .unwrap();
+        revisions.converged(r4, 0.1, (None, None)).unwrap();
+
+        // Identical duplicate revision on top should also be skipped when selecting last known good.
+        let r5 = revisions
+            .begin(
+                &current_bad,
+                "operator",
+                Some(&current_bad),
+                &[],
+                false,
+                &locks,
+            )
+            .unwrap();
+        revisions.converged(r5, 0.1, (None, None)).unwrap();
+
+        // Without unavailable filter, r2 is the latest distinct converged revision (r4 is same as r5,
+        // r3 rolled back).
+        assert_eq!(revisions.rollback_target(None, |_| false).unwrap(), r2);
+
+        // When model-b is marked unavailable, automatic selection skips r2 and picks r1.
+        let picked = revisions
+            .rollback_target(None, |pkg| crate::config::model(&pkg.config) == "model-b")
+            .unwrap();
+        assert_eq!(picked, r1);
+
+        // Explicit `--revision` accepts any earlier converged revision and rejects non-converged,
+        // current, or missing revisions.
+        assert_eq!(revisions.rollback_target(Some(r1), |_| false).unwrap(), r1);
+        assert_eq!(revisions.rollback_target(Some(r2), |_| true).unwrap(), r2);
+        assert!(revisions.rollback_target(Some(r3), |_| false).is_err());
+        assert!(revisions.rollback_target(Some(r5), |_| false).is_err());
+        assert!(revisions.rollback_target(Some(99), |_| false).is_err());
     }
 }
