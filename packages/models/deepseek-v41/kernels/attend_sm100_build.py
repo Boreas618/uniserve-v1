@@ -462,4 +462,59 @@ def compile(request):
         )
         return
 
+    if kernel == "dspark_attend_h64_k64_cuda":
+        if not request.target.tensor_memory:
+            raise SystemExit(
+                f"dspark_attend_h64_k64_cuda requires a Blackwell target with "
+                f"tcgen05 tensor memory, not {request.target.name}"
+            )
+        unit = cuda.Unit(
+            source=source,
+            standard="c++20",
+            definitions={
+                **base_defs,
+                "DSV41_HEADS": 64,
+                "DSV41_DIM": 512,
+                "DSV41_TOPK": 0,
+                "DSV41_YARN": 0,
+                "DSV41_FUSE_QUANT": 1,
+                "DSV41_ROPE_Q": 1,
+                "DSV41_PARTS": 1,
+                "HLSE_KERNEL_DSPARK_ATTEND_H64_K64": 1,
+            },
+        )
+        signature = {
+            "q_ptr": "*bf16",
+            "bk_codes_ptr": "*fp8e4nv",
+            "bk_scales_ptr": "*u8",
+            "draft_plane_ptr": "*bf16",
+            "tables_ptr": "*i32",
+            "anchor_pos_ptr": "*i32",
+            "block_pos_ptr": "*i32",
+            "sink_ptr": "*fp32",
+            "freq_ptr": "*fp32",
+            "out_codes_ptr": "*fp8e4nv",
+            "out_scales_ptr": "*u8",
+            "requests": "i64",
+            "tokens": "i64",
+            "width": "i64",
+            "pitch": "i64",
+            "page_stride": "i64",
+            "stage_off": "i64",
+            "drafts": "i64",
+            "scale": "fp32",
+        }
+        cuda.cubin(
+            request,
+            unit,
+            cuda.Kernel(
+                "dspark_attend_h64_k64_cuda",
+                13,
+                signature,
+                shared=225280,
+                pdl=True,
+            ),
+        )
+        return
+
     raise SystemExit(f"unknown attend_sm100 kernel {kernel!r}")

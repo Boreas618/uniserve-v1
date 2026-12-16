@@ -402,6 +402,45 @@ impl Kernel<DsparkAttentionQuant> for DsparkAttentionQuantKernel {
         let page = a.draft_plane.shape()[1];
         let pitch = a.tables.width();
         let page_stride = page_stride(a.draft_plane)?;
+        if heads == 64 && dim == 512 && (1..=5).contains(&a.drafts) && tokens == requests * a.drafts
+        {
+            let module = compute::module(
+                ATTEND_SM100,
+                &[
+                    ("kernel", Value::Text("dspark_attend_h64_k64_cuda")),
+                    ("WINDOW", Value::from(a.window)),
+                    ("PAGE", Value::from(page)),
+                ],
+            )?;
+            let mut args = vec![
+                Arg::Read(a.query),
+                Arg::Read(a.block_k_codes),
+                Arg::Read(a.block_k_scales),
+                Arg::Read(a.draft_plane),
+                Arg::Read(a.tables),
+                Arg::Read(a.anchor_pos),
+                Arg::Read(a.block_pos),
+                Arg::Read(a.sink),
+                Arg::Read(a.freq),
+                Arg::Write(a.codes),
+                Arg::Write(a.scales),
+                Arg::from(requests),
+                Arg::from(tokens),
+                Arg::from(width),
+                Arg::from(pitch),
+                Arg::from(page_stride),
+                Arg::from(a.stage_off),
+                Arg::from(a.drafts),
+                Arg::from(a.scale),
+            ];
+            return compute::launch(
+                &module,
+                Grid {
+                    blocks: [tokens, 1, 1],
+                },
+                &mut args,
+            );
+        }
         if (2..=5).contains(&a.drafts)
             && heads.is_multiple_of(8)
             && dim == 512
