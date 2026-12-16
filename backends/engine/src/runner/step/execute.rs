@@ -91,9 +91,13 @@ impl ModelRunner {
         span::begin(Stage::CopyIn, id);
         let (bucket, refused, union_agreed) = match self.staged.take() {
             Some(staged) if staged.batch_id == batch.id => {
-                let (bucket, union_agreed) = self.align_union_bucket(batch, staged.base)?;
-                if !staged.direct
-                    && let Err(error) = self.write_inputs(&bucket)
+                let base = staged.base;
+                let (bucket, union_agreed) = self.align_union_bucket(batch, base.clone())?;
+                if bucket != base
+                    && let Err(error) = self
+                        .active
+                        .graphs
+                        .rebind_prepared(self.writer(&bucket), &bucket)
                 {
                     if union_agreed {
                         self.active.graphs.abort_pending_launch(None);
@@ -180,13 +184,14 @@ impl ModelRunner {
         Ok((bucket, refused, union_agreed))
     }
 
-    /// Chooses a bucket, filters refused calls, stages vision content, input columns, slot state,
-    /// and pre-replay page work, returning `(base_bucket, refused, wrote_directly_to_pinned)`.
+    /// Chooses a bucket, filters refused calls, stages vision content, input columns directly
+    /// into the pinned `InputBuffer` slot, slot state, and pre-replay page work, returning
+    /// `(base_bucket, refused)`.
     fn stage_batch_inputs(
         &mut self,
         batch: &ScheduleOutput,
         tables: &PageTable,
-    ) -> Result<(Bucket, Vec<Refusal>, bool)> {
+    ) -> Result<(Bucket, Vec<Refusal>)> {
         let base = self.choose(batch)?;
         let refused = self.refusals(batch, tables)?;
         let inert;
@@ -206,12 +211,7 @@ impl ModelRunner {
             self.place_content(laid)?;
         }
 
-        let direct = self.union.is_none();
-        let masks = if direct {
-            self.prepare_direct_inputs(laid, &base)?
-        } else {
-            self.fill_inputs(laid, &base)?
-        };
+        let masks = self.prepare_direct_inputs(laid, &base)?;
 
         self.active.slots.begin()?;
         let staged = (|| -> Result<()> {
@@ -230,7 +230,7 @@ impl ModelRunner {
         if let Some(hook) = self.page_work.as_mut() {
             hook(PageWork::BeforeReplay(laid, tables))?;
         }
-        Ok((base, refused, direct))
+        Ok((base, refused))
     }
 
     /// Negotiates expert-union capacity and local barrier round when the runner belongs to a
@@ -240,7 +240,7 @@ impl ModelRunner {
         batch: &ScheduleOutput,
         base: Bucket,
     ) -> Result<(Bucket, bool)> {
-        let Some(member) = self.union.as_mut() else {
+        let Some(shape) = self.union.as_ref().map(Member::shape) else {
             return Ok((base, false));
         };
         // Match `Column::LiveTokens` written by `stage::columns::write_token_columns`: a strided
@@ -250,7 +250,18 @@ impl ModelRunner {
         // per-rank slot stride.
         let tokens = union_live_tokens(batch, &base);
         let asked = plan::asked_parts(&self.active.buckets, &base);
-        let agreed = member.enter(tokens, asked, self.eager.get(), batch)?;
+        let exchange_sig = self.exchange_signature(&base, &shape);
+        let agreed = loop {
+            let Some(member) = self.union.as_mut() else {
+                return Ok((base, false));
+            };
+            let agreed = member.enter(tokens, asked, self.eager.get(), exchange_sig, batch)?;
+            if agreed.deferred {
+                self.launch_deferred_join(agreed)?;
+                continue;
+            }
+            break agreed;
+        };
         if agreed.eager {
             self.eager.set(true);
         }
@@ -258,7 +269,7 @@ impl ModelRunner {
 
         let prepared = (|| -> Result<Bucket> {
             let bucket = at_capacity(&self.active.buckets, &base, agreed)?;
-            if let Some(stream) = &self.stream {
+            if let (Some(member), Some(stream)) = (self.union.as_mut(), &self.stream) {
                 member.write(agreed.capacity, stream)?;
             }
             Ok(bucket)
@@ -267,7 +278,9 @@ impl ModelRunner {
             Ok(bucket) => Ok((bucket, true)),
             Err(error) => {
                 self.active.graphs.abort_pending_launch(None);
-                member.release_step_lease();
+                if let Some(member) = self.union.as_mut() {
+                    member.release_step_lease();
+                }
                 Err(error)
             }
         }
@@ -1366,7 +1379,7 @@ impl Runner for ModelRunner {
         if !batch.shape.mode.is_progress() {
             self.place_content(batch)?;
         }
-        self.fill(batch, &bucket)?;
+        let _ = self.prepare_direct_inputs(batch, &bucket)?;
         Ok(bucket)
     }
 
@@ -1405,12 +1418,11 @@ impl Runner for ModelRunner {
         if self.overlaps(batch) {
             self.flight.ensure_lander()?;
         }
-        let (base, refused, direct) = self.stage_batch_inputs(batch, tables)?;
+        let (base, refused) = self.stage_batch_inputs(batch, tables)?;
         self.staged = Some(StagedBatch {
             batch_id: batch.id,
             base,
             refused,
-            direct,
         });
         Ok(())
     }
@@ -2310,6 +2322,7 @@ mod tests {
                 round: 1,
                 kernels: 0,
                 eager: false,
+                deferred: false,
             },
         )
         .unwrap();
@@ -2324,6 +2337,7 @@ mod tests {
                 round: 2,
                 kernels: 0,
                 eager: false,
+                deferred: false,
             },
         )
         .unwrap();
@@ -2338,6 +2352,7 @@ mod tests {
                 round: 3,
                 kernels: 0,
                 eager: false,
+                deferred: false,
             },
         )
         .unwrap();
@@ -2352,6 +2367,7 @@ mod tests {
                 round: 4,
                 kernels: 0,
                 eager: false,
+                deferred: false,
             },
         );
         assert!(too_large.is_err());

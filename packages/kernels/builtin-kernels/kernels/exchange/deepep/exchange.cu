@@ -576,6 +576,7 @@ extern "C" int32_t hlse_expert_exchange_info(hlse_exchange_info* call, void* str
   }
   const auto* transport = static_cast<const Transport*>(call->transport);
   call->states = transport->states;
+  call->scales = nullptr;
   call->ids = transport->ids;
   call->weights = transport->weights;
   call->combined = transport->combined;
@@ -609,6 +610,10 @@ extern "C" int32_t hlse_launch(hlse_exchange_call* call, void* stream) {
     }
   }
   if (call->mode == HLSE_EXCHANGE_DISPATCH) {
+    if (call->scales != nullptr) {
+      return refuse(call->error,
+                    "expert_exchange's deepep transport does not support quantized MXFP8 dispatch");
+    }
     if (tokens > 0) {
       route_kernel<<<stride_blocks(static_cast<int64_t>(tokens) * kTop), kStrideThreads, 0, raw>>>(
           transport->routes, call->ids, call->live, tokens, kAttentionRanks * kLocalExperts);

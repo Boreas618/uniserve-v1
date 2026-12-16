@@ -37,8 +37,10 @@ enum hlse_exchange : int32_t {
 /// it wrote into the transport's `combined` view, and sums each token's partial results into `out`.
 struct hlse_exchange_call {
   void *transport;
-  /// Dispatch: `[tokens, hidden]` rows to send.
+  /// Dispatch: `[tokens, hidden]` rows to send (`dtype` or `HLSE_DTYPE_F8E4M3` when `scales` is non-null).
   const void *states;
+  /// Dispatch: `[tokens, hidden / 32]` `HLSE_DTYPE_F8E8M0` block scales for MXFP8 dispatch, or null.
+  const void *scales;
   /// Dispatch: `[tokens, top]` expert ids.
   const int32_t *ids;
   /// Dispatch: `[tokens, top]` route weights.
@@ -122,8 +124,12 @@ struct hlse_exchange_lifecycle {
 /// addresses it must agree with; declared to the modules as `hlse_exchange_info`.
 struct hlse_exchange_info {
   void *transport;
-  /// `[ranks * capacity, hidden]` rows received, in the activation's type.
+  /// `[ranks * capacity, hidden]` rows received, in the activation's type (or leading
+  /// `[ranks * capacity, hidden]` `F8E4M3` codes on quantized MXFP8 dispatch).
   void *states;
+  /// `[ranks * capacity, hidden / 32]` `F8E8M0` scales received on quantized MXFP8 dispatch,
+  /// or null when unsupported by the transport/shape.
+  void *scales;
   /// `[ranks * capacity, top]` i32.
   void *ids;
   /// `[ranks * capacity, top]` f32.
@@ -143,22 +149,23 @@ struct hlse_exchange_info {
   char error[HLSE_MESSAGE];
 };
 
-static_assert(sizeof(hlse_exchange_call) == 624, "the operator crate's layout of hlse_exchange_call");
+static_assert(sizeof(hlse_exchange_call) == 632, "the operator crate's layout of hlse_exchange_call");
 static_assert(offsetof(hlse_exchange_call, transport) == 0, "the operator crate's layout of hlse_exchange_call");
 static_assert(offsetof(hlse_exchange_call, states) == 8, "the operator crate's layout of hlse_exchange_call");
-static_assert(offsetof(hlse_exchange_call, ids) == 16, "the operator crate's layout of hlse_exchange_call");
-static_assert(offsetof(hlse_exchange_call, weights) == 24, "the operator crate's layout of hlse_exchange_call");
-static_assert(offsetof(hlse_exchange_call, live) == 32, "the operator crate's layout of hlse_exchange_call");
-static_assert(offsetof(hlse_exchange_call, out) == 40, "the operator crate's layout of hlse_exchange_call");
-static_assert(offsetof(hlse_exchange_call, mode) == 48, "the operator crate's layout of hlse_exchange_call");
-static_assert(offsetof(hlse_exchange_call, tokens) == 56, "the operator crate's layout of hlse_exchange_call");
-static_assert(offsetof(hlse_exchange_call, top) == 64, "the operator crate's layout of hlse_exchange_call");
-static_assert(offsetof(hlse_exchange_call, hidden) == 72, "the operator crate's layout of hlse_exchange_call");
-static_assert(offsetof(hlse_exchange_call, experts) == 80, "the operator crate's layout of hlse_exchange_call");
-static_assert(offsetof(hlse_exchange_call, max_tokens) == 88, "the operator crate's layout of hlse_exchange_call");
-static_assert(offsetof(hlse_exchange_call, ranks) == 96, "the operator crate's layout of hlse_exchange_call");
-static_assert(offsetof(hlse_exchange_call, dtype) == 104, "the operator crate's layout of hlse_exchange_call");
-static_assert(offsetof(hlse_exchange_call, error) == 112, "the operator crate's layout of hlse_exchange_call");
+static_assert(offsetof(hlse_exchange_call, scales) == 16, "the operator crate's layout of hlse_exchange_call");
+static_assert(offsetof(hlse_exchange_call, ids) == 24, "the operator crate's layout of hlse_exchange_call");
+static_assert(offsetof(hlse_exchange_call, weights) == 32, "the operator crate's layout of hlse_exchange_call");
+static_assert(offsetof(hlse_exchange_call, live) == 40, "the operator crate's layout of hlse_exchange_call");
+static_assert(offsetof(hlse_exchange_call, out) == 48, "the operator crate's layout of hlse_exchange_call");
+static_assert(offsetof(hlse_exchange_call, mode) == 56, "the operator crate's layout of hlse_exchange_call");
+static_assert(offsetof(hlse_exchange_call, tokens) == 64, "the operator crate's layout of hlse_exchange_call");
+static_assert(offsetof(hlse_exchange_call, top) == 72, "the operator crate's layout of hlse_exchange_call");
+static_assert(offsetof(hlse_exchange_call, hidden) == 80, "the operator crate's layout of hlse_exchange_call");
+static_assert(offsetof(hlse_exchange_call, experts) == 88, "the operator crate's layout of hlse_exchange_call");
+static_assert(offsetof(hlse_exchange_call, max_tokens) == 96, "the operator crate's layout of hlse_exchange_call");
+static_assert(offsetof(hlse_exchange_call, ranks) == 104, "the operator crate's layout of hlse_exchange_call");
+static_assert(offsetof(hlse_exchange_call, dtype) == 112, "the operator crate's layout of hlse_exchange_call");
+static_assert(offsetof(hlse_exchange_call, error) == 120, "the operator crate's layout of hlse_exchange_call");
 static_assert(sizeof(HlseGroup) == 568, "the operator crate's layout of HlseGroup");
 static_assert(offsetof(HlseGroup, handle) == 0, "the operator crate's layout of HlseGroup");
 static_assert(offsetof(HlseGroup, communicator) == 8, "the operator crate's layout of HlseGroup");
@@ -184,18 +191,19 @@ static_assert(offsetof(hlse_exchange_lifecycle, attention_ranks) == 88, "the ope
 static_assert(offsetof(hlse_exchange_lifecycle, private_storage) == 96, "the operator crate's layout of hlse_exchange_lifecycle");
 static_assert(offsetof(hlse_exchange_lifecycle, private_bytes) == 104, "the operator crate's layout of hlse_exchange_lifecycle");
 static_assert(offsetof(hlse_exchange_lifecycle, error) == 112, "the operator crate's layout of hlse_exchange_lifecycle");
-static_assert(sizeof(hlse_exchange_info) == 616, "the operator crate's layout of hlse_exchange_info");
+static_assert(sizeof(hlse_exchange_info) == 624, "the operator crate's layout of hlse_exchange_info");
 static_assert(offsetof(hlse_exchange_info, transport) == 0, "the operator crate's layout of hlse_exchange_info");
 static_assert(offsetof(hlse_exchange_info, states) == 8, "the operator crate's layout of hlse_exchange_info");
-static_assert(offsetof(hlse_exchange_info, ids) == 16, "the operator crate's layout of hlse_exchange_info");
-static_assert(offsetof(hlse_exchange_info, weights) == 24, "the operator crate's layout of hlse_exchange_info");
-static_assert(offsetof(hlse_exchange_info, combined) == 32, "the operator crate's layout of hlse_exchange_info");
-static_assert(offsetof(hlse_exchange_info, live) == 40, "the operator crate's layout of hlse_exchange_info");
-static_assert(offsetof(hlse_exchange_info, ranks) == 48, "the operator crate's layout of hlse_exchange_info");
-static_assert(offsetof(hlse_exchange_info, rank) == 56, "the operator crate's layout of hlse_exchange_info");
-static_assert(offsetof(hlse_exchange_info, capacity) == 64, "the operator crate's layout of hlse_exchange_info");
-static_assert(offsetof(hlse_exchange_info, hidden) == 72, "the operator crate's layout of hlse_exchange_info");
-static_assert(offsetof(hlse_exchange_info, top) == 80, "the operator crate's layout of hlse_exchange_info");
-static_assert(offsetof(hlse_exchange_info, dtype) == 88, "the operator crate's layout of hlse_exchange_info");
-static_assert(offsetof(hlse_exchange_info, device) == 96, "the operator crate's layout of hlse_exchange_info");
-static_assert(offsetof(hlse_exchange_info, error) == 104, "the operator crate's layout of hlse_exchange_info");
+static_assert(offsetof(hlse_exchange_info, scales) == 16, "the operator crate's layout of hlse_exchange_info");
+static_assert(offsetof(hlse_exchange_info, ids) == 24, "the operator crate's layout of hlse_exchange_info");
+static_assert(offsetof(hlse_exchange_info, weights) == 32, "the operator crate's layout of hlse_exchange_info");
+static_assert(offsetof(hlse_exchange_info, combined) == 40, "the operator crate's layout of hlse_exchange_info");
+static_assert(offsetof(hlse_exchange_info, live) == 48, "the operator crate's layout of hlse_exchange_info");
+static_assert(offsetof(hlse_exchange_info, ranks) == 56, "the operator crate's layout of hlse_exchange_info");
+static_assert(offsetof(hlse_exchange_info, rank) == 64, "the operator crate's layout of hlse_exchange_info");
+static_assert(offsetof(hlse_exchange_info, capacity) == 72, "the operator crate's layout of hlse_exchange_info");
+static_assert(offsetof(hlse_exchange_info, hidden) == 80, "the operator crate's layout of hlse_exchange_info");
+static_assert(offsetof(hlse_exchange_info, top) == 88, "the operator crate's layout of hlse_exchange_info");
+static_assert(offsetof(hlse_exchange_info, dtype) == 96, "the operator crate's layout of hlse_exchange_info");
+static_assert(offsetof(hlse_exchange_info, device) == 104, "the operator crate's layout of hlse_exchange_info");
+static_assert(offsetof(hlse_exchange_info, error) == 112, "the operator crate's layout of hlse_exchange_info");

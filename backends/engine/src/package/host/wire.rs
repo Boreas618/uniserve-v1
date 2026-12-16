@@ -419,6 +419,34 @@ impl ObjectWire {
                     Target::Meta(m) => lock(m).tensor_dispatch(handles, (handle, ids)),
                 })))
             }
+            <dyn Tensor>::DISPATCH_QUANTIZED => {
+                let (axis, scales, ids, weights, sum_dtype): (u32, u32, u32, u32, u32) =
+                    decode_borrowed(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+                handles.borrow(
+                    Objects::TENSOR_INTERFACE,
+                    &[
+                        (handle, Access::Read),
+                        (scales, Access::Read),
+                        (ids, Access::Read),
+                        (weights, Access::Read),
+                    ],
+                )?;
+                Ok(reply(axis_of(axis).and_then(|axis| {
+                    dtype(sum_dtype).and_then(|sum_dtype| match &self.target {
+                        Target::Runtime(r) => lock(r).dispatch_quantized(
+                            handles,
+                            axis,
+                            (handle, scales, ids, weights),
+                            sum_dtype,
+                        ),
+                        Target::Meta(m) => lock(m).tensor_dispatch_quantized(
+                            handles,
+                            (handle, scales, ids),
+                            sum_dtype,
+                        ),
+                    })
+                })))
+            }
             <dyn Tensor>::COMBINE_INTO => {
                 let (axis, sums): (u32, u32) =
                     decode_borrowed(input).map_err(|e| Fault::Trapped(e.to_string()))?;

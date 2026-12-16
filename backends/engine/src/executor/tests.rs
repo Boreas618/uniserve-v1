@@ -2750,7 +2750,7 @@ impl Runner for UnionProbeRunner {
             let _ = release.recv();
         }
         let tokens = u32::try_from(batch.requests.len().max(1)).unwrap_or(1);
-        let _agreed = self.member.enter(tokens, 1, false, batch)?;
+        let _agreed = self.member.enter(tokens, 1, false, 1, batch)?;
         let output = BatchOutput {
             calls: batch.requests.iter().map(|_| sampled(batch.id.0)).collect(),
             ..BatchOutput::default()

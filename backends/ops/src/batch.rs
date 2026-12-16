@@ -688,6 +688,12 @@ pub struct ExpertExchange {
     pub experts: u32,
     /// `[ranks * rank_rows, hidden]` in the activation element type: the dispatched activations.
     pub states: Tensor,
+    /// Optional `[ranks * rank_rows, hidden]` `F8E4M3` alias over the leading bytes of `states`
+    /// for native MXFP8 dispatch; `None` when the transport does not expose quantized dispatch.
+    pub codes: Option<Tensor>,
+    /// Optional `[ranks * rank_rows, hidden / 32]` `F8E8M0` block scales for native MXFP8
+    /// dispatch; `None` when the transport does not expose quantized dispatch.
+    pub scales: Option<Tensor>,
     /// `[ranks * rank_rows, top]` U32: the experts each received row is routed to.
     pub ids: Tensor,
     /// `[ranks * rank_rows, top]` F32: the router weights of each received row.
@@ -714,6 +720,7 @@ impl ExpertExchange {
             mode,
             tokens: 0,
             state: crate::Operand::unread(),
+            scales: None,
             ids: crate::Operand::unread(),
             weights: crate::Operand::unread(),
             live: None,
@@ -803,6 +810,44 @@ impl ExpertExchange {
                     ),
                 ));
             }
+        }
+
+        if let (Some(codes), Some(scales)) = (&self.codes, &self.scales) {
+            if !hidden.is_multiple_of(32) {
+                return Err(Error::shape(
+                    OWNER,
+                    format!(
+                        "quantized exchange views require hidden divisible by 32, found {hidden}"
+                    ),
+                ));
+            }
+            if codes.dims() != [rows, hidden] || codes.dtype() != DType::F8E4M3 {
+                return Err(Error::shape(
+                    OWNER,
+                    format!(
+                        "the exchange's codes is {} {:?}, f8e4m3 [{rows}, {hidden}] expected",
+                        crate::abi::name(codes.dtype()),
+                        codes.dims(),
+                    ),
+                ));
+            }
+            let scale_cols = hidden / 32;
+            if scales.dims() != [rows, scale_cols] || scales.dtype() != DType::F8E8M0 {
+                return Err(Error::shape(
+                    OWNER,
+                    format!(
+                        "the exchange's scales is {} {:?}, f8e8m0 [{rows}, {scale_cols}] expected",
+                        crate::abi::name(scales.dtype()),
+                        scales.dims(),
+                    ),
+                ));
+            }
+        } else if self.codes.is_some() != self.scales.is_some() {
+            return Err(Error::shape(
+                OWNER,
+                "the exchange's quantized codes and scales must both be present or both absent"
+                    .to_owned(),
+            ));
         }
 
         if self.live.elem_count() != 1 || self.live.dtype() != DType::U32 {

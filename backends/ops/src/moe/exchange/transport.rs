@@ -367,9 +367,21 @@ impl Transport {
             let lease = unsafe { self.lender.lease_foreign(pointer, bytes) };
             Operand::leased(&lease, dtype, &dims)
         };
+        let scales = if info.scales.is_null() {
+            None
+        } else {
+            let rows = u64::from(self.shape.ranks) * u64::from(self.shape.max_tokens);
+            let scale_cols = u64::from(self.shape.hidden / 32);
+            Some(view(
+                "scales",
+                info.scales,
+                (DType::F8E8M0, vec![rows, scale_cols]),
+            )?)
+        };
         Ok(TransportViews {
             transport: self.handle(),
             states: view("states", info.states, states)?,
+            scales,
             ids: view("ids", info.ids, ids)?,
             weights: view("weights", info.weights, weights)?,
             combined: view("combined", info.combined, combined)?,
@@ -384,6 +396,18 @@ impl Transport {
         unsafe { invoke_lifecycle(self.step, "step", &mut self.call, stream) }
     }
 
+    /// The module key that `generation` builds for a transport of `shape`.
+    ///
+    /// # Errors
+    ///
+    /// A generation that states no build to key the module with or holds no exchange kernel
+    /// sources.
+    pub fn module_key(generation: &Generation, shape: &TransportShape) -> Result<builder::Key> {
+        let (source, constants) =
+            resolve_source(generation.sources(), &shape.args(Mode::Dispatch))?;
+        generation.named_key(&source, &constants)
+    }
+
     /// The module that creates, steps, describes and releases a transport of `shape`, and that
     /// its dispatches and combines launch: the one `generation` loaded for the forwards that
     /// exchange, which reached it in their profile run.
@@ -393,9 +417,7 @@ impl Transport {
     /// A generation that states no build to key the module with, holds no exchange kernel sources,
     /// or did not load the module.
     pub fn module(generation: &Generation, shape: &TransportShape) -> Result<Arc<Image>> {
-        let (source, constants) =
-            resolve_source(generation.sources(), &shape.args(Mode::Dispatch))?;
-        let key = generation.named_key(&source, &constants)?;
+        let key = Self::module_key(generation, shape)?;
         generation.module(&key).ok_or_else(|| Error::MissingModule {
             name: NAME.to_owned(),
             key: key.to_string(),

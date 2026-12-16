@@ -11,7 +11,7 @@
 pub use crate::boundary::Fill;
 use crate::compute::{Arg, Grid, Module, Started};
 use crate::mesh::Axis;
-use crate::tensor::Tensor;
+use crate::tensor::{DType, Tensor};
 use crate::{Result, base};
 
 /// Sums `tensor` over the ranks of `axis`, in place on each.
@@ -97,7 +97,75 @@ pub fn dispatch(axis: Axis, hidden: &Tensor, ids: &Tensor, weights: &Tensor) -> 
 /// # Errors
 ///
 /// The base's refusal.
+/// Combines into `out` the sums this rank's experts wrote into `dispatched.sums`.
 pub fn combine(dispatched: Dispatched, out: &mut Tensor) -> Result<()> {
+    base::combine(dispatched.axis, dispatched.sums.id, out.id)
+}
+
+/// The block-scaled MXFP8 rows a [`dispatch_quantized`] delivered to this rank of its axis.
+///
+/// Sending pre-quantized `(codes: FP8, scales: E8M0)` directly across the expert exchange halves
+/// NVLink dispatch bandwidth and eliminates per-layer post-dispatch re-quantization on the
+/// receiving rank while keeping `sums` in the model's activation dtype for accurate combine.
+#[derive(Debug)]
+#[must_use = "dispatched rows are combined back"]
+pub struct DispatchedQuantized {
+    /// `[rows, hidden]` FP8: the quantized rows received.
+    pub codes: Tensor,
+    /// `[rows, hidden / 32]` E8M0: their per-32-element block scales.
+    pub scales: Tensor,
+    /// `[rows, top]` U32: each received row's routes, by slot.
+    pub ids: Tensor,
+    /// `[rows, top]` F32: their weights.
+    pub weights: Tensor,
+    /// `[1]` U32: the leading rows the step holds; the rows after it pad the views.
+    pub live: Tensor,
+    /// `[rows, hidden]`, writable: where this rank's experts leave each received row's weighted
+    /// sum over the routes it holds, which [`combine_quantized`] returns.
+    pub sums: Tensor,
+    axis: Axis,
+}
+
+/// Sends each of this rank's pre-quantized MXFP8 rows (`codes`: `[tokens, hidden]` FP8, `scales`:
+/// `[tokens, hidden / 32]` E8M0) once to every rank of `axis` that holds one of its routed experts
+/// (`ids`, `weights`), returning the received quantized rows and writable `sums` in `sum_dtype`.
+///
+/// # Errors
+///
+/// The base's refusal: an axis without quantized exchange support, non-32-aligned hidden width, or
+/// rows beyond the transport's capacity.
+pub fn dispatch_quantized(
+    axis: Axis,
+    codes: &Tensor,
+    scales: &Tensor,
+    ids: &Tensor,
+    weights: &Tensor,
+    sum_dtype: DType,
+) -> Result<DispatchedQuantized> {
+    let handles =
+        base::dispatch_quantized(axis, codes.id, scales.id, ids.id, weights.id, sum_dtype)?;
+    let [received_codes, received_scales, ids, weights, live, sums] =
+        handles.try_into().map_err(|handles: Vec<u32>| {
+            crate::Error::new(format!(
+                "a quantized dispatch lends six tensors, and the base lent {}",
+                handles.len()
+            ))
+        })?;
+
+    Ok(DispatchedQuantized {
+        codes: Tensor::from_handle(received_codes),
+        scales: Tensor::from_handle(received_scales),
+        ids: Tensor::from_handle(ids),
+        weights: Tensor::from_handle(weights),
+        live: Tensor::from_handle(live),
+        sums: Tensor::from_handle(sums),
+        axis,
+    })
+}
+
+/// Returns to every rank of `dispatched`'s axis the sums this rank's experts wrote into
+/// `dispatched.sums`, summing each token's partial results in FP32 and rounding once into `out`.
+pub fn combine_quantized(dispatched: DispatchedQuantized, out: &mut Tensor) -> Result<()> {
     base::combine(dispatched.axis, dispatched.sums.id, out.id)
 }
 

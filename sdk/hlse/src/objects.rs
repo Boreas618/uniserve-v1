@@ -236,6 +236,19 @@ pub trait Tensor: Send {
     /// The declared fields of the content-keyed context whose present half this is:
     /// each `(name, tensor_handle)` lent writable on write calls or read-only on read calls.
     fn context_content(&mut self) -> Result<Vec<(String, u32)>>;
+    /// Dispatches block-scaled FP8 rows (`self`: `[tokens, hidden]` FP8) together with their
+    /// `[tokens, hidden / 32]` E8M0 block scales, route `ids`, and route `weights` along axis
+    /// `axis`, with expert partial sums in `sum_dtype` (`hlse::abi::dtype_code`). Returns six
+    /// handles: received FP8 codes, received E8M0 scales, ids, weights, live count (read-only),
+    /// and writable partial sums.
+    fn dispatch_quantized(
+        &self,
+        axis: u32,
+        scales: u32,
+        ids: u32,
+        weights: u32,
+        sum_dtype: u32,
+    ) -> Result<Vec<u32>>;
 }
 
 /// A compiled kernel module (`compute::module`), launched over tensor handles (`Module` host API).

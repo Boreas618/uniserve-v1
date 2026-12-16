@@ -74,6 +74,7 @@ struct Layout {
   size_t combine_flags;   // [ranks] u32: the phase each peer's combined rows reached
   size_t received;        // [ranks] i32: rows each source sent here this step
   size_t states;          // [ranks * capacity, row]
+  size_t scales;          // [ranks * capacity, hidden / 32] u8 E8M0 (when hidden % 32 == 0)
   size_t ids;             // [ranks * capacity, top] i32
   size_t weights;         // [ranks * capacity, top] f32
   size_t combined;        // [ranks * capacity, row]
@@ -87,7 +88,7 @@ struct Layout {
   size_t bytes;
 };
 
-Layout layout_of(int64_t ranks, int64_t capacity, int64_t row, int64_t top) {
+Layout layout_of(int64_t ranks, int64_t capacity, int64_t row, int64_t scale_row, int64_t top) {
   Layout layout{};
   size_t at = 0;
   auto take = [&at](size_t bytes) {
@@ -100,6 +101,7 @@ Layout layout_of(int64_t ranks, int64_t capacity, int64_t row, int64_t top) {
   layout.combine_flags = take(ranks * 4);
   layout.received = take(ranks * 4);
   layout.states = take(rows * row);
+  layout.scales = scale_row > 0 ? take(rows * static_cast<size_t>(scale_row)) : 0;
   layout.ids = take(rows * top * 4);
   layout.weights = take(rows * top * 4);
   layout.combined = take(rows * row);
@@ -380,6 +382,13 @@ __device__ __forceinline__ int4 load_global_int4(const void* ptr) {
                    static_cast<int>(w));
 }
 
+/// Coherent 1-byte global load (`ld.global.u8`) for unaligned MXFP8 scale-row tails under PDL.
+__device__ __forceinline__ uint8_t load_global_u8(const void* ptr) {
+  uint32_t v;
+  asm volatile("ld.global.u8 %0, [%1];" : "=r"(v) : "l"(ptr));
+  return static_cast<uint8_t>(v);
+}
+
 /// Publishes `phase` in `flag`, after every store this thread made before it.
 __device__ __forceinline__ void store_release(uint32_t* flag, uint32_t phase) {
   Flag(*flag).store(phase, cuda::memory_order_release);
@@ -400,6 +409,7 @@ struct DispatchParams {
   Peers peers;
   Layout layout;
   const char* states;
+  const char* scales;
   const int32_t* ids;
   const float* weights;
   const int32_t* live;
@@ -409,6 +419,7 @@ struct DispatchParams {
   int32_t top;
   int32_t experts;
   int64_t row;
+  int64_t scale_row;
 };
 
 /// Sends every live token once to each rank that holds one of its experts, waits for every
@@ -423,6 +434,7 @@ __device__ __forceinline__ int target_of(int32_t id, int experts, int per_rank) 
 __global__ void __launch_bounds__(kThreads) dispatch_kernel(const DispatchParams p) {
   __shared__ int32_t target_slot[kMaxRanks];
   __shared__ char* dst_states[kMaxRanks];
+  __shared__ char* dst_scales[kMaxRanks];
   __shared__ int32_t* dst_ids[kMaxRanks];
   __shared__ float* dst_weights[kMaxRanks];
   __shared__ int32_t n_dst;
@@ -482,6 +494,9 @@ __global__ void __launch_bounds__(kThreads) dispatch_kernel(const DispatchParams
         const int64_t at = static_cast<int64_t>(p.rank) * step + slot;
         char* peer = p.peers.base[target];
         dst_states[count] = peer + p.layout.states + at * p.row;
+        if (p.scales != nullptr) {
+          dst_scales[count] = peer + p.layout.scales + at * p.scale_row;
+        }
         dst_ids[count] = reinterpret_cast<int32_t*>(peer + p.layout.ids) + at * p.top;
         dst_weights[count] = reinterpret_cast<float*>(peer + p.layout.weights) + at * p.top;
         ++count;
@@ -507,6 +522,23 @@ __global__ void __launch_bounds__(kThreads) dispatch_kernel(const DispatchParams
         const int4 v = load_global_int4(src + off);
         for (int32_t d = 0; d < dst_count; ++d) {
           *reinterpret_cast<int4*>(dst_states[d] + off) = v;
+        }
+      }
+      if (p.scales != nullptr) {
+        const char* src_scales = p.scales + static_cast<int64_t>(token) * p.scale_row;
+        const int64_t vec_bytes = p.scale_row & ~int64_t{15};
+        for (int64_t off = static_cast<int64_t>(threadIdx.x) * 16; off < vec_bytes;
+             off += static_cast<int64_t>(blockDim.x) * 16) {
+          const int4 v = load_global_int4(src_scales + off);
+          for (int32_t d = 0; d < dst_count; ++d) {
+            *reinterpret_cast<int4*>(dst_scales[d] + off) = v;
+          }
+        }
+        for (int64_t off = vec_bytes + threadIdx.x; off < p.scale_row; off += blockDim.x) {
+          const uint8_t s = load_global_u8(src_scales + off);
+          for (int32_t d = 0; d < dst_count; ++d) {
+            reinterpret_cast<uint8_t*>(dst_scales[d])[off] = s;
+          }
         }
       }
     }
@@ -857,7 +889,8 @@ extern "C" int32_t hlse_expert_exchange_create(hlse_exchange_lifecycle* call,
                            static_cast<CUdevice>(call->device)) == CUDA_SUCCESS) {
     transport->pdl = cc_major >= 9;
   }
-  transport->layout = layout_of(call->ranks, call->max_tokens, row, call->top);
+  const int64_t scale_row = (call->hidden % 32 == 0) ? (call->hidden / 32) : 0;
+  transport->layout = layout_of(call->ranks, call->max_tokens, row, scale_row, call->top);
   const int32_t mapped =
       map_storage(*transport, call->group, reinterpret_cast<CUstream>(stream), call->error);
   if (mapped != 0) {
@@ -878,8 +911,9 @@ extern "C" int32_t hlse_expert_exchange_footprint(hlse_exchange_lifecycle* call,
     return 1;
   }
   // A rank creates its own window alone: it maps its peers' windows, which they create.
-  const Layout layout =
-      layout_of(call->ranks, call->max_tokens, row_bytes(call->dtype, call->hidden), call->top);
+  const int64_t scale_row = (call->hidden % 32 == 0) ? (call->hidden / 32) : 0;
+  const Layout layout = layout_of(call->ranks, call->max_tokens,
+                                  row_bytes(call->dtype, call->hidden), scale_row, call->top);
   size_t window = 0;
   size_t granularity = 0;
   const CUresult status = window_bytes(call->device, layout.bytes, &window, &granularity);
@@ -972,6 +1006,7 @@ extern "C" int32_t hlse_expert_exchange_info(hlse_exchange_info* call, void* str
   const auto* transport = static_cast<const Transport*>(call->transport);
   char* own = own_base(*transport);
   call->states = own + transport->layout.states;
+  call->scales = (transport->hidden % 32 == 0) ? (own + transport->layout.scales) : nullptr;
   call->ids = own + transport->layout.ids;
   call->weights = own + transport->layout.weights;
   call->combined = own + transport->layout.combined;
@@ -1002,10 +1037,23 @@ extern "C" int32_t hlse_launch(hlse_exchange_call* call, void* stream) {
   const Peers peers = peers_of(*transport);
   cudaError_t launch_err = cudaSuccess;
   if (call->mode == HLSE_EXCHANGE_DISPATCH) {
+    int64_t dispatch_row = transport->row;
+    const char* dispatch_scales = nullptr;
+    int64_t dispatch_scale_row = 0;
+    if (call->scales != nullptr) {
+      if (transport->hidden % 32 != 0) {
+        return refuse(call->error,
+                      "expert_exchange quantized MXFP8 dispatch requires hidden divisible by 32");
+      }
+      dispatch_row = transport->hidden;
+      dispatch_scales = static_cast<const char*>(call->scales);
+      dispatch_scale_row = transport->hidden / 32;
+    }
     const int blocks = blocks_of(call->tokens);
     const DispatchParams params{peers,
                                 transport->layout,
                                 static_cast<const char*>(call->states),
+                                dispatch_scales,
                                 call->ids,
                                 call->weights,
                                 call->live,
@@ -1014,7 +1062,8 @@ extern "C" int32_t hlse_launch(hlse_exchange_call* call, void* stream) {
                                 static_cast<int32_t>(call->tokens),
                                 transport->top,
                                 transport->experts,
-                                transport->row};
+                                dispatch_row,
+                                dispatch_scale_row};
     launch_err =
         launch_exchange_kernel(transport->pdl, dispatch_kernel, blocks, kThreads, raw, params);
   } else if (call->mode == HLSE_EXCHANGE_COMBINE) {

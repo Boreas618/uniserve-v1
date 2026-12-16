@@ -1895,7 +1895,29 @@ impl Graphs {
         self.state.borrow_mut().prepared = None;
         let bytes = bytes.min(self.inputs);
         let slot = self.fill_slot_sized(bytes, fill)?;
+        self.bind_prepared_slot(runner, bucket, slot, bytes)
+    }
 
+    /// Rebinds an already-filled prepared input slot to `bucket` without re-copying the input
+    /// columns, recomputing host input copies when `bucket` selects a captured graph with copies.
+    /// Used when an expert-union step agrees on a different capacity class after `prepare_batch`
+    /// already populated the pinned input slot for the base bucket.
+    pub fn rebind_prepared(&self, runner: &dyn Forward, bucket: &Bucket) -> Result<()> {
+        let Some(prepared) = self.state.borrow_mut().prepared.take() else {
+            return Err(Error::State(
+                "rebind_prepared called without a prepared input slot",
+            ));
+        };
+        self.bind_prepared_slot(runner, bucket, prepared.slot, prepared.copy_bytes)
+    }
+
+    fn bind_prepared_slot(
+        &self,
+        runner: &dyn Forward,
+        bucket: &Bucket,
+        slot: usize,
+        bytes: u64,
+    ) -> Result<()> {
         // An eager forward writes its host values itself, when it runs. A graph with input
         // copies has its host values computed here, and they must land where its capture's
         // copies read them.
@@ -1928,6 +1950,56 @@ impl Graphs {
     /// Clears any staged prepared input slot when a coordinated batch aborts before launch.
     pub(crate) fn clear_prepared(&self) {
         self.state.borrow_mut().prepared = None;
+    }
+
+    /// Computes a non-zero MoE `expert_exchange` sequence signature for `bucket` from its
+    /// captured or profiled launch table.
+    ///
+    /// Phases that run the same MoE exchange collective sequence (such as `"prefill"`, `"decode"`,
+    /// `"verify"`, and `"expert_join"` on one model) produce the exact same signature, while
+    /// functions with distinct exchange counts produce distinct signatures. Returns `None` when
+    /// `bucket` has not been profiled or no exchange module key is present in its generation.
+    pub fn exchange_signature(
+        &self,
+        bucket: &Bucket,
+        shape: &ops::moe::exchange::TransportShape,
+    ) -> Option<u64> {
+        let state = self.state.borrow();
+        let (table, kernels): (&[ops::LaunchRecord], &ops::Generation) =
+            if let Some((_, graph)) = state.chosen(bucket, state.stamp) {
+                (&graph.table, graph.kernels.as_ref())
+            } else if let Some(profile) = state.profiles.buckets.get(bucket)
+                && let Some(table) = profile.table.as_deref()
+            {
+                let generation = profile
+                    .table_generation
+                    .and_then(|g| state.generations.get(&g))
+                    .unwrap_or(&state.serving);
+                (table, generation.as_ref())
+            } else if let Some((table, generation)) =
+                state.profiles.buckets.iter().find_map(|(b, p)| {
+                    (b.function == bucket.function)
+                        .then(|| {
+                            let table = p.table.as_deref()?;
+                            let generation = p
+                                .table_generation
+                                .and_then(|g| state.generations.get(&g))
+                                .unwrap_or(&state.serving);
+                            Some((table, generation.as_ref()))
+                        })
+                        .flatten()
+                })
+            {
+                (table, generation)
+            } else {
+                return None;
+            };
+        let key = ops::moe::exchange::Transport::module_key(kernels, shape).ok()?;
+        let count = table
+            .iter()
+            .filter(|record| record.key.module_keys.contains(&key))
+            .count() as u64;
+        Some((count << 1) | 1)
     }
 
     /// Prepares a step of `bucket` as [`Graphs::prepare_inputs_sized`] does, with no bytes of

@@ -646,6 +646,25 @@ pub fn dispatch(axis: Axis, hidden: u32, ids: u32, weights: u32) -> Result<Vec<u
     Proxy::<dyn Tensor>::new(hidden).dispatch(axis.code(), ids, weights)
 }
 
+/// Dispatches MXFP8 `(codes, scales)` rows and their routes along `axis`, returning six handles:
+/// received codes, scales, ids, weights, live count, and writable partial sums in `sum_dtype`.
+pub fn dispatch_quantized(
+    axis: Axis,
+    codes: u32,
+    scales: u32,
+    ids: u32,
+    weights: u32,
+    sum_dtype: DType,
+) -> Result<Vec<u32>> {
+    Proxy::<dyn Tensor>::new(codes).dispatch_quantized(
+        axis.code(),
+        scales,
+        ids,
+        weights,
+        crate::abi::dtype_code(sum_dtype),
+    )
+}
+
 /// Combines into `out` the sums the ranks of `axis` wrote into `sums`.
 pub fn combine(axis: Axis, sums: u32, out: u32) -> Result<()> {
     Proxy::<dyn Tensor>::new(out).combine_into(axis.code(), sums)
@@ -1352,6 +1371,7 @@ mod tests {
         assert_eq!(<dyn Tensor>::SHAPE, 0);
         assert_eq!(<dyn Tensor>::COPY_FROM, 5);
         assert_eq!(<dyn Tensor>::CONTEXT_CONTENT, 23);
+        assert_eq!(<dyn Tensor>::DISPATCH_QUANTIZED, 24);
         assert_eq!(<dyn Module>::LAUNCH, 0);
         assert_eq!(<dyn Module>::PLAN, 4);
         assert_eq!(<dyn Module>::STATE, 5);

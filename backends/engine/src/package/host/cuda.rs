@@ -1014,6 +1014,78 @@ impl Runtime {
             .collect())
     }
 
+    pub(super) fn dispatch_quantized(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        axis: Axis,
+        (codes, scales, ids, weights): (u32, u32, u32, u32),
+        sum_dtype: DType,
+    ) -> Result<Vec<u32>, String> {
+        let exchange = self.transport_along(axis)?;
+        if exchange.combined.dtype() != sum_dtype {
+            return Err(format!(
+                "dispatch_quantized: requested sum dtype {:?} does not match transport {:?}",
+                sum_dtype,
+                exchange.combined.dtype()
+            ));
+        }
+        let (Some(received_codes), Some(received_scales)) = (&exchange.codes, &exchange.scales)
+        else {
+            return Err(
+                "dispatch_quantized: this expert transport does not support quantized MXFP8 dispatch"
+                    .to_owned(),
+            );
+        };
+        let (codes, scales, ids, weights) = (
+            self.resolve_tensor(handles, codes)?,
+            self.resolve_tensor(handles, scales)?,
+            self.resolve_tensor(handles, ids)?,
+            self.resolve_tensor(handles, weights)?,
+        );
+        let live = self
+            .step
+            .as_ref()
+            .and_then(|step| step.live_tokens(&self.mesh));
+
+        let operand = |tensor: &Tensor| {
+            ::ops::operand(tensor)
+                .map_err(|error| super::record_ops_error_ctx("dispatch_quantized", error))
+        };
+        let code_rows = codes.dims().first().copied().ok_or_else(|| {
+            "dispatch_quantized: scalar codes tensor has no row dimension".to_owned()
+        })?;
+        ::ops::collective::expert_exchange(::ops::moe::ExchangeArgs {
+            tokens: Self::exchanged_rows(code_rows, &exchange)?,
+            state: operand(&codes)?,
+            scales: Some(operand(&scales)?),
+            ids: operand(&ids)?,
+            weights: operand(&weights)?,
+            live: live.as_ref().map(operand).transpose()?,
+            ..exchange.launch(::ops::moe::exchange::Mode::Dispatch)
+        })
+        .map_err(|error| super::record_ops_error_ctx("dispatch_quantized", error))?;
+        self.launched += 1;
+
+        let received = exchange.received();
+        let view = |tensor: &Tensor| {
+            tensor
+                .narrow(0, 0, received)
+                .map_err(|error| super::record_tensor_error_ctx("dispatch_quantized", error))
+        };
+        let lent = [
+            (view(received_codes)?, Access::Read),
+            (view(received_scales)?, Access::Read),
+            (view(&exchange.ids)?, Access::Read),
+            (view(&exchange.weights)?, Access::Read),
+            (exchange.live.clone(), Access::Read),
+            (view(&exchange.combined)?, Access::Write),
+        ];
+        Ok(lent
+            .into_iter()
+            .map(|(tensor, access)| lend_slot(handles, Slot::Bound(tensor), access))
+            .collect())
+    }
+
     pub(super) fn combine(
         &mut self,
         handles: &mut Handles<ObjectEntry>,

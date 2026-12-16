@@ -495,9 +495,6 @@ pub struct ModelRunner {
     regions: Option<Regions>,
     /// The stream the graphs replay on; `None` for graphs that hold no device.
     stream: Option<Stream>,
-    /// The bytes of the input block of the step being prepared: a batch's columns are padded
-    /// here, where a refusal costs nothing, before anything of the step is issued.
-    inputs: Vec<u8>,
     /// Async readback ring, in-flight launched batches, and dedicated lander thread.
     flight: StepFlight,
     /// Live shape-update two-phase slot (`prepared` / `kept` [`Form`]).
@@ -528,7 +525,6 @@ struct StagedBatch {
     batch_id: crate::batch::BatchId,
     base: Bucket,
     refused: Vec<Refusal>,
-    direct: bool,
 }
 
 /// One shape of a runner: what a kernel generation's options fix of it, and the graphs captured
@@ -971,7 +967,6 @@ impl ModelRunner {
             cached_decision: RefCell::new(None),
             regions: None,
             stream,
-            inputs: Vec::new(),
             flight: StepFlight::new(readback),
             shapes: super::Staged::new("shape"),
             models: super::Staged::new("model"),
@@ -1408,7 +1403,6 @@ impl ModelRunner {
             cached_decision: RefCell::new(None),
             regions: self.regions.clone(),
             stream: None,
-            inputs: Vec::new(),
             flight: StepFlight::new(None),
             shapes: super::Staged::new("shape"),
             models: super::Staged::new("model"),
@@ -1645,17 +1639,9 @@ impl ModelRunner {
         .map_err(|error| Error::Invalid(format!("batch {}: {error}", batch.id.0)))
     }
 
-    /// Prepares the inputs of a step of `batch` in `bucket`: its padded columns (`stage::fill`)
-    /// and the host values the bucket's forward computes.
-    fn fill(&mut self, batch: &ScheduleOutput, bucket: &Bucket) -> Result<()> {
-        self.fill_inputs(batch, bucket)?;
-        self.write_inputs(bucket)
-    }
-
     /// Pads `batch`'s columns to `bucket` in `block` and returns the ban masks of the step's
     /// sampling rows (`sampler::adjustments`), empty for a step that bans nothing. The columns of
-    /// a bucket are those of every capacity class of it. `block` is either the pinned
-    /// `InputBuffer` slot on the direct serving path or `self.inputs` for the union path.
+    /// a bucket are invariant across its expert-union capacity classes.
     fn fill_inputs_into(
         &self,
         batch: &ScheduleOutput,
@@ -1675,16 +1661,8 @@ impl ModelRunner {
         )
     }
 
-    fn fill_inputs(&mut self, batch: &ScheduleOutput, bucket: &Bucket) -> Result<Vec<u32>> {
-        self.inputs.resize(self.active.layout.bytes() as usize, 0);
-        let mut inputs = std::mem::take(&mut self.inputs);
-        let result = self.fill_inputs_into(batch, bucket, &mut inputs);
-        self.inputs = inputs;
-        result
-    }
-
     /// Fills `batch`'s columns directly into the pinned `InputBuffer` slot prepared for `bucket`,
-    /// eliminating the intermediate `self.inputs` memcpy on the hot serving path.
+    /// avoiding any intermediate host buffer copy.
     fn prepare_direct_inputs(&self, batch: &ScheduleOutput, bucket: &Bucket) -> Result<Vec<u32>> {
         let active = self.active.layout.active_bytes(bucket);
         let mut masks = Vec::new();
@@ -1695,20 +1673,6 @@ impl ModelRunner {
                 Ok(())
             })?;
         Ok(masks)
-    }
-
-    /// Prepares the step of `bucket` over the filled columns: they are written into the input
-    /// block, with the host values the bucket's forward computes.
-    fn write_inputs(&self, bucket: &Bucket) -> Result<()> {
-        // The meta forward that writes the host values computes over the serving cache: a
-        // forward's host values follow from the bucket alone.
-        let active = self.active.layout.active_bytes(bucket);
-        self.active
-            .graphs
-            .prepare_inputs_sized(self.writer(bucket), bucket, active, |block| {
-                block.copy_from_slice(&self.inputs[..block.len()]);
-                Ok(())
-            })
     }
 
     /// The forward that writes the host values of the next step of `bucket` before its graph
@@ -1802,16 +1766,64 @@ impl ModelRunner {
             }
 
             let writer = self.writer(&bucket);
+            let active = self.active.layout.active_bytes(&bucket);
             self.active
                 .graphs
-                .prepare_inputs(writer, &bucket, |columns| self.join_inputs(columns))?;
+                .prepare_inputs_sized(writer, &bucket, active, |columns| {
+                    self.join_inputs(columns)
+                })?;
 
             let launched = Instant::now();
-            let eager = agreed.eager || self.eager.get();
-            self.active.graphs.launch_step(writer, &bucket, eager)?;
+            self.active
+                .graphs
+                .launch_step(writer, &bucket, agreed.eager)?;
             Ok(launched)
         })()
         .inspect_err(|_| self.active.graphs.abort_pending_launch(None))
+    }
+
+    /// Computes the MoE exchange-sequence signature for `bucket` so compatible phases of the same
+    /// model (`"prefill"`, `"decode"`, `"verify"`, `"expert_join"`) agree in one round while
+    /// functions with distinct exchange collective sequences defer cleanly.
+    fn exchange_signature(
+        &self,
+        bucket: &Bucket,
+        shape: &ops::moe::exchange::TransportShape,
+    ) -> u64 {
+        if let Some(sig) = self.active.graphs.exchange_signature(bucket, shape) {
+            return sig;
+        }
+        if self.partitionings.is_empty() {
+            // Whole-model runner: every causal phase shares the same MoE layer stack.
+            1
+        } else {
+            plan::experts::function_tag(bucket.function.as_ref())
+        }
+    }
+
+    /// Runs a 0-token join step for a round where this active rank was deterministically deferred
+    /// behind peers with a smaller exchange signature, retiring the join asynchronously on the
+    /// lander thread when a device is attached.
+    fn launch_deferred_join(&mut self, agreed: Agreed) -> Result<()> {
+        let result = (|| -> Result<()> {
+            let _ = self.run_agreed_join(agreed, None)?;
+            let step_lease = self.union.as_mut().and_then(Member::take_step_lease);
+            if self.flight.has_device() {
+                self.flight.ensure_lander()?;
+                let pending = self.active.graphs.behind()?;
+                self.flight.submit_join(pending, step_lease)?;
+            } else {
+                let _ = self.active.graphs.observe()?;
+                drop(step_lease);
+            }
+            Ok(())
+        })();
+        if result.is_err()
+            && let Some(member) = self.union.as_mut()
+        {
+            member.release_step_lease();
+        }
+        result
     }
 
     /// One step of a member with no batch of its own: the join of the step `batch` asks it to

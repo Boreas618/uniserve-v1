@@ -669,6 +669,38 @@ impl Meta {
             .collect())
     }
 
+    pub(super) fn tensor_dispatch_quantized(
+        &self,
+        handles: &mut Handles<ObjectEntry>,
+        (codes, scales, ids): (u32, u32, u32),
+        sum_dtype: DType,
+    ) -> Result<Vec<u32>, String> {
+        let code_shape = meta_ref(handles, codes)?.shape.clone();
+        let scale_shape = meta_ref(handles, scales)?.shape.clone();
+        let routes = meta_ref(handles, ids)?.shape.clone();
+        let lent = [
+            (
+                MetaTensor::contiguous(code_shape.clone(), DType::F8E4M3),
+                Access::Read,
+            ),
+            (
+                MetaTensor::contiguous(scale_shape, DType::F8E8M0),
+                Access::Read,
+            ),
+            (
+                MetaTensor::contiguous(routes.clone(), DType::U32),
+                Access::Read,
+            ),
+            (MetaTensor::contiguous(routes, DType::F32), Access::Read),
+            (MetaTensor::contiguous(vec![1], DType::U32), Access::Read),
+            (MetaTensor::contiguous(code_shape, sum_dtype), Access::Write),
+        ];
+        Ok(lent
+            .into_iter()
+            .map(|(tensor, access)| lend_meta(handles, tensor, access))
+            .collect())
+    }
+
     pub(super) fn context_field(
         &self,
         handles: &mut Handles<ObjectEntry>,

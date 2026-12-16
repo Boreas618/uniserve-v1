@@ -101,8 +101,11 @@ pub struct ExchangeArgs {
     pub mode: Mode,
     /// Rows of this launch's extent: the captured bucket's, of which `live` are the batch's.
     pub tokens: u32,
-    /// `[tokens, hidden]` states to send.
+    /// `[tokens, hidden]` states to send (activation dtype, or `F8E4M3` when `scales` is `Some`).
     pub state: Operand,
+    /// Optional `[tokens, hidden / 32]` `F8E8M0` MXFP8 block scales for quantized FP8 dispatch;
+    /// `None` for standard activation-dtype dispatch or combine.
+    pub scales: Option<Operand>,
     /// `[tokens, top]` u32 expert ids.
     pub ids: Operand,
     /// `[tokens, top]` FP32 route weights.
@@ -141,8 +144,10 @@ pub struct ExchangeArgs {
 #[derive(abi::Layout)]
 pub struct Call {
     pub transport: *mut c_void,
-    /// Dispatch: `[tokens, hidden]` rows to send.
+    /// Dispatch: `[tokens, hidden]` rows to send (`dtype` or `HLSE_DTYPE_F8E4M3` when `scales` is non-null).
     pub states: *const c_void,
+    /// Dispatch: `[tokens, hidden / 32]` `HLSE_DTYPE_F8E8M0` block scales for MXFP8 dispatch, or null.
+    pub scales: *const c_void,
     /// Dispatch: `[tokens, top]` expert ids.
     pub ids: *const i32,
     /// Dispatch: `[tokens, top]` route weights.
@@ -243,6 +248,7 @@ impl TransportShape {
             mode,
             tokens: 0,
             state: empty(self.dtype, hidden),
+            scales: None,
             ids: empty(DType::U32, top),
             weights: empty(DType::F32, top),
             live: None,
@@ -323,8 +329,12 @@ pub struct Lifecycle {
 #[derive(abi::Layout)]
 pub struct Info {
     pub transport: *mut c_void,
-    /// `[ranks * capacity, hidden]` rows received, in the activation's type.
+    /// `[ranks * capacity, hidden]` rows received, in the activation's type (or leading
+    /// `[ranks * capacity, hidden]` `F8E4M3` codes on quantized MXFP8 dispatch).
     pub states: *mut c_void,
+    /// `[ranks * capacity, hidden / 32]` `F8E8M0` scales received on quantized MXFP8 dispatch,
+    /// or null when unsupported by the transport/shape.
+    pub scales: *mut c_void,
     /// `[ranks * capacity, top]` i32.
     pub ids: *mut c_void,
     /// `[ranks * capacity, top]` f32.
@@ -350,6 +360,7 @@ impl Info {
         Self {
             transport,
             states: std::ptr::null_mut(),
+            scales: std::ptr::null_mut(),
             ids: std::ptr::null_mut(),
             weights: std::ptr::null_mut(),
             combined: std::ptr::null_mut(),
@@ -390,6 +401,9 @@ pub struct TransportViews {
     pub transport: ExchangeTransport,
     /// `[ranks * capacity, hidden]`: the rows this rank received.
     pub states: Operand,
+    /// `[ranks * capacity, hidden / 32]` `F8E8M0`: the block scales this rank received on
+    /// quantized MXFP8 dispatch; `None` when the transport/shape does not expose a scales region.
+    pub scales: Option<Operand>,
     /// `[ranks * capacity, top]` u32: their expert ids.
     pub ids: Operand,
     /// `[ranks * capacity, top]` f32: their route weights.
@@ -563,7 +577,23 @@ fn refused(args: &ExchangeArgs) -> Result<()> {
     match args.mode {
         Mode::Dispatch => {
             args.state.require_shape(NAME, &[tokens, hidden])?;
-            if tokens != 0 {
+            if let Some(scales) = &args.scales {
+                if !args.hidden.is_multiple_of(32) || args.hidden == 0 {
+                    return Err(Error::argument(
+                        NAME,
+                        format!(
+                            "quantized MXFP8 dispatch requires hidden divisible by 32, found {}",
+                            args.hidden
+                        ),
+                    ));
+                }
+                let scale_cols = hidden / 32;
+                scales.require_shape(NAME, &[tokens, scale_cols])?;
+                if tokens != 0 {
+                    args.state.require_row(NAME, DType::F8E4M3, hidden)?;
+                    scales.require_row(NAME, DType::F8E8M0, scale_cols)?;
+                }
+            } else if tokens != 0 {
                 args.state.require_row(NAME, args.dtype, hidden)?;
             }
             args.ids.require_shape(NAME, &[tokens, top])?;
@@ -576,6 +606,12 @@ fn refused(args: &ExchangeArgs) -> Result<()> {
             }
         }
         Mode::Combine => {
+            if args.scales.is_some() {
+                return Err(Error::argument(
+                    NAME,
+                    "combine does not accept quantized dispatch scales",
+                ));
+            }
             args.out.require_shape(NAME, &[tokens, hidden])?;
             if tokens != 0 {
                 args.out.require_row(NAME, args.dtype, hidden)?;
@@ -605,6 +641,9 @@ pub(crate) fn launch(args: &ExchangeArgs) -> Result<()> {
     match args.mode {
         Mode::Dispatch => {
             crate::kernel::hold_operand(&args.state)?;
+            if let Some(scales) = &args.scales {
+                crate::kernel::hold_operand(scales)?;
+            }
             crate::kernel::hold_operand(&args.ids)?;
             crate::kernel::hold_operand(&args.weights)?;
         }
@@ -633,6 +672,7 @@ pub(crate) fn launch(args: &ExchangeArgs) -> Result<()> {
     let mut call = Call {
         transport,
         states: address(&args.state),
+        scales: args.scales.as_ref().map_or(std::ptr::null(), address),
         ids: address(&args.ids),
         weights: address(&args.weights),
         live: args.live.as_ref().map_or(std::ptr::null(), address),
@@ -709,6 +749,30 @@ mod tests {
 
         let refusal = refused(&dispatch(32)).unwrap_err().to_string();
         assert!(refusal.contains("exceed the transport's 16"), "{refusal}");
+
+        // Native MXFP8 dispatch validates F8E4M3 codes + F8E8M0 [tokens, hidden/32] scales.
+        let quantized = ExchangeArgs {
+            tokens: 4,
+            state: view(DType::F8E4M3, &[4, 2048]),
+            scales: Some(view(DType::F8E8M0, &[4, 64])),
+            ids: view(DType::U32, &[4, 8]),
+            weights: view(DType::F32, &[4, 8]),
+            ..shape(0).args(Mode::Dispatch)
+        };
+        refused(&quantized).unwrap();
+
+        // Wrong scale dtype or state dtype is rejected before touching any device kernel.
+        let bad_scale = ExchangeArgs {
+            scales: Some(view(DType::U8, &[4, 64])),
+            ..quantized.clone()
+        };
+        assert!(refused(&bad_scale).is_err());
+
+        let bad_state = ExchangeArgs {
+            state: view(DType::BF16, &[4, 2048]),
+            ..quantized
+        };
+        assert!(refused(&bad_state).is_err());
     }
 
     #[test]
