@@ -269,57 +269,97 @@ impl Replica {
         phases.borrow_and_update();
         updater.phase_of(number)
     }
+}
 
-    /// Follows a generation update for this replica.
-    pub(crate) async fn follow_generation(
+/// Pre-applied step/adapter/control state recorded before starting a generation or program update
+/// so that if the update is refused, fails to start, rolls back, or is abandoned, all replicas are
+/// restored cleanly to the pre-update configuration.
+pub(super) struct GenerationPreRollback {
+    pub(super) previous: Config,
+    pub(super) stated: ExplicitKeys,
+    pub(super) checkpoints: Checkpoints,
+    pub(super) previous_revision: u64,
+}
+
+impl Replicas {
+    /// Follows a generation or program update once across the entire deployment's replicas.
+    ///
+    /// Aggregating trial baselines across every serving replica in a single follower task prevents
+    /// `N` per-replica followers from racing on [`crate::updates::Updater::begin_trial`] and
+    /// overwriting the deployment's `Observer` with a single replica's readings.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "coordinates one generation/program update across replicas with WAL and pre-mutation rollback state"
+    )]
+    pub(super) async fn follow_generation(
         self: &Arc<Self>,
+        wal: &Arc<Wal>,
         updater: &Arc<crate::updates::Updater>,
         number: u64,
         options: &crate::config::UpdateConfig,
-        target: Epoch,
+        target: Box<Epoch>,
         revision: u64,
         built: Built,
+        pre_rollback: Option<Box<GenerationPreRollback>>,
     ) {
         // The engine configuration is the leader's resolved target, whose drafter names the
         // directory the engines opened, which a relaunch and a standby open again.
         let Epoch {
             config,
             engine: target,
-        } = target;
+        } = *target;
+        let config = Box::new(config);
         let mut phases = updater.watch();
         let mut phase = updater.phase_of(number);
-        let kept_config = self.config();
+        let initial_replicas = self.list();
+        let kept_config = Box::new(
+            pre_rollback
+                .as_ref()
+                .map(|pre| pre.previous.clone())
+                .or_else(|| initial_replicas.first().map(|replica| replica.config()))
+                .unwrap_or_default(),
+        );
+        let recorder = initial_replicas.first().map(|replica| replica.recorder());
         let mut trial_epoch: Option<u64> = None;
         loop {
             match phase {
                 Some(Stage::Trial) if !updater.trial_began(number) => {
-                    let epoch = self.hold.client().map(|client| client.epoch());
+                    let serving = self.list();
                     let target_opts = controller_options(&config, None);
                     let kept_opts = controller_options(&kept_config, Some("kept"));
+                    let first_epoch = serving
+                        .iter()
+                        .find_map(|replica| replica.client().map(|client| client.epoch()));
+                    let trial_recorder = recorder
+                        .clone()
+                        .or_else(|| serving.first().map(|replica| replica.recorder()));
+                    let counts = trial_recorder
+                        .as_ref()
+                        .map_or((0, 0), |rec| rec.requests().counts());
                     let began_trial = updater.begin_trial(|switch| {
-                        Trial::begin(
-                            epoch
-                                .map(|epoch| {
-                                    TrialBaseline::new(
-                                        Arc::clone(&self.observer),
-                                        epoch,
-                                        Some(epoch),
-                                        options.baseline,
-                                        switch,
-                                    )
-                                })
-                                .into_iter()
-                                .collect(),
-                            self.recorder.requests().counts(),
-                            target_opts,
-                            kept_opts,
-                        )
-                        .over(self.recorder.clone())
+                        let baselines = serving
+                            .iter()
+                            .filter_map(|replica| {
+                                let epoch = replica.client()?.epoch();
+                                Some(TrialBaseline::new(
+                                    replica.observer(),
+                                    epoch,
+                                    Some(epoch),
+                                    options.baseline,
+                                    switch,
+                                ))
+                            })
+                            .collect();
+                        let trial = Trial::begin(baselines, counts, target_opts, kept_opts);
+                        match trial_recorder {
+                            Some(rec) => trial.over(rec),
+                            None => trial,
+                        }
                     });
                     if began_trial {
-                        let serving_epoch = epoch.unwrap_or(0);
+                        let serving_epoch = first_epoch.unwrap_or(0);
                         trial_epoch = Some(serving_epoch);
-                        self.wal.enter_trial(
+                        wal.enter_trial(
                             number,
                             crate::leader::wal::TrialScope::Generation {
                                 epoch: serving_epoch,
@@ -328,29 +368,36 @@ impl Replica {
                     }
                 }
                 Some(Stage::Committed) => {
-                    self.wal.commit_trial(number);
-                    {
-                        let mut serving = service::lock(&self.serving);
-                        serving.1 = config;
-                        if let Some(args) = serving.0.as_mut() {
-                            args.engine_config.take_generation(&target);
-                            args.revision = revision;
+                    wal.commit_trial(number);
+                    let restart_standbys = service::lock(&built).is_none();
+                    for replica in self.list() {
+                        {
+                            let mut serving = service::lock(&replica.serving);
+                            serving.1 = (*config).clone();
+                            if let Some(args) = serving.0.as_mut() {
+                                args.engine_config.take_generation(&target);
+                                args.revision = revision;
+                            }
                         }
-                    }
-                    // A program the serving engines took, the updater has the parked standby
-                    // install as well; a generation's change starts it again.
-                    if service::lock(&built).is_none() {
-                        self.restart_standby();
+                        // A program the serving engines took, the updater has the parked standby
+                        // install as well; a generation's change starts it again.
+                        if restart_standbys {
+                            replica.restart_standby();
+                        }
                     }
                     return;
                 }
                 Some(Stage::RolledBack | Stage::Abandoned) => {
                     if updater.trial_began(number) {
                         let serving_epoch = trial_epoch
-                            .or_else(|| self.hold.client().map(|client| client.epoch()))
+                            .or_else(|| {
+                                self.list()
+                                    .iter()
+                                    .find_map(|replica| replica.client().map(|c| c.epoch()))
+                            })
                             .unwrap_or(0);
                         settle_rolled_back_trial(
-                            &self.wal,
+                            wal,
                             updater,
                             number,
                             crate::leader::wal::TrialScope::Generation {
@@ -358,15 +405,55 @@ impl Replica {
                             },
                         );
                     }
+                    if let Some(pre) = pre_rollback {
+                        Box::pin(self.revert_generation_pre_mutations(*pre)).await;
+                    }
                     return;
                 }
                 None => return,
                 Some(Stage::Preparing | Stage::Switching | Stage::Trial) => {}
             }
-            phase = Self::next_phase(updater, number, &mut phases).await;
+            phase = Replica::next_phase(updater, number, &mut phases).await;
         }
     }
 
+    /// Reverts step options, memory fractions, controls, observer retention span, and LoRA
+    /// adapters that were pre-applied in place ahead of a generation or program update that
+    /// subsequently rolled back or was abandoned.
+    async fn revert_generation_pre_mutations(&self, pre: GenerationPreRollback) {
+        let GenerationPreRollback {
+            previous,
+            stated,
+            checkpoints,
+            previous_revision,
+        } = pre;
+        for replica in self.list() {
+            if let Err(error) = Box::pin(replica.apply(
+                previous.clone(),
+                stated.clone(),
+                &checkpoints,
+                previous_revision,
+            ))
+            .await
+            {
+                warn!(
+                    replica = replica.ordinal(),
+                    %error,
+                    "reverting pre-applied step changes after rolled-back generation update failed"
+                );
+            }
+        }
+        self.retain_observer_span(observe_span(&previous));
+        if let Err(error) = self.hold_adapters(&previous.controls.adapters).await {
+            warn!(
+                %error,
+                "reverting pre-applied LoRA adapters after rolled-back generation update failed"
+            );
+        }
+    }
+}
+
+impl Replica {
     /// Starts the previous epoch's world of this replica again for a rollback, from `args`.
     async fn relaunch_previous(
         self: &Arc<Self>,
@@ -712,7 +799,7 @@ impl EpochFollow {
         }
         drop(abandon);
         let clients: Option<Vec<Arc<EngineClient>>> = clients.into_iter().collect();
-        if clients.is_none() {
+        let Some(clients) = clients else {
             let reason = "joining the update's targets missed a replica client".to_owned();
             warn!(epoch = self.epoch, "{reason}");
             updater.rollback(proto::admin::Failure::new(
@@ -720,8 +807,17 @@ impl EpochFollow {
                 reason,
             ));
             self.restore_serving(Vec::new()).await;
+            return None;
+        };
+        // Reinstall every currently loaded LoRA adapter onto every joined target engine before
+        // traffic switches to the new epoch so loaded adapters never silently vanish across an
+        // epoch update.
+        if let Some(adapter_owner) = self.previous.first().or_else(|| self.deployment.first()) {
+            for client in &clients {
+                adapter_owner.reload_adapters(client).await;
+            }
         }
-        clients
+        Some(clients)
     }
 
     /// Waits until the deployment serves `self.epoch`, restarting any target lost before switch
@@ -748,6 +844,7 @@ impl EpochFollow {
                         relaunch.failed("the update ended before it was started".to_owned(), now_ns)
                     });
                 }
+                self.revoke_unproven(updater, clients).await;
                 self.restore_serving(Vec::new()).await;
                 return None;
             }
@@ -1216,6 +1313,33 @@ impl EpochFollow {
                 self.make_whole(&clients);
                 self.retire_beside(&self.routed);
             }
+            // On a partial epoch update, bystander replicas that did not relocate still need their
+            // resolved deployment configuration synchronized so `replicas[0].config()` and
+            // subsequent updates never observe stale pre-update configuration.
+            if self.is_partial() {
+                for replica in &self.deployment {
+                    if !self
+                        .previous
+                        .iter()
+                        .any(|moved| Arc::ptr_eq(moved, replica))
+                    {
+                        replica.set_config(self.config.clone());
+                        replica.set_max_migrations(self.config.service.migration.max_migrations);
+                    }
+                }
+            }
+            if self.config.controls.adapters != self.config_before.controls.adapters
+                && let Err(error) = self
+                    .replicas
+                    .hold_adapters(&self.config.controls.adapters)
+                    .await
+            {
+                warn!(
+                    epoch = self.epoch,
+                    %error,
+                    "synchronizing LoRA adapters after epoch commit failed"
+                );
+            }
         } else {
             if !self.wal_settled {
                 settle_rolled_back_trial(
@@ -1229,6 +1353,9 @@ impl EpochFollow {
             if !self.returned {
                 self.go_back(snap.as_ref());
             }
+            // Drain any remaining `LeaderRequest::Revoke` produced on or after rollback/abandon
+            // once no replica routes to the target epoch so the updater can always quiesce.
+            self.revoke_unproven(updater, &clients).await;
             let kept = self
                 .previous
                 .iter()

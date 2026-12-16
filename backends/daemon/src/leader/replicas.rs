@@ -1007,12 +1007,41 @@ impl Replicas {
         }
     }
 
-    /// Returns an `EngineClient` for any currently serving replica (falling back to any replica).
+    /// Returns an `EngineClient` for any currently serving replica, preferring clients that are
+    /// actively serving, then live clients, before falling back to any installed replica client so
+    /// a dead or draining replica 0 never blocks failover onto healthy replicas `1..N`.
     pub(super) fn any_client(&self) -> Option<Arc<EngineClient>> {
-        self.serving_now()
-            .into_iter()
-            .find_map(|replica| replica.client())
-            .or_else(|| self.list().into_iter().find_map(|replica| replica.client()))
+        let serving = self.serving_now();
+        serving
+            .iter()
+            .filter_map(|replica| replica.client())
+            .find(|client| client.is_serving())
+            .or_else(|| {
+                serving
+                    .iter()
+                    .filter_map(|replica| replica.client())
+                    .find(|client| client.is_alive())
+            })
+            .or_else(|| {
+                let all = self.list();
+                all.iter()
+                    .filter_map(|replica| replica.client())
+                    .find(|client| client.is_serving())
+                    .or_else(|| {
+                        all.iter()
+                            .filter_map(|replica| replica.client())
+                            .find(|client| client.is_alive())
+                    })
+                    .or_else(|| all.into_iter().find_map(|replica| replica.client()))
+            })
+    }
+
+    /// Starts parked standbys for every replica in the deployment.
+    #[allow(dead_code)] // Wired by multi-replica standby callers (`converge.rs`, `leader/mod.rs`).
+    pub(crate) fn start_standbys(&self) {
+        for replica in self.list() {
+            replica.start_standby();
+        }
     }
 
     /// Waits for a currently serving replica and returns its live `EngineClient`.

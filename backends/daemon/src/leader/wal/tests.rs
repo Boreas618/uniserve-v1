@@ -5325,3 +5325,313 @@ async fn clear_decode_and_snapshot_entry_cancels_active_follow_on_2x4_slot() {
     let _ = prefill_thread.join();
     let _ = decode_thread.join();
 }
+
+/// Regression test: when `MigrationCause::Handoff` re-routes via `Router::route` and receives a
+/// `(prefill, Some(decode))` split, it must land directly on the decode replica with
+/// `transfer == false` (never re-arming a handoff chain), and repeated no-progress handoffs must
+/// terminate against `max_migrations` instead of looping indefinitely.
+#[tokio::test]
+async fn handoff_rerouted_to_pd_split_lands_on_decode_without_rearming_transfer_or_looping() {
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use proto::request::wire::{self, from_engine, to_engine};
+    use service::Connection;
+
+    let supervision = crate::test_support::Supervision::serve(|_| Ok(()));
+    let make_client = |engine_num: u64| {
+        let (daemon_sock, engine_sock) = UnixStream::pair().unwrap();
+        let conn = Connection::new(engine_sock).unwrap();
+        let client = Arc::new(
+            crate::engine::client::EngineClient::new(
+                Connection::new(daemon_sock.try_clone().unwrap()).unwrap(),
+                Connection::new(daemon_sock).unwrap(),
+                1,
+                crate::test_support::engine_info(),
+                crate::engine::client::EngineState::Serving,
+                Box::new(|_| {}),
+                crate::engine::client::EngineProcess {
+                    engine: engine_num,
+                    processes: crate::engine::ProcessSocket::new(
+                        supervision.endpoint.clone(),
+                        "test".to_owned(),
+                    ),
+                    control: None,
+                },
+            )
+            .unwrap(),
+        );
+        (client, conn)
+    };
+
+    // Prefill replica (0): accepts initial submission, emits Migratable(Handoff), and answers
+    // `Route` with a PD split `(prefill = 0, decode = Some(1))`!
+    let prefill_submits = Arc::new(AtomicUsize::new(0));
+    let prefill_submits_clone = Arc::clone(&prefill_submits);
+    let (p_client, mut p_conn) = make_client(1);
+    let p_thread = std::thread::spawn(move || {
+        while let Ok(msg) = p_conn.recv_next::<wire::ToEngine>() {
+            match msg.kind {
+                Some(to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(wire::engine_command::Kind::Route(route)),
+                })) => {
+                    let p_slot = route
+                        .slots
+                        .iter()
+                        .position(|s| s.replica == 0)
+                        .expect("replica 0 slot present") as u32;
+                    let d_slot = route
+                        .slots
+                        .iter()
+                        .position(|s| s.replica == 1)
+                        .expect("replica 1 slot present") as u32;
+                    let _ = p_conn.deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::Operated(wire::Operated {
+                            id: route.id,
+                            error: String::new(),
+                            reports: Some(wire::operated::Reports::Routed(wire::Routed {
+                                prefill_slot: Some(p_slot),
+                                decode_slot: Some(d_slot),
+                            })),
+                        })),
+                    });
+                }
+                Some(to_engine::Kind::Submit(sub)) => {
+                    prefill_submits_clone.fetch_add(1, Ordering::SeqCst);
+                    let req_id = sub.requests[0].id;
+                    let _ = p_conn.deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::Accepted(wire::Accepted {
+                            request: req_id,
+                            scheduler: 0,
+                            engine_request: 501,
+                            session: None,
+                            owner: None,
+                            endpoint: None,
+                        })),
+                    });
+                    let (ev, _) = Event::Migratable {
+                        cause: MigrationCause::Handoff,
+                        denoised_steps: 0,
+                        stored_layout: Vec::new(),
+                        lend: Some(proto::request::Lend {
+                            endpoint: Some("10.0.0.1:7000".to_owned()),
+                            session: 7,
+                            owner: 501,
+                            tokens: 4,
+                            root: None,
+                        }),
+                    }
+                    .to_wire(RequestId(req_id));
+                    let _ = p_conn.deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::Events(wire::Events { events: vec![ev] })),
+                    });
+                }
+                _ => {}
+            }
+        }
+    });
+
+    // Decode replica (1): records `transfer` on every incoming submission and deliberately keeps
+    // emitting `Migratable(Handoff)` without generating any tokens to test the loop bound.
+    let (transfer_tx, transfer_rx) = std::sync::mpsc::channel::<bool>();
+    let decode_submits = Arc::new(AtomicUsize::new(0));
+    let decode_submits_clone = Arc::clone(&decode_submits);
+    let (d_client, mut d_conn) = make_client(2);
+    let d_thread = std::thread::spawn(move || {
+        while let Ok(msg) = d_conn.recv_next::<wire::ToEngine>() {
+            match msg.kind {
+                Some(to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(wire::engine_command::Kind::Route(route)),
+                })) => {
+                    let p_slot = route
+                        .slots
+                        .iter()
+                        .position(|s| s.replica == 0)
+                        .expect("replica 0 slot present") as u32;
+                    let d_slot = route
+                        .slots
+                        .iter()
+                        .position(|s| s.replica == 1)
+                        .expect("replica 1 slot present") as u32;
+                    let _ = d_conn.deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::Operated(wire::Operated {
+                            id: route.id,
+                            error: String::new(),
+                            reports: Some(wire::operated::Reports::Routed(wire::Routed {
+                                prefill_slot: Some(p_slot),
+                                decode_slot: Some(d_slot),
+                            })),
+                        })),
+                    });
+                }
+                Some(to_engine::Kind::Submit(sub)) => {
+                    decode_submits_clone.fetch_add(1, Ordering::SeqCst);
+                    let req = &sub.requests[0];
+                    let transfer = match req.kind.as_ref() {
+                        Some(proto::request::wire::request::Kind::Generation(gen_req)) => {
+                            gen_req.transfer
+                        }
+                        _ => true,
+                    };
+                    let _ = transfer_tx.send(transfer);
+                    let _ = d_conn.deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::Accepted(wire::Accepted {
+                            request: req.id,
+                            scheduler: 0,
+                            engine_request: 601,
+                            session: None,
+                            owner: None,
+                            endpoint: None,
+                        })),
+                    });
+                    // Emit another Handoff with zero generated tokens!
+                    let (ev, _) =
+                        migratable(MigrationCause::Handoff, 0, &[]).to_wire(RequestId(req.id));
+                    let _ = d_conn.deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::Events(wire::Events { events: vec![ev] })),
+                    });
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let leader = crate::test_support::leader_over(
+        "handoff-loop-guard".into(),
+        vec![Arc::clone(&p_client), Arc::clone(&d_client)],
+    );
+    for replica in leader.replicas() {
+        replica.set_max_migrations(1);
+    }
+
+    // Submit directly to replica 0 with no pre-planned decode so Handoff must invoke `Route`.
+    let (mut events, _) = leader.replicas()[0]
+        .submit(Request::Generation(Box::new(request(8))), Some(0), None)
+        .await
+        .unwrap();
+
+    let terminal = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("repeated no-progress handoffs must terminate instead of looping forever");
+    assert!(
+        matches!(
+            terminal,
+            Some(Event::Error { ref message }) if message.contains("handed off")
+        ),
+        "expected handoff loop termination error, got {terminal:?}"
+    );
+    // Prefill replica received only the initial submit (never re-bounced onto prefill 0).
+    assert_eq!(prefill_submits.load(Ordering::SeqCst), 1);
+    // Decode replica received the first handoff + 1 counted repeated handoff (max_migrations = 1),
+    // and NEVER received `transfer == true`.
+    assert_eq!(decode_submits.load(Ordering::SeqCst), 2);
+    assert!(!transfer_rx.recv().unwrap());
+    assert!(!transfer_rx.recv().unwrap());
+
+    p_client.detach();
+    d_client.detach();
+    let _ = p_thread.join();
+    let _ = d_thread.join();
+}
+
+/// Regression test: when a multi-choice caller drives `poll_step()` -> `migrate_pending()` and
+/// migration fails terminally while the source engine holds an unhanded `Lend`, `migrate_pending()`
+/// must immediately cancel the source stream to release the lend BEFORE `RequestEvents` is dropped.
+#[tokio::test]
+async fn migrate_pending_error_immediately_abandons_unhanded_lend() {
+    use std::os::unix::net::UnixStream;
+
+    use proto::request::wire::{self, from_engine, to_engine};
+    use service::Connection;
+
+    let (daemon_sock, engine_sock) = UnixStream::pair().unwrap();
+    let mut engine_conn = Connection::new(engine_sock).unwrap();
+    let client = Arc::new(
+        crate::engine::client::EngineClient::new(
+            Connection::new(daemon_sock.try_clone().unwrap()).unwrap(),
+            Connection::new(daemon_sock).unwrap(),
+            1,
+            crate::test_support::engine_info(),
+            crate::engine::client::EngineState::Serving,
+            Box::new(|_| {}),
+            crate::test_support::unsupervised(1),
+        )
+        .unwrap(),
+    );
+
+    let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<u64>();
+    let engine_thread = std::thread::spawn(move || {
+        while let Ok(msg) = engine_conn.recv_next::<wire::ToEngine>() {
+            match msg.kind {
+                Some(to_engine::Kind::Submit(sub)) => {
+                    let req_id = sub.requests[0].id;
+                    let _ = engine_conn.deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::Accepted(wire::Accepted {
+                            request: req_id,
+                            scheduler: 0,
+                            engine_request: 701,
+                            session: None,
+                            owner: None,
+                            endpoint: None,
+                        })),
+                    });
+                    let (ev, _) = Event::Migratable {
+                        cause: MigrationCause::Handoff,
+                        denoised_steps: 0,
+                        stored_layout: Vec::new(),
+                        lend: Some(proto::request::Lend {
+                            endpoint: Some("10.0.0.1:7000".to_owned()),
+                            session: 11,
+                            owner: 701,
+                            tokens: 4,
+                            root: None,
+                        }),
+                    }
+                    .to_wire(RequestId(req_id));
+                    let _ = engine_conn.deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::Events(wire::Events { events: vec![ev] })),
+                    });
+                }
+                Some(to_engine::Kind::Command(cmd)) => {
+                    if matches!(cmd.kind, Some(wire::command::Kind::Cancel(_))) {
+                        let _ = cancel_tx.send(cmd.request);
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let hold = Arc::new(AdmissionGate::new());
+    hold.set_target(GateTarget::Engine(Arc::clone(&client)));
+    // Standalone migrator with `routes = None`: Handoff migration fails terminally.
+    let migrator = Migrator::new(Arc::clone(&hold), 2, None);
+    let (mut events, _) = migrator
+        .submit(Request::Generation(Box::new(request(8))), None, None)
+        .await
+        .unwrap();
+
+    let step = std::future::poll_fn(|cx| events.poll_step(cx)).await;
+    assert!(
+        matches!(step, Step::Migrate),
+        "expected Step::Migrate, got {step:?}"
+    );
+
+    let err = events
+        .migrate_pending()
+        .await
+        .expect_err("handoff without routes must fail");
+    assert!(matches!(err, Event::Error { .. }), "{err:?}");
+
+    // CRITICAL: `events` is still alive (as in a multi-choice HTTP stream with sibling choices).
+    // The lender engine MUST already have received `Cancel` to release its unhanded `Lend`.
+    let cancelled_req = cancel_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("migrate_pending error must immediately abandon unhanded lend before drop");
+    assert!(cancelled_req > 0);
+
+    drop(events);
+    client.detach();
+    let _ = engine_thread.join();
+}

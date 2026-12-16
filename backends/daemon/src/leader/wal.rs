@@ -1009,6 +1009,7 @@ impl Migrator {
             routes: self.routes.clone(),
             max_migrations: self.max_migrations.load(Ordering::Relaxed),
             counted: 0,
+            consecutive_handoffs: 0,
             pending: None,
             resumed: false,
             scheduled: false,
@@ -1100,6 +1101,7 @@ impl Migrator {
             routes: self.routes.clone(),
             max_migrations: self.max_migrations.load(Ordering::Relaxed),
             counted: continuity.counted,
+            consecutive_handoffs: 0,
             pending,
             resumed: scheduled,
             scheduled,
@@ -1456,8 +1458,13 @@ pub struct RequestEvents {
     routes: Option<Weak<dyn Router>>,
     max_migrations: u32,
     /// Migrations counted against `max_migrations` so far: those caused by
-    /// losses and by failed transfers.
+    /// losses, failed transfers, or repeated no-progress handoffs.
     counted: u32,
+    /// Consecutive `MigrationCause::Handoff` migrations since the last generated token.
+    /// The first handoff (e.g., prefill -> decode or a live-decode transfer) is uncounted;
+    /// any further handoff without generating a token counts against `max_migrations` so a
+    /// misrouted handoff cannot loop indefinitely.
+    consecutive_handoffs: u32,
     /// The migration the request left its engine for, which the next `recv` or
     /// `migrate_pending` carries out. It stays here until its continuation is submitted or
     /// refused: a caller may drop the future carrying it out (a keep-alive's timeout, an exec's
@@ -1624,12 +1631,19 @@ impl RequestEvents {
 
     /// Carries out the pending migration, which stays pending until its continuation is
     /// submitted or refused: dropping this future leaves it for the next call.
+    ///
+    /// If the migration fails terminally, finishes the stream immediately so any unhanded
+    /// standing `Lend` on the lender engine is abandoned right away (including for multi-choice
+    /// callers driving [`Self::migrate_pending`] directly).
     async fn carry_out(&mut self) -> Result<(), Event> {
         let Some(migration) = self.pending.clone() else {
             return Ok(());
         };
         let carried = self.migrate(migration).await;
         self.pending = None;
+        if carried.is_err() {
+            self.finish();
+        }
         carried
     }
 
@@ -1719,6 +1733,9 @@ impl RequestEvents {
     /// serving engine epoch rolled back as untrusted before returning the token to the consumer,
     /// closing the stream immediately so no untrusted token leaks across the rollback boundary.
     fn keep(&mut self, ids: &[u32]) -> Option<Event> {
+        if !ids.is_empty() {
+            self.consecutive_handoffs = 0;
+        }
         let migrated = self.migrated_at.take();
         if let Some(migrated_at) = migrated {
             tracing::info!(
@@ -1872,6 +1889,7 @@ impl RequestEvents {
     fn close(&mut self, cause: StreamCancelCause) {
         self.open = false;
         self.pending = None;
+        self.landing = None;
         self.detach_replay_log_and_clear_entry();
         if let Some(wal) = &self.wal {
             wal.unregister_entry(self.wal_id, &self.entry);
@@ -1923,14 +1941,25 @@ impl RequestEvents {
             ));
         };
         let hold = Arc::clone(hold);
-        // A loss and a failed transfer are failures the next attempt may meet
-        // again; a drain and a handoff are the deployment's own decisions.
-        let counted = matches!(cause, MigrationCause::Loss | MigrationCause::Transfer);
+        // A loss, a failed transfer, or a repeated handoff without generating a token may repeat
+        // on the next attempt and counts against `max_migrations`; a drain or a first handoff is
+        // the deployment's own decision.
+        let repeated_handoff = cause == MigrationCause::Handoff && self.consecutive_handoffs >= 1;
+        let counted =
+            matches!(cause, MigrationCause::Loss | MigrationCause::Transfer) || repeated_handoff;
         if counted && self.counted >= self.max_migrations {
-            return Err(failed(format!(
-                "the request's workers were lost or its transfers failed {} times",
-                self.counted + 1
-            )));
+            let message = if repeated_handoff {
+                format!(
+                    "the request handed off {} times without generating a token",
+                    self.consecutive_handoffs + 1
+                )
+            } else {
+                format!(
+                    "the request's workers were lost or its transfers failed {} times",
+                    self.counted + 1
+                )
+            };
+            return Err(failed(message));
         }
         let previous_epoch = (cause == MigrationCause::Drain).then_some(migration.epoch);
         let (epoch_before, client, continuation, scheduler, routed) = match &self.routes {
@@ -1968,12 +1997,21 @@ impl RequestEvents {
                     }
                     _ => None,
                 };
-                let target = routes
+                let mut target = routes
                     .route(&continuation, named, lender)
                     .await
                     .map_err(|error| failed(format!("the request could not migrate: {error}")))?;
                 drop(routes);
-                let transfer = target.decode.is_some();
+                // A handoff continuation already completed prefill and imports its `lend` on a
+                // decode replica: if the router fell back to a `(prefill, decode)` split because
+                // the original decode target disappeared, land directly on `decode` and never
+                // re-arm `transfer = true` (which would bounce into an unbounded handoff loop).
+                if cause == MigrationCause::Handoff
+                    && let Some(decode) = target.decode.take()
+                {
+                    target.first = decode;
+                }
+                let transfer = cause != MigrationCause::Handoff && target.decode.is_some();
                 if let Request::Generation(record) = &mut record {
                     record.transfer = transfer;
                 }
@@ -2115,6 +2153,9 @@ impl RequestEvents {
         }
         if counted {
             self.counted += 1;
+        }
+        if cause == MigrationCause::Handoff {
+            self.consecutive_handoffs = self.consecutive_handoffs.saturating_add(1);
         }
         if let Some(target) = routed {
             self.hold = Some(target.first.hold);

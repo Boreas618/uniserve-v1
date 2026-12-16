@@ -1523,20 +1523,28 @@ impl Replica {
     pub(crate) fn restart_standby(self: &Arc<Self>) {
         let (terminated, replaced) = {
             let mut guard = service::lock(&self.standby);
-            let host = guard.1.as_ref().and_then(|standbys| {
-                standbys
-                    .domains()
-                    .first()
-                    .and_then(|members| members.first().map(|process| process.host.clone()))
-            });
-            let terminated = match (guard.1.as_mut(), host) {
-                (Some(standbys), Some(host)) => {
-                    drive_standbys(standbys, StandbyInput::StandbyLost { host })
+            // Notify every host across all failure domains so multi-domain standbys
+            // transition every domain back to `Phase::Absent` before restarting.
+            let hosts: Vec<String> = guard
+                .1
+                .as_ref()
+                .map(|standbys| {
+                    standbys
+                        .domains()
                         .iter()
-                        .any(|action| matches!(action, Action::Terminate { .. }))
-                }
-                _ => false,
-            };
+                        .flatten()
+                        .map(|process| process.host.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let terminated = guard.1.as_mut().is_some_and(|standbys| {
+                hosts
+                    .iter()
+                    .flat_map(|host| {
+                        drive_standbys(standbys, StandbyInput::StandbyLost { host: host.clone() })
+                    })
+                    .any(|action| matches!(action, Action::Terminate { .. }))
+            });
             (terminated, guard.0.take())
         };
         if terminated && let Some(standby) = &replaced {
@@ -2068,6 +2076,7 @@ impl Replica {
             }
         }
         service::lock(&self.standby).1 = None;
+        self.reload_adapters(&standby.client).await;
         self.install_engine(Arc::clone(&standby.client));
         info!(
             launches = ?standby.launches,
@@ -3166,5 +3175,177 @@ mod tests {
             )),
             "expected host-a relaunch, got {resolved:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn restart_standby_clears_all_domains_in_multi_domain_standbys() {
+        let (client, _engine) = crate::test_support::scripted_client(1, |_| Vec::new());
+        let leader = crate::test_support::leader_over(
+            crate::test_support::SERVED_MODEL.to_owned(),
+            vec![Arc::new(client)],
+        );
+        let replica = Arc::clone(&leader.replicas()[0]);
+        // Two independent failure domains (`host-a` and `host-b`), both parked.
+        let mut standbys = Standbys::new(vec![
+            RunningProcess {
+                rank: 0,
+                host: "host-a".to_owned(),
+                group: "g-a".to_owned(),
+                launch: 1,
+                standby_launch: Some(11),
+                epoch: Some(1),
+            },
+            RunningProcess {
+                rank: 0,
+                host: "host-b".to_owned(),
+                group: "g-b".to_owned(),
+                launch: 2,
+                standby_launch: Some(12),
+                epoch: Some(1),
+            },
+        ]);
+        let opts = StandbyOptions {
+            enabled: true,
+            storage: super::super::standby::StoragePolicy::Resident,
+        };
+        let facts = vec![
+            (
+                "host-a".to_owned(),
+                StandbyRoom {
+                    crowded: false,
+                    fits_suspended: true,
+                },
+            ),
+            (
+                "host-b".to_owned(),
+                StandbyRoom {
+                    crowded: false,
+                    fits_suspended: true,
+                },
+            ),
+        ];
+        let _ = drive_standbys(
+            &mut standbys,
+            StandbyInput::Serve {
+                status: hlse_core::updater::EpochRecordState::Serving,
+                options: opts,
+                facts,
+            },
+        );
+        let _ = drive_standbys(
+            &mut standbys,
+            StandbyInput::Parked {
+                host: "host-a".to_owned(),
+                launch: 11,
+            },
+        );
+        let _ = drive_standbys(
+            &mut standbys,
+            StandbyInput::Parked {
+                host: "host-b".to_owned(),
+                launch: 12,
+            },
+        );
+        assert!(
+            standbys
+                .state()
+                .iter()
+                .all(|state| state.phase == super::super::standby::Phase::Parked),
+            "both domains must start in Phase::Parked"
+        );
+        service::lock(&replica.standby).1 = Some(standbys);
+        // Prevent background `start_standby` from mutating state after `restart_standby`.
+        replica.begin_stopping();
+        replica.restart_standby();
+
+        let guard = service::lock(&replica.standby);
+        let after = guard.1.as_ref().expect("standby machine still present");
+        assert!(
+            after
+                .state()
+                .iter()
+                .all(|state| state.phase == super::super::standby::Phase::Absent),
+            "restart_standby must transition every failure domain back to Absent, got {:?}",
+            after.state()
+        );
+    }
+
+    #[tokio::test]
+    async fn promote_reloads_loaded_adapters_before_installing_standby() {
+        use proto::request::wire::{self, from_engine, to_engine};
+
+        let (initial, _initial_engine) = crate::test_support::scripted_client(1, |_| Vec::new());
+        let leader = crate::test_support::leader_over(
+            crate::test_support::SERVED_MODEL.to_owned(),
+            vec![Arc::new(initial)],
+        );
+        let replica = Arc::clone(&leader.replicas()[0]);
+        service::lock(&replica.adapters).insert(
+            "lora-a".to_owned(),
+            Adapter {
+                slot: 3,
+                identity: "lora-a#test".to_owned(),
+                path: "/models/lora-a".to_owned(),
+            },
+        );
+
+        let engine_cfg = crate::config::engine_config(&replica.config()).unwrap();
+        let host = engine_cfg.parallel.engine_host.clone();
+        let (daemon, link) = std::os::unix::net::UnixStream::pair().unwrap();
+        let reader = service::Connection::new(daemon).unwrap();
+        let writer = reader.writer().unwrap();
+        let standby_client = Arc::new(
+            EngineClient::new(
+                reader,
+                writer,
+                1,
+                crate::test_support::engine_info(),
+                EngineState::Serving,
+                Box::new(|_| {}),
+                crate::test_support::unsupervised(77),
+            )
+            .unwrap()
+            .on_host(&host),
+        );
+        let (loaded_tx, loaded_rx) = std::sync::mpsc::channel::<(u32, String)>();
+        let mut link = service::Connection::new(link).unwrap();
+        let peer = std::thread::spawn(move || {
+            while let Ok(msg) = link.recv_next::<wire::ToEngine>() {
+                if let Some(to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(wire::engine_command::Kind::LoadAdapter(load)),
+                })) = msg.kind
+                {
+                    let _ = loaded_tx.send((load.slot, load.path));
+                    let _ = link.deliver(&wire::FromEngine {
+                        kind: Some(from_engine::Kind::Operated(wire::Operated {
+                            id: load.id,
+                            error: String::new(),
+                            reports: None,
+                        })),
+                    });
+                }
+            }
+        });
+
+        let standby = Standby {
+            client: Arc::clone(&standby_client),
+            launches: vec![(host.clone(), 77)],
+            program: Program::of(&engine_cfg),
+        };
+        replica.begin_stopping();
+        let promoted = replica
+            .promote(standby, &[(host, 77)])
+            .await
+            .expect("promote standby");
+        assert!(Arc::ptr_eq(&promoted, &standby_client));
+        assert_eq!(
+            loaded_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("promoted standby must reload LoRA adapters"),
+            (3, "/models/lora-a".to_owned())
+        );
+
+        standby_client.detach();
+        let _ = peer.join();
     }
 }

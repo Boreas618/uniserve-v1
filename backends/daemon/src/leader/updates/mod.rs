@@ -372,16 +372,37 @@ async fn swap_programs(
 ) {
     let mut phases = updates.watch();
     let mut requests = updates.watch_requests();
+    // Serialize program swaps and rollback restores strictly FIFO per target launch while
+    // allowing distinct replicas/launches to execute concurrently.
+    let mut lanes: BTreeMap<u64, tokio::sync::mpsc::UnboundedSender<core::Program>> =
+        BTreeMap::new();
     loop {
         requests.borrow_and_update();
         let serving = replicas.list();
         for program in updates.programs(|program| of_update(&serving, program)) {
-            let (serving, updater) = (replicas.list(), Arc::clone(&updates));
-            let (target, built) = (target.clone(), Arc::clone(&built));
-            tokio::spawn(async move {
-                let ended = take_program(&serving, &target, &built, program).await;
-                updater.done(ended.input());
+            let launch = program.launch();
+            let sender = lanes.entry(launch).or_insert_with(|| {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<core::Program>();
+                let (replicas, updater) = (Arc::clone(&replicas), Arc::clone(&updates));
+                let (target, built) = (target.clone(), Arc::clone(&built));
+                tokio::spawn(async move {
+                    while let Some(program) = rx.recv().await {
+                        let serving = replicas.list();
+                        let ended = take_program(&serving, &target, &built, program).await;
+                        updater.done(ended.input());
+                    }
+                });
+                tx
             });
+            if let Err(unsent) = sender.send(program) {
+                let program = unsent.0;
+                let (serving, updater) = (replicas.list(), Arc::clone(&updates));
+                let (target, built) = (target.clone(), Arc::clone(&built));
+                tokio::spawn(async move {
+                    let ended = take_program(&serving, &target, &built, program).await;
+                    updater.done(ended.input());
+                });
+            }
         }
         // The update stays the updater's active one, whatever its phase, until no program it
         // asked is in flight: an abandoned or rolled-back update still awaits the restore of a
@@ -862,7 +883,8 @@ impl Leader {
         if self.updates.in_flight().is_some() {
             return Err(UpdateError::InProgress);
         }
-        let current = replicas[0].config();
+        let first_replica = replicas.first().ok_or(UpdateError::NoEngine)?;
+        let current = first_replica.config();
         let changes = proto::reload::changes(Some(&current), &target);
         if replicas.iter().any(|replica| replica.client().is_none()) {
             if UpdateKinds::of(&changes).daemon {
@@ -950,16 +972,9 @@ impl Leader {
                 other => other,
             })
         } else {
-            let mut lighter = target.clone();
-            lighter.take(&current, UpdateKind::Generation);
-            if let applied @ ApplyKind::Daemon { .. } =
-                Box::pin(self.apply_in_place(lighter, stated, checkpoints, revision)).await?
-            {
-                return Ok(applied);
-            }
             let program = modules_alone(&changes, &record.engine_config, &next.engine);
-            // A generation switches every request of an engine at once: no part of the new
-            // requests stays on the previous generation, so a part share cannot be served.
+            // Validate generation update preconditions BEFORE pre-applying any step/adapter
+            // changes in place so a refused request leaves serving replicas completely untouched.
             if !program && share_thousandths(options.share) != core::WHOLE {
                 return Err(UpdateError::Refused(format!(
                     "`update_config.share` of {} applies to an epoch update; a generation's \
@@ -967,8 +982,66 @@ impl Leader {
                     options.share
                 )));
             }
-            self.generation_update(number, next, serving, &options, revision, program)
+            let mut lighter = target.clone();
+            lighter.take(&current, UpdateKind::Generation);
+            // Defer `served_model_name` changes until update commit (`Leader::apply::rename_after`)
+            // so a rolled-back generation update never leaves the deployment renamed.
+            lighter
+                .checkpoint
+                .served_model_name
+                .clone_from(&current.checkpoint.served_model_name);
+            let pre_changes = proto::reload::changes(Some(&current), &lighter);
+            let pre_revision = replicas
+                .iter()
+                .find_map(|replica| replica.served().map(|args| args.revision))
+                .unwrap_or(0);
+            if !pre_changes.is_empty()
+                && let applied @ ApplyKind::Daemon { .. } =
+                    Box::pin(self.apply_in_place(lighter, stated.clone(), checkpoints, revision))
+                        .await?
+            {
+                return Ok(applied);
+            }
+            let pre_rollback = (!pre_changes.is_empty()).then(|| {
+                Box::new(follow::GenerationPreRollback {
+                    previous: current.clone(),
+                    stated: stated.clone(),
+                    checkpoints: checkpoints.clone(),
+                    previous_revision: pre_revision,
+                })
+            });
+            match self
+                .generation_update(
+                    number,
+                    next,
+                    serving,
+                    &options,
+                    revision,
+                    program,
+                    pre_rollback,
+                )
                 .await
+            {
+                Ok(applied) => Ok(applied),
+                Err(error) => {
+                    if !pre_changes.is_empty()
+                        && let Err(revert_error) = Box::pin(self.apply_in_place(
+                            current,
+                            stated,
+                            checkpoints,
+                            pre_revision,
+                        ))
+                        .await
+                    {
+                        warn!(
+                            %revert_error,
+                            "rolling back pre-applied step changes after generation update failed \
+                             to start failed"
+                        );
+                    }
+                    Err(error)
+                }
+            }
         }
     }
 
@@ -1002,7 +1075,18 @@ impl Leader {
     /// fit beside the serving weights.
     async fn modules_need_epoch(&self, target: &EngineConfig) -> Result<bool, UpdateError> {
         let replicas = self.replicas();
-        let client = replicas[0].client().ok_or(UpdateError::NoEngine)?;
+        let (replica, client) = replicas
+            .iter()
+            .find_map(|replica| {
+                let client = replica.client()?;
+                client.is_serving().then_some((replica, client))
+            })
+            .or_else(|| {
+                replicas
+                    .iter()
+                    .find_map(|replica| Some((replica, replica.client()?)))
+            })
+            .ok_or(UpdateError::NoEngine)?;
         if let Some(version) = client.interface()
             && version < proto::ADDED_WEIGHTS
         {
@@ -1013,7 +1097,10 @@ impl Leader {
             );
             return Ok(true);
         }
-        let control = replicas[0].control().ok_or(UpdateError::NoEngine)?;
+        let control = replica
+            .control()
+            .or_else(|| replicas.iter().find_map(|r| r.control()))
+            .ok_or(UpdateError::NoEngine)?;
         hold_sources(&control, &client, target).await?;
         let asked = EngineOp::ReadAddedWeights {
             builtins: (*target.builtins).clone(),
@@ -1063,8 +1150,9 @@ impl Leader {
         checkpoints: &Checkpoints,
         revision: u64,
     ) -> Result<ApplyKind, UpdateError> {
-        let current = self.replicas()[0].config();
-        for replica in self.replicas() {
+        let replicas = self.replicas();
+        let current = replicas.first().ok_or(UpdateError::NoEngine)?.config();
+        for replica in replicas {
             match Box::pin(replica.apply(target.clone(), stated.clone(), checkpoints, revision))
                 .await?
             {
@@ -1109,7 +1197,10 @@ impl Leader {
         revision: u64,
     ) -> Result<bool, UpdateError> {
         let refused = |error: anyhow::Error| UpdateError::Refused(format!("{error:#}"));
-        let control = replicas[0].control().ok_or(UpdateError::NoEngine)?;
+        let control = replicas
+            .iter()
+            .find_map(|replica| replica.control())
+            .ok_or(UpdateError::NoEngine)?;
         let engine_config =
             prepare_engine(target, stated, checkpoints, installed_media).map_err(refused)?;
         let hosts = epoch_hosts(&engine_config).map_err(refused)?;
@@ -1471,6 +1562,10 @@ impl Leader {
     /// Starts an update in its generation form, or in its program form when `program`: the
     /// replicas' engines first try to take the target's modules as a program at their next step
     /// ([`core::UpdateForm::Program`]), and the update decides each step from their ends.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "starts a generation or program update with its target, options, and optional pre-mutation rollback state"
+    )]
     async fn generation_update(
         &self,
         number: u64,
@@ -1479,6 +1574,7 @@ impl Leader {
         options: &crate::config::UpdateConfig,
         revision: u64,
         program: bool,
+        pre_rollback: Option<Box<follow::GenerationPreRollback>>,
     ) -> Result<ApplyKind, UpdateError> {
         let nodes = self.serving_nodes()?;
         if nodes.is_empty() {
@@ -1532,16 +1628,27 @@ impl Leader {
         // The target's program with the modules the first replica's engine built of it, once it
         // built them: what every other replica, and every parked standby, installs.
         let built: Built = Arc::default();
-        for replica in self.replicas() {
-            let (follower, updater) = (Arc::clone(&replica), Arc::clone(&self.updates));
-            let (target, kept) = (next.clone(), options.clone());
-            let built = Arc::clone(&built);
-            tokio::spawn(async move {
-                follower
-                    .follow_generation(&updater, number, &kept, target, revision, built)
-                    .await;
-            });
-        }
+        let (registry, wal, updater) = (
+            Arc::clone(&self.replicas),
+            Arc::clone(&self.wal),
+            Arc::clone(&self.updates),
+        );
+        let (target_epoch, kept_options) = (next.clone(), options.clone());
+        let follower_built = Arc::clone(&built);
+        tokio::spawn(async move {
+            registry
+                .follow_generation(
+                    &wal,
+                    &updater,
+                    number,
+                    &kept_options,
+                    Box::new(target_epoch),
+                    revision,
+                    follower_built,
+                    pre_rollback,
+                )
+                .await;
+        });
         if program {
             tokio::spawn(swap_programs(
                 Arc::clone(&self.updates),
@@ -1578,7 +1685,11 @@ impl Leader {
             return Err(UpdateError::Refused(reason));
         }
         let replicas = self.replicas();
-        let control = replicas[0].control().ok_or(UpdateError::NoEngine)?;
+        let first_replica = replicas.first().ok_or(UpdateError::NoEngine)?;
+        let control = replicas
+            .iter()
+            .find_map(|replica| replica.control())
+            .ok_or(UpdateError::NoEngine)?;
         let nodes = self.serving_nodes()?;
         if nodes.is_empty() {
             return Err(UpdateError::Refused(format!(
@@ -1628,7 +1739,7 @@ impl Leader {
             placed.apply(&mut engine);
             placed.apply(&mut next.engine);
         }
-        let served = replicas[0].served();
+        let served = replicas.iter().find_map(|replica| replica.served());
         let processes_otherwise = served
             .as_ref()
             .is_some_and(|served| served.engine_config.model.model != engine.model.model);
@@ -1669,7 +1780,7 @@ impl Leader {
             .zip(precopy_targets)
             .map(|((index, _), precopy_targets)| {
                 let replica = replicas.get(*index);
-                let predecessor = replica.unwrap_or(&replicas[0]);
+                let predecessor = replica.unwrap_or(first_replica);
                 let served = predecessor.served();
                 let epoch = replica
                     .and_then(|replica| replica.served().map(|s| s.epoch))
@@ -1950,7 +2061,7 @@ impl Leader {
         };
         let (registry, first, updater, kept) = (
             Arc::clone(&self.replicas),
-            Arc::clone(&replicas[0]),
+            Arc::clone(first_replica),
             Arc::clone(&self.updates),
             options.clone(),
         );

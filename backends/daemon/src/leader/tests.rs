@@ -1616,3 +1616,26 @@ async fn route_fails_over_across_serving_replicas_on_rpc_error() {
         let _ = t.join();
     }
 }
+
+/// When replica 0 stops serving (failed/closed), `Replicas::any_client()` must fail over to a
+/// healthy serving sibling replica instead of returning the non-serving client of replica 0.
+#[tokio::test]
+async fn any_client_fails_over_past_non_serving_replica_zero() {
+    let (c0, _e0) = scripted_client(1, generate_rest);
+    let (c1, _e1) = scripted_client(1, generate_rest);
+    let clients = vec![Arc::new(c0), Arc::new(c1)];
+    let engine = leader_over("any-client-failover".into(), clients.clone());
+
+    lose(&clients[0]).await;
+
+    let selected = engine
+        .replicas
+        .any_client()
+        .expect("healthy replica 1 must still be selected");
+    assert!(
+        Arc::ptr_eq(&selected, &clients[1]),
+        "any_client() must skip non-serving replica 0 and return healthy replica 1"
+    );
+    assert!(selected.is_serving());
+    engine.shutdown().await.expect("shutdown replicas");
+}

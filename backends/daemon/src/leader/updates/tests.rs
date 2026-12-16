@@ -2111,12 +2111,22 @@ async fn run_generation_trial_rollback_scenario(
     );
     updater.apply(update).expect("apply generation update");
 
-    let replica = Arc::clone(&leader.replicas()[0]);
+    let replicas = Arc::clone(&leader.replicas);
+    let wal = Arc::clone(&leader.wal);
     let follower = Arc::clone(&updater);
     let update_opts = options.service.update.clone();
     let mut following = tokio::spawn(async move {
-        replica
-            .follow_generation(&follower, number, &update_opts, target, 2, Built::default())
+        replicas
+            .follow_generation(
+                &wal,
+                &follower,
+                number,
+                &update_opts,
+                Box::new(target),
+                2,
+                Built::default(),
+                None,
+            )
             .await;
     });
 
@@ -6263,4 +6273,177 @@ fn precopy_targets_partition_by_device_overlap_components() {
     let got = precopy_targets_for(&dp2tp4_2host, &het_launches).unwrap();
     assert_eq!(got, vec![vec![0, 1, 2, 3], vec![4]]);
     assert_exact_precopy_coverage(&dp2tp4_2host, &het_launches, &got);
+}
+
+/// Regression test: a generation/program update whose `update_config.share < 1.0` is refused must
+/// validate `share` BEFORE pre-applying step options or renaming `served_model_name`, leaving all
+/// replicas and the leader's served model name completely untouched.
+#[tokio::test(flavor = "multi_thread")]
+async fn generation_update_refused_share_does_not_pre_mutate_replicas_or_rename() {
+    let directory = tempfile::tempdir().unwrap();
+    let leader = serving(directory.path()).await;
+    let initial_name = leader.served_model_name().to_string();
+    let initial_max_migrations = leader.replicas()[0]
+        .config()
+        .service
+        .migration
+        .max_migrations;
+
+    let target = changed(&leader, |config| {
+        config.service.migration.max_migrations = initial_max_migrations + 7;
+        config.checkpoint.served_model_name = Some("premature-rename".to_owned());
+        config.service.update.share = 0.5;
+        config.engine.max_logprobs = config.engine.max_logprobs.saturating_add(3);
+    });
+
+    let err = apply(&leader, target)
+        .await
+        .expect_err("generation update with share < 1.0 must be refused");
+    assert!(
+        matches!(err, UpdateError::Refused(ref reason) if reason.contains("update_config.share")),
+        "expected share refusal, got {err:?}"
+    );
+    assert_eq!(
+        leader.served_model_name().as_ref(),
+        initial_name.as_str(),
+        "served_model_name must not mutate on refused generation update"
+    );
+    assert_eq!(
+        leader.replicas()[0]
+            .config()
+            .service
+            .migration
+            .max_migrations,
+        initial_max_migrations,
+        "step options must not pre-mutate replicas when generation update is refused"
+    );
+}
+
+/// Regression test: `Replicas::follow_generation` runs once for all serving replicas, aggregates
+/// every replica into the deployment's single trial without racing `begin_trial`, and reverts
+/// pre-applied step mutations across every replica when the generation update rolls back.
+#[tokio::test(flavor = "multi_thread")]
+async fn follow_generation_aggregates_all_replicas_and_reverts_pre_mutations_on_rollback() {
+    let (c0, _e0) = crate::test_support::scripted_client(1, |_| Vec::new());
+    let (c1, _e1) = crate::test_support::scripted_client(1, |_| Vec::new());
+    let launch0 = c0.engine().expect("replica 0 launch");
+    let launch1 = c1.engine().expect("replica 1 launch");
+    let mut config = crate::test_support::default_config();
+    config.checkpoint.model = Some(crate::test_support::SERVED_MODEL.to_owned());
+    config.placement.data_parallel_size = std::num::NonZeroUsize::new(2).unwrap();
+    let leader = crate::test_support::leader_serving(
+        config,
+        crate::config::ModelKind::Chat,
+        vec![Arc::new(c0), Arc::new(c1)],
+    );
+
+    let previous = leader.serving_config();
+    let initial_max_migrations = previous.service.migration.max_migrations;
+    let serving = crate::config::engine_config(&previous).unwrap();
+    let replica_engines = crate::leader::prepare::replica_configs(&serving).unwrap();
+    for (replica, engine) in leader.replicas().iter().zip(replica_engines) {
+        replica.set_served(proto::config::EngineArgs::new(engine));
+    }
+
+    // Simulate pre-applied step mutation (`max_migrations` bumped) on both replicas before rollback.
+    let mut pre_mutated = previous.clone();
+    pre_mutated.service.migration.max_migrations = initial_max_migrations + 5;
+    for replica in leader.replicas() {
+        replica.set_config(pre_mutated.clone());
+    }
+
+    let recorded = leader.epochs().record(
+        1,
+        EpochStatus {
+            epoch: 1,
+            engine_config: serving.clone(),
+            previous: None,
+            status: hlse_core::updater::EpochRecordState::Serving,
+            generation: Some(1),
+        },
+    );
+    let mut target = Epoch::of(pre_mutated.clone()).unwrap();
+    std::sync::Arc::make_mut(&mut target.engine.builtins).digest = "next-multi-replica".to_owned();
+    let nodes = vec![
+        update::node(
+            "host-0".to_owned(),
+            0,
+            launch0,
+            launch0,
+            vec![proto::process::Scope {
+                group: "model".to_owned(),
+                rank: 0,
+            }],
+            target.engine.layout(),
+            1,
+        ),
+        update::node(
+            "host-1".to_owned(),
+            0,
+            launch1,
+            launch1,
+            vec![proto::process::Scope {
+                group: "model".to_owned(),
+                rank: 0,
+            }],
+            target.engine.layout(),
+            1,
+        ),
+    ];
+    let number = 7;
+    let update = update::generation(
+        number,
+        target.clone(),
+        recorded,
+        crate::engine::control::ENGINE_GROUP.to_owned(),
+        nodes,
+        Duration::from_secs(3600),
+    );
+    let updater = Arc::clone(leader.updater());
+    updater.apply(update).expect("apply generation update");
+
+    let replicas = Arc::clone(&leader.replicas);
+    let wal = Arc::clone(&leader.wal);
+    let follower = Arc::clone(&updater);
+    let update_opts = pre_mutated.service.update.clone();
+    let pre_rollback = Some(Box::new(follow::GenerationPreRollback {
+        previous: previous.clone(),
+        stated: ExplicitKeys::from_paths(Vec::new()),
+        checkpoints: Checkpoints::default(),
+        previous_revision: 1,
+    }));
+    let following = tokio::spawn(async move {
+        replicas
+            .follow_generation(
+                &wal,
+                &follower,
+                number,
+                &update_opts,
+                Box::new(target),
+                2,
+                Built::default(),
+                pre_rollback,
+            )
+            .await;
+    });
+
+    // Abandon the update and confirm `follow_generation` reverts pre-mutations on ALL replicas.
+    updater.rollback(proto::admin::Failure::new(
+        proto::admin::FailureKind::Decision,
+        "operator abandoned generation update".to_owned(),
+    ));
+    assert_eq!(updater.phase_of(number), Some(Stage::Abandoned));
+    tokio::time::timeout(Duration::from_secs(10), following)
+        .await
+        .expect("follow_generation finishes after rollback")
+        .expect("follow_generation task succeeded");
+
+    for (idx, replica) in leader.replicas().iter().enumerate() {
+        assert_eq!(
+            replica.config().service.migration.max_migrations,
+            initial_max_migrations,
+            "replica {idx} must revert pre-applied max_migrations on rollback"
+        );
+    }
+    leader.shutdown().await.unwrap();
 }
