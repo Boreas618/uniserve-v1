@@ -306,7 +306,6 @@ pub(crate) fn build_adopted_leader(
         first_snapshot.sleep_paused,
         first_record,
         first_snapshot.unavailable,
-        start_monitoring,
     );
     for (index, adopted) in adopted.enumerate() {
         let Adopted {
@@ -353,6 +352,7 @@ pub(crate) fn build_adopted_leader(
     // from this image and its environment, when this image serves on; an image executed to
     // converge a change recovers it with that change, as any replica checkpointed with no engine.
     if start_monitoring {
+        leader.start_standbys();
         for (replica, relaunch) in leader.replicas().iter().zip(relaunches) {
             if relaunch && replica.client().is_none() {
                 replica.relaunch_lost();

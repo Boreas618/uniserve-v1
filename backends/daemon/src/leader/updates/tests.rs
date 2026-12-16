@@ -6352,7 +6352,7 @@ async fn follow_generation_aggregates_all_replicas_and_reverts_pre_mutations_on_
         replica.set_config(pre_mutated.clone());
     }
 
-    let recorded = leader.epochs().record(
+    let recorded = leader.epochs().record_for_test(
         1,
         EpochStatus {
             epoch: 1,

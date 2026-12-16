@@ -3250,7 +3250,7 @@ mod tests {
             standbys
                 .state()
                 .iter()
-                .all(|state| state.phase == super::super::standby::Phase::Parked),
+                .all(|state| state.phase == hlse_core::standby::Phase::Parked),
             "both domains must start in Phase::Parked"
         );
         service::lock(&replica.standby).1 = Some(standbys);
@@ -3264,7 +3264,7 @@ mod tests {
             after
                 .state()
                 .iter()
-                .all(|state| state.phase == super::super::standby::Phase::Absent),
+                .all(|state| state.phase == hlse_core::standby::Phase::Absent),
             "restart_standby must transition every failure domain back to Absent, got {:?}",
             after.state()
         );

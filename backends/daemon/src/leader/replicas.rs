@@ -1037,7 +1037,6 @@ impl Replicas {
     }
 
     /// Starts parked standbys for every replica in the deployment.
-    #[allow(dead_code)] // Wired by multi-replica standby callers (`converge.rs`, `leader/mod.rs`).
     pub(crate) fn start_standbys(&self) {
         for replica in self.list() {
             replica.start_standby();

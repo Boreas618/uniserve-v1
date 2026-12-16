@@ -800,7 +800,7 @@ impl Node {
                                 // begins, as after the exec of a change this image's
                                 // predecessor began.
                                 if let Some(live) = self.live() {
-                                    live.leader.replicas()[0].start_standby();
+                                    live.leader.start_standbys();
                                 }
                                 let held = command
                                     .as_ref()
@@ -964,7 +964,7 @@ impl Node {
         let live = self
             .live()
             .ok_or_else(|| ChangeError::new("the deployment does not serve"))?;
-        live.leader.replicas()[0].start_standby();
+        live.leader.start_standbys();
         // The revision is served with this image's built-in packages (`Revisions::load_for_image`),
         // and from the checkpoints its begin resolved, through the locks it records.
         let (stored, record) = self

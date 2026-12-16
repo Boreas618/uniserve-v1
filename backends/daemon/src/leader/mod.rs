@@ -290,10 +290,6 @@ impl Leader {
 
     /// Applies adopted configuration, pause/sleep state, epoch record, and unavailable marks to
     /// replica 0.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "adopted replica options, pause/sleep flags, epoch record, unavailable marks, and standby toggle"
-    )]
     pub(crate) fn adopt_first(
         &self,
         options: Config,
@@ -302,7 +298,6 @@ impl Leader {
         sleep_paused: bool,
         adopted_record: Option<(u64, proto::admin::EpochStatus)>,
         unavailable: Vec<Unavailable>,
-        start_standby: bool,
     ) {
         *service::lock(&self.config) = options.clone();
         let records: Vec<_> = adopted_record.into_iter().collect();
@@ -310,9 +305,6 @@ impl Leader {
             first.set_config(options);
             first.adopt_pause(paused, asleep, sleep_paused);
             self.updates.adopt_records(records, unavailable);
-            if start_standby {
-                first.start_standby();
-            }
         } else {
             self.updates.adopt_records(records, unavailable);
         }
@@ -354,6 +346,11 @@ impl Leader {
             replica.monitor();
         }
         self.replicas.push(replica);
+    }
+
+    /// Starts parked standbys for every replica in the deployment.
+    pub(crate) fn start_standbys(&self) {
+        self.replicas.start_standbys();
     }
 
     /// Ends every replica's parked standby.

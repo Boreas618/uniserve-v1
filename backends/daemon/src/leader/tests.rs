@@ -1336,7 +1336,7 @@ async fn empty_replica_leader_config_and_adopt_do_not_panic() {
 
     let mut adopted = config.clone();
     adopted.service.server.max_request_body = 84_000;
-    leader.adopt_first(adopted, false, false, false, None, Vec::new(), false);
+    leader.adopt_first(adopted, false, false, false, None, Vec::new());
     assert_eq!(leader.server_config().max_request_body, 84_000);
 }
 
