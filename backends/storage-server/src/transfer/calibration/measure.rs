@@ -85,8 +85,8 @@ use ::storage::protocol::{
 use anyhow::Context as _;
 use platform::{
     Background, CudaEvent, DeviceAllocation, DeviceRange, Event, EventFlags, HostRegistration,
-    Lease, Nvml, PeerMapping, Pitched, PitchedBatch, PrimaryContext, Recording, ShareableHandle,
-    SmCopier, Stream,
+    Lease, Nvml, PeerMapping, Pitched, PitchedBatch, PrimaryContext, Protection, Recording,
+    ShareableHandle, SmCopier, Stream,
 };
 
 use super::quiet::{self, Measured, Room, Stop, Verdict};
@@ -678,23 +678,49 @@ impl Scratch {
             bytes,
             &gpu.readers,
         )?);
+        // Initialize every byte of the calibration source before any GPU or peer copy reads it
+        // (`DeviceModel` Rule::Unwritten), observing completion so peer streams see the fill.
+        platform::fill_u8(&source.lease(), 0, &stream)?.wait()?;
         let destination = Arc::new(DeviceAllocation::exportable(
             background,
             gpu.device,
             bytes,
             &gpu.readers,
         )?);
-        let register_host = |host_bytes: usize| -> Result<Arc<Registered>, Error> {
-            let map = HostMap::new(&host_buffer(gpu.numa_node, host_bytes)?, host_bytes, true)?;
+        let register_host = |host_bytes: usize,
+                             read_only: bool|
+         -> Result<Arc<Registered>, Error> {
+            let map = HostMap::new(
+                &host_buffer(gpu.numa_node, host_bytes)?,
+                host_bytes,
+                !read_only,
+            )?;
             let pointer = map.address() as *mut u8;
-            // SAFETY: `map` maps the range, and the registration keeps it until its deferred
-            // unregistration ran.
-            let registration =
-                unsafe { HostRegistration::new(background, gpu.device, map, pointer, host_bytes) }?;
+            let registration = if read_only {
+                // SAFETY: `map` maps `[pointer, pointer + host_bytes)` read-only and stays alive
+                // inside `HostRegistration` until deferred unregistration completes.
+                unsafe {
+                    HostRegistration::read_only(background, gpu.device, map, pointer, host_bytes)
+                }?
+            } else {
+                // SAFETY: `map` maps `[pointer, pointer + host_bytes)` writable and stays alive
+                // inside `HostRegistration` until deferred unregistration completes.
+                unsafe { HostRegistration::new(background, gpu.device, map, pointer, host_bytes) }?
+            };
             Ok(Arc::new(Registered { registration }))
         };
-        let host_source = register_host(host_source_bytes)?;
-        let host_destination = register_host(host_destination_bytes)?;
+        let host_source = register_host(host_source_bytes, gpu.read_only_registration)?;
+        if !gpu.read_only_registration {
+            // Without hardware read-only host registration, seed the writable host source from the
+            // initialized device source so H2D copies never read an unwritten range.
+            platform::copy(
+                &host_source.lease(),
+                &source.lease().slice(0, host_source_bytes as u64)?,
+                &stream,
+            )?
+            .wait()?;
+        }
+        let host_destination = register_host(host_destination_bytes, false)?;
         Ok(Self {
             stream,
             source,
@@ -1168,97 +1194,120 @@ impl Timing {
         widths: &[u64],
         chunk: Duration,
     ) -> Result<Vec<RowBandwidth>, Stop> {
-        let mut rows = Vec::new();
         let device = |gpu: &Gpu| LinkEnd::Device { gpu: gpu.uuid };
         let Some((first, own)) = gpus.iter().zip(scratch).next() else {
-            return Ok(rows);
+            return Ok(Vec::new());
         };
         if widths.is_empty() {
-            return Ok(rows);
+            return Ok(Vec::new());
         }
 
-        // Each class's timed link: its source and destination, the stream its copies take (the
-        // destination GPU's, a GPU's own into host storage), and the leases they copy between.
-        let mut timed: Vec<(LinkEnd, LinkEnd, &Stream, Lease, Lease)> = vec![
-            (
-                device(first),
-                device(first),
-                &own.stream,
-                own.destination.lease(),
-                own.source.lease(),
-            ),
-            (
-                LinkEnd::Host,
-                device(first),
-                &own.stream,
-                own.destination.lease(),
-                own.host_source.lease(),
-            ),
-            (
-                device(first),
-                LinkEnd::Host,
-                &own.stream,
-                own.host_destination.lease(),
-                own.source.lease(),
-            ),
-        ];
-        let peer = gpus.iter().zip(scratch).find_map(|(gpu, mine)| {
-            gpus.iter()
-                .zip(scratch)
-                .find(|(other, _)| {
-                    other.device != gpu.device && other.readers.contains(&gpu.device)
-                })
-                .map(|(other, theirs)| (other, gpu, mine, theirs))
-        });
-        if let Some((from, into, mine, theirs)) = peer {
-            timed.push((
-                device(from),
-                device(into),
-                &mine.stream,
-                mine.destination.lease(),
-                theirs.source.lease(),
-            ));
-        }
-
-        let mut same_device_sm = Some(
-            self.preparing(|| SmCopier::new(background, first.device))
-                .map_err(Stop::from)?,
-        );
-        for (source, destination, stream, to, from) in timed {
-            let class = LinkClass::of(&source, &destination).ok_or_else(|| {
-                Error::Calibration(format!(
-                    "a link from {source:?} to {destination:?} has no class of pitched copies"
-                ))
-            })?;
-            let link = Link {
-                source,
-                destination,
-            };
-            let contiguous = links
-                .iter()
-                .find(|measured| measured.link == link)
-                .map(|measured| measured.cost.bytes_per_second)
-                .ok_or_else(|| Error::Calibration(format!("{link:?} was not timed")))?;
-            let mut sm = if class == LinkClass::Within {
-                same_device_sm.take()
-            } else {
-                None
-            };
-            let mut rates = Vec::with_capacity(widths.len());
-            for &width in widths {
-                let row = usize::try_from(width)
-                    .map_err(|_| Error::Calibration(format!("a row of {width} bytes overflows")))?;
-                rates.push((
-                    width,
-                    self.pitched(stream, &to, &from, row, chunk, sm.as_mut())?,
+        // Protect `own.source` read-only for the duration of pitched row timings so per-row
+        // sub-slices carved by `sm_copy_batch` inherit `RegionAccess::ReadOnly` cleanly, then
+        // restore `ReadWrite` afterwards so subsequent RDMA registrations stay writable.
+        self.preparing(|| -> Result<(), Error> {
+            platform::reclaim::flush(background)?;
+            let quiet = platform::quiesce(background, first.device)?;
+            own.source
+                .protect(background, &quiet, Protection::ReadOnly)?;
+            Ok(())
+        })?;
+        let run = (|| -> Result<Vec<RowBandwidth>, Stop> {
+            let mut rows = Vec::new();
+            // Each class's timed link: its source and destination, the stream its copies take (the
+            // destination GPU's, a GPU's own into host storage), and the leases they copy between.
+            let mut timed: Vec<(LinkEnd, LinkEnd, &Stream, Lease, Lease)> = vec![
+                (
+                    device(first),
+                    device(first),
+                    &own.stream,
+                    own.destination.lease(),
+                    own.source.lease(),
+                ),
+                (
+                    LinkEnd::Host,
+                    device(first),
+                    &own.stream,
+                    own.destination.lease(),
+                    own.host_source.lease(),
+                ),
+                (
+                    device(first),
+                    LinkEnd::Host,
+                    &own.stream,
+                    own.host_destination.lease(),
+                    own.source.lease(),
+                ),
+            ];
+            let peer = gpus.iter().zip(scratch).find_map(|(gpu, mine)| {
+                gpus.iter()
+                    .zip(scratch)
+                    .find(|(other, _)| {
+                        other.device != gpu.device && other.readers.contains(&gpu.device)
+                    })
+                    .map(|(other, theirs)| (other, gpu, mine, theirs))
+            });
+            if let Some((from, into, mine, theirs)) = peer {
+                timed.push((
+                    device(from),
+                    device(into),
+                    &mine.stream,
+                    mine.destination.lease(),
+                    theirs.source.lease(),
                 ));
             }
-            rows.push(RowBandwidth {
-                class,
-                contiguous,
-                rows: rates,
-            });
-        }
+
+            let mut same_device_sm = Some(
+                self.preparing(|| SmCopier::new(background, first.device))
+                    .map_err(Stop::from)?,
+            );
+            for (source, destination, stream, to, from) in timed {
+                let class = LinkClass::of(&source, &destination).ok_or_else(|| {
+                    Error::Calibration(format!(
+                        "a link from {source:?} to {destination:?} has no class of pitched copies"
+                    ))
+                })?;
+                let link = Link {
+                    source,
+                    destination,
+                };
+                let contiguous = links
+                    .iter()
+                    .find(|measured| measured.link == link)
+                    .map(|measured| measured.cost.bytes_per_second)
+                    .ok_or_else(|| Error::Calibration(format!("{link:?} was not timed")))?;
+                let mut sm = if class == LinkClass::Within {
+                    same_device_sm.take()
+                } else {
+                    None
+                };
+                let mut rates = Vec::with_capacity(widths.len());
+                for &width in widths {
+                    let row = usize::try_from(width).map_err(|_| {
+                        Error::Calibration(format!("a row of {width} bytes overflows"))
+                    })?;
+                    rates.push((
+                        width,
+                        self.pitched(stream, &to, &from, row, chunk, sm.as_mut())?,
+                    ));
+                }
+                rows.push(RowBandwidth {
+                    class,
+                    contiguous,
+                    rows: rates,
+                });
+            }
+            Ok(rows)
+        })();
+        let restored = self.preparing(|| -> Result<(), Error> {
+            platform::reclaim::flush(background)?;
+            let quiet = platform::quiesce(background, first.device)?;
+            own.source
+                .protect(background, &quiet, Protection::ReadWrite)?;
+            Ok(())
+        });
+        let rows = run?;
+        restored?;
         Ok(rows)
     }
 
@@ -1407,7 +1456,7 @@ impl Timing {
         for exporter in exporters {
             // The exporter's allocation and its import here are prepared, not copied: the import
             // maps the exporter's bytes while `exported` lives.
-            let (_exported, import) = self.preparing(|| -> Result<_, Stop> {
+            let (_exported, imported) = self.preparing(|| -> Result<_, Stop> {
                 let exported =
                     DeviceAllocation::retainable(background, exporter.device, self.sample, &[])?;
                 let Some(ShareableHandle::Fabric(handle)) = exported.export(background)? else {
@@ -1417,19 +1466,19 @@ impl Timing {
                     ))
                     .into());
                 };
-                let import = PeerMapping::import(
+                let import = Arc::new(PeerMapping::import(
                     background,
                     gpu.device,
                     &ShareableHandle::Fabric(handle),
                     exported.len(),
-                )?;
-                Ok((exported, import))
+                )?);
+                let range = DeviceRange::from(&*import);
+                // SAFETY: the import maps its bytes until its last handle drops, which the lease
+                // shares.
+                let imported = unsafe { Lease::new(Arc::clone(&import), range) };
+                platform::fill_u8(&imported, 0, &own.stream)?.wait()?;
+                Ok((exported, imported))
             })?;
-            let import = Arc::new(import);
-            let range = DeviceRange::from(&*import);
-            // SAFETY: the import maps its bytes until its last handle drops, which the lease
-            // shares.
-            let imported = unsafe { Lease::new(Arc::clone(&import), range) };
             let cost = self.copies(
                 &own.stream,
                 &own.destination.lease(),
