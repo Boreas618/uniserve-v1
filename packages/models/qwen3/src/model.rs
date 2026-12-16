@@ -167,6 +167,7 @@ impl Model for Qwen3 {
 
     fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self> {
         let config: Config = checkpoint.config()?;
+        config.validate()?;
         let dtype = config.dtype;
         let weights = checkpoint.weights(dtype).at("model");
 

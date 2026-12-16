@@ -17,11 +17,11 @@ use crate::fused::ops::{
 use super::super::{expect_contiguous, require_tcgen05_sm10x};
 
 use super::{
-    BUFFER, COMPRESS, EXPERTS, Extents, FOUR, Field, HEAD, HISTOGRAM_COLUMNS, Hyper, HyperWeights,
-    INDEX_HEAD, Launch, MAX_ROWS, QUANTIZED_ROW, RADIX_COLUMNS, RADIX_WIDE_COLUMNS,
-    SELECT_HISTOGRAM, SELECT_PARTITION, SELECT_RADIX, SELECTION, STATE_BYTES, Stage, TOP,
-    block_stride, lamport_bytes, module_of, product, radix_parts, routed_parts, rows_of, run_hyper,
-    shape_of, splits_of,
+    BLOCK_TOPK, BUFFER, COMPRESS, EXPERTS, Extents, FOUR, Field, HEAD, HISTOGRAM_COLUMNS, Hyper,
+    HyperWeights, INDEX_HEAD, INDEX_HEADS, Launch, MAX_ROWS, QUANTIZED_ROW, RADIX_BINS,
+    RADIX_COLUMNS, RADIX_WIDE_COLUMNS, ROPE_PAIRS, SELECT_HISTOGRAM, SELECT_PARTITION,
+    SELECT_RADIX, SELECTION, STATE_BYTES, Stage, TOP, block_stride, lamport_bytes, module_of,
+    product, radix_parts, routed_parts, rows_of, run_hyper, shape_of, splits_of,
 };
 
 /// Incoming hyper-connected residual streams and optional pending block output + combine logits
@@ -144,7 +144,7 @@ impl StepTokens<'_> {
             operator,
             "inverse frequencies",
             self.inv_freq,
-            &[32],
+            &[ROPE_PAIRS],
             DType::F32,
         )
     }
@@ -418,7 +418,7 @@ fn project_and_prepare(
     };
 
     let mut query = Tensor::temporary(&[at.rows, rt.shape.heads, HEAD], DType::Bf16);
-    let mut index_query = Tensor::temporary(&[at.rows, 4, INDEX_HEAD], DType::Bf16);
+    let mut index_query = Tensor::temporary(&[at.rows, INDEX_HEADS, INDEX_HEAD], DType::Bf16);
     let mut key = Tensor::temporary(&[at.rows, 1, HEAD], DType::Bf16);
     let mut value = Tensor::temporary(&[at.rows, 1, HEAD], DType::Bf16);
     // In a verification's chained drafter pass (`token_pages` bound and `ring_override` stated),
@@ -545,7 +545,7 @@ fn launch_attend(
     } else {
         SELECT_PARTITION
     };
-    let top_width = columns.div_ceil(4096) * 512;
+    let top_width = columns.div_ceil(RADIX_BINS) * BLOCK_TOPK;
     let (mut top_scores, mut top_indices) = match select_mode == SELECT_PARTITION {
         true => (
             Tensor::temporary(&[2, at.rows, top_width], DType::F32),

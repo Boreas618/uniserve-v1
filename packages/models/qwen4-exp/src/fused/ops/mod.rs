@@ -13,8 +13,9 @@ pub use prefill_select::{
 };
 pub use sparse_layer::{
     ExpertScales, ExpertScalesArgs, PackDenseTiles, PackDenseTilesArgs, PackStreamGates,
-    PackStreamGatesArgs, SPARSE_DOWN_ROWS, SPARSE_GATE_RANK, SPARSE_HIDDEN, SPARSE_STREAMS,
-    SparseLayer, SparseLayerArgs, SparseLayerAttention, SparseLayerAttentionArgs, SparseShape,
+    PackStreamGatesArgs, SPARSE_DOWN_ROWS, SPARSE_GATE_RANK, SPARSE_HIDDEN, SPARSE_ROTARY_DIM,
+    SPARSE_STREAMS, SparseLayer, SparseLayerArgs, SparseLayerAttention, SparseLayerAttentionArgs,
+    SparseShape,
 };
 
 layers::operator! {

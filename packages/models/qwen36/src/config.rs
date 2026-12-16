@@ -42,6 +42,12 @@ pub struct TextConfig {
     /// query.
     #[serde(default = "gated")]
     pub attn_output_gate: bool,
+    #[serde(default)]
+    pub attention_bias: bool,
+    #[serde(default)]
+    pub mtp_use_dedicated_embeddings: bool,
+    #[serde(default)]
+    pub hidden_act: Option<String>,
     pub rope_parameters: RopeParameters,
 
     #[serde(flatten)]
@@ -66,9 +72,113 @@ fn gated() -> bool {
 }
 
 impl TextConfig {
-    /// Checks that the declared layer types match `num_hidden_layers`.
+    /// Checks that the declared layer types match `num_hidden_layers` and that every structural
+    /// and numerical boundary of the configuration is valid.
     pub fn validate(&self) -> Result<()> {
-        LayerType::validate(&self.layer_types, self.num_hidden_layers)
+        use hlse::Error;
+
+        LayerType::validate(&self.layer_types, self.num_hidden_layers)?;
+        if self.hidden_size == 0
+            || self.num_hidden_layers == 0
+            || self.vocab_size == 0
+            || self.max_position_embeddings == 0
+        {
+            return Err(Error::new(format!(
+                "Qwen3.6 requires positive hidden_size ({}), num_hidden_layers ({}), vocab_size \
+                 ({}), and max_position_embeddings ({})",
+                self.hidden_size,
+                self.num_hidden_layers,
+                self.vocab_size,
+                self.max_position_embeddings
+            )));
+        }
+        if !self.rms_norm_eps.is_finite() || self.rms_norm_eps <= 0.0 {
+            return Err(Error::new(format!(
+                "Qwen3.6 requires finite positive rms_norm_eps, got {}",
+                self.rms_norm_eps
+            )));
+        }
+        if !self.attn_output_gate {
+            return Err(Error::new("Qwen3.6 requires attn_output_gate = true"));
+        }
+        if self.attention_bias {
+            return Err(Error::new("Qwen3.6 does not support attention_bias = true"));
+        }
+        if self.mtp_use_dedicated_embeddings {
+            return Err(Error::new(
+                "Qwen3.6 MTP shares target embeddings (mtp_use_dedicated_embeddings = true is \
+                 unsupported)",
+            ));
+        }
+        if let Some(act) = self.hidden_act.as_deref()
+            && act != "silu"
+        {
+            return Err(Error::new(format!(
+                "Qwen3.6 supports hidden_act = \"silu\", got {act:?}"
+            )));
+        }
+        let attn = self.attention;
+        if attn.num_attention_heads == 0
+            || attn.num_key_value_heads == 0
+            || attn.head_dim == 0
+            || !attn
+                .num_attention_heads
+                .is_multiple_of(attn.num_key_value_heads)
+        {
+            return Err(Error::new(format!(
+                "Qwen3.6 invalid attention geometry: heads={}, kv_heads={}, head_dim={}",
+                attn.num_attention_heads, attn.num_key_value_heads, attn.head_dim
+            )));
+        }
+        let rotary_dim = self.rotary_dim();
+        if !self.rope_parameters.rope_theta.is_finite()
+            || self.rope_parameters.rope_theta <= 0.0
+            || rotary_dim == 0
+            || rotary_dim > attn.head_dim
+            || !rotary_dim.is_multiple_of(2)
+        {
+            return Err(Error::new(format!(
+                "Qwen3.6 invalid rotary parameters: theta={}, rotary_dim={rotary_dim}, \
+                 head_dim={}",
+                self.rope_parameters.rope_theta, attn.head_dim
+            )));
+        }
+        let lin = &self.linear;
+        if lin.linear_num_key_heads == 0
+            || lin.linear_num_value_heads == 0
+            || !lin
+                .linear_num_value_heads
+                .is_multiple_of(lin.linear_num_key_heads)
+            || lin.linear_key_head_dim == 0
+            || lin.linear_value_head_dim == 0
+            || lin.linear_conv_kernel_dim == 0
+        {
+            return Err(Error::new(format!(
+                "Qwen3.6 invalid linear attention geometry: key_heads={}, value_heads={}, \
+                 key_dim={}, value_dim={}, conv_kernel={}",
+                lin.linear_num_key_heads,
+                lin.linear_num_value_heads,
+                lin.linear_key_head_dim,
+                lin.linear_value_head_dim,
+                lin.linear_conv_kernel_dim
+            )));
+        }
+        let moe = self.moe;
+        if moe.routed.num_experts == 0
+            || moe.routed.num_experts_per_tok == 0
+            || moe.routed.num_experts_per_tok > moe.routed.num_experts
+            || moe.routed.moe_intermediate_size == 0
+            || moe.shared_expert_intermediate_size == 0
+        {
+            return Err(Error::new(format!(
+                "Qwen3.6 invalid MoE geometry: experts={}, top_k={}, moe_inter={}, shared_inter={}",
+                moe.routed.num_experts,
+                moe.routed.num_experts_per_tok,
+                moe.routed.moe_intermediate_size,
+                moe.shared_expert_intermediate_size
+            )));
+        }
+        Ok(())
     }
 
     /// Whether decoder layer `layer` uses full attention.
@@ -219,5 +329,25 @@ mod tests {
         assert_eq!(text.moe.shared_expert_intermediate_size, 512);
         assert!(text.mtp.enabled());
         text.mtp.expect_layers("Qwen3.6", 1).unwrap();
+
+        let mut ungated = text.clone();
+        ungated.attn_output_gate = false;
+        assert!(ungated.validate().is_err());
+
+        let mut bad_bias = text.clone();
+        bad_bias.attention_bias = true;
+        assert!(bad_bias.validate().is_err());
+
+        let mut bad_mtp_emb = text.clone();
+        bad_mtp_emb.mtp_use_dedicated_embeddings = true;
+        assert!(bad_mtp_emb.validate().is_err());
+
+        let mut bad_topk = text.clone();
+        bad_topk.moe.routed.num_experts_per_tok = bad_topk.moe.routed.num_experts + 1;
+        assert!(bad_topk.validate().is_err());
+
+        let mut bad_lin = text.clone();
+        bad_lin.linear.linear_conv_kernel_dim = 0;
+        assert!(bad_lin.validate().is_err());
     }
 }

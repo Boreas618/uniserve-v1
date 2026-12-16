@@ -54,9 +54,15 @@ impl HyperConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub struct IndexerConfig {
     pub indexer_n_heads: usize,
+    #[serde(default = "single_index_kv_head")]
+    pub indexer_kv_heads: usize,
     pub indexer_head_dim: usize,
     pub indexer_budget: usize,
     pub indexer_compress_ratio: usize,
+}
+
+fn single_index_kv_head() -> usize {
+    1
 }
 
 impl IndexerConfig {
@@ -78,17 +84,27 @@ impl IndexerConfig {
         self.indexer_compress_ratio
     }
 
-    /// Fused indexed-attention shape pairing `attention` with this indexer and ring `capacity`.
+    /// Fused indexed-attention shape pairing `attention` with this indexer, rotary geometry, and
+    /// ring `capacity`.
     #[must_use]
-    pub const fn shape(self, attention: AttentionConfig, capacity: usize) -> IndexedShape {
+    pub const fn shape(
+        self,
+        attention: AttentionConfig,
+        rotary_dim: usize,
+        mrope_axes: usize,
+        capacity: usize,
+    ) -> IndexedShape {
         IndexedShape {
             heads: attention.num_attention_heads,
             kv_heads: attention.num_key_value_heads,
             head_dim: attention.head_dim,
             index_heads: self.indexer_n_heads,
+            index_kv_heads: self.indexer_kv_heads,
             index_dim: self.indexer_head_dim,
             ratio: self.indexer_compress_ratio,
             budget: self.indexer_budget,
+            rotary_dim,
+            mrope_axes,
             capacity,
         }
     }
@@ -179,6 +195,14 @@ pub struct TextConfig {
     pub layer_types: Vec<LayerType>,
     pub vocab_size: usize,
     pub rms_norm_eps: f32,
+    #[serde(default)]
+    pub tie_word_embeddings: bool,
+    #[serde(default)]
+    pub attention_bias: bool,
+    #[serde(default)]
+    pub mtp_use_dedicated_embeddings: bool,
+    #[serde(default)]
+    pub hidden_act: Option<String>,
     /// The end-of-text token, which stops an n-gram and stands for the ids before a request.
     pub eos_token_id: u32,
 
@@ -209,9 +233,162 @@ pub struct TextConfig {
 }
 
 impl TextConfig {
-    /// Checks that the declared layer types match `num_hidden_layers`.
+    /// Checks that the declared layer types match `num_hidden_layers` and that every structural
+    /// and numerical boundary of the configuration is valid.
     pub fn validate(&self) -> Result<()> {
-        LayerType::validate(&self.layer_types, self.num_hidden_layers)
+        use hlse::Error;
+
+        LayerType::validate(&self.layer_types, self.num_hidden_layers)?;
+        if self.hidden_size == 0 || self.num_hidden_layers == 0 || self.vocab_size == 0 {
+            return Err(Error::new(format!(
+                "Qwen4Exp requires positive hidden_size ({}), num_hidden_layers ({}), and \
+                 vocab_size ({})",
+                self.hidden_size, self.num_hidden_layers, self.vocab_size
+            )));
+        }
+        if !self.rms_norm_eps.is_finite() || self.rms_norm_eps <= 0.0 {
+            return Err(Error::new(format!(
+                "Qwen4Exp requires finite positive rms_norm_eps, got {}",
+                self.rms_norm_eps
+            )));
+        }
+        if self.attention_bias {
+            return Err(Error::new(
+                "Qwen4Exp does not support attention_bias = true",
+            ));
+        }
+        if self.mtp_use_dedicated_embeddings {
+            return Err(Error::new(
+                "Qwen4Exp MTP shares target embeddings (mtp_use_dedicated_embeddings = true is \
+                 unsupported)",
+            ));
+        }
+        if let Some(act) = self.hidden_act.as_deref()
+            && act != "silu"
+        {
+            return Err(Error::new(format!(
+                "Qwen4Exp supports hidden_act = \"silu\", got {act:?}"
+            )));
+        }
+        let attn = self.attention;
+        if attn.num_attention_heads == 0
+            || attn.num_key_value_heads == 0
+            || attn.head_dim == 0
+            || !attn
+                .num_attention_heads
+                .is_multiple_of(attn.num_key_value_heads)
+        {
+            return Err(Error::new(format!(
+                "Qwen4Exp invalid attention geometry: heads={}, kv_heads={}, head_dim={}",
+                attn.num_attention_heads, attn.num_key_value_heads, attn.head_dim
+            )));
+        }
+        let rotary_dim = self.rotary_dim();
+        if !self.rope_parameters.rope_theta.is_finite()
+            || self.rope_parameters.rope_theta <= 0.0
+            || rotary_dim == 0
+            || rotary_dim > attn.head_dim
+            || !rotary_dim.is_multiple_of(2)
+        {
+            return Err(Error::new(format!(
+                "Qwen4Exp invalid rotary parameters: theta={}, rotary_dim={rotary_dim}, \
+                 head_dim={}",
+                self.rope_parameters.rope_theta, attn.head_dim
+            )));
+        }
+        let lin = &self.linear;
+        if lin.linear_num_key_heads == 0
+            || lin.linear_num_value_heads == 0
+            || !lin
+                .linear_num_value_heads
+                .is_multiple_of(lin.linear_num_key_heads)
+            || lin.linear_key_head_dim == 0
+            || lin.linear_value_head_dim == 0
+            || lin.linear_conv_kernel_dim == 0
+        {
+            return Err(Error::new(format!(
+                "Qwen4Exp invalid linear attention geometry: key_heads={}, value_heads={}, \
+                 key_dim={}, value_dim={}, conv_kernel={}",
+                lin.linear_num_key_heads,
+                lin.linear_num_value_heads,
+                lin.linear_key_head_dim,
+                lin.linear_value_head_dim,
+                lin.linear_conv_kernel_dim
+            )));
+        }
+        let moe = self.moe;
+        if moe.routed.num_experts == 0
+            || moe.routed.num_experts_per_tok == 0
+            || moe.routed.num_experts_per_tok > moe.routed.num_experts
+            || moe.routed.moe_intermediate_size == 0
+            || moe.shared_expert_intermediate_size == 0
+        {
+            return Err(Error::new(format!(
+                "Qwen4Exp invalid MoE geometry: experts={}, top_k={}, moe_inter={}, \
+                 shared_inter={}",
+                moe.routed.num_experts,
+                moe.routed.num_experts_per_tok,
+                moe.routed.moe_intermediate_size,
+                moe.shared_expert_intermediate_size
+            )));
+        }
+        if self.hyper.hc_count == 0 || self.hyper.hc_lowrank == 0 {
+            return Err(Error::new(format!(
+                "hyper-connection requires positive hc_count and hc_lowrank, got ({}, {})",
+                self.hyper.hc_count, self.hyper.hc_lowrank
+            )));
+        }
+        if self.indexer.indexer_n_heads == 0 || self.indexer.indexer_head_dim == 0 {
+            return Err(Error::new(format!(
+                "Qwen4Exp indexer requires positive indexer_n_heads ({}) and indexer_head_dim ({})",
+                self.indexer.indexer_n_heads, self.indexer.indexer_head_dim
+            )));
+        }
+        if self.indexer.indexer_kv_heads != 1 {
+            return Err(Error::new(format!(
+                "Qwen4Exp indexer requires indexer_kv_heads = 1, got {}",
+                self.indexer.indexer_kv_heads
+            )));
+        }
+        if self.indexer.indexer_compress_ratio == 0
+            || self.indexer.indexer_budget == 0
+            || !self
+                .indexer
+                .indexer_budget
+                .is_multiple_of(self.indexer.indexer_compress_ratio)
+        {
+            return Err(Error::new(format!(
+                "indexer_budget ({}) must be a positive multiple of indexer_compress_ratio ({})",
+                self.indexer.indexer_budget, self.indexer.indexer_compress_ratio
+            )));
+        }
+        if self.ple.ngram_size == 0
+            || self.ple.ple_conv_kernel_size == 0
+            || self.ple.heads_per_ngram == 0
+            || self.ple.ple_embed_dim == 0
+            || self.ple.split_ngram_parts == 0
+        {
+            return Err(Error::new(format!(
+                "PLE requires positive ngram_size ({}), ple_conv_kernel_size ({}), \
+                 heads_per_ngram ({}), ple_embed_dim ({}), and split_ngram_parts ({})",
+                self.ple.ngram_size,
+                self.ple.ple_conv_kernel_size,
+                self.ple.heads_per_ngram,
+                self.ple.ple_embed_dim,
+                self.ple.split_ngram_parts
+            )));
+        }
+        let mut seen_ple = Vec::with_capacity(self.ple.ple_layer_ids.len());
+        for &id in &self.ple.ple_layer_ids {
+            if id == 0 || id > self.num_hidden_layers || seen_ple.contains(&id) {
+                return Err(Error::new(format!(
+                    "PLE ple_layer_ids entry {id} must be unique in 1..={}",
+                    self.num_hidden_layers
+                )));
+            }
+            seen_ple.push(id);
+        }
+        Ok(())
     }
 
     /// Each decoder layer's `(index, kind, ordinal, ple)`, where `ordinal` counts earlier layers
@@ -486,5 +663,41 @@ mod tests {
             [AxisRange::whole(text.indexer.indexer_head_dim)]
         );
         assert_eq!(ring.shard_of(1).unwrap().slices, [AxisRange::whole(4)]);
+
+        assert!(!text.tie_word_embeddings);
+        assert_eq!(text.indexer.indexer_kv_heads, 1);
+        let shape = text.indexer.shape(
+            text.attention,
+            text.rotary_dim(),
+            text.rope_parameters.mrope_axes(),
+            text.indexer.ring_capacity(),
+        );
+        assert_eq!(shape.rotary_dim, 32);
+        assert_eq!(shape.mrope_axes, 3);
+        assert_eq!(shape.index_kv_heads, 1);
+
+        let mut bad_kv = text.clone();
+        bad_kv.indexer.indexer_kv_heads = 2;
+        assert!(bad_kv.validate().is_err());
+
+        let mut bad_budget = text.clone();
+        bad_budget.indexer.indexer_budget = 1000;
+        assert!(bad_budget.validate().is_err());
+
+        let mut bad_ple = text.clone();
+        bad_ple.ple.ple_layer_ids = vec![0];
+        assert!(bad_ple.validate().is_err());
+
+        let mut dup_ple = text.clone();
+        dup_ple.ple.ple_layer_ids = vec![1, 1];
+        assert!(dup_ple.validate().is_err());
+
+        let mut bad_bias = text.clone();
+        bad_bias.attention_bias = true;
+        assert!(bad_bias.validate().is_err());
+
+        let mut bad_mtp_emb = text.clone();
+        bad_mtp_emb.mtp_use_dedicated_embeddings = true;
+        assert!(bad_mtp_emb.validate().is_err());
     }
 }

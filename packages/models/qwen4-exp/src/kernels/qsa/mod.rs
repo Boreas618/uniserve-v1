@@ -27,8 +27,9 @@ mod layer;
 mod pack;
 
 use crate::fused::ops::{
-    DeltaShape, ExpertScales, PackDenseTiles, PackStreamGates, SPARSE_GATE_RANK, SPARSE_HIDDEN,
-    SPARSE_STREAMS, SparseLayer, SparseLayerAttention, SparseShape,
+    DeltaShape, ExpertScales, PackDenseTiles, PackStreamGates, SPARSE_DOWN_ROWS, SPARSE_GATE_RANK,
+    SPARSE_HIDDEN, SPARSE_ROTARY_DIM, SPARSE_STREAMS, SparseLayer, SparseLayerAttention,
+    SparseShape,
 };
 use hlse::compute::{self, Arg, Grid, Module, Source, Value, collective};
 use hlse::kernel::call;
@@ -87,18 +88,22 @@ const fn lamport_bytes(ranks: usize) -> usize {
 const MAX_ROWS: usize = 256;
 const FOUR: usize = 4;
 
-/// Widths of the layer: a head, an index head, the experts and a route's.
+/// Widths of the layer: a head, index heads, rotary pairs, the experts and a route's.
 const HEAD: usize = 256;
+const INDEX_HEADS: usize = 4;
 const INDEX_HEAD: usize = 128;
+const ROPE_PAIRS: usize = SPARSE_ROTARY_DIM / 2;
 const EXPERTS: usize = 512;
 const TOP: usize = 10;
 /// A row of the routed experts' quantized input: 1280 bytes of E2M1 codes, then 160 E4M3 block
 /// scales (`XQ_ROW`, `kernels/gdn/common.cuh`).
 const QUANTIZED_ROW: usize = SPARSE_HIDDEN / 2 + SPARSE_HIDDEN / 16;
 
-/// The positions a compressed index key stands for, and the width of a token's selection.
+/// The positions a compressed index key stands for, selected groups per token, and the 16-byte
+/// aligned width of a token's selection (`ceil((512 * 4 + 3) / 4) * 4 = 2052`).
 const COMPRESS: usize = 4;
-const SELECTION: usize = 2052;
+const BLOCK_TOPK: usize = 512;
+const SELECTION: usize = (BLOCK_TOPK * COMPRESS + (COMPRESS - 1)).next_multiple_of(4);
 
 /// The selection widths the module's histogram and radix selectors serve (`sparse_layer.cu`).
 const HISTOGRAM_COLUMNS: usize = 20480;
@@ -564,7 +569,7 @@ fn run_hyper(
     // multi-row steps (`5..=256`), overlapping weight preload with `combine_norm_vector_kernel`
     // and eliminating all non-PDL cuBLASLt GEMM barriers.
     let k_splits = hc_k_splits(at.rows, at.multiprocessors);
-    let mut partial = Tensor::temporary(&[at.rows, k_splits * 336], DType::F32);
+    let mut partial = Tensor::temporary(&[at.rows, k_splits * SPARSE_DOWN_ROWS], DType::F32);
     Launch::new(Stage::HyperLow)
         .step(at.rows, at.tokens, at.multiprocessors)
         .read(Field::HcNormed, &out.normed)

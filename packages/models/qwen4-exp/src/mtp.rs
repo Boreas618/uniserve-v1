@@ -111,7 +111,12 @@ impl Mtp {
 
         let layer_weights = mtp.at("layers").at(0);
         let stream_shape = text.hyper.stream_shape(hidden);
-        let attention_shape = text.indexer.shape(text.attention, capacity);
+        let attention_shape = text.indexer.shape(
+            text.attention,
+            text.rotary_dim(),
+            text.rope_parameters.mrope_axes(),
+            capacity,
+        );
         let fused_attention =
             match IndexedAttentionBlock::serves(stream_shape, attention_shape, eps, mesh)? {
                 true => Some(Box::new(IndexedAttentionBlock::new(

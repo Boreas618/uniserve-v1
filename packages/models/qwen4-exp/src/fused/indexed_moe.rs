@@ -20,22 +20,26 @@ use super::common::{
 use super::gated_delta_moe::{ExpertShape, StreamShape};
 use super::ops::{
     ExpertScales, ExpertScalesArgs, PackDenseTiles, PackDenseTilesArgs, PackStreamGates,
-    PackStreamGatesArgs, SPARSE_DOWN_ROWS, SparseLayer, SparseLayerArgs, SparseLayerAttention,
-    SparseLayerAttentionArgs, SparseShape,
+    PackStreamGatesArgs, SPARSE_DOWN_ROWS, SPARSE_ROTARY_DIM, SparseLayer, SparseLayerArgs,
+    SparseLayerAttention, SparseLayerAttentionArgs, SparseShape,
 };
 
 /// The attention block's shape: its query heads, key/value heads and the width of each, the
-/// indexer's heads and the width of each, the positions one compressed index key stands for, the
-/// positions a token selects, and the rows of a request's ring of raw index keys.
+/// indexer's query/key-value heads and the width of each, the positions one compressed index key
+/// stands for, the positions a token selects, the rotary width and M-RoPE axes, and the rows of a
+/// request's ring of raw index keys.
 #[derive(Clone, Copy, Debug)]
 pub struct IndexedShape {
     pub heads: usize,
     pub kv_heads: usize,
     pub head_dim: usize,
     pub index_heads: usize,
+    pub index_kv_heads: usize,
     pub index_dim: usize,
     pub ratio: usize,
     pub budget: usize,
+    pub rotary_dim: usize,
+    pub mrope_axes: usize,
     pub capacity: usize,
 }
 
@@ -82,14 +86,23 @@ impl IndexedAttentionBlock {
         let ranks = mesh.tensor.parts as usize;
         let heads = SparseShape::of_ranks(ranks)
             .is_some_and(|shape| shape.heads * shape.ranks == attention.heads);
-        let index = (attention.index_heads, attention.index_dim, attention.ratio);
+        let index = (
+            attention.index_heads,
+            attention.index_kv_heads,
+            attention.index_dim,
+            attention.ratio,
+        );
+        let ring_lanes = attention.mrope_axes.max(1).next_power_of_two();
         Ok(supports_tcgen05_sm10x()
             && heads
             && serves_streams(streams)
             && (attention.kv_heads, attention.head_dim) == (2, 256)
-            && index == (4, 128, 4)
+            && index == (4, 1, 128, 4)
             && attention.budget == 2048
+            && attention.rotary_dim == SPARSE_ROTARY_DIM
+            && attention.mrope_axes > 0
             && (1..=8).contains(&attention.capacity)
+            && attention.capacity * ring_lanes <= 32
             && serves_eps(eps))
     }
 
@@ -143,7 +156,7 @@ impl IndexedAttentionBlock {
         let query_rows = tensor.range(2 * heads * head_dim);
         let kv = tensor.over(attention.kv_heads)?;
         let kv_rows = kv.range(attention.kv_heads * head_dim);
-        let index_rows = (attention.index_heads + 1) * attention.index_dim;
+        let index_rows = (attention.index_heads + attention.index_kv_heads) * attention.index_dim;
         let projection = Weights::concat(
             &[query_rows.len() + 2 * kv_rows.len() + index_rows, hidden],
             &[

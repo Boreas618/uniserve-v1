@@ -121,6 +121,8 @@ pub struct Attention {
     tensor: Split,
     /// Per-axis M-RoPE half widths (`mrope_section`) for chunk-boundary compressed key rotation.
     mrope_sections: [usize; 4],
+    /// Declared number of `mrope_section` entries (guards `fused_prepare_ok` against truncation).
+    mrope_section_count: usize,
     /// Whether M-RoPE interleaves axes (`!rope_parameters.mrope_section.is_empty()`).
     mrope_interleaved: bool,
     /// Cached SM100+ device capability check for the fused prefill indexer/selector kernels.
@@ -162,16 +164,17 @@ impl Attention {
         let hidden = config.hidden_size;
         let full_q = attn.num_attention_heads * attn.head_dim;
         let full_kv = attn.num_key_value_heads * attn.head_dim;
-        let index_qk_out = (idx.indexer_n_heads + 1) * idx.indexer_head_dim;
+        let index_qk_out = (idx.indexer_n_heads + idx.indexer_kv_heads) * idx.indexer_head_dim;
 
         let mut mrope_sections = [0usize; 4];
+        let mrope_section_count = config.rope_parameters.mrope_section.len();
         for (dst, &src) in mrope_sections
             .iter_mut()
             .zip(config.rope_parameters.mrope_section.iter())
         {
             *dst = src;
         }
-        let mrope_interleaved = !config.rope_parameters.mrope_section.is_empty();
+        let mrope_interleaved = mrope_section_count > 0;
 
         Ok(Self {
             // A head's query rows and its gate's are adjacent, so a rank's rows are its heads'.
@@ -221,6 +224,7 @@ impl Attention {
             scale: (attn.head_dim as f32).powf(-0.5),
             tensor,
             mrope_sections,
+            mrope_section_count,
             mrope_interleaved,
             fused_prefill_capable: supports_capability_at_least(10, 0),
         })
@@ -386,7 +390,8 @@ impl Attention {
             && rotary.inv_freq().dtype() == DType::F32
             && rotary.inv_freq().len() == 32
             && coordinates.dtype() == DType::I32
-            && (1..=4).contains(&axes)
+            && (1..=self.mrope_sections.len()).contains(&axes)
+            && self.mrope_section_count <= self.mrope_sections.len()
             && (!per_token || chained);
         let fused_select_ok = fused_shape_ok && self.block_topk == 512 && self.selection == 2051;
 

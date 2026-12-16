@@ -35,10 +35,11 @@
 
 use layers::operator;
 
-/// The hidden features of a stream, the streams, and the gate's rank.
+/// The hidden features of a stream, the streams, the gate's rank, and the rotary width.
 pub const SPARSE_HIDDEN: usize = 2560;
 pub const SPARSE_STREAMS: usize = 4;
 pub const SPARSE_GATE_RANK: usize = 320;
+pub const SPARSE_ROTARY_DIM: usize = 64;
 
 /// The rows of a hyper-connection's down projection: the gate's 320 rows, the next combine's 4
 /// logit rows, and 12 zero rows.

@@ -252,6 +252,11 @@ impl Model for Qwen4Exp {
             _ => Some(Mtp::open(&text, checkpoint, quantization, mesh, drafts)?),
         };
 
+        let head = match text.tie_word_embeddings {
+            true => weights.at("embed_tokens"),
+            false => checkpoint.weights(dtype).at("lm_head"),
+        };
+
         Ok(Self {
             mtp,
             drafter,
@@ -263,7 +268,7 @@ impl Model for Qwen4Exp {
                 false,
             )?,
             lm_head: Head::vocab_parallel(
-                checkpoint.weights(dtype).at("lm_head"),
+                head,
                 quantization,
                 text.hidden_size,
                 text.vocab_size,

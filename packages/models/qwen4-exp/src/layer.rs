@@ -106,9 +106,12 @@ impl DecoderLayer {
             shared: config.moe.shared_expert_intermediate_size,
         };
         let delta = config.gated_delta(weights.dtype());
-        let attention = config
-            .indexer
-            .shape(config.attention, config.indexer.ring_capacity());
+        let attention = config.indexer.shape(
+            config.attention,
+            config.rotary_dim(),
+            config.rope_parameters.mrope_axes(),
+            config.indexer.ring_capacity(),
+        );
         let serves = !stacked
             && match kind {
                 LayerType::LinearAttention => {

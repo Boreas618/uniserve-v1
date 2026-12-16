@@ -34,10 +34,11 @@ const SOURCE: Source = Source::Cuda {
 
 const INDEX_HEADS: usize = 4;
 const INDEX_DIM: usize = 128;
+const COMPRESS_RATIO: usize = 4;
 const PROJ_COLS: usize = (INDEX_HEADS + 1) * INDEX_DIM;
 const ROPE_PAIRS: usize = 32;
 const BLOCK_TOPK: usize = 512;
-const SELECTION: usize = 2051;
+const SELECTION: usize = BLOCK_TOPK * COMPRESS_RATIO + (COMPRESS_RATIO - 1);
 
 /// Selection column thresholds matching `kernels/prefill_select.cu`.
 const HISTOGRAM_COLUMNS: usize = 20_480;
@@ -483,7 +484,7 @@ impl Kernel<PrefillIndexTopK> for NativePrefillIndexTopK {
 
             let (mode, parts) = plan_select(columns, sub_len, sms);
             let mut scores = Tensor::temporary(&[sub_len, columns], DType::F32);
-            let top_width = columns.div_ceil(4096) * BLOCK_TOPK;
+            let top_width = columns.div_ceil(RADIX_BINS) * BLOCK_TOPK;
             let (mut top_scores, mut top_indices) = match mode == SelectMode::Partition {
                 true => (
                     Tensor::temporary(&[2, sub_len, top_width], DType::F32),
