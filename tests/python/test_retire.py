@@ -30,7 +30,10 @@ claims, slot = sys.argv[1], int(sys.argv[2])
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 fd = os.open(claims, os.O_RDWR | os.O_CREAT, 0o666)
 lock = Flock(fcntl.F_WRLCK, 0, slot * 256, 256, 0)
-fcntl.fcntl(fd, fcntl.F_OFD_SETLK, bytes(lock))
+# Linux `<asm-generic/fcntl.h>` UAPI constant; python-build-standalone may omit
+# `fcntl.F_OFD_SETLK` even on Linux kernels that support OFD locks.
+F_OFD_SETLK = getattr(fcntl, "F_OFD_SETLK", 37)
+fcntl.fcntl(fd, F_OFD_SETLK, bytes(lock))
 name = f"deployment case of user 0, daemon process {os.getpid()}".encode()
 os.pwrite(fd, name.ljust(256, b"\\0"), slot * 256)
 child_code = "import sys; print('ready', flush=True); sys.stdin.read()"
