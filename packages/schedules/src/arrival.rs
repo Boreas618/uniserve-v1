@@ -85,7 +85,7 @@ impl Schedule for Fcfs {
         let count = step.groups().len();
 
         let (running, waiting) = requests.partition(|request| request.group().is_some());
-        let policy = ArrivalPhasePolicy {
+        let mut policy = ArrivalPhasePolicy {
             budget: &budget,
             chunk,
         };
@@ -95,7 +95,7 @@ impl Schedule for Fcfs {
             RoleSplit::shared(count),
             chunk,
             &mut self.phase_turn,
-            &policy,
+            &mut policy,
         );
 
         // Then the admissions, each with its first chunk and out of the step's budget: an

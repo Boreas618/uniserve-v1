@@ -49,5 +49,6 @@ pub use pd_schedule::LatencySplit;
 pub use prefill_share::PrefillShare;
 pub use priority::Priority;
 pub use reclaim::Reclaim;
+pub use roles::RoleOrder;
 pub use shortest_first::ShortestFirst;
 pub use speculation::Speculation;

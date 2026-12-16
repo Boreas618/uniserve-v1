@@ -55,7 +55,7 @@ use hlse::time::{Duration, Instant};
 use crate::checkpoint::{self, checkpoint_state};
 use crate::phase::{self, Cadence, PhasePolicy, PhaseTurn};
 use crate::placement;
-use crate::roles::{self, ContinuationFit, RoleSplit};
+use crate::roles::{self, ContinuationFit, RoleOrder, RoleSplit};
 use crate::survival;
 
 /// The series of each request's time to first token, in seconds.
@@ -88,11 +88,13 @@ pub struct Slo {
     pub initial_prefill_share: f64,
 }
 
-/// Prompts on the first groups, decodes on the others, tuned by TTFT/TPOT latencies.
+/// Prompts on one end of the group list and decodes on the other, tuned by TTFT/TPOT latencies.
 pub struct LatencySplit {
     targets: Slo,
     /// The count of prefill groups the deployment pinned, if any.
     pinned: Option<usize>,
+    /// Static placement order of prefill vs. decode groups (`PrefillFirst` by default).
+    order: RoleOrder,
     /// How many groups prefill. Soft state: `None` until the first queue of two groups or more,
     /// which starts it at half of them.
     prefill: Option<usize>,
@@ -100,6 +102,10 @@ pub struct LatencySplit {
     tuned: Option<Instant>,
     /// Smooth deficit turn tracker for groups holding both running decodes and running prompts.
     phase_turn: PhaseTurn,
+    /// Round-robin tie-breaking cursor across equally hit/loaded prefill groups.
+    prefill_turn: usize,
+    /// Round-robin tie-breaking cursor across equally loaded decode groups.
+    decode_turn: usize,
 }
 
 impl LatencySplit {
@@ -123,18 +129,28 @@ impl LatencySplit {
         Self {
             targets,
             pinned,
+            order: RoleOrder::PrefillFirst,
             prefill: None,
             tuned: None,
             phase_turn: PhaseTurn::decode_first(),
+            prefill_turn: 0,
+            decode_turn: 0,
         }
+    }
+
+    /// Configures whether prefill groups occupy the leading or trailing slice of the group list.
+    pub fn with_order(mut self, order: RoleOrder) -> Self {
+        self.order = order;
+        self
     }
 
     /// Current prefill/decode role partition over `groups`.
     fn roles(&self, groups: usize) -> RoleSplit {
-        match self.pinned.or(self.prefill) {
+        let split = match self.pinned.or(self.prefill) {
             Some(count) => RoleSplit::from_count(groups, count),
             None => RoleSplit::from_share(groups, self.targets.initial_prefill_share),
-        }
+        };
+        split.with_order(self.order)
     }
 
     /// How many of `groups` groups prefill now: zero for zero groups, every group when there is
@@ -197,6 +213,7 @@ struct LatencyPhasePolicy<'a> {
     budget: &'a Budget,
     chunk: NonZeroU32,
     fallback_share: f64,
+    decode_turn: &'a mut usize,
 }
 
 impl PhasePolicy for LatencyPhasePolicy<'_> {
@@ -217,13 +234,34 @@ impl PhasePolicy for LatencyPhasePolicy<'_> {
             LatencySplit::verified(self.targets.keep, request, avail).get()
         })
     }
+
+    fn transfer_target(
+        &mut self,
+        step: &Packing<'_>,
+        roles: RoleSplit,
+        prompt_busy: &[bool],
+    ) -> Option<usize> {
+        let index = roles.transfer_target_from(step, prompt_busy, *self.decode_turn)?;
+        *self.decode_turn = index + 1;
+        Some(index)
+    }
 }
 
 /// The group of `range`, by index among the groups of `step`, a new prompt goes to via the shared
-/// cache-aware placement rule ([`placement::pick_group`]): `None` for an empty range.
-fn prefill_group(step: &Packing<'_>, range: Range<usize>, request: &Request) -> Option<usize> {
+/// cache-aware placement rule ([`placement::pick_group`]), breaking equal-hit/equal-load ties
+/// round-robin starting at `turn`: `None` for an empty range.
+fn prefill_group(
+    step: &Packing<'_>,
+    range: Range<usize>,
+    request: &Request,
+    turn: usize,
+) -> Option<usize> {
+    let count = step.groups().len();
     let candidates: Vec<usize> = range.collect();
-    placement::pick_group(step, request, &candidates, |group| group).map(|(group, _)| group)
+    placement::pick_group(step, request, &candidates, |group| {
+        roles::tie_order(count, turn, group)
+    })
+    .map(|(group, _)| group)
 }
 
 /// Magic tag for [`LatencySplit`] checkpoint snapshots; wire version is derived automatically
@@ -235,6 +273,8 @@ checkpoint_state! {
         prefill: Option<u64>,
         tuned_nanos: Option<u64>,
         phase_turn: PhaseTurn,
+        prefill_turn: u64,
+        decode_turn: u64,
     }
 }
 
@@ -244,6 +284,8 @@ impl hlse::Checkpointable for LatencySplit {
             prefill: self.prefill.map(|count| count as u64),
             tuned_nanos: self.tuned.map(Instant::as_nanos),
             phase_turn: self.phase_turn,
+            prefill_turn: self.prefill_turn as u64,
+            decode_turn: self.decode_turn as u64,
         };
         checkpoint::encode(CHECKPOINT_MAGIC, &payload)
     }
@@ -262,6 +304,12 @@ impl hlse::Checkpointable for LatencySplit {
             }
             None => None,
         };
+        let (Ok(prefill_turn), Ok(decode_turn)) = (
+            usize::try_from(saved.prefill_turn),
+            usize::try_from(saved.decode_turn),
+        ) else {
+            return;
+        };
         let tuned = saved.tuned_nanos.map(Instant::from_nanos);
         self.prefill = prefill;
         // When a static split (`pinned`) replaces another split, reset `tuned` so the very next
@@ -273,6 +321,8 @@ impl hlse::Checkpointable for LatencySplit {
             tuned
         };
         self.phase_turn = saved.phase_turn;
+        self.prefill_turn = prefill_turn;
+        self.decode_turn = decode_turn;
     }
 }
 
@@ -290,11 +340,12 @@ impl Schedule for LatencySplit {
         let roles = self.roles(step.groups().len());
 
         let (running, waiting) = requests.partition(|request| request.group().is_some());
-        let policy = LatencyPhasePolicy {
+        let mut policy = LatencyPhasePolicy {
             targets: self.targets,
             budget: &budget,
             chunk,
             fallback_share: roles.fallback_share(self.targets.initial_prefill_share),
+            decode_turn: &mut self.decode_turn,
         };
         phase::schedule_running(
             running,
@@ -302,19 +353,20 @@ impl Schedule for LatencySplit {
             roles,
             chunk,
             &mut self.phase_turn,
-            &policy,
+            &mut policy,
         );
 
-        // New prompts go to a prefill group via cache-aware placement and waiting continuations
-        // (already-generated migrations) go directly to the least-loaded decode group, first come,
-        // first served. The base admits them in this order until the first whose memory it cannot
-        // place.
+        // New prompts go to a prefill group via cache-aware placement (breaking equal-hit/equal-
+        // load ties round-robin) and waiting continuations (already-generated migrations) go
+        // directly to the least-loaded decode group, first come, first served. The base admits
+        // them in this order until the first whose memory it cannot place.
         roles.admit_waiting(
             waiting,
             &mut step,
             chunk,
             ContinuationFit::AllowEviction,
-            |step, prefills, request, _| prefill_group(step, prefills, request),
+            (&mut self.prefill_turn, &mut self.decode_turn),
+            |step, prefills, request, _, turn| prefill_group(step, prefills, request, turn),
         );
 
         step.finish()
@@ -342,7 +394,13 @@ impl Schedule for LatencySplit {
 /// Registers the schedule with the deployment's targets: `pinned` prefill groups when stated
 /// (a static split), as many as the latencies ask otherwise.
 pub fn register(targets: Slo, pinned: Option<usize>) {
-    register::policy::schedule(LatencySplit::new(targets, pinned));
+    register_with_order(targets, pinned, RoleOrder::PrefillFirst);
+}
+
+/// Registers the schedule with the deployment's targets, optional pinned prefill count, and group
+/// [`RoleOrder`].
+pub fn register_with_order(targets: Slo, pinned: Option<usize>, order: RoleOrder) {
+    register::policy::schedule(LatencySplit::new(targets, pinned).with_order(order));
 }
 
 #[cfg(test)]
@@ -1179,5 +1237,90 @@ mod tests {
             },
             None,
         );
+    }
+
+    #[test]
+    fn dep4_plus_dep4_latency_split_balances_both_units_and_swaps_p0d1_to_d0p1() {
+        use hlse::Checkpointable;
+
+        // 1. P0+D1 (`pinned = Some(4)`, `PrefillFirst`): 4 consecutive single-request routes on
+        //    idle 8-group `DEP4+DEP4` hit all 4 GPUs of Unit 0 (`0..4`) for prefill AND all 4 GPUs
+        //    of Unit 1 (`4..8`) for decode.
+        let mut p0_d1 = LatencySplit::new(TARGETS, Some(4)).with_order(RoleOrder::PrefillFirst);
+        let mut prefills = Vec::new();
+        let mut decodes = Vec::new();
+        for id in 1..=4u64 {
+            let mut base = Base::default();
+            base.record(id, waiting(id, 64));
+            let first = base.pick(&mut p0_d1, &[1 << 20; 8], budget(8192, 256));
+            assert_eq!(first.len(), 1);
+            let p = first[0].0;
+            prefills.push(p);
+
+            *base.record_mut(id) = decoding(id, p);
+            let second = base.pick(&mut p0_d1, &[1 << 20; 8], budget(8192, 256));
+            assert_eq!(second.len(), 1);
+            decodes.push(second[0].0);
+        }
+        assert_eq!(prefills, [0, 1, 2, 3]);
+        assert_eq!(decodes, [4, 5, 6, 7]);
+
+        // 2. Program hot-swap to D0+P1 (`pinned = Some(4)`, `DecodeFirst`) preserving soft state:
+        //    active decodes on Unit 1 (`4..8`) migrate evenly across Unit 0 (`0..4`), in-flight
+        //    prompts on Unit 0 stay resident on Unit 0, and new prompts route evenly across Unit 1.
+        let snap = p0_d1.save();
+        let mut d0_p1 = LatencySplit::new(TARGETS, Some(4)).with_order(RoleOrder::DecodeFirst);
+        d0_p1.restore(snap);
+
+        let mut base = Base::default();
+        for i in 0..4u64 {
+            base.record(10 + i, decoding(10 + i, (4 + i) as usize));
+        }
+        base.record(
+            30,
+            Record {
+                arrived_at: 1,
+                emitted_at: 1,
+                pending: 512,
+                generated: 0,
+                group: Some(0),
+                ..Record::default()
+            },
+        );
+        let work = base.pick(&mut d0_p1, &[1 << 20; 8], budget(8192, 256));
+        let mut migrated: Vec<usize> = work
+            .iter()
+            .filter(|&&(_, id, _)| (10..14).contains(&id))
+            .map(|&(g, _, _)| g)
+            .collect();
+        migrated.sort_unstable();
+        assert_eq!(
+            migrated,
+            [0, 1, 2, 3],
+            "D0+P1 swap must migrate Unit 1 decodes evenly across Unit 0 (0..4), got {work:?}"
+        );
+        assert!(
+            work.contains(&(0, 30, 512)),
+            "in-flight prompt on Unit 0 must stay resident on group 0"
+        );
+
+        // Fresh prompts under D0+P1 rotate evenly across Unit 1 (`4..8`) and hand off to Unit 0
+        // (`0..4`).
+        let mut p1_slots = Vec::new();
+        let mut d0_slots = Vec::new();
+        for id in 40..44u64 {
+            let mut single = Base::default();
+            single.record(id, waiting(id, 64));
+            let first = single.pick(&mut d0_p1, &[1 << 20; 8], budget(8192, 256));
+            let p = first[0].0;
+            p1_slots.push(p);
+            *single.record_mut(id) = decoding(id, p);
+            let second = single.pick(&mut d0_p1, &[1 << 20; 8], budget(8192, 256));
+            d0_slots.push(second[0].0);
+        }
+        p1_slots.sort_unstable();
+        d0_slots.sort_unstable();
+        assert_eq!(p1_slots, [4, 5, 6, 7]);
+        assert_eq!(d0_slots, [0, 1, 2, 3]);
     }
 }

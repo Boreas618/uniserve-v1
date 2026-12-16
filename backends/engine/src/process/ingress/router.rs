@@ -2021,4 +2021,124 @@ mod tests {
             "4 sequential held migrations over 2 empty decode slots must split 2/2, got {results:?}"
         );
     }
+
+    /// Behavioral test for multi-host `DEP4 + DEP4` (`2` replicas × `4` schedulers = `8` slots):
+    /// 1. `CacheMirror` tracks prefix hits independently across `(0, 0..4)` and `(1, 0..4)`;
+    /// 2. `Router::route` with disaggregated `pd-schedule` routes concurrent equal-load arrivals
+    ///    evenly across all 4 prefill schedulers of Unit 0 (`(0, 0..4)`) AND all 4 decode
+    ///    schedulers of Unit 1 (`(1, 0..4)`) with zero single-GPU hot-spotting;
+    /// 3. `RouterCore::route_held_batch` spreads 8 active migrations from Unit 0 evenly `2/2/2/2`
+    ///    across Unit 1's 4 decode schedulers.
+    #[test]
+    fn dep4_plus_dep4_eight_slots_balance_prefill_decode_and_held_migrations_across_both_units() {
+        let mut router = Router::default();
+        let config = testkit::serving::launch().engine_config;
+        let pd = deployment_package("../../tests/deployments/pd-schedule");
+        let packages = (&*config.builtins, Some(&pd));
+
+        let eight: Vec<Slot> = (0..2u32)
+            .flat_map(|replica| {
+                (0..4u32).map(move |scheduler| Slot {
+                    key: (replica, scheduler),
+                    running: 0,
+                    free: Some(1 << 20),
+                })
+            })
+            .collect();
+
+        // 1. Cold equal-load burst of 8 requests: must touch all 4 prefill schedulers `(0, 0..4)`
+        //    and all 4 decode schedulers `(1, 0..4)` twice each (zero single-GPU piling).
+        let mut prefill_counts = [0usize; 4];
+        let mut decode_counts = [0usize; 4];
+        for id in 1..=8u64 {
+            let (prefill, decode) = router
+                .route(&config, packages, &request(id, 64), &eight, Some(id))
+                .expect("8-slot DEP4+DEP4 route");
+            assert!(
+                prefill < 4,
+                "prefill must land on Unit 0 (0..4), got {prefill}"
+            );
+            assert!(
+                (4..8).contains(&decode),
+                "decode must land on Unit 1 (4..8), got {decode}"
+            );
+            prefill_counts[prefill] += 1;
+            decode_counts[decode - 4] += 1;
+        }
+        assert_eq!(
+            prefill_counts,
+            [2, 2, 2, 2],
+            "8 cold requests must spread evenly across Unit 0's 4 prefill GPUs"
+        );
+        assert_eq!(
+            decode_counts,
+            [2, 2, 2, 2],
+            "8 cold requests must spread evenly across Unit 1's 4 decode GPUs"
+        );
+
+        // 2. CacheMirror prefix hit on `(0, 3)` overrides round-robin among prefill slots while
+        //    still handing off decode to Unit 1 `(1, 0..4)`.
+        let scope = test_scope(23, 16);
+        let cached_req = request(99, 64);
+        let keys = PromptCacheKeys::compute(&scope, &cached_req.prompt_token_ids, None, 0)
+            .expect("prompt keys")
+            .all_prefixes();
+        sync_slot(
+            &router,
+            0,
+            3,
+            &scope,
+            true,
+            keys.iter()
+                .map(|&k| (k, storage::key::CACHE_TIER_DEVICE))
+                .collect(),
+        );
+        let (hit_p, hit_d) = router
+            .route(&config, packages, &cached_req, &eight, Some(99))
+            .expect("cache-hit route");
+        assert_eq!(hit_p, 3, "prefix hit on (0, 3) must select slot 3");
+        assert!(
+            (4..8).contains(&hit_d),
+            "decode must still target Unit 1 (4..8), got {hit_d}"
+        );
+
+        // 3. Batch re-evaluation of 8 active decodes held across Unit 0 (`0..4`) spreads 2/2/2/2
+        //    across Unit 1 (`4..8`).
+        let held_slots: Vec<Slot> = eight
+            .iter()
+            .enumerate()
+            .map(|(i, s)| Slot {
+                running: if i < 4 { 2 } else { 0 },
+                ..*s
+            })
+            .collect();
+        let items: Vec<wire::HeldRouteItem> = (0..8u64)
+            .map(|i| wire::HeldRouteItem {
+                request_id: 200 + i,
+                priority: 0,
+                prompt_len: 32,
+                generated_len: 4,
+                isolation_key: None,
+                extras: HashMap::new(),
+                held: (i % 4) as u32,
+            })
+            .collect();
+        let migrated = router
+            .core
+            .route_held_batch(&config, packages, &held_slots, &items);
+        let mut unit1_counts = [0usize; 4];
+        for dest in &migrated {
+            let slot = dest.expect("migrated destination");
+            assert!(
+                (4..8).contains(&slot),
+                "migrated decode must land in Unit 1 (4..8), got {slot}"
+            );
+            unit1_counts[slot - 4] += 1;
+        }
+        assert_eq!(
+            unit1_counts,
+            [2, 2, 2, 2],
+            "8 held migrations off Unit 0 must split 2/2/2/2 across Unit 1, got {migrated:?}"
+        );
+    }
 }

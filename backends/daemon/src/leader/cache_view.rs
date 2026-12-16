@@ -655,4 +655,98 @@ mod tests {
         assert_eq!(snap.slots[0].replica, 0);
         assert_eq!(snap.slots[0].entries[0].key_prefix, 999);
     }
+
+    #[test]
+    fn multi_replica_multi_scheduler_2x4_slots_track_confirmed_and_expected_independently() {
+        let view = CacheView::default();
+        let sc = scope(9, 16);
+
+        // Two 4-scheduler replicas (e.g. DEP4 + DEP4): slots `(0, 0..4)` and `(1, 0..4)`.
+        for replica in 0..2u32 {
+            for scheduler in 0..4u32 {
+                init_slot(&view, replica, scheduler, &sc);
+            }
+        }
+
+        let prompt_a: Vec<u32> = (0..32).collect();
+        let prompt_b: Vec<u32> = (100..132).collect();
+        let keys_a = PromptCacheKeys::compute(&sc, &prompt_a, None, 0)
+            .expect("keys_a")
+            .all_prefixes();
+        let keys_b = PromptCacheKeys::compute(&sc, &prompt_b, None, 0)
+            .expect("keys_b")
+            .all_prefixes();
+
+        // Register expected prefixes on `(0, 2)` and `(1, 3)` independently.
+        let exp_a = view
+            .expect_request(RequestId(1), (0, 2), &prompt_a, None, 0, false)
+            .expect("expected on (0,2)");
+        assert_eq!((exp_a.slots[0].replica, exp_a.slots[0].scheduler), (0, 2));
+
+        let exp_b = view
+            .expect_request(RequestId(2), (1, 3), &prompt_b, None, 0, false)
+            .expect("expected on (1,3)");
+        assert_eq!((exp_b.slots[0].replica, exp_b.slots[0].scheduler), (1, 3));
+
+        // Confirm `(0, 2)` on device tier; `(1, 3)` remains expected without interference.
+        let confirmed = view
+            .apply_delta(
+                0,
+                wire::CacheDelta {
+                    scheduler: 2,
+                    reset: false,
+                    scope: None,
+                    entries: keys_a
+                        .iter()
+                        .map(|&key_prefix| wire::CacheEntry {
+                            key_prefix,
+                            tiers: u32::from(CACHE_TIER_DEVICE),
+                        })
+                        .collect(),
+                },
+            )
+            .expect("confirm (0,2)");
+        assert_eq!(
+            (confirmed.slots[0].replica, confirmed.slots[0].scheduler),
+            (0, 2)
+        );
+        assert!(
+            confirmed.slots[0]
+                .entries
+                .iter()
+                .all(|e| e.tiers == u32::from(CACHE_TIER_DEVICE))
+        );
+
+        let snap = view.full_snapshot(true);
+        assert_eq!(snap.slots.len(), 8);
+        assert_eq!(snap.reporting, Some(true));
+        let slot_1_3 = snap
+            .slots
+            .iter()
+            .find(|s| (s.replica, s.scheduler) == (1, 3))
+            .expect("slot (1,3) present");
+        assert_eq!(slot_1_3.entries.len(), keys_b.len());
+        assert!(
+            slot_1_3
+                .entries
+                .iter()
+                .all(|e| e.tiers == u32::from(CACHE_TIER_EXPECTED))
+        );
+
+        // Clearing request 2 releases only `(1, 3)` expected entries; `(0, 2)` confirmed stays.
+        let cleared = view
+            .clear_request(RequestId(2))
+            .expect("clear expected on (1,3)");
+        assert_eq!(
+            (cleared.slots[0].replica, cleared.slots[0].scheduler),
+            (1, 3)
+        );
+        let snap_after = view.full_snapshot(true);
+        let slot_0_2 = snap_after
+            .slots
+            .iter()
+            .find(|s| (s.replica, s.scheduler) == (0, 2))
+            .expect("slot (0,2) present");
+        assert_eq!(slot_0_2.entries.len(), keys_a.len());
+    }
 }

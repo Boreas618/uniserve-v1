@@ -458,6 +458,7 @@ impl Wal {
         };
         let mut guard = lock_entry(&entry);
         guard.decode = None;
+        guard.cancel_active_follow();
         if let (Some(placement), Some(Request::Generation(generation))) =
             (&guard.placement, &guard.request)
         {

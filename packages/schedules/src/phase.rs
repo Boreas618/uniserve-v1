@@ -289,7 +289,7 @@ pub(crate) trait PhasePolicy {
     /// Selects the decode group in `roles` receiving a decode transferring off a prefill group,
     /// avoiding groups marked `true` in `prompt_busy` (defaults to [`RoleSplit::transfer_target`]).
     fn transfer_target(
-        &self,
+        &mut self,
         step: &Packing<'_>,
         roles: RoleSplit,
         prompt_busy: &[bool],
@@ -315,7 +315,7 @@ pub(crate) fn schedule_running<'s, P: PhasePolicy>(
     roles: RoleSplit,
     chunk: NonZeroU32,
     turn: &mut PhaseTurn,
-    policy: &P,
+    policy: &mut P,
 ) {
     let count = step.groups().len();
     if count == 0 {
@@ -826,7 +826,7 @@ mod tests {
             }
 
             fn transfer_target(
-                &self,
+                &mut self,
                 _step: &Packing<'_>,
                 _roles: RoleSplit,
                 _prompt_busy: &[bool],

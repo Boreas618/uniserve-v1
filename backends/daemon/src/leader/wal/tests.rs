@@ -5183,3 +5183,145 @@ async fn wal_termination_aborts_in_flight_migration_without_submitting_to_live_e
     assert_eq!(trigger.await.unwrap().len(), 1);
     assert_eq!(wal.active_count(), 0);
 }
+
+/// Regression for multi-replica multi-scheduler (`2 × 4` DEP4+DEP4) TOCTOU program swap:
+/// `Wal::clear_decode_and_snapshot_entry` must cancel any armed `active_follow` targeting the
+/// pre-swap `(replica, scheduler)` decode slot so a role flip (`P0+D1 -> D0+P1`) racing with
+/// submission leaves zero orphaned streaming follows on the flipped unit.
+#[tokio::test]
+async fn clear_decode_and_snapshot_entry_cancels_active_follow_on_2x4_slot() {
+    use std::os::unix::net::UnixStream;
+
+    use proto::request::wire::{from_engine, to_engine};
+    use service::Connection;
+
+    let supervision = crate::test_support::Supervision::serve(|_| Ok(()));
+
+    let (p_daemon, p_engine) = UnixStream::pair().unwrap();
+    let mut prefill_conn = Connection::new(p_engine).unwrap();
+    let prefill_client = Arc::new(
+        crate::engine::client::EngineClient::new(
+            Connection::new(p_daemon.try_clone().unwrap()).unwrap(),
+            Connection::new(p_daemon).unwrap(),
+            1,
+            crate::test_support::engine_info(),
+            crate::engine::client::EngineState::Serving,
+            Box::new(|_| {}),
+            crate::engine::client::EngineProcess {
+                engine: 1,
+                processes: crate::engine::ProcessSocket::new(
+                    supervision.endpoint.clone(),
+                    "test".to_owned(),
+                ),
+                control: None,
+            },
+        )
+        .unwrap(),
+    );
+    let prefill_thread = std::thread::spawn(move || {
+        while let Ok(msg) = prefill_conn.recv_next::<wire::ToEngine>() {
+            if let Some(to_engine::Kind::Submit(sub)) = msg.kind {
+                let req_id = sub.requests[0].id;
+                let _ = prefill_conn.deliver(&wire::FromEngine {
+                    kind: Some(from_engine::Kind::Accepted(wire::Accepted {
+                        request: req_id,
+                        scheduler: 3,
+                        engine_request: 700,
+                        session: Some(11),
+                        owner: Some(42),
+                        endpoint: Some("10.0.0.10:9000".to_owned()),
+                    })),
+                });
+            }
+        }
+    });
+
+    let (d_daemon, d_engine) = UnixStream::pair().unwrap();
+    let mut decode_conn = Connection::new(d_engine).unwrap();
+    let decode_client = Arc::new(
+        crate::engine::client::EngineClient::new(
+            Connection::new(d_daemon.try_clone().unwrap()).unwrap(),
+            Connection::new(d_daemon).unwrap(),
+            1,
+            crate::test_support::engine_info(),
+            crate::engine::client::EngineState::Serving,
+            Box::new(|_| {}),
+            crate::engine::client::EngineProcess {
+                engine: 2,
+                processes: crate::engine::ProcessSocket::new(
+                    supervision.endpoint.clone(),
+                    "test".to_owned(),
+                ),
+                control: None,
+            },
+        )
+        .unwrap(),
+    );
+    let (follow_tx, follow_rx) = std::sync::mpsc::channel();
+    let (cancel_tx, cancel_rx) = std::sync::mpsc::channel();
+    let decode_thread = std::thread::spawn(move || {
+        while let Ok(msg) = decode_conn.recv_next::<wire::ToEngine>() {
+            match msg.kind {
+                Some(to_engine::Kind::Follow(f)) => {
+                    let _ = follow_tx.send(f);
+                }
+                Some(to_engine::Kind::CancelFollow(c)) => {
+                    let _ = cancel_tx.send(c);
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let p_hold = Arc::new(AdmissionGate::new());
+    p_hold.set_target(GateTarget::Engine(Arc::clone(&prefill_client)));
+    let d_hold = Arc::new(AdmissionGate::new());
+    d_hold.set_target(GateTarget::Engine(Arc::clone(&decode_client)));
+
+    let wal = Arc::new(Wal::new());
+    let replay = Arc::new(ReplayBuffer::default());
+    let migrator = Migrator::new(p_hold, 2, None).with_wal_and_replay(Arc::clone(&wal), replay, 0);
+
+    // Submit onto replica 0 scheduler 3 with decode target replica 1 scheduler 2.
+    let (events, accepted_scheduler) = migrator
+        .submit(
+            Request::Generation(Box::new(request(16))),
+            Some(3),
+            Some(Next {
+                hold: d_hold,
+                replica: 1,
+                scheduler: 2,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(accepted_scheduler, Some(3));
+
+    let follow = follow_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("decode replica 1 must receive Follow for scheduler 2");
+    assert_eq!(follow.scheduler, Some(2));
+    assert_eq!(follow.session, 11);
+    assert_eq!(follow.owner, 42);
+
+    // A TOCTOU program swap clears the single entry's decode target and must cancel the armed
+    // streaming follow on replica 1 scheduler 2 immediately.
+    let item = wal
+        .clear_decode_and_snapshot_entry(events.wal_id)
+        .expect("active WAL entry must be snapshotted");
+    assert_eq!(item.placement.scheduler, Some(3));
+
+    let cancel = cancel_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("clear_decode_and_snapshot_entry must cancel active_follow");
+    assert_eq!(cancel.scheduler, Some(2));
+    assert_eq!(cancel.session, 11);
+    assert_eq!(cancel.owner, 42);
+    assert_eq!(cancel.endpoint.as_deref(), Some("10.0.0.10:9000"));
+
+    drop(events);
+    prefill_client.detach();
+    decode_client.detach();
+    let _ = prefill_thread.join();
+    let _ = decode_thread.join();
+}

@@ -68,17 +68,45 @@ pub(crate) enum ContinuationFit {
     AllowEviction,
 }
 
-/// Partition of `0..groups` into prefill groups (`0..prefill`) and decode groups.
+/// Placement order of prefill and decode groups under disaggregated scheduling.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RoleOrder {
+    /// Leading `prefill` groups serve prompts (`0..prefill`); trailing groups serve decodes
+    /// (`prefill..groups`).
+    #[default]
+    PrefillFirst,
+    /// Leading `groups - prefill` groups serve decodes (`0..groups - prefill`); trailing `prefill`
+    /// groups serve prompts (`groups - prefill..groups`).
+    DecodeFirst,
+}
+
+/// Cyclic tie-breaking rank for `group` among `groups` groups starting at `turn`.
+///
+/// Returns `group` when `turn == 0` so initial/single-step tie order matches lowest index, and
+/// rotates evenly across equally loaded candidates as `turn` advances after each placement.
+pub(crate) const fn tie_order(groups: usize, turn: usize, group: usize) -> usize {
+    if groups == 0 {
+        0
+    } else {
+        (group + groups - (turn % groups)) % groups
+    }
+}
+
+/// Partition of `0..groups` into prefill groups and decode groups according to [`RoleOrder`].
 ///
 /// - When `groups < 2` or constructed via [`RoleSplit::shared`], `prefill == groups` so every
 ///   group computes both phases (`prefills() == 0..groups`, `decoders() == 0..groups`) and no
 ///   request migrates across groups.
-/// - When `groups >= 2` and disaggregated (`1 <= prefill < groups`), `0..prefill` prefill and
-///   `prefill..groups` decode; decoding requests still held on `0..prefill` migrate to a decoder.
+/// - When `groups >= 2` and disaggregated (`1 <= prefill < groups`), [`RoleOrder::PrefillFirst`]
+///   assigns `0..prefill` to prefill and `prefill..groups` to decode, while
+///   [`RoleOrder::DecodeFirst`] assigns `0..(groups - prefill)` to decode and
+///   `(groups - prefill)..groups` to prefill. Decoding requests still held on a prefill group
+///   migrate to a decoder in both orientations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RoleSplit {
     groups: usize,
     prefill: usize,
+    order: RoleOrder,
 }
 
 impl RoleSplit {
@@ -88,6 +116,7 @@ impl RoleSplit {
         Self {
             groups,
             prefill: groups,
+            order: RoleOrder::PrefillFirst,
         }
     }
 
@@ -99,7 +128,11 @@ impl RoleSplit {
         } else {
             prefill.clamp(1, groups - 1)
         };
-        Self { groups, prefill }
+        Self {
+            groups,
+            prefill,
+            order: RoleOrder::PrefillFirst,
+        }
     }
 
     /// Disaggregates `groups` by rounding `groups * prefill_share` into `[1, groups - 1]` when
@@ -112,6 +145,12 @@ impl RoleSplit {
         Self::from_count(groups, prefill)
     }
 
+    /// Applies `order` to this role split (no-op when every group is shared).
+    pub(crate) const fn with_order(mut self, order: RoleOrder) -> Self {
+        self.order = order;
+        self
+    }
+
     /// Number of groups assigned to prefill (`0` for zero groups, `1` for one group, otherwise
     /// within `[1, groups - 1]` when disaggregated or `groups` when shared).
     pub(crate) const fn prefill_count(self) -> usize {
@@ -120,7 +159,14 @@ impl RoleSplit {
 
     /// Index range of groups accepting new prompts.
     pub(crate) const fn prefills(self) -> Range<usize> {
-        0..self.prefill
+        if self.prefill == self.groups {
+            0..self.groups
+        } else {
+            match self.order {
+                RoleOrder::PrefillFirst => 0..self.prefill,
+                RoleOrder::DecodeFirst => (self.groups - self.prefill)..self.groups,
+            }
+        }
     }
 
     /// Index range of groups executing decodes (all groups when shared or single-group).
@@ -128,7 +174,10 @@ impl RoleSplit {
         if self.prefill == self.groups {
             0..self.groups
         } else {
-            self.prefill..self.groups
+            match self.order {
+                RoleOrder::PrefillFirst => self.prefill..self.groups,
+                RoleOrder::DecodeFirst => 0..(self.groups - self.prefill),
+            }
         }
     }
 
@@ -140,10 +189,24 @@ impl RoleSplit {
     /// Owning role of `group` under this split (`Role::Prefill` for prefill groups or when
     /// `groups < 2`, `Role::Decode` for dedicated decode groups).
     pub(crate) const fn owner(self, group: usize) -> Role {
-        if self.groups < 2 || group < self.prefill {
-            Role::Prefill
-        } else {
-            Role::Decode
+        if self.groups < 2 || self.prefill == self.groups {
+            return Role::Prefill;
+        }
+        match self.order {
+            RoleOrder::PrefillFirst => {
+                if group < self.prefill {
+                    Role::Prefill
+                } else {
+                    Role::Decode
+                }
+            }
+            RoleOrder::DecodeFirst => {
+                if group < self.groups - self.prefill {
+                    Role::Decode
+                } else {
+                    Role::Prefill
+                }
+            }
         }
     }
 
@@ -168,38 +231,87 @@ impl RoleSplit {
     /// groups marked `true` in `prompt_busy` (mixed groups executing a prompt turn in the current
     /// step). Prefers least request load, then most free KV positions, then lowest group index.
     pub(crate) fn transfer_target(self, step: &Packing<'_>, prompt_busy: &[bool]) -> Option<usize> {
+        self.transfer_target_from(step, prompt_busy, 0)
+    }
+
+    /// Selects the decode group receiving a running decode migrating off a prefill group, breaking
+    /// equal-load / equal-free ties round-robin starting at `turn`.
+    pub(crate) fn transfer_target_from(
+        self,
+        step: &Packing<'_>,
+        prompt_busy: &[bool],
+        turn: usize,
+    ) -> Option<usize> {
         self.decoders()
             .filter(|&group| !prompt_busy[group])
-            .min_by_key(|&group| (step.load(group), Reverse(step.free(group)), group))
+            .min_by_key(|&group| {
+                (
+                    step.load(group),
+                    Reverse(step.free(group)),
+                    tie_order(self.groups, turn, group),
+                )
+            })
     }
 
     /// Selects the least-loaded decode group with at least `min_free` free KV positions, breaking
-    /// equal-load ties by most free positions and then lowest group index.
-    pub(crate) fn decode_target(self, step: &Packing<'_>, min_free: u32) -> Option<usize> {
+    /// equal-load / equal-free ties round-robin starting at `turn`.
+    pub(crate) fn decode_target_from(
+        self,
+        step: &Packing<'_>,
+        min_free: u32,
+        turn: usize,
+    ) -> Option<usize> {
         self.decoders()
             .filter(|&group| step.free(group) >= min_free)
-            .min_by_key(|&group| (step.load(group), Reverse(step.free(group)), group))
+            .min_by_key(|&group| {
+                (
+                    step.load(group),
+                    Reverse(step.free(group)),
+                    tie_order(self.groups, turn, group),
+                )
+            })
+    }
+
+    /// Selects the group in `range` with the most free KV positions (worst fit) that holds
+    /// `positions`, breaking equal-free ties round-robin starting at `turn`.
+    pub(crate) fn worst_fit_from(
+        self,
+        step: &Packing<'_>,
+        range: Range<usize>,
+        positions: u32,
+        turn: usize,
+    ) -> Option<usize> {
+        let index = range.max_by_key(|&group| {
+            (
+                step.free(group),
+                Reverse(tie_order(self.groups, turn, group)),
+            )
+        })?;
+        (positions <= step.free(index)).then_some(index)
     }
 
     /// Admits waiting requests in arrival order according to their [`Role`]:
     ///
     /// - Waiting continuations (`Role::Decode`, e.g. epoch migrations) admit directly onto the
-    ///   least-loaded decode group selected under `fit` and charge `1` token of the step budget
-    ///   (admission transfers context without computing a full prompt step).
+    ///   least-loaded decode group selected under `fit` (breaking ties round-robin via
+    ///   `decode_turn`) and charge `1` token of the step budget (admission transfers context
+    ///   without computing a full prompt step).
     /// - New prompts (`Role::Prefill`) select a group from `self.prefills()` via `pick_prefill`
-    ///   and charge up to `chunk` tokens of the step budget.
+    ///   (receiving the current `prefill_turn`) and charge up to `chunk` tokens of the step budget.
     ///
     /// Admission stops at the first request whose role target returns `None` or once the step's
-    /// token or request budget is exhausted, preserving FIFO head-of-line fairness.
+    /// token or request budget is exhausted, preserving FIFO head-of-line fairness. Each role's
+    /// round-robin turn advances strictly when an admission onto that role succeeds.
     pub(crate) fn admit_waiting<'s, F>(
         self,
         waiting: Candidates<'s, Request>,
         step: &mut Packing<'s>,
         chunk: NonZeroU32,
         fit: ContinuationFit,
+        (prefill_turn, decode_turn): (&mut usize, &mut usize),
         mut pick_prefill: F,
     ) where
-        F: FnMut(&Packing<'s>, Range<usize>, &Request, NonZeroU32) -> Option<usize>,
+        F: FnMut(&Packing<'s>, Range<usize>, &Request, NonZeroU32, usize) -> Option<usize>,
     {
         let prefills = self.prefills();
         for (pick, request) in waiting.split() {
@@ -209,27 +321,33 @@ impl RoleSplit {
             if step.room().is_none() {
                 break;
             }
-            let (index, wanted) = match Role::of(&request) {
+            let (index, wanted, is_decode) = match Role::of(&request) {
                 Role::Decode => {
                     let min_free = match fit {
                         ContinuationFit::RequireFree => pending.get(),
                         ContinuationFit::AllowEviction => 0,
                     };
-                    let Some(index) = self.decode_target(step, min_free) else {
+                    let Some(index) = self.decode_target_from(step, min_free, *decode_turn) else {
                         break;
                     };
-                    (index, 1)
+                    (index, 1, true)
                 }
                 Role::Prefill => {
-                    let Some(index) = pick_prefill(step, prefills.clone(), &request, pending)
+                    let Some(index) =
+                        pick_prefill(step, prefills.clone(), &request, pending, *prefill_turn)
                     else {
                         break;
                     };
-                    (index, pending.min(chunk).get())
+                    (index, pending.min(chunk).get(), false)
                 }
             };
             if step.admit(index, pick, wanted, pending.get()).is_none() {
                 break;
+            }
+            if is_decode {
+                *decode_turn = index + 1;
+            } else {
+                *prefill_turn = index + 1;
             }
         }
     }
@@ -383,12 +501,15 @@ mod tests {
             ) -> Vec<Batch<'s>> {
                 let mut step = Packing::new(groups, &budget);
                 let roles = RoleSplit::from_count(step.groups().len(), 1);
+                let mut prefill_turn = 0;
+                let mut decode_turn = 0;
                 roles.admit_waiting(
                     requests,
                     &mut step,
                     NonZeroU32::new(256).unwrap(),
                     self.fit,
-                    |_, prefills, _, _| (!prefills.is_empty()).then_some(prefills.start),
+                    (&mut prefill_turn, &mut decode_turn),
+                    |_, prefills, _, _, _| (!prefills.is_empty()).then_some(prefills.start),
                 );
                 step.finish()
             }
@@ -449,5 +570,45 @@ mod tests {
     #[should_panic(expected = "test share")]
     fn assert_share_rejects_invalid_values() {
         assert_share("test share", 1.5);
+    }
+
+    #[test]
+    fn decode_first_order_swaps_unit_ranges_and_migration_ownership() {
+        // 8 groups = two 4-GPU units: Unit 0 (`0..4`) and Unit 1 (`4..8`).
+        let p0_d1 = RoleSplit::from_count(8, 4).with_order(RoleOrder::PrefillFirst);
+        assert_eq!(p0_d1.prefills(), 0..4);
+        assert_eq!(p0_d1.decoders(), 4..8);
+        for g in 0..4 {
+            assert_eq!(p0_d1.owner(g), Role::Prefill);
+            assert!(!p0_d1.is_decoder(g));
+            assert!(p0_d1.migrates(g, Role::Decode));
+            assert!(!p0_d1.migrates(g, Role::Prefill));
+        }
+        for g in 4..8 {
+            assert_eq!(p0_d1.owner(g), Role::Decode);
+            assert!(p0_d1.is_decoder(g));
+            assert!(!p0_d1.migrates(g, Role::Decode));
+        }
+
+        let d0_p1 = RoleSplit::from_count(8, 4).with_order(RoleOrder::DecodeFirst);
+        assert_eq!(d0_p1.decoders(), 0..4);
+        assert_eq!(d0_p1.prefills(), 4..8);
+        for g in 0..4 {
+            assert_eq!(d0_p1.owner(g), Role::Decode);
+            assert!(d0_p1.is_decoder(g));
+            assert!(!d0_p1.migrates(g, Role::Decode));
+        }
+        for g in 4..8 {
+            assert_eq!(d0_p1.owner(g), Role::Prefill);
+            assert!(!d0_p1.is_decoder(g));
+            assert!(d0_p1.migrates(g, Role::Decode));
+            assert!(!d0_p1.migrates(g, Role::Prefill));
+        }
+
+        // Shared and single-group splits remain unaffected by `RoleOrder`.
+        let shared = RoleSplit::shared(4).with_order(RoleOrder::DecodeFirst);
+        assert_eq!(shared.prefills(), 0..4);
+        assert_eq!(shared.decoders(), 0..4);
+        assert!(!shared.migrates(0, Role::Decode));
     }
 }

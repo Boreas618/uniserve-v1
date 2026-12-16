@@ -32,15 +32,18 @@ use hlse::time::Instant;
 
 use crate::checkpoint::{self, checkpoint_state};
 use crate::phase::{self, Cadence, PhasePolicy, PhaseTurn};
-use crate::roles::{self, ContinuationFit, Role, RoleSplit};
+use crate::roles::{self, ContinuationFit, Role, RoleOrder, RoleSplit};
 
-/// Prompts on the first groups, decodes on the others, split in proportion to queued token demand.
+/// Prompts on one end of the group list and decodes on the other, split in proportion to queued
+/// token demand.
 pub struct DemandSplit {
     /// Time constant of the demand moving average, in seconds (`0.0` applies each reading
     /// immediately without smoothing).
     smoothing_seconds: f64,
     /// Prefill group share used when total observed demand is zero, in `[0.0, 1.0]`.
     idle_prefill_share: f64,
+    /// Static placement order of prefill vs. decode groups (`PrefillFirst` by default).
+    order: RoleOrder,
     /// The smoothed tokens waiting in prefill and in decode. Soft state: a replaced package
     /// starts again from the next queue it reads.
     prefill: f64,
@@ -49,6 +52,10 @@ pub struct DemandSplit {
     at: Option<Instant>,
     /// Smooth deficit turn tracker for groups holding both running decodes and running prompts.
     phase_turn: PhaseTurn,
+    /// Round-robin tie-breaking cursor across equally roomy prefill groups.
+    prefill_turn: usize,
+    /// Round-robin tie-breaking cursor across equally loaded decode groups.
+    decode_turn: usize,
 }
 
 impl DemandSplit {
@@ -69,11 +76,20 @@ impl DemandSplit {
         Self {
             smoothing_seconds,
             idle_prefill_share,
+            order: RoleOrder::PrefillFirst,
             prefill: 0.0,
             decode: 0.0,
             at: None,
             phase_turn: PhaseTurn::decode_first(),
+            prefill_turn: 0,
+            decode_turn: 0,
         }
+    }
+
+    /// Configures whether prefill groups occupy the leading or trailing slice of the group list.
+    pub fn with_order(mut self, order: RoleOrder) -> Self {
+        self.order = order;
+        self
     }
 
     /// Takes the demand the step's `requests` show into the averages, at the step's instant.
@@ -107,7 +123,7 @@ impl DemandSplit {
         } else {
             self.idle_prefill_share
         };
-        RoleSplit::from_share(groups, share)
+        RoleSplit::from_share(groups, share).with_order(self.order)
     }
 
     #[cfg(test)]
@@ -120,6 +136,7 @@ struct DemandPhasePolicy<'a> {
     budget: &'a Budget,
     chunk: NonZeroU32,
     fallback_share: f64,
+    decode_turn: &'a mut usize,
 }
 
 impl PhasePolicy for DemandPhasePolicy<'_> {
@@ -130,6 +147,17 @@ impl PhasePolicy for DemandPhasePolicy<'_> {
             active_decodes,
             self.fallback_share,
         )
+    }
+
+    fn transfer_target(
+        &mut self,
+        step: &Packing<'_>,
+        roles: RoleSplit,
+        prompt_busy: &[bool],
+    ) -> Option<usize> {
+        let index = roles.transfer_target_from(step, prompt_busy, *self.decode_turn)?;
+        *self.decode_turn = index + 1;
+        Some(index)
     }
 }
 
@@ -143,6 +171,8 @@ checkpoint_state! {
         decode: f64,
         at_nanos: Option<u64>,
         phase_turn: PhaseTurn,
+        prefill_turn: u64,
+        decode_turn: u64,
     }
 }
 
@@ -153,6 +183,8 @@ impl hlse::Checkpointable for DemandSplit {
             decode: self.decode,
             at_nanos: self.at.map(Instant::as_nanos),
             phase_turn: self.phase_turn,
+            prefill_turn: self.prefill_turn as u64,
+            decode_turn: self.decode_turn as u64,
         };
         checkpoint::encode(CHECKPOINT_MAGIC, &payload)
     }
@@ -169,10 +201,18 @@ impl hlse::Checkpointable for DemandSplit {
         {
             return;
         }
+        let (Ok(prefill_turn), Ok(decode_turn)) = (
+            usize::try_from(saved.prefill_turn),
+            usize::try_from(saved.decode_turn),
+        ) else {
+            return;
+        };
         self.prefill = saved.prefill;
         self.decode = saved.decode;
         self.at = saved.at_nanos.map(Instant::from_nanos);
         self.phase_turn = saved.phase_turn;
+        self.prefill_turn = prefill_turn;
+        self.decode_turn = decode_turn;
     }
 }
 
@@ -190,10 +230,11 @@ impl Schedule for DemandSplit {
         let roles = self.roles(step.groups().len());
 
         let (running, waiting) = requests.partition(|request| request.group().is_some());
-        let policy = DemandPhasePolicy {
+        let mut policy = DemandPhasePolicy {
             budget: &budget,
             chunk,
             fallback_share: roles.fallback_share(self.idle_prefill_share),
+            decode_turn: &mut self.decode_turn,
         };
         phase::schedule_running(
             running,
@@ -201,18 +242,21 @@ impl Schedule for DemandSplit {
             roles,
             chunk,
             &mut self.phase_turn,
-            &policy,
+            &mut policy,
         );
 
-        // New prompts go to the prefill group with the most room and waiting continuations
-        // (already-generated migrations) go directly to the least-loaded decode group with room,
-        // first come, first served.
+        // New prompts go to the prefill group with the most room (breaking equal-room ties
+        // round-robin) and waiting continuations (already-generated migrations) go directly to the
+        // least-loaded decode group with room, first come, first served.
         roles.admit_waiting(
             waiting,
             &mut step,
             chunk,
             ContinuationFit::RequireFree,
-            |step, prefills, _, pending| step.worst_fit(prefills, pending.get()),
+            (&mut self.prefill_turn, &mut self.decode_turn),
+            |step, prefills, _, pending, turn| {
+                roles.worst_fit_from(step, prefills, pending.get(), turn)
+            },
         );
 
         step.finish()
@@ -235,7 +279,19 @@ impl Schedule for DemandSplit {
 /// Registers the schedule with explicit EWMA smoothing time constant (seconds) and idle prefill
 /// group share (`[0.0, 1.0]`).
 pub fn register(smoothing_seconds: f64, idle_prefill_share: f64) {
-    register::policy::schedule(DemandSplit::new(smoothing_seconds, idle_prefill_share));
+    register_with_order(
+        smoothing_seconds,
+        idle_prefill_share,
+        RoleOrder::PrefillFirst,
+    );
+}
+
+/// Registers the schedule with explicit EWMA smoothing time constant (seconds), idle prefill group
+/// share (`[0.0, 1.0]`), and group [`RoleOrder`].
+pub fn register_with_order(smoothing_seconds: f64, idle_prefill_share: f64, order: RoleOrder) {
+    register::policy::schedule(
+        DemandSplit::new(smoothing_seconds, idle_prefill_share).with_order(order),
+    );
 }
 
 #[cfg(test)]
@@ -336,9 +392,10 @@ mod tests {
             base.record(id, waiting(id, 1));
         }
         let work = base.pick(&mut split(), &[100, 201, 200, 100], budget(8192, 256));
-        // Each prompt goes to the prefill group with the most room (the lower index among
-        // equals): 1, then 1 again, then 2; the decode stays on group 3.
-        assert_eq!(work, [(1, 2, 1), (1, 3, 1), (2, 4, 1), (3, 1, 1)]);
+        // Each prompt goes to the prefill group with the most room (breaking equal-room ties
+        // round-robin): 1 (201 -> 200), then 2 (tied at 200 after 1 -> 199), then 1 (200 > 199);
+        // the decode stays on group 3.
+        assert_eq!(work, [(1, 2, 1), (1, 4, 1), (2, 3, 1), (3, 1, 1)]);
 
         // Decodes that outweigh the prompts: one group prefills, three decode.
         let mut base = Base::default();
@@ -485,6 +542,7 @@ mod tests {
         let mut sched = DemandSplit {
             smoothing_seconds: 1.0,
             idle_prefill_share: 0.5,
+            order: RoleOrder::PrefillFirst,
             prefill: 120.5,
             decode: 34.25,
             at: Some(Instant::from_nanos(5_000_000)),
@@ -492,17 +550,23 @@ mod tests {
                 scaled_deficit: 180_180_000,
                 start_prefill: false,
             },
+            prefill_turn: 2,
+            decode_turn: 5,
         };
         let snap = sched.save();
         sched.prefill = 0.0;
         sched.decode = 0.0;
         sched.at = None;
         sched.phase_turn = PhaseTurn::decode_first();
+        sched.prefill_turn = 0;
+        sched.decode_turn = 0;
         sched.restore(snap);
         assert_eq!(sched.prefill, 120.5);
         assert_eq!(sched.decode, 34.25);
         assert_eq!(sched.at, Some(Instant::from_nanos(5_000_000)));
         assert_eq!(sched.phase_turn.scaled_deficit, 180_180_000);
+        assert_eq!(sched.prefill_turn, 2);
+        assert_eq!(sched.decode_turn, 5);
 
         // Legacy v1 layout (`[magic][1u8][...]`) is rejected by the shape-derived fingerprint.
         let mut legacy = Vec::new();
@@ -601,6 +665,8 @@ mod tests {
                     decode: bad_d,
                     at_nanos: None,
                     phase_turn: PhaseTurn::decode_first(),
+                    prefill_turn: 0,
+                    decode_turn: 0,
                 },
             );
             sched.restore(bad);
@@ -643,5 +709,79 @@ mod tests {
     #[should_panic(expected = "idle_prefill_share")]
     fn rejects_negative_idle_prefill_share() {
         let _ = DemandSplit::new(1.0, -0.1);
+    }
+
+    #[test]
+    fn dep4_plus_dep4_demand_split_balances_both_units_and_swaps_roles_cleanly() {
+        use hlse::Checkpointable;
+
+        // 1. P0+D1 (`PrefillFirst`): with balanced EWMA demand (`prefill == decode` -> 4P/4D), 4
+        //    consecutive single-request routes (`Router::route` pattern) spread evenly across
+        //    Unit 0 (`0..4`) for prefill AND Unit 1 (`4..8`) for decode.
+        let mut p0_d1 = DemandSplit::new(1.0, 0.5).with_order(RoleOrder::PrefillFirst);
+        {
+            let mut warmup = Base::default();
+            warmup.record(100, waiting(100, 64));
+            warmup.record(101, decoding(101, 4));
+            warmup.record_mut(101).pending = 64;
+            let _ = warmup.pick(&mut p0_d1, &[4096; 8], budget(8192, 256));
+            // Reset turns after warmup so the 4-request check starts from turn 0.
+            p0_d1.prefill_turn = 0;
+            p0_d1.decode_turn = 0;
+        }
+        let mut prefills = Vec::new();
+        let mut decodes = Vec::new();
+        for id in 1..=4u64 {
+            let mut base = Base::default();
+            base.record(id, waiting(id, 64));
+            let first = base.pick(&mut p0_d1, &[4096; 8], budget(8192, 256));
+            assert_eq!(first.len(), 1);
+            let p = first[0].0;
+            prefills.push(p);
+
+            *base.record_mut(id) = decoding(id, p);
+            let second = base.pick(&mut p0_d1, &[4096; 8], budget(8192, 256));
+            assert_eq!(second.len(), 1);
+            decodes.push(second[0].0);
+        }
+        assert_eq!(prefills, [0, 1, 2, 3]);
+        assert_eq!(decodes, [4, 5, 6, 7]);
+
+        // 2. Program hot-swap to D0+P1 (`DecodeFirst`) via checkpoint restore: static `order`
+        //    reverses Unit 0 (`0..4` = Decode) and Unit 1 (`4..8` = Prefill), migrating active
+        //    decodes off Unit 1 evenly onto Unit 0 while keeping Unit 0's in-flight prompts.
+        let snap = p0_d1.save();
+        let mut d0_p1 = DemandSplit::new(0.0, 0.5).with_order(RoleOrder::DecodeFirst);
+        d0_p1.restore(snap);
+
+        let mut base = Base::default();
+        // 4 active decodes on Unit 1 (`4..8`) + 4 new prompts (balanced 50/50 demand -> 4P/4D).
+        for i in 0..4u64 {
+            base.record(10 + i, decoding(10 + i, (4 + i) as usize));
+            base.record(20 + i, waiting(20 + i, 1));
+        }
+        let work = base.pick(&mut d0_p1, &[4096; 8], budget(8192, 256));
+        let mut d_targets: Vec<usize> = work
+            .iter()
+            .filter(|&&(_, id, _)| (10..14).contains(&id))
+            .map(|&(g, _, _)| g)
+            .collect();
+        let mut p_targets: Vec<usize> = work
+            .iter()
+            .filter(|&&(_, id, _)| (20..24).contains(&id))
+            .map(|&(g, _, _)| g)
+            .collect();
+        d_targets.sort_unstable();
+        p_targets.sort_unstable();
+        assert_eq!(
+            d_targets,
+            [0, 1, 2, 3],
+            "D0+P1 must migrate all 4 Unit 1 decodes evenly across Unit 0"
+        );
+        assert_eq!(
+            p_targets,
+            [4, 5, 6, 7],
+            "D0+P1 must spread all 4 new prompts evenly across Unit 1"
+        );
     }
 }
