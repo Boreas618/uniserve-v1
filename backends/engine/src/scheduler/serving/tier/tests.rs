@@ -9825,3 +9825,221 @@ fn host_tier_stats_report_authoritative_capacity_used_and_reclaimable_pages() {
     assert_eq!(after_evict.used, 1);
     assert_eq!(after_evict.reclaimable, 1);
 }
+
+/// Steady-state permanent `host_tier = true` LRU eviction:
+/// 1. Fill the 32-unit permanent host region with 32 host-only blocks (`k[0..32]`).
+/// 2. Hit `k[0]` and `k[1]` via a real `Request::Load` so `touch_host_lru` promotes them to MRU.
+/// 3. Demote 2 new device-only blocks (`new_a`, `new_b`) with unreserved `Message::Demote`:
+///    - `flush_stores` must proactively emit `Request::EvictHost` for the oldest untouched LRU
+///      victims (`k[2]`, `k[3]`)—never the recently loaded `k[0]` / `k[1]`—and defer
+///      `Request::Store` while the `Lane::Cold` eviction is in flight so `Lane::Hot` never
+///      overtakes it into a `Shortage`.
+///    - Once `Completion::Evicted` arrives, `host_evicted` immediately flushes `Request::Store`
+///      for `new_a` and `new_b`, which complete as `Completion::Stored`, leaving `k[0]`, `k[1]`,
+///      `new_a`, and `new_b` resident on host tier at `32 / 32` capacity.
+#[test]
+fn steady_state_host_tier_evicts_lru_blocks_when_full_and_preserves_recently_hit_blocks() {
+    const SEG_UNITS: u32 = 16;
+    let (mut sched, mut pool, _out_rx) = make_dual_host_tier_scheduler(SEG_UNITS);
+
+    let prompt: Vec<u32> = (1000..1036).collect();
+    let computation = sched.serving.contexts().computation();
+    let decls = sched.serving.contexts().decls().to_vec();
+    let chained = hlse_core::contexts::Chained::new(
+        Vec::new(),
+        prompt.clone(),
+        Vec::new(),
+        16,
+        computation,
+        &decls,
+    )
+    .expect("chained digests");
+    let hit_keys: Vec<Key> = chained.block_digests()[0]
+        .iter()
+        .map(|d| Key(d.0))
+        .collect();
+    assert_eq!(hit_keys.len(), 2);
+
+    // Build 32 host-only blocks in insertion order: `hit_keys[0], hit_keys[1], filler[0..30]`.
+    let fillers: Vec<Key> = (2u8..32u8).map(|i| Key([i; 32])).collect();
+    let new_a = Key([0xD0; 32]);
+    let new_b = Key([0xD1; 32]);
+    let mut listing = Vec::with_capacity(34);
+    listing.push((hit_keys[0], 0u8, 16u16, 0u8, 0u64, 1u64));
+    listing.push((hit_keys[1], 0u8, 16u16, 0u8, 0u64, 1u64));
+    for &key in &fillers {
+        listing.push((key, 0u8, 16u16, 0u8, 0u64, 1u64));
+    }
+    // Two device-only blocks that will be demoted into the full 32-unit permanent host region.
+    listing.push((new_a, 0u8, 16u16, 0u8, 1u64, 0u64));
+    listing.push((new_b, 0u8, 16u16, 0u8, 1u64, 0u64));
+    finish_listing(&mut sched, &mut pool, listing);
+    assert_eq!(sched.serving.contexts().tier_blocks().count(), 32);
+
+    // Promote `hit_keys[0]` and `hit_keys[1]` to MRU via a real host-tier `Request::Load` hit.
+    sched.apply(Message::AddRequest(
+        gen_request(1, prompt),
+        NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    let mut load_ids = Vec::new();
+    for _ in 0..4 {
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Attach { .. } => {
+                    push_completion(&mut pool, id, Completion::Attached { slot: 0 });
+                }
+                PoolRequest::Load { class: 0, .. } => {
+                    load_ids.push(id);
+                }
+                _ => {}
+            }
+        }
+        if load_ids.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(load_ids.len(), 2);
+    for id in load_ids {
+        push_completion(&mut pool, id, Completion::Loaded);
+    }
+    sched.step();
+    let _ = drain_requests(&mut pool);
+
+    // Cancel request 1 and release its device pages so `hit_keys[0..2]` are no longer loading.
+    sched.apply(Message::Cancel(
+        ProtoRequestId(1),
+        proto::request::FinishReason::Cancelled,
+    ));
+    sched.step();
+    for (id, req) in drain_requests(&mut pool) {
+        if matches!(req, PoolRequest::Release { .. }) {
+            push_completion(&mut pool, id, Completion::Done);
+        }
+    }
+    sched.step();
+    let _ = drain_requests(&mut pool);
+
+    // Demote the 2 device-only blocks (`new_a`, `new_b`) into the 32/32 full permanent host tier.
+    let (demote_tx, demote_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Demote(1, 0, demote_tx));
+    sched.step();
+    let reqs = drain_requests(&mut pool);
+
+    // `flush_stores` MUST emit `Request::EvictHost` for the 2 oldest untouched fillers
+    // (`fillers[0]`, `fillers[1]`) and MUST NOT submit `Request::Store` yet while the `Lane::Cold`
+    // eviction is in flight.
+    assert!(
+        reqs.iter()
+            .all(|(_, r)| !matches!(r, PoolRequest::Store { .. })),
+        "unreserved Store must wait for in-flight LRU EvictHost so Lane::Hot never overtakes Lane::Cold"
+    );
+    let evictions = host_evictions(&reqs);
+    assert_eq!(evictions.len(), 1);
+    assert_eq!(
+        evictions[0].1,
+        vec![fillers[0], fillers[1]],
+        "LRU eviction must pick the 2 oldest untouched blocks and preserve recently loaded hit_keys"
+    );
+
+    // Complete the LRU eviction: `host_evicted` must immediately flush `Request::Store` for both
+    // `new_a` and `new_b`.
+    push_completion(
+        &mut pool,
+        evictions[0].0,
+        Completion::Evicted {
+            keys: evictions[0].1.clone(),
+        },
+    );
+    sched.step();
+    let store_reqs: Vec<(PoolRequestId, Vec<Key>)> = drain_requests(&mut pool)
+        .into_iter()
+        .filter_map(|(id, req)| match req {
+            PoolRequest::Store { keys, .. } => Some((id, keys)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(store_reqs.len(), 1);
+    let mut stored_keys = store_reqs[0].1.clone();
+    stored_keys.sort();
+    let mut expected_new = vec![new_a, new_b];
+    expected_new.sort();
+    assert_eq!(stored_keys, expected_new);
+
+    push_completion(
+        &mut pool,
+        store_reqs[0].0,
+        Completion::Stored {
+            keys: store_reqs[0].1.clone(),
+        },
+    );
+    sched.step();
+    let _ = drain_requests(&mut pool);
+    assert!(demote_rx.try_recv().is_ok());
+
+    // Final host-tier membership: 32/32 blocks, with `hit_keys[0..2]`, `new_a`, and `new_b`
+    // retained and `fillers[0..2]` evicted.
+    let contexts = sched.serving.contexts();
+    assert_eq!(contexts.tier_blocks().count(), 32);
+    assert!(contexts.has_tier_block(&hlse_core::key::Key(hit_keys[0].0)));
+    assert!(contexts.has_tier_block(&hlse_core::key::Key(hit_keys[1].0)));
+    assert!(contexts.has_tier_block(&hlse_core::key::Key(new_a.0)));
+    assert!(contexts.has_tier_block(&hlse_core::key::Key(new_b.0)));
+    assert!(!contexts.has_tier_block(&hlse_core::key::Key(fillers[0].0)));
+    assert!(!contexts.has_tier_block(&hlse_core::key::Key(fillers[1].0)));
+}
+
+/// Reactive fallback on `Completion::Shortage` when a shared permanent host region is filled by a
+/// sibling session (so this scheduler's own `used < capacity` does not trigger proactive eviction):
+/// receiving `Completion::Shortage` for an unreserved permanent-host store must immediately trigger
+/// LRU `Request::EvictHost` for the oldest resident host block so subsequent stores succeed.
+#[test]
+fn steady_state_host_tier_shortage_triggers_reactive_lru_eviction() {
+    const SEG_UNITS: u32 = 16;
+    let (mut sched, mut pool, _out_rx) = make_dual_host_tier_scheduler(SEG_UNITS);
+
+    let oldest = Key([0x11; 32]);
+    let newer = Key([0x22; 32]);
+    let device_only = Key([0x33; 32]);
+    finish_listing(
+        &mut sched,
+        &mut pool,
+        vec![
+            (oldest, 0u8, 16u16, 0u8, 0u64, 1u64),
+            (newer, 0u8, 16u16, 0u8, 0u64, 1u64),
+            (device_only, 0u8, 16u16, 0u8, 1u64, 0u64),
+        ],
+    );
+
+    // Local `used == 2 < 32`, so `Request::Store` is submitted immediately without proactive
+    // eviction.
+    let (demote_tx, _demote_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Demote(1, 0, demote_tx));
+    sched.step();
+    let store_id = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| match req {
+            PoolRequest::Store { keys, .. } if keys == vec![device_only] => Some(id),
+            _ => None,
+        })
+        .expect("unreserved Store submitted when local used < capacity");
+
+    // Simulate a sibling session having filled the shared host region: pool replies `Shortage`.
+    push_completion(
+        &mut pool,
+        store_id,
+        Completion::Shortage {
+            owner: None,
+            rollback_pages: Vec::new(),
+        },
+    );
+    sched.step();
+    let evictions = host_evictions(&drain_requests(&mut pool));
+    assert_eq!(
+        evictions.len(),
+        1,
+        "Shortage on permanent host tier must trigger reactive LRU EvictHost"
+    );
+    assert_eq!(evictions[0].1, vec![oldest]);
+}

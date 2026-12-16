@@ -279,6 +279,7 @@ impl Scheduler {
         let mut store_bytes_drained = false;
         let mut completed_eviction_demotes: Vec<(usize, usize, Key, u8)> = Vec::new();
         let mut failed_buckets: HashSet<Bucket> = HashSet::new();
+        let mut short_host_regions: BTreeMap<u8, u64> = BTreeMap::new();
         // `(arena, key)`: a bound's block to store again under the bound's reservation.
         let mut bounds_again: Vec<(u32, Key)> = Vec::new();
         // Reclaimed keys whose host-tier store just completed (`behind_stores` O(1) drain),
@@ -349,6 +350,7 @@ impl Scheduler {
                         self.reclaim_for_maintenance(block);
                     }
                     self.take(store.stored());
+                    self.touch_host_lru(key, class);
                     // A store issued before its class's host region closed ends in the region:
                     // the close waits for this block to leave it as well. One into an open
                     // switch region is the switch under way's.
@@ -359,8 +361,19 @@ impl Scheduler {
                     }
                 }
                 StoreEnd::Lost(StoreLoss::Skipped) => {}
-                StoreEnd::Lost(_) => {
+                StoreEnd::Lost(loss) => {
                     self.tier.offered.remove(&key);
+                    if bucket.reservation.is_none()
+                        && self.tier.hosted.contains(&class)
+                        && matches!(
+                            loss,
+                            StoreLoss::Answered(Completion::Shortage { .. })
+                                | StoreLoss::Copied(Completion::Shortage { .. })
+                        )
+                        && let Some((host_region, units)) = self.class_host_region_units(class)
+                    {
+                        *short_host_regions.entry(host_region).or_default() += u64::from(units);
+                    }
                 }
             }
             handled_blocks.clear();
@@ -525,6 +538,20 @@ impl Scheduler {
             }
             if let Some(places) = self.eviction_places_for_class(index, class) {
                 self.blocks.reserve.evicted(index, key, &places);
+            }
+        }
+        // Reactive host-tier LRU eviction when an unreserved permanent-host store hit `Shortage`
+        // (for example, another session filled a shared host region while local occupancy appeared
+        // below capacity).
+        for (host_region, needed) in short_host_regions {
+            let already_evicting = self
+                .tier
+                .lru_evicting_units
+                .get(&host_region)
+                .copied()
+                .unwrap_or(0);
+            if already_evicting < needed {
+                self.evict_host_lru_for_region(host_region, needed - already_evicting);
             }
         }
         // Next `DemoteUnheld` wave stages post-dispatch in `advance_background` so online batch
@@ -719,9 +746,80 @@ impl Scheduler {
                     }
                 }
             };
-            let limit = by_budget.min(max_ring_keys);
+            let mut limit = by_budget.min(max_ring_keys);
             if limit == 0 {
                 continue;
+            }
+            // Proactive host-tier LRU eviction for unreserved permanent-host stores: when the host
+            // region has fewer free units than this store wave needs, evict the oldest unused
+            // blocks first (`Request::EvictHost` on `Lane::Cold`) and defer submitting stores that
+            // exceed current free headroom until `Completion::Evicted` arrives so `Lane::Hot`
+            // `Request::Store` never overtakes `EvictHost` into a `Shortage`.
+            if reservation.is_none()
+                && self.tier.hosted.contains(&class)
+                && let Some((host_region, units_per_block)) = self.class_host_region_units(class)
+            {
+                let capacity = self.host_region_capacity_units(host_region);
+                if capacity > 0 {
+                    let pending_count = self
+                        .tier
+                        .pending_stores
+                        .get(&bucket)
+                        .map_or(0, VecDeque::len);
+                    let wanted_blocks = limit.min(pending_count);
+                    let wanted_units =
+                        (wanted_blocks as u64).saturating_mul(u64::from(units_per_block));
+                    let used_units = self.tier.host_lru.region_units(host_region);
+                    let in_flight_units: u64 = self
+                        .tier
+                        .storing
+                        .values()
+                        .filter(|s| {
+                            s.submitted.is_some()
+                                && self
+                                    .class_host_region_units(s.bucket.class)
+                                    .is_some_and(|(r, _)| r == host_region)
+                        })
+                        .map(|s| {
+                            self.class_host_region_units(s.bucket.class)
+                                .map_or(1u64, |(_, u)| u64::from(u))
+                        })
+                        .sum();
+                    let already_evicting = self
+                        .tier
+                        .lru_evicting_units
+                        .get(&host_region)
+                        .copied()
+                        .unwrap_or(0);
+                    // Units being evicted via `Request::EvictHost` on `Lane::Cold` have already
+                    // left `host_lru` via `forget_tier`, yet remain occupied on the Storage Server
+                    // until `Completion::Evicted` arrives.
+                    let occupied_units = used_units
+                        .saturating_add(in_flight_units)
+                        .saturating_add(already_evicting);
+                    let free_units = capacity.saturating_sub(occupied_units);
+                    if free_units < wanted_units {
+                        let deficit = wanted_units - free_units;
+                        if already_evicting < deficit {
+                            self.evict_host_lru_for_region(host_region, deficit - already_evicting);
+                        }
+                        if self
+                            .tier
+                            .lru_evicting_units
+                            .get(&host_region)
+                            .copied()
+                            .unwrap_or(0)
+                            > 0
+                        {
+                            let fitting = usize::try_from(free_units / u64::from(units_per_block))
+                                .unwrap_or(limit);
+                            limit = limit.min(fitting);
+                            if limit == 0 {
+                                continue;
+                            }
+                        }
+                    }
+                }
             }
             let mut keys = Vec::with_capacity(limit);
             let empty = if let Some(queue) = self.tier.pending_stores.get_mut(&bucket) {

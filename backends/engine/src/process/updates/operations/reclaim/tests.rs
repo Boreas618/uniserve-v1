@@ -3638,3 +3638,208 @@ fn reclaim_interval_bounds_preserve_reserved_segment_zero_when_reach_is_zero() {
         .sum();
     assert_eq!(unreserved_units, 3 * u64::from(seg_units));
 }
+
+/// Regression for switch-time GPU reclaim when `kv_cache.host_tier = true` and the permanent host
+/// region is already 100% full: `reserve_switch_host` must NOT return an empty
+/// `HostReservations::none` (which caused unreserved `DemoteUnheld` stores to fail with
+/// `Shortage`). Instead it must reserve directly against the permanent `Medium::Host` region,
+/// call `Message::EvictHost` via `release_host_cache` when `HostShort` is returned, retry until
+/// reserved (leaving `switch_host.attached_hosts()` untouched), and return `Ok(Err(missing))`
+/// cleanly if no host units can be evicted.
+#[test]
+fn reserve_switch_host_evicts_and_reserves_on_full_permanent_host_tier() {
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use storage::runtime::{self, Class, GroupId, Medium, Open, Region};
+        use testkit::serving::{DEPLOYMENT, StorageServer};
+
+        use super::host::reserve_switch_host;
+        use crate::process::topology::binding::{Target, WeightBinding};
+
+        const UNIT_BYTES: u64 = 4096;
+        const G0: GroupId = GroupId(0);
+
+        let server = StorageServer::start();
+        let head = StorageClient::connect_head(
+            &server.socket,
+            DEPLOYMENT,
+            1,
+            1,
+            server.claim(1),
+            crate::storage::client::StorageContext::default(),
+        )
+        .unwrap();
+
+        let open = Open {
+            oldest: runtime::VERSIONS.oldest(),
+            newest: Some(runtime::VERSIONS.newest()),
+            epoch: 1,
+            trial: false,
+            regions: vec![
+                Region {
+                    name: "kv".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv".to_owned(),
+                    unit_bytes: UNIT_BYTES,
+                    part_bytes: UNIT_BYTES,
+                    reserved: 0,
+                    units: 32,
+                    limit: 32,
+                    segments: vec![(
+                        storage::Segment {
+                            epoch: 1,
+                            ordinal: 0,
+                        },
+                        0,
+                        32,
+                    )],
+                    memory: String::new(),
+                },
+                Region {
+                    name: "slots".to_owned(),
+                    tier: Medium::Device,
+                    space: "slots".to_owned(),
+                    unit_bytes: 256,
+                    part_bytes: 256,
+                    reserved: 1,
+                    units: 4,
+                    limit: 5,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "kv-host".to_owned(),
+                    tier: Medium::Host,
+                    space: "kv-host".to_owned(),
+                    unit_bytes: UNIT_BYTES,
+                    part_bytes: UNIT_BYTES,
+                    reserved: 0,
+                    units: 4,
+                    limit: 4,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ],
+            classes: vec![Class {
+                units: 1,
+                host: Some((2, 1)),
+                tensors: [1; 32],
+                encoding: [2; 32],
+                context: Some(storage::runtime::Context::Appended { positions: 16 }),
+                pages: vec![(UNIT_BYTES, UNIT_BYTES)],
+            }],
+            trajectory: 0,
+            groups: vec![runtime::Group {
+                id: G0,
+                memory: "node-a/0".to_owned(),
+                slots: 1,
+                regions: vec![vec![0]],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            }],
+            schedulers: vec![vec![G0]],
+        };
+        let _pairs = head.open(open).unwrap();
+
+        let mut config = testkit::serving::launch().engine_config;
+        config.parallel.worker_groups.clear();
+        config.kv_cache.host_tier = true;
+        config.kv_cache.prefix_caching = true;
+        config.kv_cache.host_gib = None;
+
+        // Fill all 4 units of the permanent `kv-host` region so `reserve_host("kv-host", (4, 0))`
+        // initially hits `HostShort`.
+        let (blocker_id, _) = head
+            .reserve_host("kv-host".to_owned(), (4, 0))
+            .unwrap()
+            .expect("initial fill reservation succeeds");
+        let blocker = Arc::new(Mutex::new(Some(blocker_id)));
+        let allow_evict = Arc::new(AtomicBool::new(true));
+        let evict_calls = Arc::new(Mutex::new(Vec::<(u8, u32)>::new()));
+
+        let (sched_tx, sched_rx) = crossbeam_channel::unbounded();
+        let binding =
+            WeightBinding::new(Vec::new(), Target::of(&config, BTreeMap::new()), Vec::new());
+        let gpu = [0x55; 16];
+        let switch_host = Mutex::new(ReclaimState::default());
+        let start_lift_epoch = lock(&switch_host).enter_direct_reclaim(gpu);
+        let shared_segments = BTreeSet::new();
+        let empty_shared = BTreeSet::new();
+
+        std::thread::scope(|scope| {
+            let head_ref = &head;
+            let blocker_bg = Arc::clone(&blocker);
+            let allow_evict_bg = Arc::clone(&allow_evict);
+            let evict_calls_bg = Arc::clone(&evict_calls);
+            scope.spawn(move || {
+                while let Ok(msg) = sched_rx.recv() {
+                    if let Message::EvictHost(class, units, reply) = msg {
+                        lock(&evict_calls_bg).push((class, units));
+                        if allow_evict_bg.load(Ordering::Acquire)
+                            && let Some(reservation) = lock(&blocker_bg).take()
+                        {
+                            head_ref
+                                .end_reservation(reservation)
+                                .expect("end blocking reservation on StorageServer");
+                            let _ = reply.send(4);
+                        } else {
+                            let _ = reply.send(0);
+                        }
+                    }
+                }
+            });
+
+            {
+                let ctx = ReleaseContext {
+                    schedulers: std::slice::from_ref(&sched_tx),
+                    head: &head,
+                    binding: &binding,
+                    cache: Some(Arc::new(switch_cache(tensor::DType::BF16, 1))),
+                    switch_host: &switch_host,
+                    config: &config,
+                    gpu,
+                    start_lift_epoch,
+                    active_group: None,
+                    host_link_bps: Some(32 << 30),
+                    shared_segments: &shared_segments,
+                    empty_shared: &empty_shared,
+                };
+
+                // 1. Full permanent host tier with evictable cache: `reserve_switch_host` must
+                //    trigger `Message::EvictHost(0, 4, _)`, retry `reserve_host`, succeed with
+                //    class 0 reserved, and NEVER register the permanent region in
+                //    `switch_host.attached_hosts()`.
+                let reserved = reserve_switch_host(background, &ctx, &[4])
+                    .expect("permanent host reserve must not error")
+                    .expect("permanent host reserve must succeed after eviction");
+                assert_eq!(reserved.classes(), vec![0]);
+                assert_eq!(*lock(&evict_calls), vec![(0, 4)]);
+                assert!(
+                    !lock(&switch_host).has_attached_hosts(),
+                    "permanent host regions must never be tracked as temporary switch_host attachments"
+                );
+                drop(reserved);
+
+                // 2. Full permanent host tier when all host blocks are pinned (`EvictHost` frees
+                //    0): must return `Ok(Err(4 * UNIT_BYTES))` cleanly instead of an empty
+                //    reservation.
+                lock(&evict_calls).clear();
+                allow_evict.store(false, Ordering::Release);
+                let (pinned_id, _) = head
+                    .reserve_host("kv-host".to_owned(), (4, 0))
+                    .unwrap()
+                    .expect("re-fill permanent host region after previous reservation dropped");
+                let shortfall = reserve_switch_host(background, &ctx, &[4])
+                    .expect("unrecoverable permanent host shortage must return Ok(Err(missing))")
+                    .err();
+                assert_eq!(shortfall, Some(4 * UNIT_BYTES));
+                assert_eq!(*lock(&evict_calls), vec![(0, 4)]);
+                assert!(!lock(&switch_host).has_attached_hosts());
+                head.end_reservation(pinned_id).unwrap();
+            }
+
+            drop(sched_tx);
+        });
+    });
+}

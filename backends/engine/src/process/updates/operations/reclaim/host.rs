@@ -371,12 +371,14 @@ fn reserve_switch_host_with_cache<'a>(
     tail_by_class: &[u32],
 ) -> Result<std::result::Result<HostReservations<'a>, u64>> {
     let mut reserved = HostReservations::none(ctx.head);
-    if ctx.config.kv_cache.host_tier
-        || !ctx.config.kv_cache.prefix_caching
+    if !ctx.config.kv_cache.prefix_caching
         || tail_by_class.iter().all(|&count| count == 0)
         || (ctx.is_cancelled)()
     {
         return Ok(Ok(reserved));
+    }
+    if ctx.config.kv_cache.host_tier {
+        return reserve_permanent_host(ctx, tail_by_class);
     }
 
     let host_op = lock(ctx.switch_host).host_op_lock();
@@ -617,6 +619,92 @@ fn reserve_switch_host_with_cache<'a>(
     let mut state = lock(ctx.switch_host);
     for record in committed_records {
         state.upsert_attached_host(record);
+    }
+    Ok(Ok(reserved))
+}
+
+/// Reserves host units for switch-time reclaim/handover on a deployment whose classes already
+/// carry permanent `host_tier = true` host regions.
+///
+/// Unlike temporary switch-time host regions, permanent host regions are never attached, grown,
+/// closed, or detached by a reclaim (`limit = 0` in `reserve_host`). When a full permanent host
+/// region answers `Err(lacking)`, this evicts up to `lacking` oldest LRU host-only blocks via
+/// `Message::EvictHost` (`release_host_cache`) and retries the reservation so `DemoteUnheld` and
+/// yielding `BoundMode::Reclaim` stores hold dedicated units instead of failing with `Shortage`.
+fn reserve_permanent_host<'a>(
+    ctx: &HostContext<'a, '_>,
+    tail_by_class: &[u32],
+) -> Result<std::result::Result<HostReservations<'a>, u64>> {
+    let mut reserved = HostReservations::none(ctx.head);
+    let host_op = lock(ctx.switch_host).host_op_lock();
+    let _host_guard = lock(&host_op);
+    if (ctx.is_cancelled)() {
+        return Ok(Ok(reserved));
+    }
+
+    let (open, _) = epoch::session(ctx.head)?;
+    for (class_index, &blocks) in tail_by_class.iter().enumerate() {
+        if blocks == 0 {
+            continue;
+        }
+        let Ok(class) = u8::try_from(class_index) else {
+            continue;
+        };
+        let Some((region_idx, units_per_block)) =
+            open.classes.get(class_index).and_then(|decl| decl.host)
+        else {
+            continue;
+        };
+        let Some(region) = open.regions.get(usize::from(region_idx)) else {
+            continue;
+        };
+        if region.tier != Medium::Host {
+            continue;
+        }
+        let units = blocks.saturating_mul(units_per_block.max(1));
+        if units == 0 {
+            continue;
+        }
+        let name = region.name.clone();
+        // `limit = 0` reserves strictly from existing units of the permanent host region without
+        // growing past its already-mapped active span.
+        let mut asked = ctx.head.reserve_host(name.clone(), (units, 0))?;
+        while let Err(lacking) = asked {
+            if (ctx.is_cancelled)() {
+                return Ok(Ok(HostReservations::none(ctx.head)));
+            }
+            let freed = release_host_cache(ctx.schedulers, class, lacking)?;
+            if freed == 0 {
+                break;
+            }
+            let next = ctx.head.reserve_host(name.clone(), (units, 0))?;
+            if let Err(still_lacking) = next
+                && still_lacking >= lacking
+            {
+                asked = Err(still_lacking);
+                break;
+            }
+            asked = next;
+        }
+        match asked {
+            Ok((reservation, _)) => {
+                reserved.by_class.push((class, reservation, units));
+            }
+            Err(lacking) => {
+                let missing = u64::from(lacking).saturating_mul(region.unit_bytes);
+                tracing::info!(
+                    gpu = %platform::DeviceUuid(ctx.gpu),
+                    class,
+                    region = %name,
+                    units,
+                    lacking,
+                    missing,
+                    "permanent host tier cannot satisfy reclaim reservation after LRU eviction"
+                );
+                drop(reserved);
+                return Ok(Err(missing));
+            }
+        }
     }
     Ok(Ok(reserved))
 }

@@ -731,7 +731,7 @@ impl Scheduler {
                     .any(|block| block.0 == class && block.1 == at && block.3.is_none())
         }) {
             let prefetching = &mut self.tier.prefetching[position];
-            if let Some(index) = prefetching
+            let touched = if let Some(index) = prefetching
                 .blocks
                 .iter()
                 .position(|block| block.0 == class && block.1 == at && block.3.is_none())
@@ -740,8 +740,15 @@ impl Scheduler {
                 if loaded == Some(false) {
                     prefetching.unfilled.push(index);
                 }
+                ok.then_some(prefetching.blocks[index].2)
+            } else {
+                None
+            };
+            let finished = prefetching.blocks.iter().all(|block| block.3.is_some());
+            if let Some(key) = touched {
+                self.touch_host_lru(key, class);
             }
-            if prefetching.blocks.iter().all(|block| block.3.is_some()) {
+            if finished {
                 self.finish_prefetch(position);
             }
             return;
@@ -755,18 +762,28 @@ impl Scheduler {
         }) else {
             return;
         };
-        let loading = &mut self.tier.loading[position];
-        if let Some(index) = loading
-            .blocks
-            .iter()
-            .position(|block| block.0 == class && block.1 == at && block.3.is_none())
-        {
-            loading.blocks[index].3 = Some(ok);
-            if loaded == Some(false) {
-                loading.unfilled.push(index);
-            }
+        let (touched, all_done) = {
+            let loading = &mut self.tier.loading[position];
+            let touched = if let Some(index) = loading
+                .blocks
+                .iter()
+                .position(|block| block.0 == class && block.1 == at && block.3.is_none())
+            {
+                loading.blocks[index].3 = Some(ok);
+                if loaded == Some(false) {
+                    loading.unfilled.push(index);
+                }
+                ok.then_some(loading.blocks[index].2)
+            } else {
+                None
+            };
+            let all_done = !loading.blocks.iter().any(|block| block.3.is_none());
+            (touched, all_done)
+        };
+        if let Some(key) = touched {
+            self.touch_host_lru(key, class);
         }
-        if loading.blocks.iter().any(|block| block.3.is_none()) {
+        if !all_done {
             return;
         }
         self.finish_load(position);

@@ -17,6 +17,7 @@ use crate::scheduler::types::DemotedUnheld;
 use crate::scheduler::{KeepFailure, Reservations, Scheduler, StoreLoss};
 
 mod load;
+mod lru;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -389,6 +390,14 @@ pub(in crate::scheduler) struct TierState {
     pub(in crate::scheduler) kept: HashSet<Key, FastBuildHasher>,
     /// The `Message::EvictHost`s waiting for the pool to answer their evictions.
     pub(in crate::scheduler) freeing: Vec<Freeing>,
+    /// Advisory O(1) per-host-region LRU recency index; authoritative membership always resides in
+    /// `hlse_core::contexts::Contexts::tier_blocks()`.
+    pub(in crate::scheduler) host_lru: lru::HostLru,
+    /// Keys of proactive/reactive steady-state host-tier LRU evictions currently awaiting
+    /// `Completion::Evicted`, mapped to `(host_region, units)`.
+    pub(in crate::scheduler) lru_evicting: HashMap<Key, (u8, u32), FastBuildHasher>,
+    /// Total host units currently awaiting `Completion::Evicted` per host region.
+    pub(in crate::scheduler) lru_evicting_units: HashMap<u8, u64>,
     /// The stores queued under each reservation so far, one unit each: an upper bound of the
     /// units the reservation has given out, since a store that ends without a new host block
     /// takes none. A yield checks it before any request gives way ([`Scheduler::begin_yield`]).
@@ -478,6 +487,9 @@ impl TierState {
             pending_closes: Vec::new(),
             kept: HashSet::with_hasher(FastBuildHasher),
             freeing: Vec::new(),
+            host_lru: lru::HostLru::new(),
+            lru_evicting: HashMap::with_hasher(FastBuildHasher),
+            lru_evicting_units: HashMap::new(),
             reserved_stores: HashMap::new(),
             host_link_bytes_per_second: None,
             offered: HashSet::with_hasher(FastBuildHasher),
@@ -1042,9 +1054,126 @@ impl Scheduler {
         let keys: Vec<Key> = digests.iter().map(|digest| Key(digest.0)).collect();
         for key in &keys {
             self.tier.kept.remove(key);
+            self.tier.host_lru.remove(key);
         }
         self.take(Input::ForgetTier { digests });
         self.pair.submit_host_evicts(keys);
+    }
+
+    /// Returns `(host_region, units_per_block)` for permanent host-tier class `class`, if its
+    /// layout declares a `Medium::Host` region.
+    pub(in crate::scheduler::serving) fn class_host_region_units(
+        &self,
+        class: u8,
+    ) -> Option<(u8, u32)> {
+        let (region, units) = self.arenas.layout_classes.get(usize::from(class))?.host?;
+        if self.arenas.layout_regions.get(usize::from(region)) != Some(&runtime::Medium::Host) {
+            return None;
+        }
+        Some((region, units.max(1)))
+    }
+
+    /// Authoritative unit capacity of host region `host_region` (`numbered_bytes / part_bytes`).
+    pub(in crate::scheduler::serving) fn host_region_capacity_units(&self, host_region: u8) -> u64 {
+        let arena = self.arena(host_region);
+        let Some(part) = self
+            .arenas
+            .part_bytes
+            .get(&arena)
+            .copied()
+            .filter(|&bytes| bytes > 0)
+        else {
+            return 0;
+        };
+        let bytes = self.arenas.numbered_bytes.get(&arena).copied().unwrap_or(0);
+        bytes / part
+    }
+
+    /// Records or promotes `key` to MRU head in its permanent host region's advisory LRU index.
+    pub(in crate::scheduler::serving) fn touch_host_lru(&mut self, key: Key, class: u8) {
+        if let Some((region, units)) = self.class_host_region_units(class) {
+            self.tier.host_lru.touch(key, region, class, units);
+        }
+    }
+
+    /// Evicts up to `needed_units` least-recently-used host-tier blocks from permanent host region
+    /// `host_region` via `Input::ForgetTier` + `Request::EvictHost`, skipping blocks currently
+    /// being loaded/prefetched or stored and preferring host-only blocks (`!on_device`) before
+    /// redundant device-mirrored copies. Returns the total host units queued for eviction.
+    pub(in crate::scheduler::serving) fn evict_host_lru_for_region(
+        &mut self,
+        host_region: u8,
+        needed_units: u64,
+    ) -> u64 {
+        if needed_units == 0 {
+            return 0;
+        }
+        let reading: HashSet<Key, FastBuildHasher> =
+            self.tier.active_load_blocks().map(|(_, key)| key).collect();
+        let contexts = self.serving.contexts();
+        let mut stale = Vec::new();
+        let mut host_only = Vec::new();
+        let mut mirrored = Vec::new();
+        let mut host_only_units = 0u64;
+
+        for (key, _, units) in self.tier.host_lru.iter_lru(host_region) {
+            let digest = hlse_core::key::Key(key.0);
+            if !contexts.has_tier_block(&digest) {
+                stale.push(key);
+                continue;
+            }
+            if reading.contains(&key)
+                || self.tier.storing.contains_key(&key)
+                || self.tier.lru_evicting.contains_key(&key)
+            {
+                continue;
+            }
+            let on_device = (0..self.groups.len()).any(|group| {
+                contexts
+                    .shared_entry(group, &digest)
+                    .is_some_and(|entry| entry.id.is_some())
+            });
+            if on_device {
+                mirrored.push((digest, key, units));
+            } else {
+                host_only.push((digest, key, units));
+                host_only_units = host_only_units.saturating_add(u64::from(units));
+                if host_only_units >= needed_units {
+                    break;
+                }
+            }
+        }
+
+        for key in stale {
+            self.tier.host_lru.remove(&key);
+        }
+
+        let mut digests = Vec::new();
+        let mut tracked = Vec::new();
+        let mut evicted_units = 0u64;
+        for (digest, key, units) in host_only.into_iter().chain(mirrored) {
+            if evicted_units >= needed_units {
+                break;
+            }
+            digests.push(digest);
+            tracked.push((key, units));
+            evicted_units = evicted_units.saturating_add(u64::from(units));
+        }
+
+        if digests.is_empty() {
+            return 0;
+        }
+
+        for &(key, units) in &tracked {
+            self.tier.offered.remove(&key);
+            self.tier.unfilled_loaded.remove(&key);
+            self.tier.closed_keys.remove(&key);
+            self.tier.lru_evicting.insert(key, (host_region, units));
+        }
+        *self.tier.lru_evicting_units.entry(host_region).or_default() += evicted_units;
+        self.forget_tier(digests);
+        self.perform();
+        evicted_units
     }
 
     /// `Message::EvictHost`: frees up to `units` units of the switch-time host region of class
@@ -1057,40 +1186,77 @@ impl Scheduler {
     /// once the pool answered every eviction, with the copies it dropped
     /// ([`Self::host_evicted`]); at once with 0 when no block qualifies.
     pub(in crate::scheduler) fn evict_host(&mut self, class: u8, units: u32, reply: Sender<u32>) {
-        let reading: HashSet<Key> = self
-            .tier
-            .loading
-            .iter()
-            .flat_map(|loading| loading.blocks.iter())
-            .filter(|block| block.3.is_none())
-            .map(|block| block.2)
-            .collect();
+        let reading: HashSet<Key, FastBuildHasher> =
+            self.tier.active_load_blocks().map(|(_, key)| key).collect();
         let contexts = self.serving.contexts();
         let (mut earlier, mut kept) = (Vec::new(), Vec::new());
-        for (digest, shared) in contexts.tier_blocks() {
-            let key = Key(digest.0);
-            let on_device = (0..self.groups.len()).any(|group| {
-                contexts
-                    .shared_entry(group, &digest)
-                    .is_some_and(|entry| entry.id.is_some())
-            });
-            if self.arenas.contexts.get(shared.ctx) != Some(&class)
-                || on_device
-                || reading.contains(&key)
-            {
-                continue;
-            }
-            if self.tier.kept.contains(&key) {
-                kept.push(digest);
-            } else {
-                earlier.push(digest);
+        let mut seen: HashSet<Key, FastBuildHasher> = HashSet::with_hasher(FastBuildHasher);
+        let target = usize::try_from(units).unwrap_or(usize::MAX);
+        let mut stale = Vec::new();
+
+        // First scan the advisory LRU index for this class's host region so victims are evicted in
+        // true least-recently-used order (coldest blocks first), prioritizing `!kept` before `kept`.
+        if let Some((host_region, _)) = self.class_host_region_units(class) {
+            for (key, entry_class, _) in self.tier.host_lru.iter_lru(host_region) {
+                if entry_class != class {
+                    continue;
+                }
+                let digest = hlse_core::key::Key(key.0);
+                if !contexts.has_tier_block(&digest) {
+                    stale.push(key);
+                    continue;
+                }
+                let on_device = (0..self.groups.len()).any(|group| {
+                    contexts
+                        .shared_entry(group, &digest)
+                        .is_some_and(|entry| entry.id.is_some())
+                });
+                if on_device || reading.contains(&key) {
+                    continue;
+                }
+                seen.insert(key);
+                if self.tier.kept.contains(&key) {
+                    kept.push(digest);
+                } else {
+                    earlier.push(digest);
+                    if earlier.len() >= target {
+                        break;
+                    }
+                }
             }
         }
-        let digests: Vec<hlse_core::key::Key> = earlier
-            .into_iter()
-            .chain(kept)
-            .take(usize::try_from(units).unwrap_or(usize::MAX))
-            .collect();
+
+        // Fallback over authoritative `Contexts::tier_blocks()` for switch-time regions or any
+        // blocks not tracked in `host_lru`.
+        if earlier.len().saturating_add(kept.len()) < target {
+            for (digest, shared) in contexts.tier_blocks() {
+                let key = Key(digest.0);
+                if seen.contains(&key) {
+                    continue;
+                }
+                let on_device = (0..self.groups.len()).any(|group| {
+                    contexts
+                        .shared_entry(group, &digest)
+                        .is_some_and(|entry| entry.id.is_some())
+                });
+                if self.arenas.contexts.get(shared.ctx) != Some(&class)
+                    || on_device
+                    || reading.contains(&key)
+                {
+                    continue;
+                }
+                if self.tier.kept.contains(&key) {
+                    kept.push(digest);
+                } else {
+                    earlier.push(digest);
+                }
+            }
+        }
+        for key in stale {
+            self.tier.host_lru.remove(&key);
+        }
+        let digests: Vec<hlse_core::key::Key> =
+            earlier.into_iter().chain(kept).take(target).collect();
         if digests.is_empty() {
             let _ = reply.send(0);
             return;
@@ -1125,27 +1291,41 @@ impl Scheduler {
     /// (`Completion::Evicted`; a refusal dropped none) and is answered once none of its keys is
     /// unanswered.
     pub(in crate::scheduler) fn host_evicted(&mut self, asked: &[Key], completion: &Completion) {
-        if self.tier.freeing.is_empty() {
-            return;
-        }
-        let dropped: HashSet<Key> = match completion {
-            Completion::Evicted { keys } => keys.iter().copied().collect(),
-            _ => HashSet::new(),
-        };
-        for freeing in &mut self.tier.freeing {
-            for key in asked {
-                if freeing.asked.remove(key) && dropped.contains(key) {
-                    freeing.evicted = freeing.evicted.saturating_add(1);
+        let mut lru_woke = false;
+        for key in asked {
+            if let Some((region, units)) = self.tier.lru_evicting.remove(key) {
+                lru_woke = true;
+                if let Some(remaining) = self.tier.lru_evicting_units.get_mut(&region) {
+                    *remaining = remaining.saturating_sub(u64::from(units));
+                    if *remaining == 0 {
+                        self.tier.lru_evicting_units.remove(&region);
+                    }
                 }
             }
         }
-        let (answered, waiting): (Vec<Freeing>, Vec<Freeing>) =
-            std::mem::take(&mut self.tier.freeing)
-                .into_iter()
-                .partition(|freeing| freeing.asked.is_empty());
-        self.tier.freeing = waiting;
-        for freeing in answered {
-            let _ = freeing.reply.send(freeing.evicted);
+        if !self.tier.freeing.is_empty() {
+            let dropped: HashSet<Key> = match completion {
+                Completion::Evicted { keys } => keys.iter().copied().collect(),
+                _ => HashSet::new(),
+            };
+            for freeing in &mut self.tier.freeing {
+                for key in asked {
+                    if freeing.asked.remove(key) && dropped.contains(key) {
+                        freeing.evicted = freeing.evicted.saturating_add(1);
+                    }
+                }
+            }
+            let (answered, waiting): (Vec<Freeing>, Vec<Freeing>) =
+                std::mem::take(&mut self.tier.freeing)
+                    .into_iter()
+                    .partition(|freeing| freeing.asked.is_empty());
+            self.tier.freeing = waiting;
+            for freeing in answered {
+                let _ = freeing.reply.send(freeing.evicted);
+            }
+        }
+        if lru_woke && !self.tier.pending_stores.is_empty() {
+            self.flush_stores();
         }
     }
 
@@ -1441,6 +1621,7 @@ impl Scheduler {
                         KeyForm::Prefix
                     };
                     tiered.push((digest, context, form));
+                    self.touch_host_lru(key, class);
                 }
                 self.tier.offered.insert(key);
             }
@@ -1953,6 +2134,7 @@ impl Scheduler {
                                             KeyForm::Prefix
                                         };
                                         tiered.push((digest, context, form));
+                                        self.touch_host_lru(key, class);
                                     }
                                     self.tier.offered.insert(key);
                                 }
