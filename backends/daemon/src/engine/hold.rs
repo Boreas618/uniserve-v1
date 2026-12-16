@@ -206,13 +206,6 @@ impl AdmissionGate {
         &self,
         previous_epoch: Option<u64>,
     ) -> Result<(Arc<EngineClient>, Option<StateSeeds>), SubmitError> {
-        self.destination(previous_epoch).await
-    }
-
-    async fn destination(
-        &self,
-        previous_epoch: Option<u64>,
-    ) -> Result<(Arc<EngineClient>, Option<StateSeeds>), SubmitError> {
         let mut serving = self.serving.subscribe();
         let mut paused = self.paused.subscribe();
         loop {

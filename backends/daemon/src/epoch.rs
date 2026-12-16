@@ -25,11 +25,11 @@ use crate::config::Config;
 /// operation on an `EpochId`'s record always finds it: only [`Epochs`] makes one, when it records
 /// the epoch or reads its record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct EpochId(u64);
+pub(crate) struct EpochId(u64);
 
 impl EpochId {
     /// The epoch's number.
-    pub fn number(self) -> u64 {
+    pub(crate) fn number(self) -> u64 {
         self.0
     }
 }
@@ -46,11 +46,11 @@ struct EpochTable {
 /// and the thousandths share (`0..=hlse_core::updater::WHOLE`) routed to that epoch when split
 /// beside its predecessor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Route {
+pub(crate) struct Route {
     /// The epoch requests were last moved to.
-    pub epoch: u64,
+    pub(crate) epoch: u64,
     /// Thousandths of new requests routed to `epoch` (`hlse_core::updater::WHOLE` = 100%).
-    pub share: u32,
+    pub(crate) share: u32,
 }
 
 impl Default for Route {
@@ -66,7 +66,7 @@ impl Default for Route {
 /// its node: the state its sampled gauges (`hlse_epoch_state`) and `process` events
 /// report and a change is routed by.
 #[derive(Debug)]
-pub struct Epochs {
+pub(crate) struct Epochs {
     records: Mutex<EpochTable>,
     /// The node's process table, which the daemon that supervises the node's processes keeps
     /// current as they start and end; these records add what each launch is.
@@ -87,11 +87,11 @@ impl Default for Epochs {
 }
 
 /// A node's process table: the daemon's supervision writes it, and the epoch records report it.
-pub type ProcessTable = std::sync::Arc<Mutex<Vec<ManagedProcess>>>;
+pub(crate) type ProcessTable = std::sync::Arc<Mutex<Vec<ManagedProcess>>>;
 
 impl Epochs {
     /// No epoch built yet, over the node's process table `processes`.
-    pub fn new(processes: ProcessTable) -> Self {
+    pub(crate) fn new(processes: ProcessTable) -> Self {
         Self {
             processes,
             ..Self::default()
@@ -107,17 +107,18 @@ impl Epochs {
     }
 
     /// The current atomic `(epoch, share)` routing state.
-    pub fn routed(&self) -> Route {
+    #[cfg(test)]
+    pub(crate) fn routed(&self) -> Route {
         *self.route.borrow()
     }
 
     /// The thousandths of the new requests the served epoch takes now.
-    pub fn routed_share(&self) -> u32 {
+    pub(crate) fn routed_share(&self) -> u32 {
         self.route.borrow().share
     }
 
     /// Watches the deployment's atomic `(epoch, share)` routing state as it changes.
-    pub fn route(&self) -> tokio::sync::watch::Receiver<Route> {
+    pub(crate) fn route(&self) -> tokio::sync::watch::Receiver<Route> {
         self.route.subscribe()
     }
 
@@ -160,7 +161,7 @@ impl Epochs {
     }
 
     /// The highest epoch number recorded, observed, or allocated for this deployment.
-    pub fn highest_epoch(&self) -> u64 {
+    pub(crate) fn highest_epoch(&self) -> u64 {
         let table = service::lock(&self.records);
         table
             .highest
@@ -181,7 +182,7 @@ impl Epochs {
     }
 
     /// Epoch `epoch` as recorded, if the daemon keeps its record.
-    pub fn recorded(&self, epoch: u64) -> Option<EpochId> {
+    pub(crate) fn recorded(&self, epoch: u64) -> Option<EpochId> {
         service::lock(&self.records)
             .records
             .contains_key(&epoch)
@@ -189,18 +190,18 @@ impl Epochs {
     }
 
     /// Epoch `epoch`'s record, if the daemon keeps one.
-    pub fn get(&self, epoch: u64) -> Option<EpochStatus> {
+    pub(crate) fn get(&self, epoch: u64) -> Option<EpochStatus> {
         service::lock(&self.records).records.get(&epoch).cloned()
     }
 
     /// Every epoch the daemon keeps, by number.
-    pub fn records(&self) -> BTreeMap<u64, EpochStatus> {
+    pub(crate) fn records(&self) -> BTreeMap<u64, EpochStatus> {
         service::lock(&self.records).records.clone()
     }
 
     /// The epoch that serves requests: the highest numbered one that is
     /// serving or on trial.
-    pub fn serving(&self) -> Option<(EpochId, EpochStatus)> {
+    pub(crate) fn serving(&self) -> Option<(EpochId, EpochStatus)> {
         service::lock(&self.records)
             .records
             .iter()
@@ -248,12 +249,13 @@ impl Epochs {
     }
 
     /// The node's process table.
-    pub fn processes(&self) -> Vec<ManagedProcess> {
+    #[cfg(test)]
+    pub(crate) fn processes(&self) -> Vec<ManagedProcess> {
         service::lock(&self.processes).clone()
     }
 
     /// Every epoch's record, ascending by number, whose state `hlse_epoch_state` samples.
-    pub fn statuses(&self) -> Vec<EpochStatus> {
+    pub(crate) fn statuses(&self) -> Vec<EpochStatus> {
         service::lock(&self.records)
             .records
             .values()
@@ -265,11 +267,11 @@ impl Epochs {
 /// A deployment as the daemon routes a change between: its configuration and the build config
 /// it builds an engine from.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Epoch {
+pub(crate) struct Epoch {
     /// The configuration.
-    pub config: Config,
+    pub(crate) config: Config,
     /// What it builds the epoch's engines from, resolved once from `config`.
-    pub engine: proto::config::EngineConfig,
+    pub(crate) engine: proto::config::EngineConfig,
 }
 
 impl Epoch {
@@ -279,7 +281,7 @@ impl Epoch {
     ///
     /// Fails when the configuration does not resolve into an engine configuration
     /// ([`crate::config::engine_config`]): its deployment file does not read or place.
-    pub fn of(config: Config) -> anyhow::Result<Self> {
+    pub(crate) fn of(config: Config) -> anyhow::Result<Self> {
         Ok(Self {
             engine: crate::config::engine_config(&config)?,
             config,

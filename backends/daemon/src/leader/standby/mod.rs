@@ -9,9 +9,8 @@
 use std::collections::BTreeMap;
 
 use hlse_core::Machine as _;
-pub use hlse_core::standby::{
-    Action, DomainState, Input, Phase, RunningProcess, StandbyOptions, StandbyRoom, Standbys,
-    Storage, StoragePolicy,
+pub(crate) use hlse_core::standby::{
+    Action, Input, RunningProcess, StandbyOptions, StandbyRoom, Standbys, Storage, StoragePolicy,
 };
 
 use crate::config::StandbyStorage;

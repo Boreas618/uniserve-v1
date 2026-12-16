@@ -7,7 +7,7 @@
 //! observation recording.
 
 pub(crate) mod cache_view;
-pub mod experts;
+pub(crate) mod experts;
 pub(crate) mod failover;
 pub(crate) mod jobs;
 pub(crate) mod prepare;
@@ -15,7 +15,7 @@ pub mod replay_buffer;
 pub(crate) mod replica;
 pub(crate) mod replicas;
 pub(crate) mod series;
-pub mod standby;
+pub(crate) mod standby;
 pub mod wal;
 /// Makes `served` name `name`, logging the name it replaces.
 fn rename(served: &std::sync::Mutex<Arc<str>>, name: Arc<str>) {

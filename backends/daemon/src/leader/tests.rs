@@ -1310,7 +1310,7 @@ async fn empty_replica_leader_config_and_adopt_do_not_panic() {
     config.checkpoint.media.timeout = std::time::Duration::from_secs(77);
 
     let (updates, epochs) = crate::test_support::test_updater_with_epochs();
-    let leader = crate::Leader::new_optional(
+    let leader = crate::leader::Leader::new_optional(
         Vec::new(),
         &config,
         crate::leader::ModelKind::Chat,

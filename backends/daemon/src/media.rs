@@ -37,13 +37,13 @@ use service::download::{self, MediaFetch};
 use tokio::sync::Semaphore;
 
 /// What starts the `hlse-download` helper a request's `http(s)` fetches run on.
-pub type Helper = Arc<dyn Fn() -> std::io::Result<download::Client> + Send + Sync>;
+pub(crate) type Helper = Arc<dyn Fn() -> std::io::Result<download::Client> + Send + Sync>;
 
 /// The refusal of one URL of a request: its position among the URLs asked, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Refusal {
-    pub position: usize,
-    pub message: String,
+pub(crate) struct Refusal {
+    pub(crate) position: usize,
+    pub(crate) message: String,
 }
 
 /// The resolver of the media a deployment's video requests name by URL, under one
@@ -75,7 +75,7 @@ impl Connector {
     /// # Errors
     ///
     /// A `media_config.directory` that is not a directory named by its canonical path.
-    pub fn new(config: &MediaConfig) -> anyhow::Result<Self> {
+    pub(crate) fn new(config: &MediaConfig) -> anyhow::Result<Self> {
         Self::with_helper(config, Arc::new(spawn_helper))
     }
 
@@ -84,7 +84,7 @@ impl Connector {
     /// # Errors
     ///
     /// As [`Self::new`].
-    pub fn with_helper(config: &MediaConfig, helper: Helper) -> anyhow::Result<Self> {
+    pub(crate) fn with_helper(config: &MediaConfig, helper: Helper) -> anyhow::Result<Self> {
         let directory = config.directory.as_deref().map(canonical).transpose()?;
         Ok(Self {
             directory,
@@ -101,7 +101,7 @@ impl Connector {
     ///
     /// The refusal of the first URL that cannot be resolved under the policy, or whose medium
     /// takes the request past its total.
-    pub async fn resolve(
+    pub(crate) async fn resolve(
         &self,
         urls: &[String],
         inline_bytes: u64,

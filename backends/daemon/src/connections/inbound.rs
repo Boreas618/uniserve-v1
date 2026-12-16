@@ -63,12 +63,7 @@ impl Inbound {
     /// No listener held.
     pub(crate) fn new() -> Self {
         // Unique across the daemon's images (see the module's documentation).
-        let next = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(1, |since| {
-                u64::try_from(since.as_nanos()).unwrap_or(u64::MAX >> 1)
-            })
-            .max(1);
+        let next = crate::clock::now_unix_nanos().max(1);
         Self {
             held: Mutex::new(FrozenListeners {
                 next,
