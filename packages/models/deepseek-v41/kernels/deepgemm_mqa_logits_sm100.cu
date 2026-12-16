@@ -142,16 +142,17 @@ using namespace deep_gemm;
 static constexpr uint32_t kNumSMs = static_cast<uint32_t>(DG_INDEXER_SMS);
 static constexpr uint32_t kNumHeads = 32u;
 static constexpr uint32_t kHeadDim = 128u;
-static constexpr uint32_t kBlockQ = 6u;
+static constexpr uint32_t kBlockQ = 4u;
 static constexpr uint32_t kSplitKV = 256u;
-static constexpr uint32_t kNumQStages = 2u;
+static constexpr uint32_t kNumQStages = 3u;
 static constexpr uint32_t kNumKVStages = 10u;
-static constexpr uint32_t kNumTmemStages = 2u;
+static constexpr uint32_t kNumTmemStages = 3u;
 static constexpr uint32_t kNumMathWarpGroups = 2u;
 static constexpr uint32_t kNumMathThreads = kNumMathWarpGroups * 128u;
 static constexpr uint32_t kNumSpecThreads = 128u;
 static constexpr uint32_t kNumTotalThreads = kNumMathThreads + kNumSpecThreads;
-static constexpr uint32_t kMaxReqChunkQ = kBlockQ;
+static constexpr uint32_t kSplitsPerChunk = 16u;
+static constexpr uint32_t kMaxReqChunkQ = 8u;
 static constexpr uint32_t kMetaThreads = 1024u;
 static constexpr uint32_t kCandCapShort = 16384u;
 
@@ -264,9 +265,6 @@ __global__ void __launch_bounds__(kMetaThreads, 1) hlse_paged_mqa_metadata_kerne
   __shared__ uint32_t s_warp[32];
   __shared__ uint32_t s_max_vis;
   __shared__ uint32_t s_num_chunks;
-  __shared__ uint32_t s_req_lo[kMetaThreads];
-  __shared__ uint32_t s_req_hi[kMetaThreads];
-  __shared__ uint32_t s_req_max_vis[kMetaThreads];
 
   asm volatile("griddepcontrol.wait;" : : : "memory");
 
@@ -306,68 +304,26 @@ __global__ void __launch_bounds__(kMetaThreads, 1) hlse_paged_mqa_metadata_kerne
     }
     if (lane == 0u) s_max_vis = v;
   }
-
-  // Parallel prefetch of per-request `[lo, hi)` and short-request `r_max_vis` into SMEM so Phase 2
-  // avoids serialized global loads on decode/verify batches (`requests <= kMetaThreads`).
-  const uint32_t q_hi = (q_offset + q_count < tokens) ? (q_offset + q_count) : tokens;
-  if (requests <= kMetaThreads && tid < requests) {
-    const uint32_t r_lo = static_cast<uint32_t>(ld_g_i32(offsets_ptr + tid));
-    const uint32_t r_hi =
-        (tid + 1u < requests) ? static_cast<uint32_t>(ld_g_i32(offsets_ptr + tid + 1u)) : tokens;
-    const uint32_t lo = (r_lo > q_offset) ? r_lo : q_offset;
-    const uint32_t hi = (r_hi < q_hi) ? r_hi : q_hi;
-    s_req_lo[tid] = lo;
-    s_req_hi[tid] = hi;
-    uint32_t rm = 0u;
-    if (lo < hi && (hi - lo) <= kMaxReqChunkQ) {
-      for (uint32_t t = lo; t < hi; ++t) {
-        const uint32_t v = static_cast<uint32_t>(ld_g_i32(vis_lens_ptr + (t - q_offset)));
-        if (v > rm) rm = v;
-      }
-    }
-    s_req_max_vis[tid] = rm;
-  }
   __syncthreads();
 
   auto* header = reinterpret_cast<MetaHeader*>(meta_ptr);
   auto* schedule = reinterpret_cast<uint2*>(meta_ptr + kScheduleOffset);
   auto* chunks = reinterpret_cast<ReqChunk*>(meta_ptr + kChunksOffset);
 
-  // Phase 2: build compact `ReqChunk` list (`q_len <= kMaxReqChunkQ == kBlockQ`, so every chunk is
-  // exactly 1 Q-block and visits each KV page once) and exact split-count prefix sums.
+  // Phase 2: build compact `ReqChunk` list (splitting long prefill requests into <= kMaxReqChunkQ
+  // token chunks so all 152 SMs saturate on prefill too) and compute exclusive work prefix sums.
+  // Bounded by `requests + q_count / kMaxReqChunkQ` (<= ~1024 on decode/verify/prefill).
   if (tid == 0u) {
+    const uint32_t q_hi = (q_offset + q_count < tokens) ? (q_offset + q_count) : tokens;
     uint32_t n_chunks = 0u;
-    uint32_t total_splits = 0u;
+    uint32_t total_work = 0u;
     for (uint32_t r = 0u; r < requests; ++r) {
-      uint32_t lo, hi;
-      if (requests <= kMetaThreads) {
-        lo = s_req_lo[r];
-        hi = s_req_hi[r];
-      } else {
-        const uint32_t r_lo = static_cast<uint32_t>(ld_g_i32(offsets_ptr + r));
-        const uint32_t r_hi =
-            (r + 1u < requests) ? static_cast<uint32_t>(ld_g_i32(offsets_ptr + r + 1u)) : tokens;
-        lo = (r_lo > q_offset) ? r_lo : q_offset;
-        hi = (r_hi < q_hi) ? r_hi : q_hi;
-      }
+      const uint32_t r_lo = static_cast<uint32_t>(ld_g_i32(offsets_ptr + r));
+      const uint32_t r_hi =
+          (r + 1u < requests) ? static_cast<uint32_t>(ld_g_i32(offsets_ptr + r + 1u)) : tokens;
+      const uint32_t lo = (r_lo > q_offset) ? r_lo : q_offset;
+      const uint32_t hi = (r_hi < q_hi) ? r_hi : q_hi;
       if (lo >= hi) continue;
-
-      if (requests <= kMetaThreads && (hi - lo) <= kMaxReqChunkQ) {
-        const uint32_t r_max_vis = s_req_max_vis[r];
-        if (r_max_vis <= topk) continue;
-        const uint32_t n_splits = (r_max_vis + kSplitKV - 1u) / kSplitKV;
-        const uint32_t n_pages = (r_max_vis + kPageKV - 1u) / kPageKV;
-        total_splits += n_splits;
-        ReqChunk rc{};
-        rc.q_start = lo - q_offset;
-        rc.q_len = hi - lo;
-        rc.req_id = r;
-        rc.num_kv_splits = n_splits;
-        rc.num_kv_pages = n_pages;
-        rc._pad0 = total_splits;
-        chunks[n_chunks++] = rc;
-        continue;
-      }
 
       for (uint32_t c_lo = lo; c_lo < hi; c_lo += kMaxReqChunkQ) {
         const uint32_t c_hi = (c_lo + kMaxReqChunkQ < hi) ? (c_lo + kMaxReqChunkQ) : hi;
@@ -375,20 +331,20 @@ __global__ void __launch_bounds__(kMetaThreads, 1) hlse_paged_mqa_metadata_kerne
         const uint32_t q_len = c_hi - c_lo;
         uint32_t r_max_vis = 0u;
         for (uint32_t i = 0u; i < q_len; ++i) {
-          const uint32_t v = static_cast<uint32_t>(ld_g_i32(vis_lens_ptr + q_start + i));
+          const uint32_t v = static_cast<uint32_t>(vis_lens_ptr[q_start + i]);
           if (v > r_max_vis) r_max_vis = v;
         }
         if (r_max_vis <= topk) continue;
         const uint32_t n_splits = (r_max_vis + kSplitKV - 1u) / kSplitKV;
         const uint32_t n_pages = (r_max_vis + kPageKV - 1u) / kPageKV;
-        total_splits += n_splits;
+        total_work += n_splits * q_len;
         ReqChunk rc{};
         rc.q_start = q_start;
         rc.q_len = q_len;
         rc.req_id = r;
         rc.num_kv_splits = n_splits;
         rc.num_kv_pages = n_pages;
-        rc._pad0 = total_splits;
+        rc._pad0 = total_work;  // inclusive work prefix sum stored right inside ReqChunk
         chunks[n_chunks++] = rc;
       }
     }
@@ -396,15 +352,15 @@ __global__ void __launch_bounds__(kMetaThreads, 1) hlse_paged_mqa_metadata_kerne
     header->max_vis = s_max_vis;
     header->num_chunks = n_chunks;
     header->is_short = (s_max_vis <= cand_cap) ? 1u : 0u;
-    header->_pad = total_splits;
+    header->_pad = total_work;
   }
   __syncthreads();
 
-  // Phase 3: binary-search partition exact `total_splits` evenly across `kNumSMs` SMs in parallel.
+  // Phase 3: binary-search partition `total_work` evenly across `kNumSMs` SMs in parallel.
   const uint32_t n_chunks = s_num_chunks;
-  const uint32_t total_splits = (n_chunks > 0u) ? chunks[n_chunks - 1u]._pad0 : 0u;
-  const uint32_t q_div = total_splits / kNumSMs;
-  const uint32_t rem = total_splits % kNumSMs;
+  const uint32_t total_work = (n_chunks > 0u) ? chunks[n_chunks - 1u]._pad0 : 0u;
+  const uint32_t q_div = total_work / kNumSMs;
+  const uint32_t rem = total_work % kNumSMs;
   for (uint32_t sm_idx = tid; sm_idx <= kNumSMs; sm_idx += kMetaThreads) {
     const uint32_t w = sm_idx * q_div + (sm_idx < rem ? sm_idx : rem);
     uint32_t lo = 0u, hi = n_chunks;
@@ -419,8 +375,9 @@ __global__ void __launch_bounds__(kMetaThreads, 1) hlse_paged_mqa_metadata_kerne
     uint2 entry;
     if (lo < n_chunks) {
       const uint32_t prev = (lo == 0u) ? 0u : chunks[lo - 1u]._pad0;
+      const uint32_t w_in = w - prev;
       entry.x = lo;
-      entry.y = w - prev;
+      entry.y = w_in / chunks[lo].q_len;
     } else {
       entry.x = n_chunks;
       entry.y = 0u;
@@ -432,7 +389,7 @@ __global__ void __launch_bounds__(kMetaThreads, 1) hlse_paged_mqa_metadata_kerne
 }
 
 // ---------------------------------------------------------------------------
-// Device persistent scheduler (every ReqChunk fits in 1 Q-block of <= kBlockQ tokens)
+// Device persistent scheduler mirroring `SM100PagedMQALogitsScheduler`
 // ---------------------------------------------------------------------------
 struct HLSEPagedScheduler {
   const ReqChunk* chunks;
@@ -443,7 +400,9 @@ struct HLSEPagedScheduler {
 
   uint32_t cur_chunk_idx;
   ReqChunk cur;
+  uint32_t cur_num_q_blocks;
   uint32_t cur_kv_split_base;
+  uint32_t cur_q_block_in_chunk;
   uint32_t end_chunk_idx;
   uint32_t end_kv_split_idx;
   bool done;
@@ -469,12 +428,14 @@ struct HLSEPagedScheduler {
     const uint2 end = ld_g_u2(sched + sm_idx + 1u);
     cur_chunk_idx = start.x;
     cur_kv_split_base = start.y;
+    cur_q_block_in_chunk = 0u;
     end_chunk_idx = end.x;
     end_kv_split_idx = end.y;
     done = (cur_chunk_idx >= num_chunks) ||
            (cur_chunk_idx == end_chunk_idx && cur_kv_split_base >= end_kv_split_idx);
     if (!done) {
       cur = ld_g_chunk(chunks + cur_chunk_idx);
+      cur_num_q_blocks = (cur.q_len + kBlockQ - 1u) / kBlockQ;
     }
     cur_q_token_base = 0u;
     cur_num_block_tokens = 1u;
@@ -486,23 +447,39 @@ struct HLSEPagedScheduler {
     if (done) return false;
     const uint32_t upper =
         (cur_chunk_idx == end_chunk_idx) ? end_kv_split_idx : cur.num_kv_splits;
-    cur_q_token_base = cur.q_start;
-    cur_num_block_tokens = cur.q_len;
+    const uint32_t base_t = cur.q_len / cur_num_q_blocks;
+    const uint32_t rem_t = cur.q_len % cur_num_q_blocks;
+    const uint32_t tok_off =
+        cur_q_block_in_chunk * base_t + (cur_q_block_in_chunk < rem_t ? cur_q_block_in_chunk : rem_t);
+    const uint32_t tok_cnt = base_t + (cur_q_block_in_chunk < rem_t ? 1u : 0u);
+
+    cur_q_token_base = cur.q_start + tok_off;
+    cur_num_block_tokens = tok_cnt;
     cur_req_id = cur.req_id;
     cur_num_kv_pages = cur.num_kv_pages;
     kv_split_base = cur_kv_split_base;
-    num_kv_splits = upper - cur_kv_split_base;
+    const uint32_t remaining = upper - cur_kv_split_base;
+    num_kv_splits =
+        (cur_num_q_blocks == 1u) ? remaining : (remaining < kSplitsPerChunk ? remaining : kSplitsPerChunk);
 
-    if (cur_chunk_idx == end_chunk_idx) {
-      done = true;
-    } else {
-      ++cur_chunk_idx;
-      cur_kv_split_base = 0u;
-      if (cur_chunk_idx >= num_chunks ||
-          (cur_chunk_idx == end_chunk_idx && end_kv_split_idx == 0u)) {
-        done = true;
-      } else {
-        cur = ld_g_chunk(chunks + cur_chunk_idx);
+    ++cur_q_block_in_chunk;
+    if (cur_q_block_in_chunk == cur_num_q_blocks) {
+      cur_q_block_in_chunk = 0u;
+      cur_kv_split_base += num_kv_splits;
+      if (cur_kv_split_base >= upper) {
+        if (cur_chunk_idx == end_chunk_idx) {
+          done = true;
+        } else {
+          ++cur_chunk_idx;
+          cur_kv_split_base = 0u;
+          if (cur_chunk_idx >= num_chunks ||
+              (cur_chunk_idx == end_chunk_idx && end_kv_split_idx == 0u)) {
+            done = true;
+          } else {
+            cur = ld_g_chunk(chunks + cur_chunk_idx);
+            cur_num_q_blocks = (cur.q_len + kBlockQ - 1u) / kBlockQ;
+          }
+        }
       }
     }
     return true;
@@ -566,8 +543,8 @@ __global__ __launch_bounds__(kNumTotalThreads, 1) void hlse_sm100_paged_mqa_logi
   static constexpr uint32_t kQKSwizzleMode = kHeadDim / kPackFactor;  // 64
   static constexpr uint32_t kNumQKBytesPerToken = kHeadDim / 2u;      // 64
   static constexpr uint32_t kNumUTCCPAlignedElems = 128u;
-  static constexpr uint32_t kNumSFQ = math::constexpr_align(UMMA_N, kNumUTCCPAlignedElems);  // 256
-  static constexpr uint32_t kNumSFKV = kSplitKV;  // 256
+  static constexpr uint32_t kNumSFQ = UMMA_N;    // 128
+  static constexpr uint32_t kNumSFKV = kSplitKV; // 256
   static constexpr uint32_t SMEM_Q_SIZE = BLOCK_QH * kNumQKBytesPerToken;
   static constexpr uint32_t SMEM_SF_Q_SIZE = BLOCK_QH * sizeof(uint32_t);
   static constexpr uint32_t SMEM_W_SIZE = kBlockQ * kNumHeads * sizeof(reduce_dtype_t);
@@ -587,9 +564,9 @@ __global__ __launch_bounds__(kNumTotalThreads, 1) void hlse_sm100_paged_mqa_logi
   extern __shared__ __align__(SharedStorage::kSwizzleAlignment) uint8_t smem_buffer[];
   auto& smem = *reinterpret_cast<SharedStorage*>(smem_buffer);
 
-  constexpr uint32_t kNumAccumTmemCols = UMMA_N * kNumTmemStages;               // 384
-  constexpr uint32_t kTmemStartColOfSFQ = kNumAccumTmemCols;                    // 384
-  constexpr uint32_t kTmemStartColOfSFKV = kNumAccumTmemCols + kNumSFQ / 32u;   // 392
+  constexpr uint32_t kNumAccumTmemCols = UMMA_N * kNumTmemStages;  // 384
+  constexpr uint32_t kTmemStartColOfSFQ = kNumAccumTmemCols;       // 384
+  constexpr uint32_t kTmemStartColOfSFKV = kNumAccumTmemCols + kNumSFQ / 32u;  // 388
   constexpr uint32_t kNumTmemCols =
       utils::get_num_aligned_tmem_cols<kTmemStartColOfSFKV + kNumSFKV / 32u>();  // 512
   static_assert(kNumTmemCols <= 512u, "TMEM overflow");
@@ -728,7 +705,7 @@ __global__ __launch_bounds__(kNumTotalThreads, 1) void hlse_sm100_paged_mqa_logi
             cute::SM90_TMA_LOAD_3D::copy(
                 &tensor_map_kv,
                 reinterpret_cast<uint64_t*>(&smem.full_kv_barriers[kv_stage_idx]),
-                static_cast<uint64_t>(cute::TMA::CacheHintSm100::EVICT_FIRST),
+                static_cast<uint64_t>(cute::TMA::CacheHintSm100::EVICT_NORMAL),
                 reinterpret_cast<uint8_t*>(smem.smem_kv[kv_stage_idx]) +
                     p * kPageKV * kNumQKBytesPerToken,
                 0,
@@ -737,11 +714,12 @@ __global__ __launch_bounds__(kNumTotalThreads, 1) void hlse_sm100_paged_mqa_logi
           }
         }
 
-        // Issue all 8 UE8M0 scale loads before storing to SMEM (2x MLP) directly into
-        // UTCCP-transposed `smem_sf_kv` layout.
-        uint32_t vals[2][4];
+        // Load 256 UE8M0 scale words (8/lane) directly into UTCCP-transposed `smem_sf_kv` layout.
+        // Indexing `page_coords` by compile-time `pg_local` keeps `page_coords` in registers
+        // (0 B stack frame).
         #pragma unroll
         for (uint32_t b = 0u; b < 2u; ++b) {
+          uint32_t vals[4];
           #pragma unroll
           for (uint32_t i = 0u; i < 4u; ++i) {
             const uint32_t sub_base = b * 128u + i * 32u;
@@ -752,20 +730,17 @@ __global__ __launch_bounds__(kNumTotalThreads, 1) void hlse_sm100_paged_mqa_logi
               const uint8_t* p_sf = sf_kv_base +
                                     static_cast<uint64_t>(phys_pg) * kv_page_bytes +
                                     static_cast<uint64_t>(row_in_pg) * kv_row_bytes;
-              vals[b][i] = ld_g_u32(reinterpret_cast<const uint32_t*>(p_sf));
+              vals[i] = ld_g_u32(reinterpret_cast<const uint32_t*>(p_sf));
             } else {
-              vals[b][i] = 0x7F7F7F7Fu;
+              vals[i] = 0x7F7F7F7Fu;
             }
           }
-        }
-        #pragma unroll
-        for (uint32_t b = 0u; b < 2u; ++b) {
           ptx::st_shared(
               smem.smem_sf_kv[kv_stage_idx] + b * 128u + lane_idx * 4u,
-              vals[b][0],
-              vals[b][1],
-              vals[b][2],
-              vals[b][3]);
+              vals[0],
+              vals[1],
+              vals[2],
+              vals[3]);
         }
         cutlass::arch::fence_view_async_shared();
 
@@ -797,29 +772,11 @@ __global__ __launch_bounds__(kNumTotalThreads, 1) void hlse_sm100_paged_mqa_logi
       CUTE_TIE_DECL(q_pipeline.advance(), q_stage_idx, q_phase);
       smem.full_q_barriers[q_stage_idx].wait(q_phase);
 
-      #pragma unroll
-      for (uint32_t i = 0u; i < kNumSFQ / kNumUTCCPAlignedElems; ++i) {
-        auto* smem_ptr = smem.smem_sf_q[q_stage_idx] + i * kNumUTCCPAlignedElems;
-        if (i * kNumUTCCPAlignedElems + 64u >= UMMA_N) {
-          uint32_t vals[4];
-          vals[0] = ptx::ld_shared(smem_ptr + lane_idx);
-          vals[1] = ptx::ld_shared(smem_ptr + 32u + lane_idx);
-          vals[2] = 0x7F7F7F7Fu;
-          vals[3] = 0x7F7F7F7Fu;
-          __syncwarp();
-          ptx::st_shared(smem_ptr + lane_idx * 4u, vals[0], vals[1], vals[2], vals[3]);
-        } else {
-          utccp_transpose_128(smem_ptr);
-        }
-      }
+      utccp_transpose_128(smem.smem_sf_q[q_stage_idx]);
       cutlass::arch::fence_view_async_shared();
+      mma::sm100::replace_smem_desc_addr(sf_desc, smem.smem_sf_q[q_stage_idx]);
       if (cute::elect_one_sync()) {
-        #pragma unroll
-        for (uint32_t i = 0u; i < kNumSFQ / kNumUTCCPAlignedElems; ++i) {
-          mma::sm100::replace_smem_desc_addr(
-              sf_desc, smem.smem_sf_q[q_stage_idx] + i * kNumUTCCPAlignedElems);
-          cute::SM100_UTCCP_4x32dp128bit_1cta::copy(sf_desc, kTmemStartColOfSFQ + i * 4u);
-        }
+        cute::SM100_UTCCP_4x32dp128bit_1cta::copy(sf_desc, kTmemStartColOfSFQ);
       }
       __syncwarp();
 
@@ -907,9 +864,7 @@ __global__ __launch_bounds__(kNumTotalThreads, 1) void hlse_sm100_paged_mqa_logi
         constexpr uint32_t kNumValidTokens = decltype(num_valid_tokens_t)::value;
         #pragma unroll
         for (uint32_t i = 0u; i < kNumValidTokens; ++i) {
-          if constexpr (kEmitBlkMax) {
-            q_vis[i] = static_cast<uint32_t>(ld_g_i32(vis_lens_ptr + q_base + i));
-          }
+          q_vis[i] = static_cast<uint32_t>(ld_g_i32(vis_lens_ptr + q_base + i));
           const auto* packed_row = reinterpret_cast<const uint32_t*>(
               smem.smem_weights[q_stage_idx] + i * kNumHeads);
           #pragma unroll
@@ -931,7 +886,9 @@ __global__ __launch_bounds__(kNumTotalThreads, 1) void hlse_sm100_paged_mqa_logi
           #pragma unroll
           for (uint32_t i = 0u; i < kNumValidTokens; ++i) {
             const uint32_t tmem_addr = tmem_stage_idx * UMMA_N + i * kNumHeads;
-            ptx::tmem_load_32dp32b<32>(tmem_addr, reinterpret_cast<uint32_t*>(accum));
+            ptx::tmem_load_32dp32b<16>(tmem_addr, reinterpret_cast<uint32_t*>(accum));
+            cutlass::arch::fence_view_async_tmem_load();
+            ptx::tmem_load_32dp32b<16>(tmem_addr + 16u, reinterpret_cast<uint32_t*>(accum + 16u));
             cutlass::arch::fence_view_async_tmem_load();
 
             if (i == kNumValidTokens - 1u) {
@@ -952,11 +909,11 @@ __global__ __launch_bounds__(kNumTotalThreads, 1) void hlse_sm100_paged_mqa_logi
             const nv_bfloat16 reduced = __hadd_rn(sum.x, sum.y);
 
             const uint64_t row_off = static_cast<uint64_t>(q_base + i) * logits_stride;
+            const bool valid = (kv_offset < q_vis[i]);
+            if (valid) {
+              logits[row_off + kv_offset] = reduced;
+            }
             if constexpr (kEmitBlkMax) {
-              const bool valid = (kv_offset < q_vis[i]);
-              if (valid) {
-                logits[row_off + kv_offset] = reduced;
-              }
               if (emit_blk_active) {
                 float v = valid ? __bfloat162float(reduced) : -INFINITY;
                 v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 4, 8));
@@ -967,10 +924,6 @@ __global__ __launch_bounds__(kNumTotalThreads, 1) void hlse_sm100_paged_mqa_logi
                       float_to_ordered_u32(v);
                 }
               }
-            } else {
-              // `logits_stride` is 512-aligned (>= ceil(max_vis / 256) * 256) and DeepSelect
-              // bounds every row by `vis_lens_ptr`, matching upstream `sm100_mqa_logits.cuh:587`.
-              logits[row_off + kv_offset] = reduced;
             }
           }
         }
