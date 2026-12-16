@@ -207,17 +207,17 @@ impl Grouping {
     }
 
     /// Chooses the tile height using expected local routes (`ceil(routes / shards)`) so sharded
-    /// `DEP` unions keep `SMALL_TILE = 16` at decode/verify batch sizes (`c80` / `1024`-row
-    /// capacity classes) while still sizing `tiles` and `capacity` for all `routes` in the
-    /// worst-case skew.
+    /// `DEP` unions keep `SMALL_TILE = 16` at decode/verify batch sizes and cap at `LARGE_TILE =
+    /// 32` for larger exchange capacities (keeping fused `launch_align_dispatched` active and
+    /// avoiding `XLARGE_TILE = 64` zero-padding inflation when `received` is an over-provisioned
+    /// exchange buffer or whole-expert `DEP` slices already divide `128` evenly), while still
+    /// sizing `tiles` and `capacity` for all `routes` in the worst-case skew.
     pub fn for_sharded(routes: usize, held: usize, shards: usize) -> Self {
         let expected_local = routes.div_ceil(shards.max(1));
         let tile = if expected_local <= held.saturating_mul(SMALL_TILE) {
             SMALL_TILE
-        } else if expected_local < held.saturating_mul(LARGE_TILE) {
-            LARGE_TILE
         } else {
-            XLARGE_TILE
+            LARGE_TILE
         };
         Self::with_tile(routes, held, tile)
     }
@@ -1637,9 +1637,17 @@ mod tests {
             assert_eq!(rt.tiles, g.tiles);
             assert_eq!(rt.capacity, g.capacity);
         }
-        // Sharded DEP4 decode/verify (c=80 -> 320 tokens/rank, 4 ranks -> 7680 routes over 96
-        // local experts, expected_local = 1920 > 1536 -> 32; c=64 -> 1536 <= 1536 -> 16).
+        // Sharded DEP4 decode/verify and prefill capacities stay in `{SMALL_TILE, LARGE_TILE}` so
+        // fused `launch_align_dispatched` (`tile in {16, 32}`) stays active and `512`-row/rank
+        // (`expected_local == held * 32`) steps do not jump to `XLARGE_TILE = 64`.
         assert_eq!(Grouping::for_sharded(4 * 256 * 6, 96, 4).tile, 16);
+        let sharded_512 = Grouping::for_sharded(4 * 512 * 6, 96, 4);
+        assert_eq!(sharded_512.tile, 32);
+        assert_eq!(
+            Grouping::from_aligned(sharded_512.elements(), 4 * 512 * 6, 96).tile,
+            32
+        );
+        assert_eq!(Grouping::for_sharded(4 * 2048 * 6, 96, 4).tile, 32);
         assert_eq!(expert_down_max_ctas(Grouping::new(512 * 6, held), 148), 296);
         assert_eq!(
             expert_down_max_ctas(Grouping::new(2048 * 6, held), 148),
