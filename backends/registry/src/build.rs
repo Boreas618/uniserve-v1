@@ -143,10 +143,116 @@ fn install_wrapper(tmp: &Path, path: &Path) -> Result<()> {
         .map_err(|error| Error::Load(format!("installing {}: {error}", path.display())))
 }
 
+/// Resolved sysroot and commit hash of a Rust toolchain, cached per channel so every wasm32 build
+/// can normalize `rust-src` standard-library source paths across heterogeneous hosts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RustcIdentity {
+    sysroot: PathBuf,
+    commit: String,
+}
+
+/// Locates the `rustc` binary matching [`builder::cargo::child`]'s toolchain lookup order.
+fn find_rustc() -> PathBuf {
+    std::env::var_os("RUSTC")
+        .map(PathBuf::from)
+        .filter(|path| path.exists())
+        .or_else(|| {
+            std::env::var_os("CARGO_HOME")
+                .map(|home| PathBuf::from(home).join("bin/rustc"))
+                .filter(|path| path.exists())
+        })
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|home| PathBuf::from(home).join(".cargo/bin/rustc"))
+                .filter(|path| path.exists())
+        })
+        .unwrap_or_else(|| PathBuf::from("rustc"))
+}
+
+/// Parses the `commit-hash: <hex>` line from `rustc -vV` output.
+fn parse_rustc_commit(verbose_version: &str) -> Option<String> {
+    verbose_version.lines().find_map(|line| {
+        let hash = line.strip_prefix("commit-hash:")?.trim();
+        (!hash.is_empty() && hash != "unknown").then(|| hash.to_owned())
+    })
+}
+
+/// Queries and caches `(sysroot, commit-hash)` for the toolchain channel selected for `directory`.
+fn rustc_identity(directory: &Path) -> Option<RustcIdentity> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<RustcIdentity>>>> = OnceLock::new();
+    let toolchain = builder::cargo::toolchain(directory).ok()?;
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(&toolchain)
+    {
+        return cached.clone();
+    }
+
+    let rustc = find_rustc();
+    let sysroot_out = std::process::Command::new(&rustc)
+        .env("RUSTUP_TOOLCHAIN", &toolchain)
+        .args(["--print", "sysroot"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success());
+    let version_out = std::process::Command::new(&rustc)
+        .env("RUSTUP_TOOLCHAIN", &toolchain)
+        .arg("-vV")
+        .output()
+        .ok()
+        .filter(|out| out.status.success());
+
+    let identity = sysroot_out.zip(version_out).and_then(|(s, v)| {
+        let sysroot = String::from_utf8(s.stdout).ok()?.trim().to_owned();
+        let commit = parse_rustc_commit(&String::from_utf8(v.stdout).ok()?)?;
+        (!sysroot.is_empty()).then(|| RustcIdentity {
+            sysroot: PathBuf::from(sysroot),
+            commit,
+        })
+    });
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(toolchain, identity.clone());
+    }
+    identity
+}
+
+/// Produces `--remap-path-prefix` flags normalizing any installed `rust-src` sysroot tree
+/// (`<sysroot>/lib/rustlib/src/rust`) back to the canonical `/rustc/<commit>` virtual prefix.
+///
+/// Precompiled standard-library `.rlib`s ship with `RealFileName::Remapped` pointing at
+/// `/rustc/<commit>/library/...`, which `rustc` does not re-remap on hosts without `rust-src`.
+/// On hosts *with* `rust-src` installed, `rustc` resolves monomorphized generic stdlib locations
+/// to `<sysroot>/lib/rustlib/src/rust/library/...` and applies `--remap-path-prefix` to that local
+/// path. Remapping `<sysroot>/lib/rustlib/src/rust` back to `/rustc/<commit>` ensures hosts with
+/// and without `rust-src` emit bit-for-bit identical wasm executable sections and `.slice` digests.
+fn rust_src_remap_flags(identity: &RustcIdentity) -> Vec<String> {
+    let target = format!("/rustc/{}", identity.commit);
+    let mut flags = Vec::new();
+    let raw_src = identity.sysroot.join("lib/rustlib/src/rust");
+    if let Ok(canonical_sysroot) = identity.sysroot.canonicalize() {
+        let canonical_src = canonical_sysroot.join("lib/rustlib/src/rust");
+        if canonical_src != raw_src {
+            flags.push(format!(
+                "--remap-path-prefix={}={target}",
+                canonical_src.display()
+            ));
+        }
+    }
+    flags.push(format!(
+        "--remap-path-prefix={}={target}",
+        raw_src.display()
+    ));
+    flags
+}
+
 /// Builds the constant Cargo `--config` `target.wasm32-unknown-unknown.rustflags=[...]` argument
-/// selecting `getrandom`'s custom backend (plus `hlse_slice="device"` for [`Image::Slice`])
-/// and remapping `CARGO_HOME` without introducing any dependency-path-sensitive global flags.
-fn rustflags_config(image: Image) -> String {
+/// selecting `getrandom`'s custom backend (plus `hlse_slice="device"` for [`Image::Slice`]),
+/// remapping `CARGO_HOME`, and normalizing any installed `rust-src` tree to `/rustc/<commit>`.
+fn rustflags_for(image: Image, cargo_home: Option<&Path>, rustc: Option<&RustcIdentity>) -> String {
     let mut flags: Vec<String> = vec![
         "--cfg".to_owned(),
         "getrandom_backend=\"custom\"".to_owned(),
@@ -155,19 +261,36 @@ fn rustflags_config(image: Image) -> String {
         flags.push("--cfg".to_owned());
         flags.push("hlse_slice=\"device\"".to_owned());
     }
-    if let Some(cargo_home) = std::env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")))
-    {
-        let canonical = cargo_home.canonicalize().unwrap_or(cargo_home);
+    if let Some(cargo_home) = cargo_home {
+        if let Ok(canonical) = cargo_home.canonicalize()
+            && canonical != cargo_home
+        {
+            flags.push(format!(
+                "--remap-path-prefix={}=/hlse-cargo",
+                canonical.display()
+            ));
+        }
         flags.push(format!(
             "--remap-path-prefix={}=/hlse-cargo",
-            canonical.display()
+            cargo_home.display()
         ));
+    }
+    if let Some(identity) = rustc {
+        flags.extend(rust_src_remap_flags(identity));
     }
 
     let encoded = toml::Value::Array(flags.into_iter().map(toml::Value::String).collect());
     format!("target.wasm32-unknown-unknown.rustflags={encoded}")
+}
+
+/// Builds the constant Cargo `--config` `target.wasm32-unknown-unknown.rustflags=[...]` argument
+/// for `directory` and `image`.
+fn rustflags_config(directory: &Path, image: Image) -> String {
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")));
+    let rustc = rustc_identity(directory);
+    rustflags_for(image, cargo_home.as_deref(), rustc.as_ref())
 }
 
 /// The directory under a module's target directory that cargo builds its device slice in: the
@@ -569,7 +692,7 @@ fn binary(
     let manifest = directory.join("Cargo.toml");
     let lockfile = lockfile(directory)?;
     target_directory(target)?;
-    let rustflags = rustflags_config(image);
+    let rustflags = rustflags_config(directory, image);
     // Keep the rustc wrapper outside child-writable `target` so build scripts / proc macros
     // cannot overwrite it during compilation.
     let wrapper = rustc_wrapper_config(wrapper_dir)?;
@@ -1064,5 +1187,156 @@ mod tests {
         );
         let expected_2g = (2 * GIB - (2 * GIB * 5 / 100)) / 2;
         assert_eq!(super::build_memory_limit(2 * GIB, None), expected_2g);
+    }
+
+    #[test]
+    fn rustflags_remaps_rust_src_to_rustc_commit_prefix() {
+        let identity = super::RustcIdentity {
+            sysroot: PathBuf::from("/opt/rustup/toolchains/1.99.1"),
+            commit: "deadbeef1234567890".to_owned(),
+        };
+        let cfg = super::rustflags_for(
+            super::Image::Slice,
+            Some(std::path::Path::new("/home/user/.cargo")),
+            Some(&identity),
+        );
+        let parsed: toml::Table = cfg.parse().expect("rustflags config is valid TOML");
+        let flags: Vec<&str> = parsed["target"]["wasm32-unknown-unknown"]["rustflags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(flags.contains(&"hlse_slice=\"device\""));
+        assert!(flags.contains(&"--remap-path-prefix=/home/user/.cargo=/hlse-cargo"));
+        assert!(flags.contains(
+            &"--remap-path-prefix=/opt/rustup/toolchains/1.99.1/lib/rustlib/src/rust=/rustc/deadbeef1234567890"
+        ));
+    }
+
+    /// Compiling the same wasm32 crate on a toolchain with `rust-src` installed versus one without
+    /// `rust-src` must produce bit-for-bit identical executable sections once `rust_src_remap_flags`
+    /// is applied, preventing cross-node `.slice` digest drift during `ApplyProgram` hot updates.
+    #[test]
+    fn rust_src_presence_preserves_wasm_sections_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = super::rustc_identity(dir.path())
+            .expect("pinned rustc toolchain must report sysroot and commit hash");
+        let toolchain = builder::cargo::toolchain(dir.path()).unwrap();
+        let rustc = super::find_rustc();
+
+        // Construct a synthetic sysroot containing `lib/rustlib/src/rust/library/...` markers so
+        // `rustc` takes the `rust-src` local-path resolution branch for monomorphized stdlib code.
+        let fake_sysroot = dir.path().join("fake-sysroot");
+        for rel in [
+            "library/Cargo.toml",
+            "library/std/src/lib.rs",
+            "library/core/src/lib.rs",
+            "library/alloc/src/lib.rs",
+            "library/alloc/src/collections/btree/map/entry.rs",
+            "library/alloc/src/collections/btree/navigate.rs",
+            "library/alloc/src/collections/btree/node.rs",
+            "library/core/src/slice/sort/stable/quicksort.rs",
+        ] {
+            let p = fake_sysroot.join("lib/rustlib/src/rust").join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "// stub\n").unwrap();
+        }
+        for entry in std::fs::read_dir(identity.sysroot.join("lib/rustlib")).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name() != "src" {
+                std::os::unix::fs::symlink(
+                    entry.path(),
+                    fake_sysroot.join("lib/rustlib").join(entry.file_name()),
+                )
+                .unwrap();
+            }
+        }
+        for entry in std::fs::read_dir(identity.sysroot.join("lib")).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name() != "rustlib" {
+                std::os::unix::fs::symlink(
+                    entry.path(),
+                    fake_sysroot.join("lib").join(entry.file_name()),
+                )
+                .unwrap();
+            }
+        }
+
+        let src = dir.path().join("main.rs");
+        std::fs::write(
+            &src,
+            "use std::collections::{BTreeMap, HashMap};\n\
+             #[inline(never)]\n\
+             fn work(n: usize) -> usize {\n\
+                 let mut v: Vec<u64> = (0..n as u64).collect();\n\
+                 v.sort();\n\
+                 let mut hm = HashMap::new();\n\
+                 for x in &v { hm.insert(*x, x.wrapping_mul(3)); }\n\
+                 let mut bm = BTreeMap::new();\n\
+                 for (k, val) in hm { bm.insert(k, val); }\n\
+                 bm.len()\n\
+             }\n\
+             fn main() {\n\
+                 let n = std::hint::black_box(16usize);\n\
+                 if work(n) == 99999 { panic!(\"done\"); }\n\
+             }\n",
+        )
+        .unwrap();
+
+        let compile = |out: &std::path::Path, extra: &[String]| {
+            let status = std::process::Command::new(&rustc)
+                .env("RUSTUP_TOOLCHAIN", &toolchain)
+                .args([
+                    "--target",
+                    "wasm32-unknown-unknown",
+                    "-C",
+                    "opt-level=3",
+                    "-C",
+                    "lto=thin",
+                    "-C",
+                    "panic=abort",
+                ])
+                .args(extra)
+                .arg(&src)
+                .arg("-o")
+                .arg(out)
+                .status()
+                .unwrap();
+            assert!(status.success(), "rustc failed for {}", out.display());
+            sections_digest(&std::fs::read(out).unwrap()).unwrap()
+        };
+
+        // 1. Baseline without `rust-src` (using the real sysroot + its remap flags).
+        let base_flags = super::rust_src_remap_flags(&identity);
+        let digest_no_src = compile(&dir.path().join("no_src.wasm"), &base_flags);
+
+        // 2. Same source on a sysroot WITH `rust-src` and NO remap: reproduces the drift bug.
+        let unremapped_flags = vec![
+            "--sysroot".to_owned(),
+            fake_sysroot.to_string_lossy().into_owned(),
+        ];
+        let digest_with_src_unremapped = compile(
+            &dir.path().join("with_src_unremapped.wasm"),
+            &unremapped_flags,
+        );
+        assert_ne!(
+            digest_no_src, digest_with_src_unremapped,
+            "test must reproduce the unremapped rust-src wasm sections_digest drift"
+        );
+
+        // 3. Same source on the `rust-src` sysroot WITH `rust_src_remap_flags`: bit-for-bit match!
+        let fake_identity = super::RustcIdentity {
+            sysroot: fake_sysroot.clone(),
+            commit: identity.commit.clone(),
+        };
+        let mut remapped_flags = unremapped_flags;
+        remapped_flags.extend(super::rust_src_remap_flags(&fake_identity));
+        let digest_with_src_remapped =
+            compile(&dir.path().join("with_src_remapped.wasm"), &remapped_flags);
+        assert_eq!(
+            digest_no_src, digest_with_src_remapped,
+            "remapping rust-src back to /rustc/<commit> must eliminate cross-node .slice drift"
+        );
     }
 }
