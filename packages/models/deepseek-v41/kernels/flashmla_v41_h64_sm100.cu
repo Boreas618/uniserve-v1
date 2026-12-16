@@ -1320,15 +1320,21 @@ struct Kernel {
           int32_t base_pgi = (cur_job.pos >= 0)
                                  ? (cur_job.wstart / static_cast<int32_t>(HLSE_FM_PAGE))
                                  : 0;
+          // Cache up to 33 consecutive pages covering a full 2048-token sliding window
+          // (2048 / 64 = 32 pages, +1 when wstart is unaligned) in one coalesced 32-lane load
+          // plus one extra entry for dp == 32.
           int32_t win_pg_lane =
-              (cur_job.pos >= 0 && lane_idx < 4u &&
+              (cur_job.pos >= 0 &&
                static_cast<uint32_t>(base_pgi + static_cast<int32_t>(lane_idx)) <
                    static_cast<uint32_t>(params.pitch))
                   ? ld_g_i32(req_table + base_pgi + static_cast<int32_t>(lane_idx))
                   : -1;
-          int32_t win_pg0 = __shfl_sync(0xFFFFFFFFu, win_pg_lane, 0);
-          int32_t win_pg1 = __shfl_sync(0xFFFFFFFFu, win_pg_lane, 1);
-          int32_t win_pg2 = __shfl_sync(0xFFFFFFFFu, win_pg_lane, 2);
+          int32_t win_pg32 =
+              (cur_job.pos >= 0 && lane_idx == 0u &&
+               static_cast<uint32_t>(base_pgi + 32) < static_cast<uint32_t>(params.pitch))
+                  ? ld_g_i32(req_table + base_pgi + 32)
+                  : -1;
+          win_pg32 = __shfl_sync(0xFFFFFFFFu, win_pg32, 0);
 
           CUTE_NO_UNROLL
           for (uint32_t kv_block_idx = 0; kv_block_idx < cur_job.num_kv_blocks; ++kv_block_idx) {
@@ -1342,14 +1348,20 @@ struct Kernel {
               int32_t pg = -1;
               int32_t slot = 0;
               if (is_win) {
-                if (cur_job.pos >= 0) {
-                  int32_t src = cur_job.wstart + static_cast<int32_t>(kv_block_idx * B_TOPK + row);
-                  if (src <= cur_job.pos) {
-                    int32_t pgi = src / static_cast<int32_t>(HLSE_FM_PAGE);
-                    int32_t dp = pgi - base_pgi;
-                    pg = (dp == 0) ? win_pg0 : ((dp == 1) ? win_pg1 : win_pg2);
-                    slot = src % static_cast<int32_t>(HLSE_FM_PAGE);
+                int32_t src = cur_job.wstart + static_cast<int32_t>(kv_block_idx * B_TOPK + row);
+                int32_t pgi = (cur_job.pos >= 0) ? (src / static_cast<int32_t>(HLSE_FM_PAGE)) : 0;
+                int32_t dp = pgi - base_pgi;
+                // Keep __shfl_sync warp-convergent across all 32 lanes even on tail blocks.
+                int32_t cached_pg = __shfl_sync(0xFFFFFFFFu, win_pg_lane, dp & 31);
+                if (cur_job.pos >= 0 && src <= cur_job.pos) {
+                  if (static_cast<uint32_t>(dp) < 32u) {
+                    pg = cached_pg;
+                  } else if (dp == 32) {
+                    pg = win_pg32;
+                  } else if (static_cast<uint32_t>(pgi) < static_cast<uint32_t>(params.pitch)) {
+                    pg = ld_g_i32(req_table + pgi);
                   }
+                  slot = src % static_cast<int32_t>(HLSE_FM_PAGE);
                 }
               } else if constexpr (HAS_FP4_KV) {
                 int32_t idx =
@@ -1420,9 +1432,8 @@ struct Kernel {
               uint32_t dst = cute::cast_smem_ptr_to_uint(slot_base + kScaleStageOff + row * 16u);
               cp_async_cg_16_l2_256b(dst, src, coord >= 0 ? 16 : 0);
             }
-            cutlass::arch::cpasync_barrier_arrive_noinc(
-                reinterpret_cast<uint64_t const*>(&smem.bar_raw_kv_full[raw_buf]));
-            if (elect_one_sync()) {
+            if (lane_idx == 0) {
+              smem.bar_raw_kv_full[raw_buf].arrive_and_expect_tx(64u * 512u);
               const int4* coords = reinterpret_cast<const int4*>(coords_i32);
               CUTE_NO_UNROLL
               for (uint32_t burst = 0; burst < 2; ++burst) {
@@ -1441,8 +1452,10 @@ struct Kernel {
                   }
                 }
               }
-              smem.bar_raw_kv_full[raw_buf].arrive_and_expect_tx(64u * 512u);
             }
+            __syncwarp();
+            cutlass::arch::cpasync_barrier_arrive_noinc(
+                reinterpret_cast<uint64_t const*>(&smem.bar_raw_kv_full[raw_buf]));
           } else {
             // 32 lanes stage 64 x 32 B sparse E4M3 scales via 4 `cp.async.cg`s/lane.
             const uint32_t sub = lane_idx & 1u;
@@ -1458,9 +1471,8 @@ struct Kernel {
                   cute::cast_smem_ptr_to_uint(slot_base + kScaleStageOff + row * 32u + sub * 16u);
               cp_async_cg_16_l2_256b(dst, src, coord >= 0 ? 16 : 0);
             }
-            cutlass::arch::cpasync_barrier_arrive_noinc(
-                reinterpret_cast<uint64_t const*>(&smem.bar_raw_kv_full[raw_buf]));
-            if (elect_one_sync()) {
+            if (lane_idx == 0) {
+              smem.bar_raw_kv_full[raw_buf].arrive_and_expect_tx(64u * 256u);
               const int4* coords = reinterpret_cast<const int4*>(coords_i32);
               CUTE_NO_UNROLL
               for (uint32_t burst = 0; burst < 2; ++burst) {
@@ -1480,8 +1492,10 @@ struct Kernel {
                                   static_cast<int64_t>(TMA::CacheHintSm90::EVICT_FIRST));
                 }
               }
-              smem.bar_raw_kv_full[raw_buf].arrive_and_expect_tx(64u * 256u);
             }
+            __syncwarp();
+            cutlass::arch::cpasync_barrier_arrive_noinc(
+                reinterpret_cast<uint64_t const*>(&smem.bar_raw_kv_full[raw_buf]));
           }
 #else
           const int64_t* offs = smem.decode_kv_offsets[indices_buf_idx];
