@@ -2154,6 +2154,7 @@ pub proof fn lemma_capture_step_witness(
 /// `<CaptureCoordinator as Machine>` refines its corresponding [`AddressSpace`] transition
 /// (`Retire`, `Drain`+`Unmap`, or stutter) and a reachable sequence of [`crate::ledger::model`]
 /// steps, permanently reclaiming the loan of every drained generation.
+#[verifier::rlimit(40)]
 pub(crate) proof fn theorem_capture_step_refines_regions_and_ledger(
     cc_pre: CaptureCoordinator,
     cc_post: CaptureCoordinator,

@@ -4805,6 +4805,7 @@ impl DualPool {
         }
     }
 
+    #[verifier::rlimit(40)]
     fn commit_detach(&mut self)
         requires
             old(self).inv(),

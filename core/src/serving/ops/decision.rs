@@ -993,6 +993,7 @@ impl Serving {
     /// The pool answered short on the reservation of `request` in `slot`: the reservation's step
     /// is dropped and its positions released; the request stays ready with the positions the model
     /// stated.
+    #[verifier::rlimit(30)]
     fn grown_short(&mut self, request: RequestId, slot: usize, group: GroupId, rows: usize)
         requires
             old(self).spec_inv(),
@@ -1062,6 +1063,14 @@ impl Serving {
                 assert(e1.id == e.id && e1.ended == e.ended && e1.group == e.group
                     && e1.prompt == e.prompt && e1.handoff == e.handoff
                     && !e1.reserved && e1.rows == rows && rows == c.steps@.len());
+                assert(r.state == RecordState::Running && r.mounted && c.state == RequestState::Running);
+                assert(r.rec_pos == c.n && c.rec@ == r.prompt@ + r.generated@);
+                assert(c.steps@.len() == r.steps@.len());
+                assert(e1.rows as int == r.steps@.len());
+                assert(match self.spec_scheduled(request) {
+                    Some(s) => s.2 as int == r.steps@.len(),
+                    None => r.steps@.len() == 0,
+                });
                 assert(spec_runs(r, c, e1, self.spec_scheduled(request), 0));
             } else {
                 assert(c.steps@.len() >= c0.steps@.len());

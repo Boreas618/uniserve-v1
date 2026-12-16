@@ -972,6 +972,7 @@ proof fn lemma_admit_retained_inv(pre: Contexts, post: Contexts, r: usize)
 
 /// `Admit` preserves the invariant, and with it C7 (`HandoffKeeps`), C8 (`FaultKeeps`) and
 /// C11 (`Recorded`): it changes no group, no record and no running request.
+#[verifier::rlimit(40)]
 pub(crate) proof fn lemma_admit_preserves(pre: Contexts, post: Contexts, r: usize)
     requires
         pre.state_wf(),

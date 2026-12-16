@@ -1341,6 +1341,7 @@ impl Contexts {
         };
     }
 
+    #[verifier::rlimit(25)]
     proof fn lemma_set_fenced_aux_inv(pre: Contexts, post: Contexts, group: usize, key: Key, fenced: bool)
         requires
             pre.wf(),
@@ -1386,6 +1387,30 @@ impl Contexts {
         };
         assert(post.held_inv()) by {
             reveal(Contexts::held_inv);
+            assert(post.held@ == pre.held@);
+            assert(post.holders@ == pre.holders@);
+            assert(post.unheld_named@ == pre.unheld_named@);
+            assert(post.reqs@ == pre.reqs@);
+            assert(post.decls@ == pre.decls@);
+            assert forall|gg: int| 0 <= gg < post.shared@.len() implies {
+                &&& Contexts::group_held_ok(
+                    #[trigger] post.held@[gg],
+                    post.holders@[gg],
+                    post.reqs@.len() as int,
+                    post.decls@.len() as int,
+                    post.num_indices as int,
+                )
+                &&& post.group_holders_match(gg, post.holders@[gg])
+            } by {
+                assert(Contexts::group_held_ok(
+                    pre.held@[gg],
+                    pre.holders@[gg],
+                    pre.reqs@.len() as int,
+                    pre.decls@.len() as int,
+                    pre.num_indices as int,
+                ));
+                assert(pre.group_holders_match(gg, pre.holders@[gg]));
+            };
             assert forall|gg: int| 0 <= gg < post.shared@.len() implies {
                 &&& Contexts::group_unheld_ok(
                     #[trigger] post.unheld_named@[gg],
@@ -1510,6 +1535,7 @@ impl Contexts {
     /// Releases every cell of request `r` (`Contexts.tla` `ReleaseAll({r})`): its tables become
     /// empty, its private values go, and it no longer holds any shared block. Returns every
     /// `(context, index)` cell it held. Updates `held` / `unheld_named` for `r`'s group.
+    #[verifier::rlimit(30)]
     pub(super) fn release_cells(&mut self, r: usize) -> (released: Vec<(usize, usize)>)
         requires
             (r as int) < old(self).reqs@.len(),
@@ -1759,6 +1785,11 @@ impl Contexts {
                     ));
                 }
             };
+            assert(self.held@.len() == self.shared@.len());
+            assert(self.holders@.len() == self.shared@.len());
+            assert(self.unheld_named@.len() == self.shared@.len());
+            assert(Contexts::cells_fit(self.reqs@.len() as int, self.decls@.len() as int));
+            assert(self.held_inv());
         }
         released
     }
