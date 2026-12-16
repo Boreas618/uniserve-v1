@@ -1983,13 +1983,19 @@ impl EpochLoop {
                 };
                 let schedulers = engine.inboxes();
                 let binding = Arc::clone(&engine.execution.binding);
-                self.dispatch(OperatedJob::new(
+                let commit_id = commit.id;
+                let committed_order = order.clone();
+                self.dispatch(FnJob::new(
                     Lane::Serial,
-                    front,
-                    commit.id,
                     move |background| {
                         operations::commit_experts(background, &schedulers, &binding, &order)
                             .map(|reports| Some(weight_reports(reports)))
+                    },
+                    move |result, proc: &mut EpochLoop, _| {
+                        if result.is_ok() {
+                            proc.apply_committed_expert_order(committed_order);
+                        }
+                        proc.operated(front, commit_id, result);
                     },
                 ));
             }
@@ -2108,6 +2114,25 @@ impl EpochLoop {
             engine.observability.apply_tuning(&tuning);
         }
         self.telemetry.record_tuning(tuning);
+    }
+
+    /// Synchronizes a committed EPLB `expert_order` into `self.launch.engine_config`, the shared
+    /// `self.engine_config` snapshot, and the epoch's sanitizer / peer sanitizer member so later
+    /// `effect=generation` hot-updates open golden and candidate models with the live committed
+    /// expert placement and reuse 100% of resident expert weights in the Storage Server.
+    fn apply_committed_expert_order(&mut self, order: BTreeMap<String, Vec<u32>>) {
+        self.launch.engine_config.moe.expert_order = order;
+        self.sync_engine_config();
+        if let Some(sanitizer) = &self.sanitizer.handle {
+            sanitizer.apply_engine_config(&self.launch.engine_config);
+        }
+        if let Some(member) = self
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.peers.sanitizer_member.as_ref())
+        {
+            member.apply_engine_config(&self.launch.engine_config);
+        }
     }
 }
 
@@ -3163,5 +3188,53 @@ mod tests {
             assert_eq!(refused_ids, vec![101, 202]);
             assert!(saw_stopped, "expected EngineState::Stopped after refusals");
         });
+    }
+
+    /// Regression for `#2473` (EPLB post-commit `effect=generation` hot-update Sanitizer OOM):
+    /// committing a new `expert_order` via `CommitExperts` must update `launch.engine_config`,
+    /// `engine_config`, and the epoch's `Sanitizer` handle so subsequent sanitizer runs open the
+    /// golden and candidate models with the live committed expert placement and reuse resident
+    /// Storage Server weights instead of allocating duplicate expert tensors.
+    #[test]
+    fn commit_experts_syncs_expert_order_to_launch_and_sanitizer() {
+        let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+        let launch = testkit::serving::launch();
+        let mut main = EpochLoop::new(
+            Connection::new(engine_requests).unwrap(),
+            std::num::NonZeroU32::MIN,
+            proto::Version(proto::ENGINE_INTERFACE.newest()),
+            Connection::new(engine_process).unwrap(),
+            launch.clone(),
+        )
+        .unwrap();
+
+        let storage = crate::storage::client::StorageLaunch {
+            socket: "/tmp/test-commit-experts-storage.sock".to_owned(),
+            deployment: launch.deployment.clone(),
+            claim: [0; 16],
+            tcp: None,
+            peers: Vec::new(),
+            epoch: launch.epoch,
+            standby: false,
+            standby_storage: proto::request::StandbyStorage::Auto,
+        };
+        let sanitizer = crate::process::sanitizer::Sanitizer::spawn(
+            launch.clone(),
+            storage,
+            launch.engine_config.graph_options(),
+            None,
+        );
+        main.sanitizer.handle = Some(Arc::clone(&sanitizer));
+        assert!(sanitizer.launch_config().moe.expert_order.is_empty());
+
+        let mut committed = BTreeMap::new();
+        committed.insert("layers.0.ffn.experts".to_owned(), vec![3, 2, 1, 0]);
+        committed.insert("layers.1.ffn.experts".to_owned(), vec![1, 0, 3, 2]);
+        main.apply_committed_expert_order(committed.clone());
+
+        assert_eq!(main.launch.engine_config.moe.expert_order, committed);
+        assert_eq!(main.engine_config.moe.expert_order, committed);
+        assert_eq!(sanitizer.launch_config().moe.expert_order, committed);
     }
 }
