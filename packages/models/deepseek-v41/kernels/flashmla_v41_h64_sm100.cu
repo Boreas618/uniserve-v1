@@ -372,7 +372,11 @@ struct Kernel {
   static constexpr bool GROUP_Q_LOADS = true;
 
   static constexpr uint32_t NUM_THREADS = 512;
+#if HLSE_FM_TMA_GATHER4
+  static constexpr uint32_t NUM_WORKING_THREADS = 128 + 128 + (1 + 1 + 32 + 1) + 128;
+#else
   static constexpr uint32_t NUM_WORKING_THREADS = 128 + 128 + (1 + 1 + 32) + 128 + 32;
+#endif
 
   static constexpr uint32_t FOLD_FACTOR = 128 / H_Q_PER_CTA;  // 2
   static constexpr uint32_t NUM_MRGEMM_RAILS = 2;
@@ -708,7 +712,11 @@ struct Kernel {
       CUTE_UNROLL
       for (uint32_t i = 0; i < NUM_INDICES_BUFS; ++i) {
         smem.bar_indices_full[i].init(32);
+#if HLSE_FM_TMA_GATHER4
+        smem.bar_indices_empty[i].init(128 + 128 + 1);
+#else
         smem.bar_indices_empty[i].init(128 + 128 + 32);
+#endif
       }
       CUTE_UNROLL
       for (uint32_t i = 0; i < NUM_P_BUFS; ++i) {
@@ -1381,9 +1389,11 @@ struct Kernel {
 
           cur_job = get_next_job(cur_job);
         } while (cur_job.is_valid);
-      } else if (warp_idx == 11) {
-        // KV gather front: 2D hardware `tma_gather4` (`box={128B,1}, SWIZZLE_128B`) + parallel
-        // `cp.async.cg` scale copies, or pure `cp.async.cg` fallback when not 128B-aligned.
+#if HLSE_FM_TMA_GATHER4
+      } else if (warp_idx == 11 && elect_one_sync()) {
+        // 1:1 FlashMLA single-thread TMA KV gather front: 16 `tma_gather4`s/block fetch full 528B
+        // (FP8+scales) or 288B->304B (FP4+scales) directly into verbatim `RAW_TOKEN_SMEM_STRIDE`
+        // (0 `cp.async.cg`, 0 `__syncwarp`, `bar_raw_kv_full.init(1)`).
         RingBufferState rs;
         auto issue_front = [&](const OuterloopArgs& job, uint32_t kv_block_idx) {
           uint32_t raw_buf = rs.get<NUM_RAW_BARS>().first;
@@ -1394,22 +1404,11 @@ struct Kernel {
 
           uint8_t* slot_base = (uint8_t*)smem.kv_slots[kv_slot_idx];
           const bool is_win = (kv_block_idx < job.win_blocks);
-
-#if HLSE_FM_TMA_GATHER4
-          // 1:1 FlashMLA single-shot 2D `tma_gather4`: 16 calls/block fetch full 528B (FP8+scales)
-          // or 288B->304B (FP4+scales) directly into verbatim `RAW_TOKEN_SMEM_STRIDE`, 0 cp.async.
-          if (lane_idx == 0) {
-            const bool use_win = !HAS_FP4_KV || is_win;
-            const uint8_t* maps_base = reinterpret_cast<const uint8_t*>(&tma_params);
-            const uint32_t map_off =
-                use_win ? static_cast<uint32_t>(offsetof(HlseTmaParams, win_map))
-                        : static_cast<uint32_t>(offsetof(HlseTmaParams, src_map));
-            const uint32_t tx_bytes =
-                use_win ? (B_TOPK * OrigFormatCta::RAW_TOKEN_SMEM_STRIDE)
-                        : (B_TOPK * ExtraFormatCta::RAW_TOKEN_SMEM_STRIDE);
-            smem.bar_raw_kv_full[raw_buf].arrive_and_expect_tx(tx_bytes);
-            const int4* coords =
-                reinterpret_cast<const int4*>(smem.decode_tma_coords[indices_buf_idx]);
+          const int4* coords =
+              reinterpret_cast<const int4*>(smem.decode_tma_coords[indices_buf_idx]);
+          if (!HAS_FP4_KV || is_win) {
+            smem.bar_raw_kv_full[raw_buf].arrive_and_expect_tx(
+                B_TOPK * OrigFormatCta::RAW_TOKEN_SMEM_STRIDE);
             CUTE_NO_UNROLL
             for (uint32_t burst = 0; burst < 2; ++burst) {
               int4 bc[8];
@@ -1418,14 +1417,44 @@ struct Kernel {
               CUTE_UNROLL
               for (uint32_t i = 0; i < 8; ++i) {
                 uint32_t grp = burst * 8 + i;
-                ku::tma_gather4(maps_base + map_off, smem.bar_raw_kv_full[raw_buf],
+                ku::tma_gather4(&tma_params.win_map, smem.bar_raw_kv_full[raw_buf],
+                                slot_base + grp * RAW_KV_GROUP_BYTES, 0, bc[i],
+                                static_cast<int64_t>(TMA::CacheHintSm90::EVICT_FIRST));
+              }
+            }
+          } else {
+            smem.bar_raw_kv_full[raw_buf].arrive_and_expect_tx(
+                B_TOPK * ExtraFormatCta::RAW_TOKEN_SMEM_STRIDE);
+            CUTE_NO_UNROLL
+            for (uint32_t burst = 0; burst < 2; ++burst) {
+              int4 bc[8];
+              CUTE_UNROLL
+              for (uint32_t i = 0; i < 8; ++i) bc[i] = coords[burst * 8 + i];
+              CUTE_UNROLL
+              for (uint32_t i = 0; i < 8; ++i) {
+                uint32_t grp = burst * 8 + i;
+                ku::tma_gather4(&tma_params.src_map, smem.bar_raw_kv_full[raw_buf],
                                 slot_base + grp * RAW_KV_GROUP_BYTES, 0, bc[i],
                                 static_cast<int64_t>(TMA::CacheHintSm90::EVICT_FIRST));
               }
             }
           }
-          __syncwarp();
+          smem.bar_indices_empty[indices_buf_idx].arrive();
+          rs.update();
+        };
 #else
+      } else if (warp_idx == 11) {
+        // Pure `cp.async.cg` fallback when KV plane strides are not 128B-aligned.
+        RingBufferState rs;
+        auto issue_front = [&](const OuterloopArgs& job, uint32_t kv_block_idx) {
+          uint32_t raw_buf = rs.get<NUM_RAW_BARS>().first;
+          auto [kv_slot_idx, kv_bar_phase] = rs.get<NUM_KV_SLOTS>();
+          smem.bar_kv_slot_empty[kv_slot_idx].wait(kv_bar_phase ^ 1u);
+          auto [indices_buf_idx, indices_bar_phase] = rs.get<NUM_INDICES_BUFS>();
+          smem.bar_indices_full[indices_buf_idx].wait(indices_bar_phase);
+
+          uint8_t* slot_base = (uint8_t*)smem.kv_slots[kv_slot_idx];
+          const bool is_win = (kv_block_idx < job.win_blocks);
           const int64_t* offs = smem.decode_kv_offsets[indices_buf_idx];
           if (!HAS_FP4_KV || is_win) {
             const uint8_t* plane = params.win_plane_u8;
@@ -1465,10 +1494,10 @@ struct Kernel {
 
           cutlass::arch::cpasync_barrier_arrive_noinc(
               reinterpret_cast<uint64_t const*>(&smem.bar_raw_kv_full[raw_buf]));
-#endif
           smem.bar_indices_empty[indices_buf_idx].arrive();
           rs.update();
         };
+#endif
 
         OuterloopArgs cur_job = get_first_job();
         issue_front(cur_job, 0);
