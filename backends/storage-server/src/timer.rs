@@ -104,34 +104,61 @@ const POLL_SLEEP_INITIAL: Duration = Duration::from_micros(50);
 /// Upper bound on exponential backoff sleeps in [`poll_until`].
 const POLL_SLEEP_MAX: Duration = Duration::from_millis(1);
 
-/// Why [`poll_until`] returned without observing completion.
+/// Action returned by the sleep callback in [`poll_until_cancellable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WaitAction {
+    /// Sleep slice elapsed normally without cancellation.
+    Continue,
+    /// Wake out of `pre_wait` early and poll immediately without aborting a still-running
+    /// transfer (used on per-task cancel so a healthy in-flight RDMA chunk can finish cleanly).
+    PollNow,
+    /// Hard cancellation or server shutdown: run one final non-blocking poll for completion, then
+    /// return [`PollError::Cancelled`].
+    Cancel,
+}
+
+/// Why [`poll_until`] or [`poll_until_cancellable`] returned without observing completion.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PollError<E> {
     /// The underlying poll callback failed.
     Inner(E),
     /// `deadline` passed before `poll` reported completion.
     TimedOut,
+    /// The wait was cancelled before `poll` reported completion.
+    Cancelled,
 }
 
 /// Waits until `expected` (bounded by `deadline`), then polls `poll` with bounded exponential
-/// backoff until it returns `Ok(true)`, fails, or hits `deadline`.
+/// backoff until it returns `Ok(true)`, fails, hits `deadline`, or `wait_slice` returns
+/// [`WaitAction::Cancel`].
 ///
 /// Used exclusively for third-party RDMA C APIs (NIXL 1.5.1, Mooncake Transfer Engine) that expose
-/// no blocking wait or readable completion descriptor.
+/// no blocking wait or readable completion descriptor. Before returning [`PollError::Cancelled`],
+/// invokes `poll` once so an already-completed transfer settles cleanly without escalating.
 ///
 /// # Errors
 ///
-/// Returns [`PollError::Inner`] on the first error from `poll`, or [`PollError::TimedOut`] when
-/// `deadline` elapses without completion.
-pub(crate) fn poll_until<E>(
+/// Returns [`PollError::Inner`] on the first error from `poll`, [`PollError::TimedOut`] when
+/// `deadline` elapses without completion, or [`PollError::Cancelled`] when `wait_slice` signals
+/// [`WaitAction::Cancel`].
+pub(crate) fn poll_until_cancellable<E>(
     expected: Instant,
     deadline: Instant,
+    mut wait_slice: impl FnMut(Duration) -> WaitAction,
     mut poll: impl FnMut() -> Result<bool, E>,
 ) -> Result<(), PollError<E>> {
     let wake_at = expected.min(deadline);
     let pre_wait = wake_at.saturating_duration_since(Instant::now());
     if !pre_wait.is_zero() {
-        std::thread::sleep(pre_wait);
+        match wait_slice(pre_wait) {
+            WaitAction::Continue | WaitAction::PollNow => {}
+            WaitAction::Cancel => {
+                if poll().map_err(PollError::Inner)? {
+                    return Ok(());
+                }
+                return Err(PollError::Cancelled);
+            }
+        }
     }
 
     let mut backoff = POLL_SLEEP_INITIAL;
@@ -144,25 +171,70 @@ pub(crate) fn poll_until<E>(
             return Err(PollError::TimedOut);
         }
         let remaining = deadline.saturating_duration_since(now);
-        std::thread::sleep(backoff.min(remaining));
+        if wait_slice(backoff.min(remaining)) == WaitAction::Cancel {
+            if poll().map_err(PollError::Inner)? {
+                return Ok(());
+            }
+            return Err(PollError::Cancelled);
+        }
         backoff = (backoff * 2).min(POLL_SLEEP_MAX);
     }
 }
 
+/// Uncancellable convenience wrapper around [`poll_until_cancellable`] using `std::thread::sleep`.
+pub(crate) fn poll_until<E>(
+    expected: Instant,
+    deadline: Instant,
+    poll: impl FnMut() -> Result<bool, E>,
+) -> Result<(), PollError<E>> {
+    poll_until_cancellable(
+        expected,
+        deadline,
+        |duration| {
+            std::thread::sleep(duration);
+            WaitAction::Continue
+        },
+        poll,
+    )
+}
+
 /// Polls an in-flight RDMA transfer with bounded exponential backoff from `expected` until
-/// completion or timeout past `max(now, expected)`.
+/// completion, cancellation (`wait_slice`), or timeout past `max(now, expected)`.
 ///
 /// Both NIXL 1.5.1 and Mooncake Transfer Engine expose polling-only completion C APIs; this
 /// helper is the single shared completion-wait implementation for both transports.
+pub(crate) fn wait_poll_cancellable<W, F>(
+    expected: Instant,
+    timeout: Duration,
+    wait_slice: W,
+    poll: F,
+) -> Result<(), Error>
+where
+    W: FnMut(Duration) -> WaitAction,
+    F: FnMut() -> Result<bool, Error>,
+{
+    let deadline = Instant::now().max(expected) + timeout;
+    poll_until_cancellable(expected, deadline, wait_slice, poll).map_err(|err| match err {
+        PollError::Inner(error) => error,
+        PollError::TimedOut => Error::TransferTimeout { timeout },
+        PollError::Cancelled => Error::TransferCancelled,
+    })
+}
+
+/// Uncancellable convenience wrapper around [`wait_poll_cancellable`] for calibration and tests.
 pub(crate) fn wait_poll<F>(expected: Instant, timeout: Duration, poll: F) -> Result<(), Error>
 where
     F: FnMut() -> Result<bool, Error>,
 {
-    let deadline = Instant::now().max(expected) + timeout;
-    poll_until(expected, deadline, poll).map_err(|err| match err {
-        PollError::Inner(error) => error,
-        PollError::TimedOut => Error::TransferTimeout { timeout },
-    })
+    wait_poll_cancellable(
+        expected,
+        timeout,
+        |duration| {
+            std::thread::sleep(duration);
+            WaitAction::Continue
+        },
+        poll,
+    )
 }
 
 #[cfg(test)]
@@ -219,5 +291,55 @@ mod tests {
 
         let err = wait_poll(now, Duration::from_millis(5), || Ok(false)).unwrap_err();
         assert!(matches!(err, Error::TransferTimeout { .. }));
+    }
+
+    #[test]
+    fn wait_poll_cancellable_aborts_immediately_and_honors_poll_now_and_final_completion() {
+        let now = Instant::now();
+        // Cancel during a long pre-wait returns `TransferCancelled` immediately without sleeping.
+        let mut polls = 0usize;
+        let err = wait_poll_cancellable(
+            now + Duration::from_secs(60),
+            Duration::from_secs(60),
+            |_| WaitAction::Cancel,
+            || {
+                polls += 1;
+                Ok(false)
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::TransferCancelled));
+        assert_eq!(
+            polls, 1,
+            "Cancel must perform one final poll before aborting"
+        );
+        assert!(now.elapsed() < Duration::from_secs(1));
+
+        // If that final poll observes completion, return `Ok(())` cleanly instead of `Cancelled`.
+        let now = Instant::now();
+        wait_poll_cancellable(
+            now + Duration::from_secs(60),
+            Duration::from_secs(60),
+            |_| WaitAction::Cancel,
+            || Ok(true),
+        )
+        .unwrap();
+        assert!(now.elapsed() < Duration::from_secs(1));
+
+        // `PollNow` cuts `pre_wait` short to poll immediately without aborting a running transfer.
+        let now = Instant::now();
+        let mut polls = 0usize;
+        wait_poll_cancellable(
+            now + Duration::from_secs(60),
+            Duration::from_secs(1),
+            |_| WaitAction::PollNow,
+            || {
+                polls += 1;
+                Ok(polls >= 3)
+            },
+        )
+        .unwrap();
+        assert_eq!(polls, 3);
+        assert!(now.elapsed() < Duration::from_secs(1));
     }
 }

@@ -1880,17 +1880,19 @@ impl TransferServer {
         });
     }
 
-    /// Task `task` ended with `status`: the exposures of other hosts it READ from end on a
-    /// helper, since each waits for its host's response; a task that ended lost keeps them
-    /// ([`Leases::ended`]).
+    /// Task `task` ended with `status`: normal ends explicitly `Unexpose` their leases on the
+    /// teardown lane, while `TaskStatus::Lost` rotates the tainted peer TCP connection generation
+    /// and unreserves local staging bytes so future tasks never deadlock ([`Leases::ended`]).
     fn ended(&mut self, task: u64, status: &TaskStatus) {
-        let leases = self.leases.ended(task, status);
-        if leases.is_empty() {
+        let Some(ended) = self.leases.ended(task, status) else {
             return;
-        }
+        };
         let network = Arc::clone(&self.network);
         self.helpers.spawn_teardown(move |_| {
-            network.unexpose(leases);
+            match ended {
+                network::EndedLeases::Unexpose(leases) => network.unexpose(leases),
+                network::EndedLeases::AbandonLost(leases) => network.abandon_lost(leases),
+            }
             None
         });
     }

@@ -945,6 +945,19 @@ impl Transfer {
     ///
     /// Returns an error from [`Transfer::poll`], or [`Error::TransferTimeout`]; the transfer may
     /// still run then.
+    /// Like [`Self::wait`], propagating cancellation/shutdown wakeups via `wait_slice`.
+    pub(crate) fn wait_cancellable(
+        &mut self,
+        expected: std::time::Instant,
+        timeout: std::time::Duration,
+        wait_slice: impl FnMut(std::time::Duration) -> crate::timer::WaitAction,
+    ) -> Result<()> {
+        if self.complete {
+            return Ok(());
+        }
+        crate::timer::wait_poll_cancellable(expected, timeout, wait_slice, || self.poll())
+    }
+
     pub(crate) fn wait(
         &mut self,
         expected: std::time::Instant,

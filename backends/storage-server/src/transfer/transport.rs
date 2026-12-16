@@ -719,12 +719,18 @@ pub(crate) enum ActiveTransfer {
 }
 
 impl ActiveTransfer {
-    /// Waits until the transfer completes, from `expected` on, bounded by `timeout`. A transfer
-    /// whose wait failed may still run: [`ActiveTransfer::settle`] tells whether it stopped.
-    pub(crate) fn wait(&mut self, expected: Instant, timeout: Duration) -> Result<(), Error> {
+    /// Waits until the transfer completes, from `expected` on, bounded by `timeout`, propagating
+    /// shutdown or task cancellation via `wait_slice`. A transfer whose wait failed may still run:
+    /// [`ActiveTransfer::settle`] tells whether it stopped.
+    pub(crate) fn wait_cancellable(
+        &mut self,
+        expected: Instant,
+        timeout: Duration,
+        wait_slice: impl FnMut(Duration) -> crate::timer::WaitAction,
+    ) -> Result<(), Error> {
         match self {
-            Self::Nixl(transfer) => transfer.wait(expected, timeout),
-            Self::Mooncake(batch) => batch.wait(expected, timeout),
+            Self::Nixl(transfer) => transfer.wait_cancellable(expected, timeout, wait_slice),
+            Self::Mooncake(batch) => batch.wait_cancellable(expected, timeout, wait_slice),
         }
     }
 

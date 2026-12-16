@@ -426,6 +426,16 @@ impl Batch {
     ///
     /// Returns an error from [`Batch::poll`], or [`Error::TransferTimeout`]; a transfer of the
     /// batch may still run then.
+    /// Like [`Self::wait`], propagating cancellation/shutdown wakeups via `wait_slice`.
+    pub(crate) fn wait_cancellable(
+        &mut self,
+        expected: Instant,
+        timeout: Duration,
+        wait_slice: impl FnMut(Duration) -> crate::timer::WaitAction,
+    ) -> Result<()> {
+        crate::timer::wait_poll_cancellable(expected, timeout, wait_slice, || self.poll())
+    }
+
     pub(crate) fn wait(&mut self, expected: Instant, timeout: Duration) -> Result<()> {
         crate::timer::wait_poll(expected, timeout, || self.poll())
     }

@@ -1079,6 +1079,32 @@ impl Shared {
         Ok(cost)
     }
 
+    /// Sleeps up to `duration` on `paced`, waking immediately when `CopyThreads::shutdown` sets
+    /// `stopping` (`WaitAction::Cancel`) or `CopyThreads::cancel(task)` ends `task`
+    /// (`WaitAction::PollNow`).
+    fn wait_transfer_slice(&self, task: u64, duration: Duration) -> crate::timer::WaitAction {
+        let state = self.lock();
+        if state.stopping {
+            return crate::timer::WaitAction::Cancel;
+        }
+        if state.ended(task) {
+            return crate::timer::WaitAction::PollNow;
+        }
+        let (state, _) = ::service::wait_timeout(&self.paced, state, duration);
+        if state.stopping {
+            crate::timer::WaitAction::Cancel
+        } else if state.ended(task) {
+            crate::timer::WaitAction::PollNow
+        } else {
+            crate::timer::WaitAction::Continue
+        }
+    }
+
+    fn is_stopping_or_ended(&self, task: u64) -> bool {
+        let state = self.lock();
+        state.stopping || state.ended(task)
+    }
+
     fn device_reclaim_gen(&self, device: DeviceId) -> u64 {
         self.lock()
             .device_reclaim_gen
@@ -2572,7 +2598,9 @@ impl Copier for NetworkCopier<'_> {
             } else {
                 flight.due
             };
-            if let Err(error) = transfer.wait(wait_due, NETWORK_WAIT_TIMEOUT) {
+            if let Err(error) = transfer.wait_cancellable(wait_due, NETWORK_WAIT_TIMEOUT, |slice| {
+                self.shared.wait_transfer_slice(task, slice)
+            }) {
                 let message = format!("a transfer with another host failed: {error}");
                 if first_error.is_none() {
                     first_error = Some(message.clone());
@@ -2613,8 +2641,17 @@ impl Copier for NetworkCopier<'_> {
         }
 
         // Run any deferred WAW-overlapping sub-batches strictly sequentially now that earlier
-        // writes completed.
+        // writes completed, skipping any unposted work if the task was cancelled or shutting down.
         while let Some(sub) = flight.serialized.pop_front() {
+            if self.shared.is_stopping_or_ended(task) {
+                if let Some(bounce) = flight.bounce {
+                    self.bounce_pool.push(bounce.mapping);
+                }
+                return Copied::Failed(
+                    "the transfer task was cancelled before posting a deferred sub-batch"
+                        .to_owned(),
+                );
+            }
             let mut transfer = match post_sub_batch(self.network, &sub) {
                 Ok(transfer) => transfer,
                 Err(message) => {
@@ -2624,7 +2661,11 @@ impl Copier for NetworkCopier<'_> {
                     return Copied::Failed(message);
                 }
             };
-            if let Err(error) = transfer.wait(Instant::now(), NETWORK_WAIT_TIMEOUT) {
+            if let Err(error) =
+                transfer.wait_cancellable(Instant::now(), NETWORK_WAIT_TIMEOUT, |slice| {
+                    self.shared.wait_transfer_slice(task, slice)
+                })
+            {
                 let message = format!("a transfer with another host failed: {error}");
                 if transfer.settle() {
                     tracing::debug!(task, message, "a transfer with another host ended");
@@ -5402,5 +5443,57 @@ mod tests {
             shared.work_available.notify_all();
             handle.join().unwrap();
         }
+    }
+
+    /// `Shared::wait_transfer_slice` wakes immediately out of a long wait on task cancellation
+    /// (`WaitAction::PollNow`) and on server shutdown (`WaitAction::Cancel`).
+    #[test]
+    fn wait_transfer_slice_wakes_immediately_on_task_cancel_and_shutdown() {
+        let (shared, _wake_read, thread) = test_shared();
+        enqueue_task(
+            &shared,
+            &thread,
+            42,
+            Priority::Request,
+            vec![test_span(4096, 1, 4096)],
+        );
+
+        // Task cancel wakes a 60s sleep immediately with `WaitAction::PollNow`.
+        let shared_cancel = Arc::clone(&shared);
+        let cancel_thread = std::thread::spawn(move || {
+            let started = Instant::now();
+            let action = shared_cancel.wait_transfer_slice(42, Duration::from_secs(60));
+            (action, started.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(10));
+        {
+            let mut state = shared.lock();
+            state.tasks.get_mut(&42).unwrap().end = Some(TaskStatus::Cancelled);
+        }
+        shared.paced.notify_all();
+        let (action, elapsed) = cancel_thread.join().unwrap();
+        assert_eq!(action, crate::timer::WaitAction::PollNow);
+        assert!(elapsed < Duration::from_secs(1));
+
+        // Server shutdown wakes a 60s sleep immediately with `WaitAction::Cancel`.
+        enqueue_task(
+            &shared,
+            &thread,
+            43,
+            Priority::Request,
+            vec![test_span(4096, 1, 4096)],
+        );
+        let shared_stop = Arc::clone(&shared);
+        let stop_thread = std::thread::spawn(move || {
+            let started = Instant::now();
+            let action = shared_stop.wait_transfer_slice(43, Duration::from_secs(60));
+            (action, started.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(10));
+        shared.lock().stopping = true;
+        shared.paced.notify_all();
+        let (action, elapsed) = stop_thread.join().unwrap();
+        assert_eq!(action, crate::timer::WaitAction::Cancel);
+        assert!(elapsed < Duration::from_secs(1));
     }
 }

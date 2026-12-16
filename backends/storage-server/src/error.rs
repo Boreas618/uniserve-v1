@@ -60,6 +60,9 @@ pub enum Error {
     /// A network transfer did not complete before its wait timeout elapsed.
     #[error("a network transfer timed out after {timeout:?}")]
     TransferTimeout { timeout: std::time::Duration },
+    /// Waiting on a network transfer was interrupted by cancellation or server shutdown.
+    #[error("a network transfer wait was cancelled")]
+    TransferCancelled,
 }
 
 /// The name of a NIXL status, as `nixl_capi_status_t` names it.

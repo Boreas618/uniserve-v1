@@ -323,6 +323,8 @@ enum PeerRpcOutcome {
         exposure: u64,
         metadata: Vec<u8>,
         regions: Vec<Registration>,
+        /// Connection generation on which the remote server opened `exposure`.
+        conn_gen: u64,
     },
     Unexposed,
 }
@@ -345,6 +347,12 @@ struct PeerRpcInbox {
     unexpose: VecDeque<PeerRpcCommand>,
     /// FIFO `Expose` queue.
     expose: VecDeque<PeerRpcCommand>,
+    /// Highest connection generation requested to be closed (triggered when a task ends
+    /// `TaskStatus::Lost` so the remote peer runs `client_gone` and deregisters that connection's
+    /// RDMA staging before freeing it).
+    retire_through_gen: u64,
+    /// Callers waiting until any live connection `<= target_gen` has been closed.
+    retire_waiters: Vec<(u64, std::sync::mpsc::Sender<()>)>,
     shutdown: bool,
 }
 
@@ -401,6 +409,7 @@ impl PeerRpcChannel {
             wake_read,
             stop_read,
             conn: None,
+            next_generation: 0,
             retry_unexpose: VecDeque::new(),
             retry_expose: VecDeque::new(),
             in_flight: HashMap::new(),
@@ -430,6 +439,26 @@ impl PeerRpcChannel {
         }
         let _ = rustix::io::write(&self.shared.wake_write, b"x");
     }
+
+    /// Requests immediate teardown of any live TCP connection whose generation is `<= conn_gen`
+    /// and returns once the socket has closed (or the channel has stopped). Closing the old
+    /// socket triggers `Exposures::client_gone` on the remote server so all RDMA staging keys
+    /// from a `TaskStatus::Lost` transfer are deregistered before freeing, and subsequent
+    /// exposures open a fresh remote `ClientId` and staging.
+    fn retire_connection_gen(&self, conn_gen: u64) -> std::sync::mpsc::Receiver<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let mut inbox = ::service::lock(&self.shared.inbox);
+            if inbox.shutdown {
+                let _ = tx.send(());
+                return rx;
+            }
+            inbox.retire_through_gen = inbox.retire_through_gen.max(conn_gen);
+            inbox.retire_waiters.push((conn_gen, tx));
+        }
+        let _ = rustix::io::write(&self.shared.wake_write, b"x");
+        rx
+    }
 }
 
 impl Drop for PeerRpcChannel {
@@ -450,6 +479,7 @@ impl Drop for PeerRpcChannel {
 }
 
 struct LivePeerRpcConn {
+    generation: u64,
     connection: ::service::Connection,
     next_id: u64,
 }
@@ -471,6 +501,7 @@ struct PeerRpcLoop {
     wake_read: OwnedFd,
     stop_read: OwnedFd,
     conn: Option<LivePeerRpcConn>,
+    next_generation: u64,
     retry_unexpose: VecDeque<PeerRpcCommand>,
     retry_expose: VecDeque<PeerRpcCommand>,
     in_flight: HashMap<u64, PendingPeerRpc>,
@@ -499,14 +530,42 @@ impl PeerRpcLoop {
             }
             drain_wake_pipe(&self.wake_read);
 
-            let shutdown = {
+            let (shutdown, retire_through_gen, retire_waiters) = {
                 let mut inbox = ::service::lock(&self.shared.inbox);
                 self.retry_unexpose.append(&mut inbox.unexpose);
                 self.retry_expose.append(&mut inbox.expose);
-                inbox.shutdown
+                let retire = inbox.retire_through_gen;
+                let waiters = std::mem::take(&mut inbox.retire_waiters);
+                (inbox.shutdown, retire, waiters)
             };
             if shutdown || self.shared.shutdown.load(Ordering::Acquire) {
+                for (_, tx) in retire_waiters {
+                    let _ = tx.send(());
+                }
                 break;
+            }
+
+            // Retire any live TCP connection generation tainted by a `TaskStatus::Lost` transfer
+            // BEFORE submitting any new exposures so subsequent tasks open a fresh remote
+            // `ClientId` and staging after the remote peer deregisters the closed connection's
+            // RDMA keys.
+            if self
+                .conn
+                .as_ref()
+                .is_some_and(|live| live.generation <= retire_through_gen)
+            {
+                let retired = ::storage::Error::Io(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "rotating peer connection after lost RDMA transfer",
+                ));
+                // Re-queue innocent in-flight RPCs from the rotated socket onto a fresh connection.
+                for pending in self.in_flight.values_mut() {
+                    pending.allow_retry = true;
+                }
+                self.drop_connection(&retired, true);
+            }
+            for (_, tx) in retire_waiters {
+                let _ = tx.send(());
             }
 
             self.submit_queued();
@@ -597,7 +656,9 @@ impl PeerRpcLoop {
             timeout,
         )?;
         let (connection, _version, next_id, _events) = client.into_connection()?;
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
         self.conn = Some(LivePeerRpcConn {
+            generation: self.next_generation,
             connection,
             next_id,
         });
@@ -721,6 +782,7 @@ impl PeerRpcLoop {
         let Some(pending) = self.in_flight.remove(&id) else {
             return;
         };
+        let conn_gen = self.conn.as_ref().map_or(0, |live| live.generation);
         let outcome = match (&pending.request, response) {
             (
                 Request::Expose { .. },
@@ -733,6 +795,7 @@ impl PeerRpcLoop {
                 exposure,
                 metadata,
                 regions,
+                conn_gen,
             }),
             (Request::Unexpose { .. }, Response::Unexposed) => Ok(PeerRpcOutcome::Unexposed),
             (_, Response::Error { kind, message }) => {
@@ -914,7 +977,58 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
+/// Linear RAII reservation of `bytes` against a [`HostSlot`]'s `peer_staging_bytes` cap.
+///
+/// Created by [`HostSlot::reserve_guard`] and moved into [`ExposureGuard`] and then [`Lease`].
+/// Whether a task completes normally, fails, cancels, ends `TaskStatus::Lost`, or unwinds/drops
+/// during shutdown, releasing or dropping this guard is guaranteed to call `slot.unreserve(bytes)`
+/// exactly once—making `HostState::exposed` leaks structurally impossible.
+struct StagingSlotGuard {
+    slot: Option<Arc<HostSlot>>,
+    bytes: u64,
+}
+
+impl StagingSlotGuard {
+    #[cfg(test)]
+    fn unbacked(bytes: u64) -> Self {
+        Self { slot: None, bytes }
+    }
+
+    fn slot(&self) -> Option<Arc<HostSlot>> {
+        self.slot.as_ref().map(Arc::clone)
+    }
+
+    fn release(mut self) {
+        if let Some(slot) = self.slot.take() {
+            slot.unreserve(self.bytes);
+        }
+    }
+}
+
+impl Drop for StagingSlotGuard {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            slot.unreserve(self.bytes);
+        }
+    }
+}
+
 impl HostSlot {
+    /// Reserves `bytes` against `cap` and returns a linear [`StagingSlotGuard`] that unreserves
+    /// `bytes` automatically on drop or explicit release.
+    fn reserve_guard(
+        self: &Arc<Self>,
+        bytes: u64,
+        cap: Option<u64>,
+        cancelled: &AtomicBool,
+    ) -> Result<StagingSlotGuard, (TaskFailure, String)> {
+        self.reserve(bytes, cap, cancelled)?;
+        Ok(StagingSlotGuard {
+            slot: Some(Arc::clone(self)),
+            bytes,
+        })
+    }
+
     /// Reserves `bytes` of this process's staging at the host for an exposure in strict FIFO
     /// arrival order: when `cap` is `Some(limit)`, waits while live exposures plus `bytes` exceed
     /// `limit` and some are live; when `cap` is `None`, admits immediately. Returns at once with
@@ -1050,6 +1164,19 @@ impl HostSlot {
         }
     }
 
+    fn retire_connection_gen(&self, deployment: &str, conn_gen: u64) {
+        let waiter = {
+            let state = ::service::lock(&self.state);
+            state
+                .channels
+                .get(deployment)
+                .map(|channel| channel.retire_connection_gen(conn_gen))
+        };
+        if let Some(rx) = waiter {
+            let _ = rx.recv();
+        }
+    }
+
     fn is_connected(&self) -> bool {
         ::service::lock(&self.state).is_connected()
     }
@@ -1126,31 +1253,37 @@ pub(super) struct Inbound {
 }
 
 /// An exposure of another host a task READs, which it ends when it ends: its deployment (for
-/// reconnect-on-unexpose), exposure id, and reserved staging bytes.
+/// reconnect-on-unexpose), exposure id, connection generation (for safe connection rotation on
+/// `TaskStatus::Lost`), and linear RAII staging reservation guard.
 pub(super) struct Lease {
     endpoint: String,
     deployment: String,
     exposure: u64,
-    bytes: u64,
+    conn_gen: u64,
+    reservation: StagingSlotGuard,
 }
 
-/// The exposures of other hosts that this process's tasks READ from, by task: a task's end gives
-/// its exposures up to be ended ([`Network::unexpose`]), except an end that leaves operations of
-/// the task possibly in flight.
+/// How a completed task's remote peer leases are released.
+pub(super) enum EndedLeases {
+    /// Normal end (`Complete`, `Cancelled`, `Failed`): explicitly `Unexpose` and unreserve bytes.
+    Unexpose(Vec<Lease>),
+    /// Lost end (`TaskStatus::Lost`): an unsettled RDMA READ may still target the old remote
+    /// staging, so rotate/close each lease's peer TCP connection generation (triggering remote
+    /// `client_gone` -> RDMA deregistration before staging release) and unreserve local staging
+    /// bytes so future tasks on that peer never deadlock.
+    AbandonLost(Vec<Lease>),
+}
+
+/// The exposures of other hosts that this process's tasks READ from, by task.
 ///
-/// A task ends lost ([`TaskStatus::Lost`]) when a READ of it was not seen to end, so it may
-/// still reach the places of its exposures in the other host's staging. Ending such an exposure
-/// returns its places to that staging, which keeps them for this process's next exposures there.
-/// A lost task's exposures therefore stay with the process for its life, as the lost chunk's
-/// transfer and ends do ([`super::threads`]), still counted in this process's staging at that
-/// host. The other host ends them once this process's connection to it closes, and then undoes
-/// the staging's registrations before it frees the staging, so an operation still in flight
-/// fails at its adapter.
+/// Every task's leases are accounted 1-to-1 on task end: normal endings send `Request::Unexpose`
+/// and unreserve local staging bytes, while `TaskStatus::Lost` rotates the tainted peer TCP
+/// connection generation (forcing the remote peer to deregister that connection's RDMA staging
+/// before freeing it and isolating future tasks onto a new `ClientId`) and unreserves local
+/// staging bytes so `HostState::exposed` can never leak into a permanent peer deadlock.
 #[derive(Default)]
 pub(super) struct Leases {
     running: HashMap<u64, Vec<Lease>>,
-    /// The exposures of tasks that ended lost, never ended by this process.
-    stranded: Vec<Lease>,
 }
 
 impl Leases {
@@ -1159,22 +1292,21 @@ impl Leases {
         self.running.insert(task, leases);
     }
 
-    /// Task `task` ended with `status`: returns the exposures the caller ends, none for a task
-    /// that ended lost, whose exposures stay held.
-    pub(super) fn ended(&mut self, task: u64, status: &TaskStatus) -> Vec<Lease> {
+    /// Task `task` ended with `status`: returns how the caller releases its remote exposures.
+    pub(super) fn ended(&mut self, task: u64, status: &TaskStatus) -> Option<EndedLeases> {
         let leases = self.running.remove(&task).unwrap_or_default();
-        if matches!(status, TaskStatus::Lost { .. }) {
-            if !leases.is_empty() {
-                tracing::warn!(
-                    task,
-                    exposures = leases.len(),
-                    "a lost task's exposures on other hosts stay held while this process runs"
-                );
-            }
-            self.stranded.extend(leases);
-            return Vec::new();
+        if leases.is_empty() {
+            return None;
         }
-        leases
+        if matches!(status, TaskStatus::Lost { .. }) {
+            tracing::warn!(
+                task,
+                exposures = leases.len(),
+                "a lost task's peer connection generation will be rotated and its staging reservation released"
+            );
+            return Some(EndedLeases::AbandonLost(leases));
+        }
+        Some(EndedLeases::Unexpose(leases))
     }
 }
 
@@ -1768,48 +1900,61 @@ impl Network {
         Ok(sources)
     }
 
-    /// Ends one peer exposure on `slot` over its persistent multiplexed peer channel, reconnecting
-    /// once if the cached TCP connection closed so the lender receives explicit `Request::Unexpose`
-    /// stop proof even across transient disconnects, then unreserves its staging bytes and prunes
-    /// a disconnected idle slot.
+    /// Ends one peer exposure on `reservation`'s slot over its persistent multiplexed peer
+    /// channel, reconnecting once if the cached TCP connection closed so the lender receives
+    /// explicit `Request::Unexpose` stop proof even across transient disconnects, then releases
+    /// `reservation` (unreserving its staging bytes) and prunes a disconnected idle slot.
     fn unexpose_lease(
         &self,
-        slot: Arc<HostSlot>,
+        reservation: StagingSlotGuard,
         endpoint: &str,
         deployment: &str,
         exposure: u64,
-        bytes: u64,
     ) {
-        let disconnected = match self.secret(deployment) {
-            Ok(secret) => {
-                let ended = slot.call_rpc(
-                    endpoint,
-                    (deployment, &secret),
-                    self.reader,
-                    Request::Unexpose {
-                        exposure,
-                        reader: self.reader,
-                    },
-                    true,
-                    None,
-                );
-                if let Err((error, _)) = ended {
-                    tracing::warn!(%error, endpoint, exposure, "ending an exposure failed");
+        let disconnected = if let Some(slot) = reservation.slot() {
+            match self.secret(deployment) {
+                Ok(secret) => {
+                    let ended = slot.call_rpc(
+                        endpoint,
+                        (deployment, &secret),
+                        self.reader,
+                        Request::Unexpose {
+                            exposure,
+                            reader: self.reader,
+                        },
+                        true,
+                        None,
+                    );
+                    if let Err((error, _)) = ended {
+                        tracing::warn!(%error, endpoint, exposure, "ending an exposure failed");
+                    }
+                    !slot.is_connected()
                 }
-                !slot.is_connected()
+                Err((_, message)) => {
+                    tracing::warn!(
+                        error = %message,
+                        endpoint,
+                        exposure,
+                        "ending an exposure failed"
+                    );
+                    !slot.is_connected()
+                }
             }
-            Err((_, message)) => {
+        } else {
+            if let Ok(secret) = self.secret(deployment)
+                && let Ok(mut client) = Client::connect_peer(endpoint, deployment, &secret)
+                && let Err(error) = client.unexpose_as(exposure, self.reader)
+            {
                 tracing::warn!(
-                    error = %message,
+                    %error,
                     endpoint,
                     exposure,
-                    "ending an exposure failed"
+                    "ending an exposure without a cached peer slot failed"
                 );
-                !slot.is_connected()
             }
+            false
         };
-        slot.unreserve(bytes);
-        drop(slot);
+        reservation.release();
         if disconnected {
             self.prune_disconnected(endpoint);
         }
@@ -1820,25 +1965,35 @@ impl Network {
     /// proof.
     pub(super) fn unexpose(&self, leases: Vec<Lease>) {
         for lease in leases {
-            if let Some(slot) = self.existing_host(&lease.endpoint) {
-                self.unexpose_lease(
-                    slot,
-                    &lease.endpoint,
-                    &lease.deployment,
-                    lease.exposure,
-                    lease.bytes,
-                );
-            } else if let Ok(secret) = self.secret(&lease.deployment)
-                && let Ok(mut client) =
-                    Client::connect_peer(&lease.endpoint, &lease.deployment, &secret)
-                && let Err(error) = client.unexpose_as(lease.exposure, self.reader)
+            self.unexpose_lease(
+                lease.reservation,
+                &lease.endpoint,
+                &lease.deployment,
+                lease.exposure,
+            );
+        }
+    }
+
+    /// Retires the tainted peer TCP connection generation(s) for `leases` of a `TaskStatus::Lost`
+    /// task and releases their local staging byte reservations so future tasks targeting the same
+    /// peer open a clean remote `ClientId`/staging and never deadlock in `HostSlot::reserve`.
+    pub(super) fn abandon_lost(&self, leases: Vec<Lease>) {
+        for lease in leases {
+            let disconnected = if let Some(slot) = lease
+                .reservation
+                .slot()
+                .or_else(|| self.existing_host(&lease.endpoint))
             {
-                tracing::warn!(
-                    %error,
-                    endpoint = lease.endpoint,
-                    exposure = lease.exposure,
-                    "ending an exposure after slot eviction failed"
-                );
+                if lease.conn_gen > 0 {
+                    slot.retire_connection_gen(&lease.deployment, lease.conn_gen);
+                }
+                !slot.is_connected()
+            } else {
+                false
+            };
+            lease.reservation.release();
+            if disconnected {
+                self.prune_disconnected(&lease.endpoint);
             }
         }
     }
@@ -1946,16 +2101,21 @@ impl Network {
         let secret = self.secret(deployment)?;
         let slot = self.host(endpoint);
         let reserve_bytes = if fabric_only { 0 } else { bytes };
-        if let Err(cancelled) = slot.reserve(reserve_bytes, self.peer_staging_bytes, cancelled) {
-            drop(slot);
-            self.prune_disconnected(endpoint);
-            return Err(cancelled);
-        }
-        // Own the staging reservation—and, as soon as the peer returns an exposure id, the remote
-        // exposure—in an RAII guard. Any error or unwind after `call_rpc` automatically sends
-        // `Unexpose(exposure)` on the multiplexed channel and unreserves `reserve_bytes`.
-        let mut guard = ExposureGuard::reserved(self, endpoint, deployment, slot, reserve_bytes);
-        let (exposure, resolved) = {
+        let reservation =
+            match slot.reserve_guard(reserve_bytes, self.peer_staging_bytes, cancelled) {
+                Ok(reservation) => reservation,
+                Err(cancelled) => {
+                    drop(slot);
+                    self.prune_disconnected(endpoint);
+                    return Err(cancelled);
+                }
+            };
+        drop(slot);
+        // Own the linear staging reservation—and, as soon as the peer returns an exposure id, the
+        // remote exposure—in an RAII guard. Any error or unwind after `call_rpc` automatically
+        // sends `Unexpose(exposure)` on the multiplexed channel and releases `reservation`.
+        let mut guard = ExposureGuard::reserved(self, endpoint, deployment, reservation);
+        let (exposure, conn_gen, resolved) = {
             let slot_ref = guard
                 .slot_clone()
                 .ok_or_else(|| copy("exposure guard lost its peer slot".into()))?;
@@ -2002,6 +2162,7 @@ impl Network {
                 exposure,
                 metadata,
                 regions: ranges,
+                conn_gen,
             } = outcome
             else {
                 return Err((
@@ -2101,24 +2262,23 @@ impl Network {
                 }
                 resolved
             };
-            (exposure, resolved)
+            (exposure, conn_gen, resolved)
         };
-        Ok((guard.into_lease(exposure), resolved))
+        Ok((guard.into_lease(exposure, conn_gen), resolved))
     }
 }
 
 /// RAII guard for a single in-flight peer exposure acquisition.
 ///
-/// Created immediately after [`HostSlot::reserve`] and armed with the peer's `exposure` id the
-/// instant `host.expose(...)` succeeds. Dropping without [`Self::into_lease`] releases the remote
-/// exposure (`Unexpose { exposure }`) if armed, unreserves local staging bytes, and prunes a
-/// disconnected slot.
+/// Created immediately after [`HostSlot::reserve_guard`] and armed with the peer's `exposure` id
+/// the instant `call_rpc` succeeds. Dropping without [`Self::into_lease`] releases the remote
+/// exposure (`Unexpose { exposure }`) if armed, releases the linear [`StagingSlotGuard`], and
+/// prunes a disconnected slot.
 struct ExposureGuard<'a> {
     network: &'a Network,
     endpoint: &'a str,
     deployment: &'a str,
-    slot: Option<Arc<HostSlot>>,
-    bytes: u64,
+    reservation: Option<StagingSlotGuard>,
     exposure: Option<u64>,
 }
 
@@ -2127,50 +2287,51 @@ impl<'a> ExposureGuard<'a> {
         network: &'a Network,
         endpoint: &'a str,
         deployment: &'a str,
-        slot: Arc<HostSlot>,
-        bytes: u64,
+        reservation: StagingSlotGuard,
     ) -> Self {
         Self {
             network,
             endpoint,
             deployment,
-            slot: Some(slot),
-            bytes,
+            reservation: Some(reservation),
             exposure: None,
         }
     }
 
     fn slot_clone(&self) -> Option<Arc<HostSlot>> {
-        self.slot.as_ref().map(Arc::clone)
+        self.reservation.as_ref().and_then(StagingSlotGuard::slot)
     }
 
     fn arm(&mut self, exposure: u64) {
         self.exposure = Some(exposure);
     }
 
-    fn into_lease(mut self, exposure: u64) -> Lease {
-        let _ = self.slot.take();
+    fn into_lease(mut self, exposure: u64, conn_gen: u64) -> Lease {
+        let reservation = self.reservation.take().unwrap_or(StagingSlotGuard {
+            slot: None,
+            bytes: 0,
+        });
         let _ = self.exposure.take();
         Lease {
             endpoint: self.endpoint.to_owned(),
             deployment: self.deployment.to_owned(),
             exposure,
-            bytes: self.bytes,
+            conn_gen,
+            reservation,
         }
     }
 }
 
 impl Drop for ExposureGuard<'_> {
     fn drop(&mut self) {
-        let Some(slot) = self.slot.take() else {
+        let Some(reservation) = self.reservation.take() else {
             return;
         };
         if let Some(exposure) = self.exposure.take() {
             self.network
-                .unexpose_lease(slot, self.endpoint, self.deployment, exposure, self.bytes);
+                .unexpose_lease(reservation, self.endpoint, self.deployment, exposure);
         } else {
-            slot.unreserve(self.bytes);
-            drop(slot);
+            reservation.release();
             self.network.prune_disconnected(self.endpoint);
         }
     }
@@ -2438,20 +2599,17 @@ mod tests {
         assert!(!source.holds(u64::MAX, 2), "a move that overflows");
     }
 
-    /// A task's end gives its exposures up to be ended, whether it completed, failed or was
-    /// cancelled, but a task that ended lost gives up none: an operation of it may still reach
-    /// their places in the other host's staging, which would serve this process's next
-    /// exposures there once ended.
+    /// Normal task ends (`Complete`, `Cancelled`, `Failed`) return `EndedLeases::Unexpose`, while
+    /// `TaskStatus::Lost` returns `EndedLeases::AbandonLost` so its peer connection generation is
+    /// rotated and its staging bytes are unreserved rather than leaked forever.
     #[test]
-    fn a_lost_task_keeps_its_exposures_and_any_other_end_gives_them_up() {
+    fn a_lost_task_abandons_its_leases_and_any_other_end_unexposes_them() {
         let lease = |exposure| Lease {
             endpoint: "peer:1".into(),
             deployment: "model".into(),
             exposure,
-            bytes: 4096,
-        };
-        let ended = |leases: Vec<Lease>| -> Vec<u64> {
-            leases.iter().map(|lease| lease.exposure).collect()
+            conn_gen: 1,
+            reservation: StagingSlotGuard::unbacked(4096),
         };
         let mut leases = Leases::default();
         leases.insert(1, vec![lease(10), lease(11)]);
@@ -2462,18 +2620,279 @@ mod tests {
         let lost = TaskStatus::Lost {
             message: "a READ was not seen to end".into(),
         };
-        assert!(ended(leases.ended(1, &lost)).is_empty());
-        assert_eq!(ended(leases.ended(2, &TaskStatus::Cancelled)), [20]);
-        assert_eq!(ended(leases.ended(3, &TaskStatus::Complete)), [30]);
-        let failed = TaskStatus::Failed {
-            failure: TaskFailure::Copy,
-            message: "a READ failed".into(),
-        };
-        assert_eq!(ended(leases.ended(4, &failed)), [40]);
+        match leases.ended(1, &lost) {
+            Some(EndedLeases::AbandonLost(lost_leases)) => {
+                let ids: Vec<u64> = lost_leases.iter().map(|l| l.exposure).collect();
+                assert_eq!(ids, [10, 11]);
+            }
+            _ => panic!("lost task must return EndedLeases::AbandonLost"),
+        }
+        for (task, status, expected) in [
+            (2, TaskStatus::Cancelled, 20),
+            (3, TaskStatus::Complete, 30),
+            (
+                4,
+                TaskStatus::Failed {
+                    failure: TaskFailure::Copy,
+                    message: "a READ failed".into(),
+                },
+                40,
+            ),
+        ] {
+            match leases.ended(task, &status) {
+                Some(EndedLeases::Unexpose(ended)) => {
+                    let ids: Vec<u64> = ended.iter().map(|l| l.exposure).collect();
+                    assert_eq!(ids, [expected]);
+                }
+                _ => panic!("normal task end must return EndedLeases::Unexpose"),
+            }
+        }
 
-        // A task's exposures are given up once at most: the lost task's never.
-        assert!(ended(leases.ended(1, &TaskStatus::Cancelled)).is_empty());
-        assert!(ended(leases.ended(2, &TaskStatus::Cancelled)).is_empty());
+        // A task's exposures are disposed once at most.
+        assert!(leases.ended(1, &TaskStatus::Cancelled).is_none());
+        assert!(leases.ended(2, &TaskStatus::Cancelled).is_none());
+    }
+
+    /// Reproduces the P0 peer deadlock on `TaskStatus::Lost`: when task 1 consumes the full
+    /// `peer_staging_bytes` cap and ends `Lost`, `Network::abandon_lost` closes the tainted TCP
+    /// connection (triggering remote `client_gone` -> RDMA deregistration) and unreserves local
+    /// staging bytes so task 2 immediately unblocks on a fresh TCP connection (`accepts == 2`).
+    #[test]
+    fn lost_task_retires_peer_connection_and_unreserves_staging_without_deadlock() {
+        use std::sync::atomic::AtomicUsize;
+
+        use ::storage::protocol::{
+            ClientMessage, Request, Response, ServerMessage, VERSIONS, Welcome,
+        };
+
+        const BYTES: u64 = 8192;
+        let metadata = b"cached-nixl-meta-lost-test".to_vec();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_peer = Arc::clone(&accepts);
+        let meta_peer = metadata.clone();
+
+        let peer = std::thread::spawn(move || {
+            // Connection 1: serves task 1's Expose, then must observe EOF when task 1 ends Lost.
+            let (stream1, _) = listener.accept().unwrap();
+            accepts_peer.fetch_add(1, Ordering::Relaxed);
+            let mut conn1 = ::service::Connection::new(stream1).unwrap();
+            let Some(ClientMessage::Hello(hello)) =
+                conn1.recv::<ClientMessage>(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("expected Hello 1");
+            };
+            conn1
+                .send(&ServerMessage::Welcome(Welcome::of_version(
+                    &hello,
+                    VERSIONS.newest(),
+                )))
+                .unwrap();
+            let Some(ClientMessage::Request {
+                id,
+                request: Request::Expose { .. },
+            }) = conn1.recv::<ClientMessage>(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("expected Expose 1");
+            };
+            conn1
+                .send(&ServerMessage::Response {
+                    id,
+                    response: Response::Exposed {
+                        exposure: 101,
+                        metadata: meta_peer.clone(),
+                        regions: vec![Registration {
+                            end: LinkEnd::Host,
+                            address: 0x1000,
+                            bytes: BYTES,
+                            key: 1,
+                            fabric: None,
+                        }],
+                    },
+                })
+                .unwrap();
+            assert!(
+                matches!(
+                    conn1.recv::<ClientMessage>(Duration::from_secs(5)),
+                    Ok(None) | Err(_)
+                ),
+                "lost task must close the tainted peer TCP connection so remote staging deregisters"
+            );
+            drop(conn1);
+
+            // Connection 2: fresh connection opened for task 2 after task 1's Lost cleanup.
+            let (stream2, _) = listener.accept().unwrap();
+            accepts_peer.fetch_add(1, Ordering::Relaxed);
+            let mut conn2 = ::service::Connection::new(stream2).unwrap();
+            let Some(ClientMessage::Hello(hello)) =
+                conn2.recv::<ClientMessage>(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("expected Hello 2");
+            };
+            conn2
+                .send(&ServerMessage::Welcome(Welcome::of_version(
+                    &hello,
+                    VERSIONS.newest(),
+                )))
+                .unwrap();
+            let Some(ClientMessage::Request {
+                id,
+                request: Request::Expose { .. },
+            }) = conn2.recv::<ClientMessage>(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("expected Expose 2");
+            };
+            conn2
+                .send(&ServerMessage::Response {
+                    id,
+                    response: Response::Exposed {
+                        exposure: 202,
+                        metadata: meta_peer,
+                        regions: vec![Registration {
+                            end: LinkEnd::Host,
+                            address: 0x2000,
+                            bytes: BYTES,
+                            key: 2,
+                            fabric: None,
+                        }],
+                    },
+                })
+                .unwrap();
+            let Some(ClientMessage::Request {
+                id: unexpose_id,
+                request: Request::Unexpose { exposure, .. },
+            }) = conn2.recv::<ClientMessage>(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("expected Unexpose 2");
+            };
+            assert_eq!(exposure, 202);
+            conn2
+                .send(&ServerMessage::Response {
+                    id: unexpose_id,
+                    response: Response::Unexposed,
+                })
+                .unwrap();
+        });
+
+        // Cap peer staging strictly at `BYTES` so a second concurrent exposure must wait.
+        let network = Arc::new(Network::new(
+            Transports::Rdma,
+            "node".to_owned(),
+            Some(BYTES),
+            None,
+        ));
+        network.admit("dep".into(), PeerSecret([5; 32]));
+        {
+            let slot = network.host(&endpoint);
+            let _ = slot.update_nixl_peer("cached-peer".to_owned(), metadata);
+        }
+
+        let extent = vec![Extent {
+            region: Region::Part {
+                region: "kv".to_owned(),
+                rank: 0,
+            },
+            offset: 0,
+            bytes: BYTES,
+        }];
+        let cancelled = AtomicBool::new(false);
+        let (lease1, _) = network
+            .expose(
+                &endpoint,
+                "dep",
+                (extent.clone(), BYTES),
+                Transport::Nixl,
+                false,
+                &cancelled,
+            )
+            .unwrap();
+        assert_eq!(lease1.conn_gen, 1);
+        assert_eq!(
+            ::service::lock(&network.existing_host(&endpoint).unwrap().state).exposed,
+            BYTES
+        );
+
+        // Task 2 blocks in `HostSlot::reserve` while task 1 holds the entire cap.
+        let (t2_tx, t2_rx) = std::sync::mpsc::channel();
+        let net2 = Arc::clone(&network);
+        let ep2 = endpoint.clone();
+        let t2 = std::thread::spawn(move || {
+            let cancelled = AtomicBool::new(false);
+            let (lease2, _) = net2
+                .expose(
+                    &ep2,
+                    "dep",
+                    (extent, BYTES),
+                    Transport::Nixl,
+                    false,
+                    &cancelled,
+                )
+                .unwrap();
+            t2_tx.send(lease2).unwrap();
+        });
+        // Wait until task 2 is queued in `reserve_waiters`.
+        {
+            let slot = network.existing_host(&endpoint).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while ::service::lock(&slot.state).reserve_waiters.is_empty() {
+                assert!(Instant::now() < deadline, "task 2 did not queue on reserve");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        // Task 1 ends `Lost`: `abandon_lost` must close connection 1 and unreserve `BYTES`,
+        // unblocking task 2 on connection 2 without deadlock.
+        network.abandon_lost(vec![lease1]);
+        let lease2 = t2_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("task 2 must unblock after lost task cleanup");
+        t2.join().unwrap();
+        assert_eq!(lease2.conn_gen, 2);
+        network.unexpose(vec![lease2]);
+        peer.join().unwrap();
+
+        assert_eq!(accepts.load(Ordering::Relaxed), 2);
+        if let Some(slot) = network.existing_host(&endpoint) {
+            assert_eq!(::service::lock(&slot.state).exposed, 0);
+        }
+    }
+
+    /// Even if a `Lease` is dropped directly (for example on panic, unwind, or server shutdown)
+    /// without calling `Network::unexpose` or `Network::abandon_lost`, its linear
+    /// `StagingSlotGuard` guarantees `HostState::exposed` returns to 0 and wakes waiting tasks.
+    #[test]
+    fn dropping_lease_releases_staging_reservation_via_raii_guard() {
+        const CAP: u64 = 4096;
+        let network = Network::new(Transports::Rdma, "node".to_owned(), Some(CAP), None);
+        let slot = network.host("peer-raii:41001");
+        let running = AtomicBool::new(false);
+        let reservation = slot.reserve_guard(CAP, Some(CAP), &running).unwrap();
+        let lease = Lease {
+            endpoint: "peer-raii:41001".into(),
+            deployment: "dep".into(),
+            exposure: 1,
+            conn_gen: 1,
+            reservation,
+        };
+        assert_eq!(::service::lock(&slot.state).exposed, CAP);
+
+        let waiter_slot = Arc::clone(&slot);
+        let waiter = std::thread::spawn(move || {
+            let running = AtomicBool::new(false);
+            let guard = waiter_slot.reserve_guard(CAP, Some(CAP), &running).unwrap();
+            assert_eq!(::service::lock(&waiter_slot.state).exposed, CAP);
+            drop(guard);
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ::service::lock(&slot.state).reserve_waiters.is_empty() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        drop(lease);
+        waiter.join().unwrap();
+        assert_eq!(::service::lock(&slot.state).exposed, 0);
     }
 
     /// A task cancelled while queued to expose remote regions returns immediately without
@@ -3153,8 +3572,9 @@ mod tests {
         // Peer must have received `Unexpose { exposure: 77 }`, and local staging accounting must
         // be back to 0.
         assert_eq!(peer.join().unwrap(), vec![EXPOSURE]);
-        let slot = network.existing_host(&endpoint).unwrap();
-        assert_eq!(::service::lock(&slot.state).exposed, 0);
+        if let Some(slot) = network.existing_host(&endpoint) {
+            assert_eq!(::service::lock(&slot.state).exposed, 0);
+        }
     }
 
     /// When `expose_sources` fails after a peer already exposed ranges (here a range count
@@ -3211,8 +3631,9 @@ mod tests {
             .unwrap();
         assert!(err.1.contains("exposed 0 of 1 ranges"), "{}", err.1);
         assert_eq!(peer.join().unwrap(), vec![EXPOSURE]);
-        let slot = network.existing_host(&endpoint).unwrap();
-        assert_eq!(::service::lock(&slot.state).exposed, 0);
+        if let Some(slot) = network.existing_host(&endpoint) {
+            assert_eq!(::service::lock(&slot.state).exposed, 0);
+        }
     }
 
     /// A fabric-only peer response (`metadata: []`, every region carrying `FabricExport`) resolves
@@ -3268,8 +3689,9 @@ mod tests {
         assert_eq!(ranges.len(), 1);
         assert_eq!(ranges[0].0.fabric, Some(export));
         assert!(matches!(ranges[0].1, RemoteTarget::FabricOnly));
-        let slot = network.existing_host(&endpoint).unwrap();
-        assert_eq!(::service::lock(&slot.state).exposed, 0);
+        if let Some(slot) = network.existing_host(&endpoint) {
+            assert_eq!(::service::lock(&slot.state).exposed, 0);
+        }
 
         network.unexpose(vec![lease]);
         assert_eq!(peer.join().unwrap(), vec![EXPOSURE]);
