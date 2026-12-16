@@ -3,17 +3,17 @@
 // Blackwell sm_100a single-kernel NVSwitch symmetric Engram lookup exchange (`cuda.native`) over
 // `Axis::Experts` (`DEP`, where `mesh.tensor.parts == 1` and `mesh.experts.parts > 1`).
 //
-// Optimized for both side-stream overlap (`collective::start(Axis::Experts, ...)` beside
-// Layer `target_id - 1` attention, leaving 128 SMs free for single-wave DeepGEMM linears) and
-// standalone synchronous calls:
-// 1. Preserves 1/EP host-mapped Engram table sharding (~47.2 GiB/rank, 0 extra host RAM) with
-//    exact 0-ULP parity to `engram_lookup_sm100`.
-// 2. Supports single-layer slicing (`layer_offset`, `hash_layers`) so each Engram layer overlaps
-//    its own preceding attention block with zero hash repack and zero MegaMoE deadlock risk.
-// 3. Eliminates upfront `my_out` zeroing (rank 0 zeros only out-of-range hashes), uses warp-
-//    coalesced NVSwitch hash reads (`__ballot_sync`), issues parallel `prefetch.global.L2` across
-//    all hits of each token, and software-pipelines 2 host-RAM rows per warp (`512` threads/CTA =
-//    16 warps/CTA) to saturate Grace-Blackwell NVLink-C2C latency hiding.
+// Replaces 4 serial `ExpertExchange` dispatch+combine rounds (20 GPU ops, ~94 MiB payload with
+// 99% empty dispatch padding) with ONE full-PDL symmetric kernel:
+// 1. Preserves existing 1/EP Engram table sharding (~47.2 GiB/rank host-mapped, 0 extra host RAM,
+//    0 GPU HBM OOM risk when `host_mapped_weights=false`).
+// 2. Exchanges only compact `i32` hashes across peers (~220 KiB at c=192), reads each rank's
+//    disjoint `[first, first + rows)` shard once with exact 0-ULP parity to `engram_lookup_sm100`,
+//    and writes dequantized BF16 rows directly into the requesting peer's symmetric output slot
+//    (zero combine/reduction since table shards partition `0..num_embeddings` disjointly).
+// 3. Double-buffered 2-slot chunking (`tile_tokens = 512`, ~24.2 MiB symmetric buffer) covers all
+//    decode/verify batches in 1 chunk and loops seamlessly over arbitrary `1..1M` prefill lengths
+//    with unequal per-rank `live_rows` (including `live = 0` `expert_join` participants).
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -23,12 +23,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-
 #include "hlse_pdl.h"
 #include "hlse_plan.h"
 
 typedef struct hlse_engram_sym_exchange_call {
-  const void* hashes_ptr;   // *i32  [tokens, hash_layers, cols]
+  const void* hashes_ptr;   // *i32  [tokens, num_layers, cols]
   const void* live_ptr;     // optional *u32 [1]
   const void* table0_ptr;   // *fp8  [rows0, dim]
   const void* scale0_ptr;   // *u8   [rows0, dim / 32]
@@ -46,40 +45,34 @@ typedef struct hlse_engram_sym_exchange_call {
   int64_t local_bytes;      // local state size (>= 256)
   int64_t first0;
   int64_t rows0;
-  int64_t total_rows0;
   int64_t first1;
   int64_t rows1;
-  int64_t total_rows1;
   int64_t first2;
   int64_t rows2;
-  int64_t total_rows2;
   int64_t first3;
   int64_t rows3;
-  int64_t total_rows3;
   int64_t tokens;           // this rank's bucket token count
-  int64_t hash_layers;      // total layer stride in `hashes_ptr` (1..=4)
-  int64_t layer_offset;     // starting layer index in `hashes_ptr`
-  int64_t num_layers;       // layers exchanged in this call (1..=4)
+  int64_t num_layers;       // 1..=4
   int64_t cols;             // hash columns per layer
   int64_t dim;              // head_dim (multiple of 32)
   int64_t rank;             // 0..ranks
   int64_t ranks;            // 2..=16
   int64_t tile_tokens;      // tokens per chunk (e.g. 512)
-  int64_t grid_ctas;        // resident CTAs (1..=128, <= device SMs)
+  int64_t grid_ctas;        // resident CTAs (1..=64, <= device SMs)
   char error[512];
 } hlse_engram_sym_exchange_call;
 
-static_assert(offsetof(hlse_engram_sym_exchange_call, error) == 304,
-              "hlse_engram_sym_exchange_call::error offset must match metadata.json");
-static_assert(sizeof(hlse_engram_sym_exchange_call) == 816,
+static_assert(sizeof(hlse_engram_sym_exchange_call) == 768,
               "hlse_engram_sym_exchange_call size must match engram_sym_exchange_build.py");
+static_assert(offsetof(hlse_engram_sym_exchange_call, error) == 256,
+              "hlse_engram_sym_exchange_call::error offset must match metadata.json");
 
 namespace {
 
 static constexpr int kMaxEngramLayers = 4;
 static constexpr int kMaxRanks = 16;
-static constexpr int kMaxGridCtas = 128;
-static constexpr int kThreads = 512;
+static constexpr int kMaxGridCtas = 64;
+static constexpr int kThreads = 256;
 static constexpr int kWarpsPerCta = kThreads / 32;
 static constexpr int64_t kHeaderBytes = 64;
 static constexpr int64_t kLocalStateBytes = 256;
@@ -198,22 +191,6 @@ __device__ __forceinline__ float2 e4m3x2_to_f32x2(uint16_t packed) {
   return __half22float2(*reinterpret_cast<const __half2*>(&h2));
 }
 
-__device__ __forceinline__ void dequant_store_8(
-    uint2 packed8, uint8_t sc_byte, __nv_bfloat16* dst) {
-  const float scale = __uint_as_float(static_cast<uint32_t>(sc_byte) << 23);
-  const float2 f0 = e4m3x2_to_f32x2(static_cast<uint16_t>(packed8.x & 0xFFFFu));
-  const float2 f1 = e4m3x2_to_f32x2(static_cast<uint16_t>(packed8.x >> 16));
-  const float2 f2 = e4m3x2_to_f32x2(static_cast<uint16_t>(packed8.y & 0xFFFFu));
-  const float2 f3 = e4m3x2_to_f32x2(static_cast<uint16_t>(packed8.y >> 16));
-  __nv_bfloat162 out4[4] = {
-      __floats2bfloat162_rn(f0.x * scale, f0.y * scale),
-      __floats2bfloat162_rn(f1.x * scale, f1.y * scale),
-      __floats2bfloat162_rn(f2.x * scale, f2.y * scale),
-      __floats2bfloat162_rn(f3.x * scale, f3.y * scale),
-  };
-  st_relaxed_sys_u4(dst, *reinterpret_cast<const uint4*>(out4));
-}
-
 // Monotonic lock-free intra-GPU CTA barrier over `grid_ctas` resident CTAs (zero counter reset).
 __device__ __forceinline__ void cta_barrier(
     uint64_t* bar_arrived, uint64_t* bar_gen, int64_t grid_ctas, uint64_t& local_gen) {
@@ -238,41 +215,34 @@ __device__ __forceinline__ void cta_barrier(
   __syncthreads();
 }
 
-__global__ void __launch_bounds__(kThreads, 2) engram_sym_exchange_sm100(
+__global__ void __launch_bounds__(kThreads) engram_sym_exchange_sm100(
     const int32_t* __restrict__ hashes_ptr,
     const uint32_t* __restrict__ live_ptr,
     const uint8_t* __restrict__ t0,
     const uint8_t* __restrict__ s0,
     int64_t first0,
     int64_t rows0,
-    int64_t total_rows0,
     const uint8_t* __restrict__ t1,
     const uint8_t* __restrict__ s1,
     int64_t first1,
     int64_t rows1,
-    int64_t total_rows1,
     const uint8_t* __restrict__ t2,
     const uint8_t* __restrict__ s2,
     int64_t first2,
     int64_t rows2,
-    int64_t total_rows2,
     const uint8_t* __restrict__ t3,
     const uint8_t* __restrict__ s3,
     int64_t first3,
     int64_t rows3,
-    int64_t total_rows3,
     __nv_bfloat16* __restrict__ out_ptr,
     uint8_t* __restrict__ unicast_u8,
     uint8_t* __restrict__ peers_u8,
     LocalState* __restrict__ local_state,
     int64_t region_bytes,
     int64_t tokens,
-    int64_t hash_layers,
-    int64_t layer_offset,
     int64_t num_layers,
     int64_t cols,
     int64_t dim,
-    int64_t rank,
     int64_t ranks,
     int64_t tile_tokens,
     int64_t grid_ctas) {
@@ -281,30 +251,23 @@ __global__ void __launch_bounds__(kThreads, 2) engram_sym_exchange_sm100(
   HLSE_PDL_CONSTANT(s0);
   HLSE_PDL_CONSTANT(first0);
   HLSE_PDL_CONSTANT(rows0);
-  HLSE_PDL_CONSTANT(total_rows0);
   HLSE_PDL_CONSTANT(t1);
   HLSE_PDL_CONSTANT(s1);
   HLSE_PDL_CONSTANT(first1);
   HLSE_PDL_CONSTANT(rows1);
-  HLSE_PDL_CONSTANT(total_rows1);
   HLSE_PDL_CONSTANT(t2);
   HLSE_PDL_CONSTANT(s2);
   HLSE_PDL_CONSTANT(first2);
   HLSE_PDL_CONSTANT(rows2);
-  HLSE_PDL_CONSTANT(total_rows2);
   HLSE_PDL_CONSTANT(t3);
   HLSE_PDL_CONSTANT(s3);
   HLSE_PDL_CONSTANT(first3);
   HLSE_PDL_CONSTANT(rows3);
-  HLSE_PDL_CONSTANT(total_rows3);
   HLSE_PDL_CONSTANT(region_bytes);
   HLSE_PDL_CONSTANT(tokens);
-  HLSE_PDL_CONSTANT(hash_layers);
-  HLSE_PDL_CONSTANT(layer_offset);
   HLSE_PDL_CONSTANT(num_layers);
   HLSE_PDL_CONSTANT(cols);
   HLSE_PDL_CONSTANT(dim);
-  HLSE_PDL_CONSTANT(rank);
   HLSE_PDL_CONSTANT(ranks);
   HLSE_PDL_CONSTANT(tile_tokens);
   HLSE_PDL_CONSTANT(grid_ctas);
@@ -402,25 +365,15 @@ __global__ void __launch_bounds__(kThreads, 2) engram_sym_exchange_sm100(
     __nv_bfloat16* my_out =
         reinterpret_cast<__nv_bfloat16*>(my_slot_base + kHeaderBytes + hash_bytes);
 
-    // Phase A: Stage this rank's chunk hashes for `[layer_offset, layer_offset + num_layers)`.
-    // `my_out` is not pre-zeroed because every in-range hash belongs to one disjoint rank shard
-    // and rank 0 explicitly zeros any out-of-range hash during Phase B.
-    const int64_t elems_per_tok = num_layers * cols;
-    const int64_t hash_elems = my_chunk_tokens * elems_per_tok;
-    if (hash_layers == num_layers && layer_offset == 0) {
-      const int32_t* src_hashes = hashes_ptr + chunk_start * elems_per_tok;
-      for (int64_t i = global_tid; i < hash_elems; i += total_threads) {
-        my_hashes[i] = ld_global_i32(src_hashes + i);
-      }
-    } else {
-      for (int64_t i = global_tid; i < hash_elems; i += total_threads) {
-        const int64_t t = i / elems_per_tok;
-        const int64_t rem = i - t * elems_per_tok;
-        const int64_t l = rem / cols;
-        const int64_t c = rem - l * cols;
-        my_hashes[i] = ld_global_i32(
-            hashes_ptr + (((chunk_start + t) * hash_layers + (layer_offset + l)) * cols + c));
-      }
+    // Phase A: Stage this rank's chunk hashes and zero its output receive slot.
+    const int64_t hash_elems = my_chunk_tokens * num_layers * cols;
+    const int32_t* src_hashes = hashes_ptr + chunk_start * num_layers * cols;
+    for (int64_t i = global_tid; i < hash_elems; i += total_threads) {
+      my_hashes[i] = ld_global_i32(src_hashes + i);
+    }
+    const int64_t zero_u4_total = num_layers * my_chunk_tokens * row_u4;
+    for (int64_t i = global_tid; i < zero_u4_total; i += total_threads) {
+      reinterpret_cast<uint4*>(my_out)[i] = make_uint4(0u, 0u, 0u, 0u);
     }
     if (cta == 0 && tid == 0) {
       my_hdr->live_tokens = static_cast<uint64_t>(local_live);
@@ -436,7 +389,7 @@ __global__ void __launch_bounds__(kThreads, 2) engram_sym_exchange_sm100(
     }
 
     // Every CTA acquires peer `hash_tag` at system scope, establishing a happens-before edge for
-    // reading every peer's hashes and writing into every peer's symmetric output slot.
+    // reading every peer's hashes and writing into every peer's zeroed output slot.
     if (tid == 0) {
       const uint64_t deadline = read_globaltimer() + kPollTimeoutNs;
       int64_t max_live_seen = 0;
@@ -467,15 +420,17 @@ __global__ void __launch_bounds__(kThreads, 2) engram_sym_exchange_sm100(
     }
     __syncthreads();
 
-    // Phase B: Warp-coalesced hash batching + parallel L2 prefetch + 2-hit pipelined host-RAM
-    // gather writing dequantized BF16 rows directly into each requesting peer's symmetric slot.
+    // Phase B: Warp-parallel lookup of every peer's hashes in this rank's disjoint table shard,
+    // writing dequantized BF16 rows directly into the requesting peer's symmetric output slot.
     const int64_t total_chunk_tokens = s_peer_prefix[ranks];
     if (total_chunk_tokens > 0) {
-      const int64_t total_work = total_chunk_tokens * num_layers;
-      const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
-      for (int64_t work = warp_id; work < total_work; work += total_warps) {
-        const int64_t gtok = work / num_layers;
-        const int64_t layer = work - gtok * num_layers;
+      const int64_t items_per_tok = num_layers * cols;
+      const int64_t total_items = total_chunk_tokens * items_per_tok;
+      for (int64_t item = warp_id; item < total_items; item += total_warps) {
+        const int64_t gtok = item / items_per_tok;
+        const int64_t rem = item - gtok * items_per_tok;
+        const int64_t layer = rem / cols;
+        const int64_t col = rem - layer * cols;
 
         int64_t peer = 0;
         while (peer + 1 < ranks && gtok >= s_peer_prefix[peer + 1]) {
@@ -486,118 +441,61 @@ __global__ void __launch_bounds__(kThreads, 2) engram_sym_exchange_sm100(
 
         const uint8_t* peer_slot_base = peers_u8 + peer * region_bytes + slot_offset;
         const int32_t* peer_hashes = reinterpret_cast<const int32_t*>(peer_slot_base + kHeaderBytes);
-        __nv_bfloat16* peer_out =
-            reinterpret_cast<__nv_bfloat16*>(
-                const_cast<uint8_t*>(peer_slot_base) + kHeaderBytes + hash_bytes);
+
+        int32_t h_i32 = 0;
+        if (lane == 0) {
+          h_i32 = ld_relaxed_sys_i32(peer_hashes + (t * num_layers + layer) * cols + col);
+        }
+        h_i32 = __shfl_sync(0xFFFFFFFFu, h_i32, 0);
 
         const uint8_t* table_ptr = t0;
         const uint8_t* scale_ptr = s0;
         int64_t first = first0;
         int64_t rows = rows0;
-        int64_t total_rows = total_rows0;
         if (layer == 1) {
           table_ptr = t1;
           scale_ptr = s1;
           first = first1;
           rows = rows1;
-          total_rows = total_rows1;
         } else if (layer == 2) {
           table_ptr = t2;
           scale_ptr = s2;
           first = first2;
           rows = rows2;
-          total_rows = total_rows2;
         } else if (layer == 3) {
           table_ptr = t3;
           scale_ptr = s3;
           first = first3;
           rows = rows3;
-          total_rows = total_rows3;
         }
 
-        const int32_t* tok_hashes = peer_hashes + (t * num_layers + layer) * cols;
-        __nv_bfloat16* tok_out = peer_out + (layer * n_p + t) * cols * dim;
+        const int64_t local_row = static_cast<int64_t>(h_i32) - first;
+        if (local_row < 0 || local_row >= rows) {
+          continue;
+        }
 
-        for (int64_t col_base = 0; col_base < cols; col_base += 32) {
-          const int64_t col = col_base + lane;
-          const bool active = (col < cols);
-          int32_t h_i32 = 0;
-          if (active) {
-            h_i32 = ld_relaxed_sys_i32(tok_hashes + col);
-          }
-          const int64_t local_row = static_cast<int64_t>(h_i32) - first;
-          const bool owned = active && (local_row >= 0) && (local_row < rows);
-          const bool oob =
-              active && (rank == 0) &&
-              (static_cast<int64_t>(h_i32) < 0 || static_cast<int64_t>(h_i32) >= total_rows);
+        __nv_bfloat16* peer_out =
+            reinterpret_cast<__nv_bfloat16*>(
+                const_cast<uint8_t*>(peer_slot_base) + kHeaderBytes + hash_bytes);
+        __nv_bfloat16* dst_base = peer_out + ((layer * n_p + t) * cols + col) * dim;
+        const uint8_t* t_row = table_ptr + local_row * dim;
+        const uint8_t* s_row = scale_ptr + local_row * scale_cols;
 
-          uint32_t hit_mask = __ballot_sync(0xFFFFFFFFu, owned);
-          uint32_t oob_mask = __ballot_sync(0xFFFFFFFFu, oob);
-
-          if (hit_mask != 0u) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-            // Issue non-blocking L2 prefetches across every owned hit in this warp so NVLink-C2C
-            // host-RAM translations and cache-line fills overlap across all hits of the token.
-            uint32_t pf_mask = hit_mask;
-            while (pf_mask != 0u) {
-              const int bit = __ffs(pf_mask) - 1;
-              pf_mask &= pf_mask - 1u;
-              const int64_t r = __shfl_sync(0xFFFFFFFFu, local_row, bit);
-              if (static_cast<int64_t>(lane) * 128 < dim) {
-                const uint8_t* p_addr = table_ptr + r * dim + static_cast<int64_t>(lane) * 128;
-                asm volatile("prefetch.global.L2 [%0];" : : "l"(p_addr));
-              }
-              if (lane == 0) {
-                const uint8_t* s_addr = scale_ptr + r * scale_cols;
-                asm volatile("prefetch.global.L2 [%0];" : : "l"(s_addr));
-              }
-            }
-#endif
-            if (dim == 256) {
-              int cur_bit = __ffs(hit_mask) - 1;
-              hit_mask &= hit_mask - 1u;
-              const int64_t cur_row = __shfl_sync(0xFFFFFFFFu, local_row, cur_bit);
-              uint2 p_cur =
-                  __ldg(reinterpret_cast<const uint2*>(table_ptr + cur_row * 256 + lane * 8));
-              uint8_t s_cur = __ldg(scale_ptr + cur_row * 8 + (lane >> 2));
-              while (hit_mask != 0u) {
-                const int next_bit = __ffs(hit_mask) - 1;
-                hit_mask &= hit_mask - 1u;
-                const int64_t next_row = __shfl_sync(0xFFFFFFFFu, local_row, next_bit);
-                const uint2 p_next =
-                    __ldg(reinterpret_cast<const uint2*>(table_ptr + next_row * 256 + lane * 8));
-                const uint8_t s_next = __ldg(scale_ptr + next_row * 8 + (lane >> 2));
-                dequant_store_8(p_cur, s_cur, tok_out + (col_base + cur_bit) * 256 + lane * 8);
-                cur_bit = next_bit;
-                p_cur = p_next;
-                s_cur = s_next;
-              }
-              dequant_store_8(p_cur, s_cur, tok_out + (col_base + cur_bit) * 256 + lane * 8);
-            } else {
-              while (hit_mask != 0u) {
-                const int bit = __ffs(hit_mask) - 1;
-                hit_mask &= hit_mask - 1u;
-                const int64_t r = __shfl_sync(0xFFFFFFFFu, local_row, bit);
-                __nv_bfloat16* dst_base = tok_out + (col_base + bit) * dim;
-                const uint8_t* t_row = table_ptr + r * dim;
-                const uint8_t* s_row = scale_ptr + r * scale_cols;
-                for (int64_t d = static_cast<int64_t>(lane) * 8; d < dim; d += 256) {
-                  const uint2 packed8 = __ldg(reinterpret_cast<const uint2*>(t_row + d));
-                  const uint8_t sc_byte = __ldg(s_row + (d >> 5));
-                  dequant_store_8(packed8, sc_byte, dst_base + d);
-                }
-              }
-            }
-          }
-
-          while (oob_mask != 0u) {
-            const int bit = __ffs(oob_mask) - 1;
-            oob_mask &= oob_mask - 1u;
-            __nv_bfloat16* dst_base = tok_out + (col_base + bit) * dim;
-            for (int64_t d = static_cast<int64_t>(lane) * 8; d < dim; d += 256) {
-              st_relaxed_sys_u4(dst_base + d, zero4);
-            }
-          }
+        for (int64_t d = static_cast<int64_t>(lane) * 8; d < dim; d += 256) {
+          const uint2 packed8 = __ldg(reinterpret_cast<const uint2*>(t_row + d));
+          const uint8_t sc_byte = __ldg(s_row + (d >> 5));
+          const float scale = __uint_as_float(static_cast<uint32_t>(sc_byte) << 23);
+          const float2 f0 = e4m3x2_to_f32x2(static_cast<uint16_t>(packed8.x & 0xFFFFu));
+          const float2 f1 = e4m3x2_to_f32x2(static_cast<uint16_t>(packed8.x >> 16));
+          const float2 f2 = e4m3x2_to_f32x2(static_cast<uint16_t>(packed8.y & 0xFFFFu));
+          const float2 f3 = e4m3x2_to_f32x2(static_cast<uint16_t>(packed8.y >> 16));
+          __nv_bfloat162 out4[4] = {
+              __floats2bfloat162_rn(f0.x * scale, f0.y * scale),
+              __floats2bfloat162_rn(f1.x * scale, f1.y * scale),
+              __floats2bfloat162_rn(f2.x * scale, f2.y * scale),
+              __floats2bfloat162_rn(f3.x * scale, f3.y * scale),
+          };
+          st_relaxed_sys_u4(dst_base + d, *reinterpret_cast<const uint4*>(out4));
         }
       }
     }
@@ -628,24 +526,15 @@ __global__ void __launch_bounds__(kThreads, 2) engram_sym_exchange_sm100(
     if (my_chunk_tokens > 0) {
       const int64_t u4_per_layer = my_chunk_tokens * row_u4;
       const int64_t copy_u4_total = num_layers * u4_per_layer;
-      if (num_layers == 1) {
-        const uint4* src_u4 = reinterpret_cast<const uint4*>(my_out);
-        uint4* dst_u4 = reinterpret_cast<uint4*>(out_ptr + chunk_start * row_elems);
-        for (int64_t i = global_tid; i < copy_u4_total; i += total_threads) {
-          dst_u4[i] = ld_relaxed_sys_u4(src_u4 + i);
-        }
-      } else {
-        for (int64_t i = global_tid; i < copy_u4_total; i += total_threads) {
-          const int64_t l = i / u4_per_layer;
-          const int64_t rem = i - l * u4_per_layer;
-          const int64_t t = rem / row_u4;
-          const int64_t u4_idx = rem - t * row_u4;
-          const uint4 v = ld_relaxed_sys_u4(
-              reinterpret_cast<const uint4*>(my_out + (l * my_chunk_tokens + t) * row_elems) +
-              u4_idx);
-          reinterpret_cast<uint4*>(out_ptr + (l * tokens + chunk_start + t) * row_elems)[u4_idx] =
-              v;
-        }
+      for (int64_t i = global_tid; i < copy_u4_total; i += total_threads) {
+        const int64_t l = i / u4_per_layer;
+        const int64_t rem = i - l * u4_per_layer;
+        const int64_t t = rem / row_u4;
+        const int64_t u4_idx = rem - t * row_u4;
+        const uint4 v = ld_relaxed_sys_u4(
+            reinterpret_cast<const uint4*>(my_out + (l * my_chunk_tokens + t) * row_elems) +
+            u4_idx);
+        reinterpret_cast<uint4*>(out_ptr + (l * tokens + chunk_start + t) * row_elems)[u4_idx] = v;
       }
     }
 
@@ -676,11 +565,9 @@ int32_t validate(hlse_engram_sym_exchange_call* call) {
   if (call->tokens == 0) {
     return 0;
   }
-  if (call->num_layers <= 0 || call->num_layers > kMaxEngramLayers || call->hash_layers <= 0 ||
-      call->hash_layers > kMaxEngramLayers || call->layer_offset < 0 ||
-      call->layer_offset + call->num_layers > call->hash_layers || call->cols <= 0 ||
+  if (call->num_layers <= 0 || call->num_layers > kMaxEngramLayers || call->cols <= 0 ||
       call->dim <= 0 || (call->dim & 31) != 0) {
-    return fail(call, "engram_sym_exchange: invalid layer slice, cols, or dim");
+    return fail(call, "engram_sym_exchange: invalid num_layers, cols, or dim");
   }
   if (call->ranks < 2 || call->ranks > kMaxRanks || call->rank < 0 || call->rank >= call->ranks) {
     return fail(call, "engram_sym_exchange: invalid rank or ranks");
@@ -715,11 +602,9 @@ int32_t validate(hlse_engram_sym_exchange_call* call) {
   const void* scales[kMaxEngramLayers] = {
       call->scale0_ptr, call->scale1_ptr, call->scale2_ptr, call->scale3_ptr};
   const int64_t rows[kMaxEngramLayers] = {call->rows0, call->rows1, call->rows2, call->rows3};
-  const int64_t totals[kMaxEngramLayers] = {
-      call->total_rows0, call->total_rows1, call->total_rows2, call->total_rows3};
   for (int64_t l = 0; l < call->num_layers; ++l) {
-    if (tables[l] == nullptr || scales[l] == nullptr || rows[l] < 0 || totals[l] < rows[l]) {
-      return fail(call, "engram_sym_exchange: missing layer table/scale or invalid row counts");
+    if (tables[l] == nullptr || scales[l] == nullptr || rows[l] < 0) {
+      return fail(call, "engram_sym_exchange: missing layer table/scale or negative rows");
     }
     if ((reinterpret_cast<uintptr_t>(tables[l]) & 7u) != 0u) {
       return fail(call, "engram_sym_exchange: table pointer must be 8B aligned");
@@ -761,34 +646,27 @@ extern "C" int32_t hlse_launch(hlse_engram_sym_exchange_call* call, void* raw_st
       static_cast<const uint8_t*>(call->scale0_ptr),
       call->first0,
       call->rows0,
-      call->total_rows0,
       static_cast<const uint8_t*>(call->table1_ptr),
       static_cast<const uint8_t*>(call->scale1_ptr),
       call->first1,
       call->rows1,
-      call->total_rows1,
       static_cast<const uint8_t*>(call->table2_ptr),
       static_cast<const uint8_t*>(call->scale2_ptr),
       call->first2,
       call->rows2,
-      call->total_rows2,
       static_cast<const uint8_t*>(call->table3_ptr),
       static_cast<const uint8_t*>(call->scale3_ptr),
       call->first3,
       call->rows3,
-      call->total_rows3,
       static_cast<__nv_bfloat16*>(call->out_ptr),
       static_cast<uint8_t*>(call->unicast_ptr),
       static_cast<uint8_t*>(call->peers_ptr),
       static_cast<LocalState*>(call->local_ptr),
       call->region_bytes,
       call->tokens,
-      call->hash_layers,
-      call->layer_offset,
       call->num_layers,
       call->cols,
       call->dim,
-      call->rank,
       call->ranks,
       call->tile_tokens,
       call->grid_ctas);

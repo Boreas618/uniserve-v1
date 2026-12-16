@@ -288,27 +288,6 @@ impl Streams {
         })
     }
 
-    /// Computes `connection`'s mix and Sinkhorn weights synchronously on the main stream without
-    /// using the branch stream (used when the branch stream is already busy overlapping a
-    /// cross-rank symmetric Engram exchange).
-    pub fn spread_inline(&self, connection: &Connection, h: &Tensor) -> Result<HcMixes> {
-        let mut weights = Tensor::temporary(&[h.len(), connection.weight.len()], DType::F32);
-        call::<HcMix>(HcMixArgs {
-            x: h,
-            weight: &connection.weight,
-            scale: &connection.scale,
-            base: &connection.base,
-            iterations: self.config.iterations,
-            norm_eps: self.config.norm_eps,
-            eps: self.config.eps,
-            out: &mut weights,
-        })?;
-        Ok(HcMixes {
-            storage: HcMixStorage::Packed(weights),
-            partial: None,
-        })
-    }
-
     /// Starts the kernels of a `spread` of `connection` over `h` that computes beside the forward
     /// ([`Streams::spread`]): the returned launch is waited for (`Started::wait`) before the
     /// spread's weights are read, and holds `h`, the connection's weights and the spread's

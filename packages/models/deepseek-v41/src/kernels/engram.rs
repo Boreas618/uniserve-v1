@@ -74,16 +74,7 @@ const ENGRAM_SYM_LOCAL_BYTES: usize = 256;
 const ENGRAM_SYM_MAX_RANKS: usize = 16;
 
 /// Maximum resident CTAs for the lock-free intra-GPU barrier (`kMaxGridCtas`).
-const ENGRAM_SYM_MAX_GRID_CTAS: usize = 128;
-
-/// Computes the resident CTA count for side-stream overlapped Engram exchange: reserves 128 SMs
-/// on the main stream so single-wave DeepGEMM linears (`wq_kv`, `wo_a`, `wo_b`) do not spill into
-/// an extra wave while keeping 16..=32 CTAs (256..=512 warps at 512 threads/CTA) streaming
-/// host-mapped Engram rows over NVLink-C2C.
-pub(crate) fn engram_sym_overlap_ctas(sms: usize) -> usize {
-    let sms = sms.max(1);
-    sms.saturating_sub(128).clamp(16, 32).min(sms)
-}
+const ENGRAM_SYM_MAX_GRID_CTAS: usize = 64;
 
 const fn align_up_64(n: usize) -> usize {
     n.div_ceil(64) * 64
@@ -317,12 +308,11 @@ pub(crate) fn engram_buffer(
     Ok(mailbox.filter(|m| matches!(m.ranks, 2 | 4 | 8)))
 }
 
-/// One Engram layer's table shard for [`start_engram_hash_lookup`] and symmetric DEP exchange.
+/// One Engram layer's table shard for [`start_engram_hash_lookup`].
 pub struct EngramLookupSource<'a> {
     pub table: &'a Tensor,
     pub scale: &'a Tensor,
     pub first: usize,
-    pub total_rows: usize,
 }
 
 /// Returns `true` only when `history` holds per-token preceding ids (`[tokens, ngram - 1]`) for
@@ -901,14 +891,9 @@ operator! {
         sym_local: write,
         out: write,
         first0: integer,
-        total_rows0: integer,
         first1: integer,
-        total_rows1: integer,
         first2: integer,
-        total_rows2: integer,
         first3: integer,
-        total_rows3: integer,
-        layer_offset: integer,
         num_layers: integer,
         rank: integer,
         ranks: integer,
@@ -916,155 +901,98 @@ operator! {
     }
 }
 
-fn opt_engram_read(tensor: Option<&Tensor>) -> Arg<'_> {
-    match tensor.filter(|t| t.is_bound()) {
-        Some(t) => Arg::Read(t),
-        None => Arg::from(0usize),
-    }
-}
-
-fn opt_engram_rows(tensor: Option<&Tensor>) -> usize {
-    tensor.filter(|t| t.is_bound()).map_or(0, Tensor::len)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn pack_engram_sym_exchange_args<'a>(
-    hashes: &'a Tensor,
-    live: Option<&'a Tensor>,
-    layers: [(Option<&'a Tensor>, Option<&'a Tensor>, usize, usize); 4],
-    sym_unicast: &'a mut Tensor,
-    sym_peers: &'a mut Tensor,
-    sym_local: &'a mut Tensor,
-    out: &'a mut Tensor,
-    layer_offset: usize,
-    num_layers: usize,
-    rank: usize,
-    ranks: usize,
-    tile_tokens: usize,
-    grid_ctas: usize,
-) -> Result<Vec<Arg<'a>>> {
-    let shape = hashes.shape();
-    let (tokens, hash_layers, cols) = (shape[0], shape[1], shape[2]);
-    if num_layers == 0
-        || num_layers > ENGRAM_MAX_LAYERS
-        || hash_layers == 0
-        || hash_layers > ENGRAM_MAX_LAYERS
-        || layer_offset + num_layers > hash_layers
-    {
-        return Err(Error::new(format!(
-            "engram_exchange: invalid slice layer_offset={layer_offset}, \
-             num_layers={num_layers} for hash_layers={hash_layers}"
-        )));
-    }
-    let dim = layers[0]
-        .0
-        .filter(|t| t.is_bound())
-        .ok_or_else(|| Error::new("engram_exchange: missing layer 0 table"))?
-        .width();
-    let region_bytes = sym_unicast.len();
-    let local_bytes = sym_local.len();
-    let [
-        (t0, s0, f0, tr0),
-        (t1, s1, f1, tr1),
-        (t2, s2, f2, tr2),
-        (t3, s3, f3, tr3),
-    ] = layers;
-    Ok(vec![
-        Arg::Read(hashes),
-        opt_engram_read(live),
-        opt_engram_read(t0),
-        opt_engram_read(s0),
-        opt_engram_read(t1),
-        opt_engram_read(s1),
-        opt_engram_read(t2),
-        opt_engram_read(s2),
-        opt_engram_read(t3),
-        opt_engram_read(s3),
-        Arg::Write(out),
-        Arg::Write(sym_unicast),
-        Arg::Write(sym_peers),
-        Arg::Write(sym_local),
-        Arg::from(region_bytes),
-        Arg::from(local_bytes),
-        Arg::from(f0),
-        Arg::from(opt_engram_rows(t0)),
-        Arg::from(tr0),
-        Arg::from(f1),
-        Arg::from(opt_engram_rows(t1)),
-        Arg::from(tr1),
-        Arg::from(f2),
-        Arg::from(opt_engram_rows(t2)),
-        Arg::from(tr2),
-        Arg::from(f3),
-        Arg::from(opt_engram_rows(t3)),
-        Arg::from(tr3),
-        Arg::from(tokens),
-        Arg::from(hash_layers),
-        Arg::from(layer_offset),
-        Arg::from(num_layers),
-        Arg::from(cols),
-        Arg::from(dim),
-        Arg::from(rank),
-        Arg::from(ranks),
-        Arg::from(tile_tokens),
-        Arg::from(grid_ctas),
-    ])
-}
-
 struct EngramExchangeKernel;
 
 impl Kernel<EngramExchange> for EngramExchangeKernel {
     fn launch(&self, a: EngramExchangeArgs<'_>) -> Result<()> {
-        if a.hashes.shape()[0] == 0 {
+        let shape = a.hashes.shape();
+        let (tokens, hash_layers, cols) = (shape[0], shape[1], shape[2]);
+        if tokens == 0 {
             return Ok(());
         }
+        if a.num_layers == 0 || a.num_layers > ENGRAM_MAX_LAYERS || a.num_layers != hash_layers {
+            return Err(Error::new(format!(
+                "engram_exchange: num_layers ({}) does not match hashes ({hash_layers})",
+                a.num_layers
+            )));
+        }
+        let dim = a.table0.width();
         let grid_ctas = device_sms()?.clamp(1, ENGRAM_SYM_MAX_GRID_CTAS);
+        let region_bytes = a.sym_unicast.len();
+        let local_bytes = a.sym_local.len();
         let module = compute::module(ENGRAM_SYM_EXCHANGE_SM100, &[])?;
-        let mut args = pack_engram_sym_exchange_args(
-            a.hashes,
-            Some(a.live),
-            [
-                (Some(a.table0), Some(a.scale0), a.first0, a.total_rows0),
-                (Some(a.table1), Some(a.scale1), a.first1, a.total_rows1),
-                (Some(a.table2), Some(a.scale2), a.first2, a.total_rows2),
-                (Some(a.table3), Some(a.scale3), a.first3, a.total_rows3),
-            ],
-            a.sym_unicast,
-            a.sym_peers,
-            a.sym_local,
-            a.out,
-            a.layer_offset,
-            a.num_layers,
-            a.rank,
-            a.ranks,
-            a.tile_tokens,
-            grid_ctas,
-        )?;
+
+        fn opt_read(tensor: &Tensor) -> Arg<'_> {
+            match tensor.is_bound() {
+                true => Arg::Read(tensor),
+                false => Arg::from(0usize),
+            }
+        }
+        fn opt_rows(tensor: &Tensor) -> usize {
+            match tensor.is_bound() {
+                true => tensor.len(),
+                false => 0,
+            }
+        }
+
+        let mut args = [
+            Arg::Read(a.hashes),
+            opt_read(a.live),
+            opt_read(a.table0),
+            opt_read(a.scale0),
+            opt_read(a.table1),
+            opt_read(a.scale1),
+            opt_read(a.table2),
+            opt_read(a.scale2),
+            opt_read(a.table3),
+            opt_read(a.scale3),
+            Arg::Write(a.out),
+            Arg::Write(a.sym_unicast),
+            Arg::Write(a.sym_peers),
+            Arg::Write(a.sym_local),
+            Arg::from(region_bytes),
+            Arg::from(local_bytes),
+            Arg::from(a.first0),
+            Arg::from(opt_rows(a.table0)),
+            Arg::from(a.first1),
+            Arg::from(opt_rows(a.table1)),
+            Arg::from(a.first2),
+            Arg::from(opt_rows(a.table2)),
+            Arg::from(a.first3),
+            Arg::from(opt_rows(a.table3)),
+            Arg::from(tokens),
+            Arg::from(a.num_layers),
+            Arg::from(cols),
+            Arg::from(dim),
+            Arg::from(a.rank),
+            Arg::from(a.ranks),
+            Arg::from(a.tile_tokens),
+            Arg::from(grid_ctas),
+        ];
         collective::launch(Axis::Experts, &module, Grid::linear(1), &mut args)
     }
 }
 
-/// Executes the single-kernel SM100 NVSwitch symmetric DEP Engram exchange synchronously on the
-/// main stream through the `EngramExchange` operator (instrumented by `%globaltimer`).
+/// Executes the single-kernel SM100 NVSwitch symmetric DEP Engram exchange through the
+/// `EngramExchange` operator (instrumented by `%globaltimer` `kernel_seconds`).
 pub(crate) fn launch_engram_sym_exchange(
     hashes: &Tensor,
     live: Option<&Tensor>,
     layers: &[EngramLookupSource<'_>],
-    layer_offset: usize,
     sym: &mut collective::Symmetric,
     out: &mut Tensor,
 ) -> Result<()> {
     let unbound = Tensor::unbound();
-    let get = |idx: usize| -> (&Tensor, &Tensor, usize, usize) {
+    let get = |idx: usize| -> (&Tensor, &Tensor, usize) {
         match layers.get(idx) {
-            Some(src) => (src.table, src.scale, src.first, src.total_rows),
-            None => (&unbound, &unbound, 0, 0),
+            Some(src) => (src.table, src.scale, src.first),
+            None => (&unbound, &unbound, 0),
         }
     };
-    let (table0, scale0, first0, total_rows0) = get(0);
-    let (table1, scale1, first1, total_rows1) = get(1);
-    let (table2, scale2, first2, total_rows2) = get(2);
-    let (table3, scale3, first3, total_rows3) = get(3);
+    let (table0, scale0, first0) = get(0);
+    let (table1, scale1, first1) = get(1);
+    let (table2, scale2, first2) = get(2);
+    let (table3, scale3, first3) = get(3);
     hlse::kernel::call::<EngramExchange>(EngramExchangeArgs {
         hashes,
         live: live.unwrap_or(&unbound),
@@ -1081,62 +1009,14 @@ pub(crate) fn launch_engram_sym_exchange(
         sym_local: &mut sym.local,
         out,
         first0,
-        total_rows0,
         first1,
-        total_rows1,
         first2,
-        total_rows2,
         first3,
-        total_rows3,
-        layer_offset,
         num_layers: layers.len(),
         rank: sym.rank as usize,
         ranks: sym.ranks as usize,
         tile_tokens: ENGRAM_SYM_TILE_TOKENS,
     })
-}
-
-/// Starts the SM100 NVSwitch symmetric DEP Engram exchange for a layer slice (`layer_offset`,
-/// `layers.len()`) on the forward's branch stream (`collective::start(Axis::Experts, ...)`) with
-/// a bounded CTA grid leaving 128 SMs free for concurrent main-stream attention linears.
-///
-/// The caller MUST call `Started::wait()` before launching any 148-SM cooperative kernel (such as
-/// `MegaMoE`) on the main stream so no cross-rank collective deadlock can occur.
-pub(crate) fn start_engram_sym_exchange<'a>(
-    hashes: &'a Tensor,
-    live: Option<&'a Tensor>,
-    layers: &[EngramLookupSource<'a>],
-    layer_offset: usize,
-    sym: &'a mut collective::Symmetric,
-    out: &'a mut Tensor,
-) -> Result<Option<Started<'a>>> {
-    if hashes.shape()[0] == 0 {
-        return Ok(None);
-    }
-    let grid_ctas = engram_sym_overlap_ctas(device_sms()?);
-    let module = compute::module(ENGRAM_SYM_EXCHANGE_SM100, &[])?;
-    let get = |idx: usize| -> (Option<&'a Tensor>, Option<&'a Tensor>, usize, usize) {
-        match layers.get(idx) {
-            Some(src) => (Some(src.table), Some(src.scale), src.first, src.total_rows),
-            None => (None, None, 0, 0),
-        }
-    };
-    let args = pack_engram_sym_exchange_args(
-        hashes,
-        live,
-        [get(0), get(1), get(2), get(3)],
-        &mut sym.unicast,
-        &mut sym.peers,
-        &mut sym.local,
-        out,
-        layer_offset,
-        layers.len(),
-        sym.rank as usize,
-        sym.ranks as usize,
-        ENGRAM_SYM_TILE_TOKENS,
-        grid_ctas,
-    )?;
-    collective::start(Axis::Experts, &module, Grid::linear(1), args).map(Some)
 }
 
 pub(super) fn register() {
@@ -1148,22 +1028,7 @@ pub(super) fn register() {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ENGRAM_SYM_TILE_TOKENS, engram_sym_exchange_region_bytes, engram_sym_overlap_ctas,
-        uses_per_token_history,
-    };
-
-    #[test]
-    fn engram_sym_overlap_ctas_preserves_128_sms_and_never_exceeds_device() {
-        // GB200 (148 SMs): 20 CTAs leave 128 SMs free for single-wave DeepGEMM linears.
-        assert_eq!(engram_sym_overlap_ctas(148), 20);
-        // Smaller GPUs clamp cleanly without exceeding physical SM count.
-        assert_eq!(engram_sym_overlap_ctas(80), 16);
-        assert_eq!(engram_sym_overlap_ctas(8), 8);
-        assert_eq!(engram_sym_overlap_ctas(0), 1);
-        // Larger GPUs cap at 32 CTAs (512 warps at 512 threads/CTA).
-        assert_eq!(engram_sym_overlap_ctas(192), 32);
-    }
+    use super::{ENGRAM_SYM_TILE_TOKENS, engram_sym_exchange_region_bytes, uses_per_token_history};
 
     #[test]
     fn engram_sym_exchange_region_bytes_matches_cuda_layout() {

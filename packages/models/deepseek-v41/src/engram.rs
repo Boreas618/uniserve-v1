@@ -184,7 +184,6 @@ pub struct Engram {
     table: Tensor,
     scale: Tensor,
     first: usize,
-    total_rows: usize,
     /// Model hidden width, routed expert count, top-k, and `Axis::Experts` rank count for
     /// `DEP` cross-rank Engram lookup via `collective::dispatch`/`combine`.
     hidden: usize,
@@ -268,7 +267,6 @@ impl Engram {
                     &[(0, std::slice::from_ref(&held))],
                 )?,
             first: held.start,
-            total_rows: rows,
             hidden: config.hidden_size,
             experts: config.moe.routed.num_experts,
             top: config.moe.routed.num_experts_per_tok,
@@ -297,21 +295,12 @@ impl Engram {
         self.exchanges
     }
 
-    pub(crate) fn lookup_source(&self) -> EngramLookupSource<'_> {
+    fn lookup_source(&self) -> EngramLookupSource<'_> {
         EngramLookupSource {
             table: &self.table,
             scale: &self.scale,
             first: self.first,
-            total_rows: self.total_rows,
         }
-    }
-
-    pub(crate) fn head_dim(&self) -> usize {
-        self.table.width()
-    }
-
-    pub(crate) fn is_fp8_e8m0(&self) -> bool {
-        self.table.dtype() == DType::Fp8 && self.scale.dtype() == DType::E8m0
     }
 
     fn wkv_quarter_parts(&self) -> Option<(&Tensor, &Tensor)> {
@@ -423,7 +412,6 @@ pub fn exchange_engram_lookups(
             hashes,
             live.is_bound().then_some(&live),
             &sources,
-            0,
             &mut sym,
             &mut lookup_all,
         )?;

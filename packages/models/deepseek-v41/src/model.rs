@@ -16,8 +16,7 @@ use crate::engram::{Engram, EngramPlan, Hashing, exchange_engram_lookups};
 use crate::hyper::{Connection, HcMixes, NormQuant, Streams};
 use crate::kernels::{
     ENGRAM_LATE_LEAD, MEGA_MOE_MAX_TOKENS, MEGA_MOE_STAGED_ACTS, MEGA_MOE_STAGED_TOPK,
-    MegaMoeInputOffsets, capability_at_least, engram_sym_exchange_buffer,
-    launch_engram_sym_exchange, mega_moe_step_max_tokens, start_engram_sym_exchange,
+    MegaMoeInputOffsets, capability_at_least, mega_moe_step_max_tokens,
 };
 use crate::linear::{BlockScaled, Head};
 use crate::moe::Experts;
@@ -169,7 +168,6 @@ fn preswizzle_wq_kv(tokens: usize, width: usize, sm100: bool) -> bool {
 }
 
 impl Block {
-    #[allow(clippy::too_many_arguments)]
     fn forward_attn(
         &self,
         h: &Tensor,
@@ -178,7 +176,6 @@ impl Block {
         streams: &Streams,
         lent: &mut AttentionMetadata<'_>,
         mega_max_tokens: usize,
-        inline_attn_spread: bool,
     ) -> Result<AttnOut> {
         let (pre_spread, pre_input, pre_attn_spread) = pre;
         let sm100 = capability_at_least(10, 0).unwrap_or(false);
@@ -193,7 +190,6 @@ impl Block {
         let (mut attn_spread, precomputed_attn_spread) = match (engram_h.is_none(), pre_attn_spread)
         {
             (true, Some(spread)) => (spread, true),
-            _ if inline_attn_spread => (streams.spread_inline(&self.attn_connection, h_in)?, true),
             _ => (streams.spread(&self.attn_connection, h_in)?, false),
         };
         let attn_started = if precomputed_attn_spread {
@@ -466,7 +462,7 @@ impl Block {
         lent: &mut AttentionMetadata<'_>,
         mega_max_tokens: usize,
     ) -> Result<BlockOut> {
-        let attn = self.forward_attn(h, pre, engram, streams, lent, mega_max_tokens, false)?;
+        let attn = self.forward_attn(h, pre, engram, streams, lent, mega_max_tokens)?;
         self.forward_ffn(attn, tail, streams, mega_max_tokens)
     }
 }
@@ -795,7 +791,6 @@ impl DeepseekV41 {
                 &self.streams,
                 &mut lent,
                 carry.mega_max_tokens,
-                false,
             )?;
             self.maybe_capture(reduce_at, cur_h, captured)?;
             lookup_started.wait()?;
@@ -877,13 +872,8 @@ impl DeepseekV41 {
     }
 
     /// Runs the `DEP` backbone schedule where Engram tables are sharded across `Axis::Experts`:
-    ///
-    /// On Blackwell SM100 with `Axis::Experts` symmetric memory, each Engram layer `target_id >= 1`
-    /// runs its own single-layer NVSwitch symmetric lookup on the forward's branch stream
-    /// (`collective::start(Axis::Experts, ...)`) concurrently with layer `target_id - 1`'s
-    /// attention block (`begin + L0 attn` for Layer 1, `L13 attn` for Layer 14), joining strictly
-    /// before `target_id - 1`'s `MegaMoE` so no cross-rank collective deadlock can occur.
-    /// Non-Blackwell and `Target::Meta` deployments fall back to `exchange_engram_lookups`.
+    /// computes local hashes, exchanges all Engram layers' lookups in one NVSwitch strip-exchange
+    /// launch, and feeds each Engram block its pre-looked-up `[tokens, wkv_in]` BF16 slice.
     fn forward_engram_exchanged(
         &self,
         engram_layers: &[(usize, &Engram)],
@@ -899,167 +889,6 @@ impl DeepseekV41 {
             offsets.len().saturating_sub(1),
             tokens,
         );
-        let hashes = hashing.hash(ids, positions, offsets)?;
-        let hash_shape = hashes.shape();
-        let cols = hash_shape[2];
-        let dim = engram_layers[0].1.head_dim();
-        let all_fp8_uniform = engram_layers
-            .iter()
-            .all(|&(_, e)| e.is_fp8_e8m0() && e.head_dim() == dim);
-
-        if tokens > 0
-            && all_fp8_uniform
-            && hashes.dtype() == DType::I32
-            && let Some(step_capacity) = hlse::compute::expert_capacity()?
-            && let Some(mut sym) = engram_sym_exchange_buffer(engram_layers.len(), cols, dim)?
-        {
-            let live = hlse::compute::live_rows()?;
-            let live_opt = live.is_bound().then_some(&live);
-            let mega_max_tokens = mega_moe_step_max_tokens(step_capacity);
-            let mut pending_lookup: Option<(usize, Tensor)> = None;
-
-            // If Layer 1 is an Engram layer (`engram_layers[0].0 == 1`), start its single-layer
-            // symmetric exchange BEFORE `self.begin(...)` so it overlaps both `begin` (`embed` +
-            // `kv_write`) and Layer 0 attention on the branch stream, then join before Layer 0
-            // `MegaMoE`.
-            let (mut carry, mut lent, start_layer) = if let Some(&(1, engram0)) =
-                engram_layers.first()
-            {
-                let mut layer0_out = Tensor::temporary(&[tokens, cols * dim], DType::Bf16);
-                let src0 = [engram0.lookup_source()];
-                let started0 = start_engram_sym_exchange(
-                    &hashes,
-                    live_opt,
-                    &src0,
-                    0,
-                    &mut sym,
-                    &mut layer0_out,
-                )?;
-                let (streams, mut lent) = self.begin(
-                    ids,
-                    positions,
-                    offsets,
-                    is_prefill,
-                    &mut batch.contexts.rows,
-                )?;
-                let mut carry = StreamCarry::new(streams);
-                carry.mega_max_tokens = mega_max_tokens;
-                let cur_h = carry.take_h()?;
-                let attn = self.blocks[0].forward_attn(
-                    &cur_h,
-                    (
-                        carry.pre.take(),
-                        carry.pre_input.take(),
-                        carry.pre_attn_spread.take(),
-                    ),
-                    EngramInput::None,
-                    &self.streams,
-                    &mut lent,
-                    carry.mega_max_tokens,
-                    true,
-                )?;
-                self.maybe_capture(0, cur_h, captured)?;
-                started0.map_or(Ok(()), Started::wait)?;
-                pending_lookup = Some((1, layer0_out));
-                let tail = self.block_tail(0, attn.h_mid.len())?;
-                let out =
-                    self.blocks[0].forward_ffn(attn, tail, &self.streams, carry.mega_max_tokens)?;
-                carry.apply(out);
-                (carry, lent, 1usize)
-            } else {
-                let (streams, lent) = self.begin(
-                    ids,
-                    positions,
-                    offsets,
-                    is_prefill,
-                    &mut batch.contexts.rows,
-                )?;
-                let mut carry = StreamCarry::new(streams);
-                carry.mega_max_tokens = mega_max_tokens;
-                (carry, lent, 0usize)
-            };
-
-            for layer_id in start_layer..self.blocks.len() {
-                let consumed = match pending_lookup.take() {
-                    Some((tid, rows)) if tid == layer_id => Some(rows),
-                    other => {
-                        pending_lookup = other;
-                        // Handle synthetic `target_id == 0` synchronously when no preceding layer
-                        // existed to overlap with.
-                        if let Some((order, &(_, engram))) = engram_layers
-                            .iter()
-                            .enumerate()
-                            .find(|&(_, &(tid, _))| tid == layer_id)
-                        {
-                            let mut rows = Tensor::temporary(&[tokens, cols * dim], DType::Bf16);
-                            launch_engram_sym_exchange(
-                                &hashes,
-                                live_opt,
-                                &[engram.lookup_source()],
-                                order,
-                                &mut sym,
-                                &mut rows,
-                            )?;
-                            Some(rows)
-                        } else {
-                            None
-                        }
-                    }
-                };
-                let engram_in = consumed
-                    .as_ref()
-                    .map_or(EngramInput::None, EngramInput::Lookup);
-
-                if let Some((next_order, &(next_tid, next_engram))) = engram_layers
-                    .iter()
-                    .enumerate()
-                    .find(|&(_, &(tid, _))| tid == layer_id + 1)
-                {
-                    let mut next_out = Tensor::temporary(&[tokens, cols * dim], DType::Bf16);
-                    let src = [next_engram.lookup_source()];
-                    let started = start_engram_sym_exchange(
-                        &hashes,
-                        live_opt,
-                        &src,
-                        next_order,
-                        &mut sym,
-                        &mut next_out,
-                    )?;
-                    let cur_h = carry.take_h()?;
-                    let attn = self.blocks[layer_id].forward_attn(
-                        &cur_h,
-                        (
-                            carry.pre.take(),
-                            carry.pre_input.take(),
-                            carry.pre_attn_spread.take(),
-                        ),
-                        engram_in,
-                        &self.streams,
-                        &mut lent,
-                        carry.mega_max_tokens,
-                        true,
-                    )?;
-                    self.maybe_capture(layer_id, cur_h, captured)?;
-                    started.map_or(Ok(()), Started::wait)?;
-                    drop(consumed);
-                    pending_lookup = Some((next_tid, next_out));
-                    let tail = self.block_tail(layer_id, attn.h_mid.len())?;
-                    let out = self.blocks[layer_id].forward_ffn(
-                        attn,
-                        tail,
-                        &self.streams,
-                        carry.mega_max_tokens,
-                    )?;
-                    carry.apply(out);
-                } else {
-                    self.run_block(layer_id, engram_in, &mut carry, captured, &mut lent)?;
-                    drop(consumed);
-                }
-            }
-            drop((pending_lookup, live, sym, hashes));
-            return Ok(carry);
-        }
-
         let (streams, mut lent) = self.begin(
             ids,
             positions,
@@ -1069,6 +898,7 @@ impl DeepseekV41 {
         )?;
         let mut carry = StreamCarry::new(streams);
 
+        let hashes = hashing.hash(ids, positions, offsets)?;
         let (lookup_all, step_capacity) = exchange_engram_lookups(engram_layers, &hashes)?;
         carry.mega_max_tokens = mega_moe_step_max_tokens(step_capacity);
         drop(hashes);
