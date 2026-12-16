@@ -89,6 +89,22 @@ install_tlaps() {
     echo "installed tlaps ${TLAPS_RELEASE}: $tla_dir/tlaps/bin/tlapm"
 }
 
+install_apalache() {
+    local tla_dir tmp archive
+    tla_dir=$(resolve_tla_tools)
+    if [[ -f "$tla_dir/apalache/lib/apalache.jar" ]]; then
+        echo "apalache already available: $tla_dir/apalache/lib/apalache.jar"
+        return 0
+    fi
+    mkdir -p "$tla_dir/apalache"
+    tmp=$(mktemp -d)
+    trap "rm -rf $(printf '%q' "$tmp"); trap - RETURN" RETURN
+    archive="$tmp/apalache.tgz"
+    curl -fsSL "$APALACHE_URL" -o "$archive"
+    tar -xzf "$archive" -C "$tla_dir/apalache" --strip-components=1
+    echo "installed apalache ${APALACHE_RELEASE}: $tla_dir/apalache/lib/apalache.jar"
+}
+
 install_tla() {
     local tla_dir
     tla_dir=$(resolve_tla_tools)
@@ -101,6 +117,7 @@ install_tla() {
         echo "tla2tools already available: $tla_dir/tla2tools.jar"
     fi
     install_tlaps
+    install_apalache
 }
 
 case "$1" in
