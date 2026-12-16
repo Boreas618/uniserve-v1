@@ -1305,21 +1305,51 @@ struct Kernel {
           int32_t base_pgi = (cur_job.pos >= 0)
                                  ? (cur_job.wstart / static_cast<int32_t>(HLSE_FM_PAGE))
                                  : 0;
-          // Cache up to 33 consecutive pages covering a full 2048-token sliding window
-          // (2048 / 64 = 32 pages, +1 when wstart is unaligned) in one coalesced 32-lane load
-          // plus one extra entry for dp == 32.
-          int32_t win_pg_lane =
-              (cur_job.pos >= 0 &&
-               static_cast<uint32_t>(base_pgi + static_cast<int32_t>(lane_idx)) <
-                   static_cast<uint32_t>(params.pitch))
-                  ? ld_g_i32(req_table + base_pgi + static_cast<int32_t>(lane_idx))
-                  : -1;
-          int32_t win_pg32 =
-              (cur_job.pos >= 0 && lane_idx == 0u &&
-               static_cast<uint32_t>(base_pgi + 32) < static_cast<uint32_t>(params.pitch))
-                  ? ld_g_i32(req_table + base_pgi + 32)
-                  : -1;
-          win_pg32 = __shfl_sync(0xFFFFFFFFu, win_pg32, 0);
+          // Cache the first 128 request pages (0..8,192 tokens) in 4 coalesced warp loads so
+          // both window and sparse blocks resolve page tables via 1-cycle __shfl_sync with zero
+          // dependent global loads up to 8K context (with full pitch fallback for > 8K / 1M+).
+          int32_t pg_cache[4];
+          CUTE_UNROLL
+          for (uint32_t b = 0; b < 4u; ++b) {
+            int32_t pgi_b = static_cast<int32_t>(b * 32u + lane_idx);
+            pg_cache[b] =
+                (cur_job.pos >= 0 &&
+                 static_cast<uint32_t>(pgi_b) < static_cast<uint32_t>(params.pitch))
+                    ? ld_g_i32(req_table + pgi_b)
+                    : -1;
+          }
+          int32_t win_pg_lane = -1;
+          int32_t win_pg32 = -1;
+          if (cur_job.pos >= 0 && base_pgi >= 96) {
+            win_pg_lane =
+                (static_cast<uint32_t>(base_pgi + static_cast<int32_t>(lane_idx)) <
+                 static_cast<uint32_t>(params.pitch))
+                    ? ld_g_i32(req_table + base_pgi + static_cast<int32_t>(lane_idx))
+                    : -1;
+            int32_t w32 =
+                (lane_idx == 0u &&
+                 static_cast<uint32_t>(base_pgi + 32) < static_cast<uint32_t>(params.pitch))
+                    ? ld_g_i32(req_table + base_pgi + 32)
+                    : -1;
+            win_pg32 = __shfl_sync(0xFFFFFFFFu, w32, 0);
+          }
+
+          auto load_sparse_grps = [&](uint32_t sp_blk, int32_t (&dst)[NUM_INDICES_PER_THREAD]) {
+            CUTE_UNROLL
+            for (uint32_t i = 0; i < NUM_INDICES_PER_THREAD; ++i) {
+              int32_t idx = static_cast<int32_t>(sp_blk * B_TOPK + i * 32u + lane_idx);
+              dst[i] = (idx < cur_job.nent) ? ld_g_i32(tok_list + idx) : -1;
+            }
+          };
+
+          // Prefetch sparse block 0's tok_list entries while the window blocks run so Warp 10
+          // hides global tok_list latency completely behind TMA + Dequant + UMMA.
+          int32_t prefetched_grps[NUM_INDICES_PER_THREAD] = {-1, -1};
+          if constexpr (HAS_FP4_KV) {
+            if (cur_job.win_blocks < cur_job.num_kv_blocks) {
+              load_sparse_grps(0u, prefetched_grps);
+            }
+          }
 
           CUTE_NO_UNROLL
           for (uint32_t kv_block_idx = 0; kv_block_idx < cur_job.num_kv_blocks; ++kv_block_idx) {
@@ -1327,6 +1357,18 @@ struct Kernel {
             smem.bar_indices_empty[indices_buf_idx].wait(indices_bar_phase ^ 1u);
 
             const bool is_win = (kv_block_idx < cur_job.win_blocks);
+            int32_t cur_grps[NUM_INDICES_PER_THREAD];
+            if constexpr (HAS_FP4_KV) {
+              if (!is_win) {
+                CUTE_UNROLL
+                for (uint32_t i = 0; i < NUM_INDICES_PER_THREAD; ++i) {
+                  cur_grps[i] = prefetched_grps[i];
+                }
+                if (kv_block_idx + 1u < cur_job.num_kv_blocks) {
+                  load_sparse_grps(kv_block_idx + 1u - cur_job.win_blocks, prefetched_grps);
+                }
+              }
+            }
             CUTE_UNROLL
             for (uint32_t i = 0; i < NUM_INDICES_PER_THREAD; ++i) {
               uint32_t row = i * 32u + lane_idx;
@@ -1337,11 +1379,18 @@ struct Kernel {
                 int32_t pgi = (cur_job.pos >= 0) ? (src / static_cast<int32_t>(HLSE_FM_PAGE)) : 0;
                 int32_t dp = pgi - base_pgi;
                 // Keep __shfl_sync warp-convergent across all 32 lanes even on tail blocks.
-                int32_t cached_pg = __shfl_sync(0xFFFFFFFFu, win_pg_lane, dp & 31);
+                int32_t lane_sel = pgi & 31;
+                int32_t c0 = __shfl_sync(0xFFFFFFFFu, pg_cache[0], lane_sel);
+                int32_t c1 = __shfl_sync(0xFFFFFFFFu, pg_cache[1], lane_sel);
+                int32_t c2 = __shfl_sync(0xFFFFFFFFu, pg_cache[2], lane_sel);
+                int32_t c3 = __shfl_sync(0xFFFFFFFFu, pg_cache[3], lane_sel);
+                int32_t w_pg = __shfl_sync(0xFFFFFFFFu, win_pg_lane, dp & 31);
                 if (cur_job.pos >= 0 && src <= cur_job.pos) {
-                  if (static_cast<uint32_t>(dp) < 32u) {
-                    pg = cached_pg;
-                  } else if (dp == 32) {
+                  if (static_cast<uint32_t>(pgi) < 128u) {
+                    pg = (pgi < 64) ? ((pgi < 32) ? c0 : c1) : ((pgi < 96) ? c2 : c3);
+                  } else if (base_pgi >= 96 && static_cast<uint32_t>(dp) < 32u) {
+                    pg = w_pg;
+                  } else if (base_pgi >= 96 && dp == 32) {
                     pg = win_pg32;
                   } else if (static_cast<uint32_t>(pgi) < static_cast<uint32_t>(params.pitch)) {
                     pg = ld_g_i32(req_table + pgi);
@@ -1349,16 +1398,22 @@ struct Kernel {
                   slot = src % static_cast<int32_t>(HLSE_FM_PAGE);
                 }
               } else if constexpr (HAS_FP4_KV) {
-                int32_t idx =
-                    static_cast<int32_t>((kv_block_idx - cur_job.win_blocks) * B_TOPK + row);
-                int32_t grp = (idx < cur_job.nent) ? ld_g_i32(tok_list + idx) : -1;
+                int32_t grp = cur_grps[i];
+                int32_t src =
+                    (grp >= 0) ? (grp * static_cast<int32_t>(HLSE_FM_RATIO) + (HLSE_FM_RATIO - 1))
+                               : 0;
+                int32_t pgi = src / static_cast<int32_t>(HLSE_FM_PAGE);
+                int32_t lane_sel = pgi & 31;
+                int32_t c0 = __shfl_sync(0xFFFFFFFFu, pg_cache[0], lane_sel);
+                int32_t c1 = __shfl_sync(0xFFFFFFFFu, pg_cache[1], lane_sel);
+                int32_t c2 = __shfl_sync(0xFFFFFFFFu, pg_cache[2], lane_sel);
+                int32_t c3 = __shfl_sync(0xFFFFFFFFu, pg_cache[3], lane_sel);
                 if (grp >= 0) {
-                  int32_t src =
-                      grp * static_cast<int32_t>(HLSE_FM_RATIO) + (HLSE_FM_RATIO - 1);
-                  int32_t pgi = src / static_cast<int32_t>(HLSE_FM_PAGE);
-                  pg = (static_cast<uint32_t>(pgi) < static_cast<uint32_t>(params.pitch))
-                           ? ld_g_i32(req_table + pgi)
-                           : -1;
+                  if (static_cast<uint32_t>(pgi) < 128u) {
+                    pg = (pgi < 64) ? ((pgi < 32) ? c0 : c1) : ((pgi < 96) ? c2 : c3);
+                  } else if (static_cast<uint32_t>(pgi) < static_cast<uint32_t>(params.pitch)) {
+                    pg = ld_g_i32(req_table + pgi);
+                  }
                   slot = src % static_cast<int32_t>(HLSE_FM_PAGE);
                 }
               }
@@ -1419,7 +1474,7 @@ struct Kernel {
                 uint32_t grp = burst * 8 + i;
                 ku::tma_gather4(&tma_params.win_map, smem.bar_raw_kv_full[raw_buf],
                                 slot_base + grp * RAW_KV_GROUP_BYTES, 0, bc[i],
-                                static_cast<int64_t>(TMA::CacheHintSm90::EVICT_FIRST));
+                                static_cast<int64_t>(TMA::CacheHintSm90::EVICT_NORMAL));
               }
             }
           } else {
@@ -1435,7 +1490,7 @@ struct Kernel {
                 uint32_t grp = burst * 8 + i;
                 ku::tma_gather4(&tma_params.src_map, smem.bar_raw_kv_full[raw_buf],
                                 slot_base + grp * RAW_KV_GROUP_BYTES, 0, bc[i],
-                                static_cast<int64_t>(TMA::CacheHintSm90::EVICT_FIRST));
+                                static_cast<int64_t>(TMA::CacheHintSm90::EVICT_NORMAL));
               }
             }
           }
@@ -1711,7 +1766,7 @@ extern "C" int32_t hlse_launch(hlse_flashmla_v41_h64_call* call, void* raw_strea
         elem_strides,
         CU_TENSOR_MAP_INTERLEAVE_NONE,
         CU_TENSOR_MAP_SWIZZLE_NONE,
-        CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+        CU_TENSOR_MAP_L2_PROMOTION_NONE,
         CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
     if (cr != CUDA_SUCCESS) {
       std::snprintf(call->error, sizeof(call->error),
