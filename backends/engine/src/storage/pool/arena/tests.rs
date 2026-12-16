@@ -81,6 +81,7 @@ fn arena_classify_range_enforces_single_and_dual_bounds() {
             initial_rw_segments: None,
             rw_warm_segments: None,
             defer_shared_prefix: None,
+            max_scaled_align: 0,
         },
     )
     .unwrap();
@@ -100,6 +101,7 @@ fn arena_classify_range_enforces_single_and_dual_bounds() {
             initial_rw_segments: None,
             rw_warm_segments: None,
             defer_shared_prefix: None,
+            max_scaled_align: 0,
         },
     )
     .unwrap();
@@ -619,6 +621,7 @@ fn step_chunks_map_and_release_independently_in_any_order() {
                 initial_rw_segments: None,
                 rw_warm_segments: None,
                 defer_shared_prefix: None,
+                max_scaled_align: 0,
             },
         )
         .unwrap();
@@ -691,6 +694,7 @@ fn a_step_chunk_release_waits_for_the_launches_before_it_alone() {
             initial_rw_segments: None,
             rw_warm_segments: None,
             defer_shared_prefix: None,
+            max_scaled_align: 0,
         },
     )
     .unwrap();
@@ -1295,6 +1299,7 @@ fn dual_ro_create_cap_reserves_initial_rw_budget_on_same_epoch_rollback() {
         initial_rw_segments: Some(8),
         rw_warm_segments: Some(17),
         defer_shared_prefix: None,
+        max_scaled_align: 0,
     };
     assert_eq!(dual_ro_create_cap(rollback, 533, 525, 525), 525);
 
@@ -1303,6 +1308,7 @@ fn dual_ro_create_cap_reserves_initial_rw_budget_on_same_epoch_rollback() {
         initial_rw_segments: Some(0),
         rw_warm_segments: Some(17),
         defer_shared_prefix: None,
+        max_scaled_align: 0,
     };
     assert_eq!(dual_ro_create_cap(standby, 533, 525, 525), 533);
 
@@ -1311,6 +1317,7 @@ fn dual_ro_create_cap_reserves_initial_rw_budget_on_same_epoch_rollback() {
         initial_rw_segments: Some(1),
         rw_warm_segments: Some(1),
         defer_shared_prefix: None,
+        max_scaled_align: 0,
     };
     assert_eq!(dual_ro_create_cap(tiny, 1, 1, 0), 0);
 
@@ -1319,6 +1326,7 @@ fn dual_ro_create_cap_reserves_initial_rw_budget_on_same_epoch_rollback() {
         initial_rw_segments: None,
         rw_warm_segments: Some(17),
         defer_shared_prefix: None,
+        max_scaled_align: 0,
     };
     assert_eq!(dual_ro_create_cap(implicit_warm, 533, 63, 0), 46);
 
@@ -1331,6 +1339,7 @@ fn dual_ro_create_cap_reserves_initial_rw_budget_on_same_epoch_rollback() {
         initial_rw_segments: None,
         rw_warm_segments: Some(11),
         defer_shared_prefix: None,
+        max_scaled_align: 0,
     };
     assert_eq!(dual_ro_create_cap(implicit_tight_shared, 12, 12, 5), 5);
     assert_eq!(dual_ro_create_cap(implicit_tight_shared, 12, 12, 12), 11);
@@ -1340,6 +1349,7 @@ fn dual_ro_create_cap_reserves_initial_rw_budget_on_same_epoch_rollback() {
         initial_rw_segments: None,
         rw_warm_segments: None,
         defer_shared_prefix: None,
+        max_scaled_align: 0,
     };
     assert_eq!(dual_ro_create_cap(linear, 533, 525, 525), 533);
 
@@ -1789,6 +1799,7 @@ fn dual_arena_unit_offset_aligns_mutable_pages_past_guard_page() {
             initial_rw_segments: None,
             rw_warm_segments: None,
             defer_shared_prefix: None,
+            max_scaled_align: 0,
         },
     )
     .expect("dual meta arena");
@@ -2181,6 +2192,7 @@ fn shared_ro_restore_retags_created_segments_to_own_epoch_while_imports_preserve
                     initial_rw_segments: Some(0),
                     rw_warm_segments: Some(0),
                     defer_shared_prefix: Some(1),
+                    max_scaled_align: 0,
                 },
                 guard_bytes: 4096,
                 device: Some(DeviceArena {
@@ -2339,6 +2351,7 @@ fn shared_ro_restore_retags_created_segments_to_own_epoch_while_imports_preserve
                     initial_rw_segments: None,
                     rw_warm_segments: None,
                     defer_shared_prefix: None,
+                    max_scaled_align: 0,
                 },
                 guard_bytes: 0,
                 device: Some(DeviceArena {
@@ -2566,6 +2579,7 @@ fn shared_ro_create_assigns_unique_own_ordinals_and_refreshes_run_keys() {
                         initial_rw_segments: Some(0),
                         rw_warm_segments: Some(0),
                         defer_shared_prefix: Some(1),
+                        max_scaled_align: 0,
                     },
                     guard_bytes: 4096,
                     device: Some(DeviceArena {
@@ -2849,6 +2863,7 @@ fn shared_ro_create_assigns_unique_own_ordinals_and_refreshes_run_keys() {
                     initial_rw_segments: None,
                     rw_warm_segments: None,
                     defer_shared_prefix: None,
+                    max_scaled_align: 0,
                 },
                 guard_bytes: 0,
                 device: Some(DeviceArena {
@@ -3222,6 +3237,7 @@ fn split_restore_parked_wrap_around_uses_unmapped_vmm_slots() {
                     initial_rw_segments: Some(0),
                     rw_warm_segments: Some(0),
                     defer_shared_prefix: Some(1),
+                    max_scaled_align: 0,
                 },
                 guard_bytes: 4096,
                 device: Some(DeviceArena {

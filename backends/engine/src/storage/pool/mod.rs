@@ -94,7 +94,7 @@ pub use self::blocks::Blocks;
 pub(crate) use self::host::HostCache;
 pub use self::layout::{CacheLayout, Stored};
 pub use self::per_page::PerPageLayout;
-use self::per_page::{PerPage, Taken};
+use self::per_page::{PerPage, PerPageSpan, Taken};
 use self::publisher::Publisher;
 pub(crate) use self::segments::PlaneSegment;
 pub use self::step::StepChunks;
@@ -166,7 +166,7 @@ impl KvCacheConfig {
         };
         let extra = match self.write_protection {
             WriteProtection::Off => 0,
-            WriteProtection::Always => self.layout.per_page_bytes(layout::MAX_ALIGN),
+            WriteProtection::Always => self.layout.dual_per_page_fixed_bytes(layout::MAX_ALIGN),
         };
 
         step + tables_bytes + extra
@@ -332,6 +332,7 @@ impl KvStorage {
             initial_rw_segments: None,
             rw_warm_segments: None,
             defer_shared_prefix: None,
+            max_scaled_align: config.layout.max_scaled_align(),
         };
         let arena = Arena::meta_with_step_layout(
             config.units,
@@ -340,7 +341,7 @@ impl KvStorage {
             protection,
         )?;
         let tables = DeviceTables::meta(&config.layout, config.slots, config.width)?;
-        let per_page = per_page_states(&config.layout, arena.appended_bytes(), None)?;
+        let per_page = per_page_states(&config.layout, &arena, None)?;
 
         Ok(Self {
             config,
@@ -419,6 +420,7 @@ impl KvStorage {
             initial_rw_segments,
             rw_warm_segments,
             defer_shared_prefix,
+            max_scaled_align: config.layout.max_scaled_align(),
         };
 
         // Allocate arena-independent private structures (`tables`, `publisher`) BEFORE `Arena::open`
@@ -478,13 +480,14 @@ impl KvStorage {
             device,
             peers,
             epoch: region_epoch,
+            own_epoch: epoch,
             owner,
             stream,
         };
         let mut init_fills = Event::recording(stream);
         let per_page = per_page_states(
             &config.layout,
-            arena.appended_bytes(),
+            &arena,
             Some((background, &taken, &mut init_fills)),
         )?;
         init_fills.wait()?;
@@ -934,27 +937,43 @@ pub fn meta_arena(
     })
 }
 
-/// The per-page state of `layout`'s appended classes over the region's `bytes`: Storage
-/// Server-backed arenas retain each class's written flags (`arena.written/{class}`) and each E4M3
-/// part's scale plane (`arena.scale/{class}/{part}`) under the region's identity so every epoch
-/// mapping the region shares them and handoff copies reach the scales; process-local arenas use
-/// [`PerPage::new`], and meta arenas allocate no device memory.
+/// The per-page state of `layout`'s appended classes over `arena`:
+/// - In single-arena mode (`!arena.is_dual()`), retains each class's written flags and E4M3 scale
+///   planes under the region's epoch;
+/// - In dual-arena mode (`arena.is_dual()`), isolates epoch-private `MutableArena` (`kv_rw`) scale
+///   segments (`column = 3`, `own_epoch`) and written flags from shared `ImmutableArena` (`kv_ro`)
+///   scale segments (`column = 0`, `region_epoch`);
+/// - Meta arenas allocate no device memory while preserving the exact dual/linear index layout.
 fn per_page_states(
     layout: &CacheLayout,
-    bytes: u64,
+    arena: &Arena,
     taken: Option<(&Background, &Taken<'_>, &mut Event<Recording>)>,
 ) -> Result<Vec<PerPage>> {
+    let span_of = |appended: &layout::Appended| {
+        if arena.is_dual() {
+            let region_pages = (arena.region_bytes() / appended.align) as usize;
+            let mut_index_base = (arena.mut_va_start() / appended.align) as usize;
+            PerPageSpan::Dual {
+                ro_pages: region_pages,
+                mut_index_base,
+                rw_pages: region_pages,
+            }
+        } else {
+            PerPageSpan::Linear {
+                pages: (arena.appended_bytes() / appended.align) as usize,
+            }
+        }
+    };
     match taken {
         Some((background, taken, init)) => layout
             .appended()
             .map(|(class, appended)| {
-                let indices = (bytes / appended.align) as usize;
                 PerPage::open_shared(
                     background,
                     class,
                     appended,
                     layout.positions,
-                    indices,
+                    span_of(appended),
                     taken,
                     init,
                 )
@@ -963,8 +982,7 @@ fn per_page_states(
         None => layout
             .appended()
             .map(|(class, appended)| {
-                let indices = (bytes / appended.align) as usize;
-                PerPage::new(class, appended, layout.positions, indices, None)
+                PerPage::meta(class, appended, layout.positions, span_of(appended))
             })
             .collect(),
     }

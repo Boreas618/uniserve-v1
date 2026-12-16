@@ -790,6 +790,41 @@ impl CacheLayout {
             .sum()
     }
 
+    /// The largest page alignment among appended classes that store at least one E4M3 scaled
+    /// field, or `0` when no appended class uses E4M3 scales.
+    ///
+    /// In `WriteProtection::Always` dual-arena mode, `Arena` aligns `mut_va_start` to
+    /// `(granularity / 4) * max_scaled_align` so every E4M3 scale plane (4 bytes/page) places its
+    /// shared `ImmutableArena` / epoch-private `MutableArena` split on an exact CUDA VMM
+    /// `granularity` boundary with zero physical bytes in the virtual guard hole.
+    pub(crate) fn max_scaled_align(&self) -> u64 {
+        self.appended()
+            .filter(|(_, appended)| appended.scaled().next().is_some())
+            .map(|(_, appended)| appended.align)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Upper-bound fixed per-page VMM rounding bytes in `WriteProtection::Always` dual-arena mode
+    /// beyond the linear `2 * per_page_bytes(region)` counted per arena unit:
+    /// - Unscaled layouts keep a single contiguous `written` buffer spanning `[Immutable | Guard |
+    ///   Mutable]`, adding `per_page_bytes(granularity)` for the 1-granularity guard page.
+    /// - Scaled E4M3 layouts split each scale plane (and any wide `written` plane) into separate
+    ///   VMM-aligned `Immutable` and `Mutable` segments around a zero-physical-byte `Guard` hole,
+    ///   adding at most `2 * granularity` rounding per per-page plane (`written` + each scaled
+    ///   field).
+    pub(crate) fn dual_per_page_fixed_bytes(&self, granularity: u64) -> u64 {
+        if self.max_scaled_align() == 0 {
+            return self.per_page_bytes(granularity);
+        }
+        self.appended()
+            .map(|(_, appended)| {
+                let planes = 1 + appended.parts.iter().filter(|part| part.scaled()).count() as u64;
+                planes.saturating_mul(2).saturating_mul(granularity)
+            })
+            .sum()
+    }
+
     /// A digest of the layout: what lays every page of every class out, by which two epochs that
     /// lay their pages out alike name one arena.
     pub fn digest(&self, digest: &mut ::storage::key::Digest) {

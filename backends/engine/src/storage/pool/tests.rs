@@ -136,7 +136,7 @@ use tensor::DType;
 
 use storage::runtime::Page;
 
-use super::{KvStorage, PendingEntry, StepCounts, meta_arena};
+use super::{KvStorage, PageTable, PendingEntry, StepCounts, meta_arena};
 use crate::storage::context::{ContextLayout, StateField};
 
 /// The arena of a model that keeps a recurrent state of two layers of one field each, laid
@@ -1668,4 +1668,419 @@ fn sync_tables_locked_updates_host_mirror_and_releases_cache_lock_before_submiss
         KvStorage::sync_tables_locked(&cache, &host, None).is_err(),
         "out-of-bounds page must be refused by sync_tables_locked"
     );
+}
+
+/// Dual-arena (`WriteProtection::Always`) E4M3 layouts align `mut_va_start` so `4 * mut_index_base`
+/// lands on an exact VMM granularity boundary (isolating shared `ImmutableArena` scale segments
+/// from epoch-private `MutableArena` scale segments), refuse guard-gap/misaligned copies, and tag
+/// `BlockCopy.class` for `Clone` and `Load`.
+#[test]
+fn dual_arena_e4m3_aligns_scale_boundary_and_validates_copies() {
+    use proto::config::WriteProtection;
+    use storage::runtime::{Completion, GroupId, OwnerId, Request, RequestId};
+    use tensor::DType;
+
+    let field = |name: &str| StateField {
+        name: name.to_owned(),
+        dtype: DType::BF16,
+        dims: vec![2, 128],
+    };
+    let kv = ContextLayout::appended_planes("kv", (0, 0), 2, vec![field("keys"), field("values")]);
+    // Non-64 block size (32 tokens) stored in E4M3.
+    let layout = std::sync::Arc::new(super::CacheLayout::new(&[kv], 32, DType::F8E4M3).unwrap());
+    let app = layout.appended().next().unwrap().1;
+    let unit = super::layout::MAX_ALIGN;
+    let units = 4_u32;
+    let config = super::KvCacheConfig {
+        layout: std::sync::Arc::clone(&layout),
+        units,
+        unit_bytes: unit,
+        slots: 2,
+        width: 4,
+        segments: None,
+        step: StepCounts::default(),
+        queue_depth: 2,
+        write_protection: WriteProtection::Always,
+    };
+    let mut cache = KvStorage::meta(config).unwrap();
+    cache
+        .set_regions(super::CacheRegions {
+            arena: 0,
+            arena_ro: Some(1),
+            host: vec![Some(2)],
+        })
+        .unwrap();
+
+    let mut_base = cache.mutable_base_offset();
+    let region_bytes = u64::from(units) * unit;
+    assert!(mut_base >= region_bytes + unit);
+    assert_eq!(mut_base % app.align, 0);
+    let mut_index_base = (mut_base / app.align) as usize;
+    assert_eq!(
+        (4 * mut_index_base as u64) % unit,
+        0,
+        "4 * mut_index_base must land on an exact VMM granularity boundary"
+    );
+
+    let pp = cache.per_page_layout(0).unwrap();
+    assert!(pp.is_dual());
+    assert_eq!(pp.ro_pages, (region_bytes / app.align) as usize);
+    assert_eq!(pp.mut_index_base, mut_index_base);
+    assert_eq!(pp.rw_pages, pp.ro_pages);
+    assert!(pp.check_range(0, 2, "ro").is_ok());
+    assert!(pp.check_range(mut_index_base as u64, 2, "rw").is_ok());
+    assert!(pp.check_range(pp.ro_pages as u64, 1, "guard").is_err());
+
+    let block_bytes = app.block_bytes();
+    let host_bytes = layout.classes[0].host_bytes();
+    assert!(host_bytes > block_bytes);
+
+    // Valid intra-arena D2D clone (`kv_ro -> kv_rw` and `kv_rw -> kv_rw`).
+    let ro_blk = Page {
+        arena: 1,
+        offset: 0,
+        bytes: block_bytes,
+    };
+    let rw_blk_a = Page {
+        arena: 0,
+        offset: 0,
+        bytes: block_bytes,
+    };
+    let rw_blk_b = Page {
+        arena: 0,
+        offset: block_bytes,
+        bytes: block_bytes,
+    };
+    cache
+        .copy_classified(
+            &[(ro_blk, rw_blk_a, Some(0)), (rw_blk_a, rw_blk_b, Some(0))],
+            None,
+            None,
+        )
+        .unwrap();
+
+    // Valid host<->device E4M3 Store and Load pass size/alignment/range checks and reach the host
+    // tier check (`Error::State` in a meta arena without a mapped host tier).
+    let host_blk = Page {
+        arena: 2,
+        offset: 0,
+        bytes: host_bytes,
+    };
+    assert!(matches!(
+        cache.copy(&[(rw_blk_a, host_blk), (host_blk, rw_blk_b)], None, None),
+        Err(crate::error::Error::State(_))
+    ));
+
+    // Misaligned device offset for scaled host<->device copy must be refused explicitly as
+    // `Error::Invalid` before reaching the host tier.
+    let misaligned_dev = Page {
+        arena: 0,
+        offset: 256,
+        bytes: block_bytes,
+    };
+    assert!(
+        matches!(
+            cache.copy(&[(host_blk, misaligned_dev)], None, None),
+            Err(crate::error::Error::Invalid(_))
+        ),
+        "misaligned scaled block must be refused instead of truncating scale index"
+    );
+
+    // Mismatched host unit byte length must be refused as `Error::Invalid`.
+    let wrong_host = Page {
+        arena: 2,
+        offset: 0,
+        bytes: block_bytes,
+    };
+    assert!(matches!(
+        cache.copy(&[(host_blk, rw_blk_a)], None, None),
+        Err(crate::error::Error::State(_))
+    ));
+    assert!(matches!(
+        cache.copy(&[(wrong_host, rw_blk_a)], None, None),
+        Err(crate::error::Error::Invalid(_))
+    ));
+
+    // `PageTable` tags `BlockCopy.class` for `Clone` and `Load`, and leaves `Store` as `None`.
+    let mut host = PageTable::new(
+        GroupId(0),
+        &[(0, block_bytes), (1, block_bytes), (2, host_bytes)],
+        &[1],
+    )
+    .with_immutable_regions(&[1]);
+    host.map(
+        1,
+        RequestId(1),
+        Some(&Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        }),
+        &Completion::Attached { slot: 1 },
+    )
+    .unwrap();
+    host.map(
+        1,
+        RequestId(2),
+        Some(&Request::Clone {
+            owner: OwnerId(1),
+            class: 0,
+            at: 0,
+            key: storage::Key([1; 32]),
+        }),
+        &Completion::Copy {
+            group: GroupId(0),
+            keys: vec![storage::Key([1; 32])],
+            from: vec![ro_blk],
+            to: vec![rw_blk_a],
+            encodings: None,
+            parts: Vec::new(),
+        },
+    )
+    .unwrap();
+    let clone_copy = host.start_copy(u64::MAX).expect("clone copy queued");
+    assert_eq!(clone_copy.class, Some(0));
+
+    host.map(
+        1,
+        RequestId(3),
+        Some(&Request::Load {
+            owner: OwnerId(1),
+            class: 0,
+            at: 1,
+            keys: vec![storage::Key([2; 32])],
+        }),
+        &Completion::Copy {
+            group: GroupId(0),
+            keys: vec![storage::Key([2; 32])],
+            from: vec![host_blk],
+            to: vec![rw_blk_b],
+            encodings: None,
+            parts: Vec::new(),
+        },
+    )
+    .unwrap();
+    let load_copy = host.start_copy(u64::MAX).expect("load copy queued");
+    assert_eq!(load_copy.class, Some(0));
+
+    host.map(
+        0,
+        RequestId(4),
+        Some(&Request::Store {
+            group: GroupId(0),
+            keys: vec![storage::Key([3; 32])],
+            tier: storage::runtime::Medium::Host,
+            reservation: None,
+        }),
+        &Completion::Copy {
+            group: GroupId(0),
+            keys: vec![storage::Key([3; 32])],
+            from: vec![rw_blk_a],
+            to: vec![host_blk],
+            encodings: None,
+            parts: Vec::new(),
+        },
+    )
+    .unwrap();
+    let store_copy = host.start_copy(u64::MAX).expect("store copy queued");
+    assert_eq!(store_copy.class, None);
+}
+
+/// On GPU in `WriteProtection::Always` mode with E4M3 KV cache:
+/// - Intra-arena `KvStorage::copy()` (`Request::Clone` COW, both `kv_rw -> kv_rw` and
+///   `kv_ro -> kv_rw`) atomically copies KV data bytes, per-page `written` flags, and per-page
+///   E4M3 K/V `scales` via `SmCopier`;
+/// - `poison_arena` cleanly resets both `ImmutableArena` and `MutableArena` per-page regions
+///   without touching the unmapped `Guard` hole.
+#[test]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
+fn dual_arena_e4m3_clone_copies_written_and_scales_on_gpu() {
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use proto::config::WriteProtection;
+        use tensor::DType;
+
+        let device = platform::DeviceId(0);
+        let stream = platform::Stream::with_least_priority(device).unwrap();
+        let g = platform::DualMapping::granularity(background, device).unwrap() as u64;
+
+        let field = |name: &str| StateField {
+            name: name.to_owned(),
+            dtype: DType::BF16,
+            dims: vec![2, 128],
+        };
+        let kv =
+            ContextLayout::appended_planes("kv", (0, 0), 2, vec![field("keys"), field("values")]);
+        let layout =
+            std::sync::Arc::new(super::CacheLayout::new(&[kv], 64, DType::F8E4M3).unwrap());
+        let app = layout.appended().next().unwrap().1;
+        let config = super::KvCacheConfig {
+            layout: std::sync::Arc::clone(&layout),
+            units: 4,
+            unit_bytes: g,
+            slots: 2,
+            width: 4,
+            segments: None,
+            step: StepCounts::default(),
+            queue_depth: 2,
+            write_protection: WriteProtection::Always,
+        };
+        let mut cache = KvStorage::open_with_rw(
+            background,
+            config,
+            (Some(2), None, None),
+            (device, &[], 1),
+            &crate::storage::exclusive::LocalStorage::default(),
+            &stream,
+        )
+        .unwrap();
+        cache
+            .set_regions(super::CacheRegions {
+                arena: 0,
+                arena_ro: Some(1),
+                host: vec![None],
+            })
+            .unwrap();
+
+        let mut_base = cache.mutable_base_offset();
+        let block_bytes = app.block_bytes();
+        let align = app.align;
+
+        let src_rw = Page {
+            arena: 0,
+            offset: 0,
+            bytes: block_bytes,
+        };
+        let dst_rw = Page {
+            arena: 0,
+            offset: block_bytes,
+            bytes: block_bytes,
+        };
+        let pat = vec![0x6Au8; block_bytes as usize];
+        write_arena_bytes(background, &cache, mut_base + src_rw.offset, &pat, &stream);
+
+        let src_idx = (mut_base + src_rw.offset) / align;
+        let dst_idx = (mut_base + dst_rw.offset) / align;
+
+        let blocks = cache.blocks(0).unwrap();
+        let (_, written, k_scales) = blocks.field(0, "keys").unwrap();
+        let (_, _, v_scales) = blocks.field(0, "values").unwrap();
+        let w_op = ops::operand(&written).unwrap();
+        let ks_op = ops::operand(k_scales.as_ref().unwrap()).unwrap();
+        let vs_op = ops::operand(v_scales.as_ref().unwrap()).unwrap();
+
+        for layer in 0..2u64 {
+            let k_val = 2.25_f32 + layer as f32;
+            let v_val = 3.75_f32 + layer as f32;
+            fault_probe::write_u8(
+                background,
+                device,
+                &stream,
+                w_op.address() + src_idx + layer,
+                1,
+            )
+            .unwrap();
+            fault_probe::write_u32(
+                background,
+                device,
+                &stream,
+                ks_op.address() + (src_idx + layer) * 4,
+                k_val.to_bits(),
+            )
+            .unwrap();
+            fault_probe::write_u32(
+                background,
+                device,
+                &stream,
+                vs_op.address() + (src_idx + layer) * 4,
+                v_val.to_bits(),
+            )
+            .unwrap();
+        }
+
+        // Intra-arena Clone copy (`kv_rw -> kv_rw`) must propagate bytes, `written`, and K/V scales.
+        for event in cache
+            .copy_classified(&[(src_rw, dst_rw, Some(0))], Some(&stream), None)
+            .unwrap()
+        {
+            event.wait().unwrap();
+        }
+        assert_eq!(
+            read_arena_bytes(
+                background,
+                &cache,
+                mut_base + dst_rw.offset,
+                block_bytes as usize,
+                &stream,
+            ),
+            pat
+        );
+        let mut dst_w = [0_u8; 2];
+        platform::copy_to_host(
+            background,
+            &mut dst_w,
+            &w_op.lease().unwrap().slice(dst_idx, 2).unwrap(),
+            &stream,
+        )
+        .unwrap();
+        assert_eq!(dst_w, [1, 1]);
+
+        let mut dst_ks = [0_u8; 8];
+        let mut dst_vs = [0_u8; 8];
+        platform::copy_to_host(
+            background,
+            &mut dst_ks,
+            &ks_op.lease().unwrap().slice(dst_idx * 4, 8).unwrap(),
+            &stream,
+        )
+        .unwrap();
+        platform::copy_to_host(
+            background,
+            &mut dst_vs,
+            &vs_op.lease().unwrap().slice(dst_idx * 4, 8).unwrap(),
+            &stream,
+        )
+        .unwrap();
+        assert_eq!(
+            f32::from_le_bytes(dst_ks[0..4].try_into().unwrap()),
+            2.25_f32
+        );
+        assert_eq!(
+            f32::from_le_bytes(dst_ks[4..8].try_into().unwrap()),
+            3.25_f32
+        );
+        assert_eq!(
+            f32::from_le_bytes(dst_vs[0..4].try_into().unwrap()),
+            3.75_f32
+        );
+        assert_eq!(
+            f32::from_le_bytes(dst_vs[4..8].try_into().unwrap()),
+            4.75_f32
+        );
+
+        // `poison_arena` resets both subregions cleanly across the segmented Guard gap.
+        cache.poison_arena(&stream, 0x7FC0_0000, &[]).unwrap();
+        stream.synchronize().unwrap();
+        platform::copy_to_host(
+            background,
+            &mut dst_w,
+            &w_op.lease().unwrap().slice(dst_idx, 2).unwrap(),
+            &stream,
+        )
+        .unwrap();
+        assert_eq!(dst_w, [0, 0]);
+        platform::copy_to_host(
+            background,
+            &mut dst_ks,
+            &ks_op.lease().unwrap().slice(dst_idx * 4, 8).unwrap(),
+            &stream,
+        )
+        .unwrap();
+        assert_eq!(
+            f32::from_le_bytes(dst_ks[0..4].try_into().unwrap()),
+            1.0_f32
+        );
+        assert_eq!(
+            f32::from_le_bytes(dst_ks[4..8].try_into().unwrap()),
+            1.0_f32
+        );
+    });
 }

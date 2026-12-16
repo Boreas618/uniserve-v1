@@ -414,18 +414,15 @@ impl KvStorage {
 
     /// How the rank's part of `subregion` lays out the blocks of its classes, as every place of it
     /// states it (`storage::protocol::Request::Place`): each class's block in the copy manifest's
-    /// vocabulary ([`CacheLayout::paged`]), with where each E4M3 part's scales lie (offset by
-    /// `mut_va_start` for `Some(Subregion::Mutable)` so scales align with unified per-page
-    /// indices), by which a handoff copies a request's blocks between replicas of any two layouts.
-    /// `None` for an arena of no class it describes, whose blocks no handoff moves.
+    /// vocabulary ([`CacheLayout::paged`]), with where each E4M3 part's scales lie (in the
+    /// subregion's own scale segment — shared `column = 0` for `Immutable` / single-arena, or
+    /// epoch-private `column = 3` for `Mutable` — so offsets start at byte 0 of that segment), by
+    /// which a handoff copies a request's blocks between replicas of any two layouts. `None` for
+    /// an arena of no class it describes, whose blocks no handoff moves.
     pub(crate) fn unit_layout_of(
         &self,
         subregion: Option<Subregion>,
     ) -> Option<::storage::protocol::UnitLayout> {
-        let base_offset = match subregion {
-            Some(Subregion::Mutable) if self.arena.is_dual() => self.arena.mut_va_start(),
-            _ => 0,
-        };
         let mut paged = self.config.layout.paged();
         for class in &mut paged {
             let Some((_, appended)) = self
@@ -441,11 +438,11 @@ impl KvStorage {
             };
             // A block's parts are each layer's fields in order (`CacheLayout::paged`): part
             // `layer · fields + field` has field `field`'s scale of the layer's page, at the page's
-            // own index of the class's alignment.
+            // own index of the class's alignment inside the subregion's scale segment.
             let fields = appended.parts.len();
             let mut scales = Vec::new();
             for layer in 0..appended.layers as usize {
-                for (field, key) in per_page.scale_keys.iter().enumerate() {
+                for (field, key) in per_page.scale_keys_for(subregion).iter().enumerate() {
                     let Some((key, gpu)) = *key else {
                         continue;
                     };
@@ -453,7 +450,7 @@ impl KvStorage {
                         part: (layer * fields + field) as u32,
                         key,
                         location: ::storage::Location::Device { gpu },
-                        offset: base_offset + appended.layer_offset(layer as u32),
+                        offset: appended.layer_offset(layer as u32),
                         align: per_page.align,
                     });
                 }

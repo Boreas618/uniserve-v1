@@ -573,11 +573,21 @@ fn plan_uncached(
         ));
     }
 
-    // Destination storage of another host is that host's: its key names it there.
+    // Destination storage of another host is that host's: its key names it there, covering both
+    // the rank's arena runs and every E4M3 scale plane retained on that remote host.
     let remote: HashMap<storage::Key, &str> = destination
         .values()
-        .filter_map(|rank| Some((rank.endpoint.as_deref()?, &rank.runs)))
-        .flat_map(|(endpoint, runs)| runs.iter().map(move |run| (run.key, endpoint)))
+        .filter_map(|rank| Some((rank.endpoint.as_deref()?, rank)))
+        .flat_map(|(endpoint, rank)| {
+            let runs = rank.runs.iter().map(move |run| (run.key, endpoint));
+            let scales = rank
+                .layout
+                .iter()
+                .flat_map(|layout| &layout.paged)
+                .flat_map(|class| &class.scales)
+                .map(move |plane| (plane.key, endpoint));
+            runs.chain(scales)
+        })
         .collect();
     // A lender's rank of a host region holds its units in its part of the region, which the
     // manifest names by the rank's key ([`host_part_key`]) and the Transfer Server by the part.
@@ -4353,5 +4363,154 @@ mod tests {
 
         run_case(None);
         run_case(Some(PEER));
+    }
+
+    /// A multi-host E4M3 (FP8) cross-TP import (`TP2 -> TP4` spanning local ranks 0..2 and remote
+    /// `peer:1` ranks 2..4, both from device arenas and from host-swapped blocks) wraps EVERY
+    /// remote destination rank's KV data spans AND E4M3 scale-plane spans in `Region::Remote`
+    /// while keeping local destination ranks' data and scale spans unwrapped `Region::Tensor`.
+    #[test]
+    fn e4m3_cross_tp_multi_host_wraps_remote_destination_scale_planes() {
+        const REMOTE_EP: &str = "peer:1";
+
+        let lent_pages = named(&[vec![0], vec![2 * LAYER]], 2 * LAYER);
+        let imp_pages = named(&[vec![2 * LAYER], vec![4 * LAYER]], 2 * LAYER);
+        let device_blocks = Blocks {
+            class: 0,
+            lent: (0..2).zip(lent_pages.iter().map(Vec::as_slice)).collect(),
+            imported: (0..2).zip(imp_pages.iter().map(Vec::as_slice)).collect(),
+        };
+
+        let local_src: RankMap = attention_ranks(2, 4, true)
+            .into_iter()
+            .enumerate()
+            .map(|(p, c)| (p as u32, Arc::new(rank(2, p as u32, None, vec![c]))))
+            .collect();
+        let mixed_dst: RankMap = attention_ranks(4, 4, true)
+            .into_iter()
+            .enumerate()
+            .map(|(p, c)| {
+                let (host_tag, ep) = if p < 2 {
+                    (2, None)
+                } else {
+                    (3, Some(REMOTE_EP))
+                };
+                (p as u32, Arc::new(rank(host_tag, p as u32, ep, vec![c])))
+            })
+            .collect();
+
+        let mut measured = measured_links(2);
+        // Local host H2D links for local destination GPUs 0..2 and remote READ links for 2..4.
+        for p in 0..2u32 {
+            measured.bandwidths.links.push(LinkBandwidth {
+                link: Link {
+                    source: LinkEnd::Host,
+                    destination: LinkEnd::Device { gpu: gpu(2, p) },
+                },
+                bytes_per_second: 50_000_000_000,
+            });
+        }
+        for p in 2..4u32 {
+            measured.bandwidths.reads.push(ReadBandwidth {
+                destination: LinkEnd::Device { gpu: gpu(3, p) },
+                bytes_per_second: 12_500_000_000,
+            });
+        }
+
+        let local_scale_keys: HashSet<Key> = (0..2u32)
+            .flat_map(|p| [plane_key(2, p, 0), plane_key(2, p, 1)])
+            .collect();
+        let remote_scale_keys: HashSet<Key> = (2..4u32)
+            .flat_map(|p| [plane_key(3, p, 0), plane_key(3, p, 1)])
+            .collect();
+
+        let verify_scale_destinations = |spans: &[Span], label: &str| {
+            let mut saw_local_scales = HashSet::new();
+            let mut saw_remote_scales = HashSet::new();
+            for span in spans {
+                match &span.destination {
+                    Region::Tensor { key, .. } => {
+                        assert!(
+                            !remote_scale_keys.contains(key),
+                            "{label}: remote destination E4M3 scale plane {key:?} escaped unwrapped"
+                        );
+                        if local_scale_keys.contains(key) {
+                            saw_local_scales.insert(*key);
+                        }
+                    }
+                    Region::Remote {
+                        endpoint,
+                        region,
+                        transport,
+                    } => {
+                        assert_eq!(endpoint, REMOTE_EP, "{label}: unexpected remote endpoint");
+                        assert_eq!(*transport, Transport::Nixl);
+                        if let Region::Tensor { key, .. } = region.as_ref() {
+                            assert!(
+                                !local_scale_keys.contains(key),
+                                "{label}: local destination E4M3 scale plane wrapped as remote"
+                            );
+                            if remote_scale_keys.contains(key) {
+                                saw_remote_scales.insert(*key);
+                            }
+                        }
+                    }
+                    other => panic!("{label}: unexpected destination region {other:?}"),
+                }
+            }
+            assert_eq!(
+                saw_local_scales, local_scale_keys,
+                "{label}: missing local destination scale planes"
+            );
+            assert_eq!(
+                saw_remote_scales, remote_scale_keys,
+                "{label}: missing remote destination scale planes"
+            );
+        };
+
+        // 1. Device-resident E4M3 TP2 -> mixed local+remote TP4 resharding.
+        let device_plan = super::plan(
+            &lender("kv", &local_src),
+            &mixed_dst,
+            std::slice::from_ref(&device_blocks),
+            (super::ImportSpan::WholeBlocks, Transport::Nixl),
+            &measured,
+        )
+        .expect("multi-host device E4M3 TP2 -> TP4 plan");
+        verify_scale_destinations(&device_plan.spans, "device E4M3 TP2->TP4");
+
+        // 2. Host-swapped E4M3 TP2 -> mixed local+remote TP4 resharding.
+        let host_src: RankMap = attention_ranks(2, 4, true)
+            .into_iter()
+            .enumerate()
+            .map(|(p, c)| {
+                (
+                    p as u32,
+                    Arc::new(host_rank(
+                        SWITCH,
+                        p as u32,
+                        None,
+                        (HOST_UNITS, HOST_UNIT),
+                        vec![c],
+                    )),
+                )
+            })
+            .collect();
+        let host_lent_0 = vec![(SWITCH.to_owned(), 0, 2 * HOST_UNIT)];
+        let host_lent_1 = vec![(SWITCH.to_owned(), 2 * HOST_UNIT, 2 * HOST_UNIT)];
+        let host_blocks = Blocks {
+            class: 0,
+            lent: [(0, host_lent_0.as_slice()), (1, host_lent_1.as_slice())].into(),
+            imported: (0..2).zip(imp_pages.iter().map(Vec::as_slice)).collect(),
+        };
+        let host_plan = super::plan(
+            &lender(SWITCH, &host_src),
+            &mixed_dst,
+            std::slice::from_ref(&host_blocks),
+            (super::ImportSpan::WholeBlocks, Transport::Nixl),
+            &measured,
+        )
+        .expect("multi-host host-swapped E4M3 TP2 -> TP4 plan");
+        verify_scale_destinations(&host_plan.spans, "host-swapped E4M3 TP2->TP4");
     }
 }

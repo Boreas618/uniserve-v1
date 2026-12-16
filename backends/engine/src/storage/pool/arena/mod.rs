@@ -118,6 +118,12 @@ pub(crate) struct ArenaProtection {
     /// `warm_up`, `instantiate_graphs`, and `reserve_serving` settle, then are zero-copy imported
     /// inside `epoch::settle_warm`.
     pub defer_shared_prefix: Option<u32>,
+    /// Largest page alignment among E4M3 scaled appended classes (`0` for unscaled layouts).
+    /// When positive in `WriteProtection::Always` mode, `guard_bytes` aligns `mut_va_start` to
+    /// `(granularity / 4) * max_scaled_align` (a pure unmapped VA gap costing 0 physical bytes) so
+    /// every E4M3 scale plane splits shared `ImmutableArena` and epoch-private `MutableArena` on
+    /// an exact CUDA VMM `granularity` boundary.
+    pub max_scaled_align: u64,
 }
 
 impl Default for ArenaProtection {
@@ -127,6 +133,28 @@ impl Default for ArenaProtection {
             initial_rw_segments: None,
             rw_warm_segments: None,
             defer_shared_prefix: None,
+            max_scaled_align: 0,
+        }
+    }
+}
+
+/// Computes the `SegmentKind::Guard` virtual gap length between `ImmutableArena` and
+/// `MutableArena` in bytes (always `0` in `WriteProtection::Off`, and a positive multiple of
+/// `granularity` in `WriteProtection::Always`).
+fn guard_bytes_for(region_bytes: u64, granularity: u64, protection: ArenaProtection) -> u64 {
+    match protection.mode {
+        WriteProtection::Off => 0,
+        WriteProtection::Always => {
+            let base = region_bytes.saturating_add(granularity);
+            let mut_va_start = if protection.max_scaled_align > 0 {
+                let scale_quantum = (granularity / 4)
+                    .max(1)
+                    .saturating_mul(protection.max_scaled_align);
+                base.next_multiple_of(scale_quantum)
+            } else {
+                base
+            };
+            mut_va_start - region_bytes
         }
     }
 }
@@ -356,10 +384,7 @@ impl Arena {
     ) -> Result<Self> {
         check(units, unit_bytes)?;
         let region_bytes = u64::from(units) * unit_bytes;
-        let guard_bytes = match protection.mode {
-            WriteProtection::Always => MAX_ALIGN,
-            WriteProtection::Off => 0,
-        };
+        let guard_bytes = guard_bytes_for(region_bytes, MAX_ALIGN, protection);
         let unified_extent = match protection.mode {
             WriteProtection::Always => region_bytes + guard_bytes + region_bytes,
             WriteProtection::Off => region_bytes,
@@ -434,10 +459,7 @@ impl Arena {
             WriteProtection::Off => 0,
             WriteProtection::Always => platform::DualMapping::granularity(background, device)?,
         };
-        let guard_bytes = match protection.mode {
-            WriteProtection::Always => granularity as u64,
-            WriteProtection::Off => 0,
-        };
+        let guard_bytes = guard_bytes_for(region_bytes, granularity as u64, protection);
 
         // In `"always"` mode, synthesize granularity-aligned segments if the caller passed
         // `parts: None` (e.g., local GPU tests with `LocalStorage`).

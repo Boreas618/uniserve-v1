@@ -72,6 +72,9 @@ pub(crate) struct TableEntry {
 pub struct BlockCopy {
     /// The request that started the copies, which their `Finish` names.
     pub request: RequestId,
+    /// The context class the request explicitly names (`Load`, `Clone`), or `None` for untyped /
+    /// multi-class copies (`Store`, `Save`, `Restore`, `SwapOut`).
+    pub class: Option<u8>,
     /// Each copy, from a page to a page of as many bytes, in completion order. Empty when every
     /// copy lies in other ranks' storage.
     pub pages: Vec<(Page, Page)>,
@@ -1447,6 +1450,7 @@ impl PageTable {
 
         let copy = BlockCopy {
             request: id,
+            class: destination.map(|(_, _, class, ..)| class),
             pages,
             encodings,
         };
