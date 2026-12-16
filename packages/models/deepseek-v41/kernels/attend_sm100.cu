@@ -3343,9 +3343,11 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
 #if DSV41_FUSE_QUANT || DSV41_ROPE_Q
   HLSE_PDL_CONSTANT(freq_ptr);
 #endif
+  constexpr int kHeadGroups = DSV41_HEADS / 16;
   static_assert(
-      DSV41_HEADS == 16 && DSV41_DIM == 512 && (DSV41_TOPK == 0 || DSV41_TOPK == 512),
-      "dsv41_attend_g4_k64_cuda requires HEADS=16, DIM=512, TOPK in {0, 512}");
+      DSV41_HEADS >= 16 && (DSV41_HEADS % 16) == 0 && DSV41_DIM == 512 &&
+          (DSV41_TOPK == 0 || DSV41_TOPK == 512),
+      "dsv41_attend_g4_k64_cuda requires HEADS % 16 == 0, DIM=512, TOPK in {0, 512}");
 #if DSV41_TOPK == 0
   static_assert(
       DSV41_PREDEDUP == 0,
@@ -3410,11 +3412,16 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
   const uint32_t mb_qstaged = smem_u32(&s_mbars[13]);
 
   const int64_t num_groups = (tokens + 3) / 4;
-  const int64_t total_work = num_groups * DSV41_PARTS;
+  const int64_t total_work = num_groups * kHeadGroups * DSV41_PARTS;
 
   // PDL prologue: preload ONLY immutable checkpoint constants (`freq_ptr` + YaRN, `sink_ptr`)
   // and initialize CTA-local mbarriers behind predecessor tail; keep `tcgen05.alloc` and ALL
   // dynamic GPU inputs strictly below `griddepcontrol.wait`.
+  const int64_t gh0_init = (DSV41_PARTS == 1)
+                               ? static_cast<int64_t>(blockIdx.x)
+                               : (static_cast<int64_t>(blockIdx.x) / DSV41_PARTS);
+  const int head_base0_init =
+      (kHeadGroups == 1) ? 0 : (static_cast<int>(gh0_init % kHeadGroups) * 16);
 #if (DSV41_FUSE_QUANT && (DSV41_PARTS == 1 || DSV41_CLUSTER_REDUCE)) || DSV41_ROPE_Q
   float freq_reg = 0.0f;
   if (warp < 4) {
@@ -3425,13 +3432,13 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
   }
 #endif
 #if DSV41_CLUSTER_REDUCE
-  if (tid < 16) {
-    s_sink[tid] = __ldg(sink_ptr + tid);
+  if (blockIdx.x < total_work && tid < 16) {
+    s_sink[tid] = __ldg(sink_ptr + head_base0_init + tid);
   }
 #elif DSV41_PARTS == 1
   float sink_pre = 0.0f;
-  if (warp < 4) {
-    sink_pre = __ldg(sink_ptr + (lane & 15));
+  if (blockIdx.x < total_work && warp < 4) {
+    sink_pre = __ldg(sink_ptr + head_base0_init + (lane & 15));
   }
 #endif
   if (blockIdx.x < total_work && tid == 32) {
@@ -3466,8 +3473,7 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
   }
 #if DSV41_TOPK != 0 && DSV41_PREDEDUP
   if (blockIdx.x < total_work && warp == 1 && lane < 4) {
-    const int64_t g0 = (DSV41_PARTS == 1) ? static_cast<int64_t>(blockIdx.x)
-                                          : (static_cast<int64_t>(blockIdx.x) / DSV41_PARTS);
+    const int64_t g0 = (kHeadGroups == 1) ? gh0_init : (gh0_init / kHeadGroups);
     reinterpret_cast<uint4*>(s_dmeta)[lane] =
         ld_g_u4(reinterpret_cast<const uint4*>(dedup_meta_ptr + g0 * 16) + lane);
   }
@@ -3485,10 +3491,25 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
   bool mbars_ready = (blockIdx.x < total_work);
 
   for (int64_t work = blockIdx.x; work < total_work; work += gridDim.x) {
-    const int64_t g_id = (DSV41_PARTS == 1) ? work : (work / DSV41_PARTS);
+    const int64_t gh_id = (DSV41_PARTS == 1) ? work : (work / DSV41_PARTS);
     const int part = (DSV41_PARTS == 1) ? 0 : static_cast<int>(work % DSV41_PARTS);
+    const int64_t g_id = (kHeadGroups == 1) ? gh_id : (gh_id / kHeadGroups);
+    const int head_base = (kHeadGroups == 1) ? 0 : (static_cast<int>(gh_id % kHeadGroups) * 16);
     const int32_t t_base = static_cast<int32_t>(g_id * 4);
     const int32_t t_lim = min(t_base + 4, static_cast<int32_t>(tokens));
+    if constexpr (kHeadGroups > 1) {
+      if (work > blockIdx.x) {
+#if DSV41_CLUSTER_REDUCE
+        if (tid < 16) {
+          s_sink[tid] = __ldg(sink_ptr + head_base + tid);
+        }
+#elif DSV41_PARTS == 1
+        if (warp < 4) {
+          sink_pre = __ldg(sink_ptr + head_base + (lane & 15));
+        }
+#endif
+      }
+    }
 
 #if DSV41_TOPK != 0
 #if DSV41_PREDEDUP
@@ -3602,15 +3623,29 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
         asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
                      :
                      : "r"(mb_qdone), "r"(q_bytes));
-        asm volatile(
-            "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes "
-            "[%0], [%1], %2, [%3];"
-            :
-            : "r"(smem_u32(s_k1)),
-              "l"(q_ptr + static_cast<int64_t>(sub_t0) * 16 * 512),
-              "r"(q_bytes),
-              "r"(mb_qdone)
-            : "memory");
+        if constexpr (kHeadGroups == 1) {
+          asm volatile(
+              "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes "
+              "[%0], [%1], %2, [%3];"
+              :
+              : "r"(smem_u32(s_k1)),
+                "l"(q_ptr + static_cast<int64_t>(sub_t0) * 16 * 512),
+                "r"(q_bytes),
+                "r"(mb_qdone)
+              : "memory");
+        } else {
+          for (int gt = 0; gt < gcnt; ++gt) {
+            asm volatile(
+                "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes "
+                "[%0], [%1], %2, [%3];"
+                :
+                : "r"(smem_u32(s_k1 + gt * 16384)),
+                  "l"(q_ptr + (static_cast<int64_t>(sub_t0 + gt) * DSV41_HEADS + head_base) * 512),
+                  "r"(16384u),
+                  "r"(mb_qdone)
+                : "memory");
+          }
+        }
       }
       if (tid < 4) {
         int32_t pgi = (s_wstart[0] / DSV41_PAGE) + tid;
@@ -3656,14 +3691,27 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
           const uint32_t q_bytes = static_cast<uint32_t>(gcnt) * 16384u;
           asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
                        : : "r"(mb_qdone), "r"(q_bytes));
-          asm volatile(
-              "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes "
-              "[%0], [%1], %2, [%3];"
-              : : "r"(smem_u32(s_k1)),
-                  "l"(q_ptr + static_cast<int64_t>(sub_t0) * 16 * 512),
-                  "r"(q_bytes),
-                  "r"(mb_qdone)
-              : "memory");
+          if constexpr (kHeadGroups == 1) {
+            asm volatile(
+                "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes "
+                "[%0], [%1], %2, [%3];"
+                : : "r"(smem_u32(s_k1)),
+                    "l"(q_ptr + static_cast<int64_t>(sub_t0) * 16 * 512),
+                    "r"(q_bytes),
+                    "r"(mb_qdone)
+                : "memory");
+          } else {
+            for (int gt = 0; gt < gcnt; ++gt) {
+              asm volatile(
+                  "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes "
+                  "[%0], [%1], %2, [%3];"
+                  : : "r"(smem_u32(s_k1 + gt * 16384)),
+                      "l"(q_ptr + (static_cast<int64_t>(sub_t0 + gt) * DSV41_HEADS + head_base) * 512),
+                      "r"(16384u),
+                      "r"(mb_qdone)
+                  : "memory");
+            }
+          }
           const uint32_t u_bytes = static_cast<uint32_t>((uc + 3) & ~3) * 4u;
           if (u_bytes > 0u) {
             asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
@@ -3785,7 +3833,8 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
             const uint32_t warp_row = static_cast<uint32_t>(warp) << 21;
             const bool active = (warp < gcnt) && (lane < 16);
             const __nv_bfloat16* q_row =
-                q_ptr + (static_cast<int64_t>(sub_t0 + warp) * 16 + (lane & 15)) * 512;
+                q_ptr +
+                (static_cast<int64_t>(sub_t0 + warp) * DSV41_HEADS + head_base + (lane & 15)) * 512;
             g4_tcgen05_fence_after();
 #pragma unroll 1
             for (int cg = 0; cg < 6; ++cg) {
@@ -3820,7 +3869,10 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
               uint4 out_v = make_uint4(0u, 0u, 0u, 0u);
               if (r < gcnt * 16) {
                 const __nv_bfloat16* qp =
-                    q_ptr + ((static_cast<int64_t>(sub_t0 + (r >> 4)) * 16 + (r & 15)) * 512) +
+                    q_ptr +
+                    ((static_cast<int64_t>(sub_t0 + (r >> 4)) * DSV41_HEADS + head_base +
+                      (r & 15)) *
+                     512) +
                     c8 * 8;
                 uint4 b8 = ld_g_u4(reinterpret_cast<const uint4*>(qp));
 #if DSV41_ROPE_Q
@@ -4530,7 +4582,8 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
           const float inv_l = (has_work && my_l > 0.0f)
                                   ? (1.0f / (my_l + __expf(sink_pre - my_m * kLn2)))
                                   : 0.0f;
-          const int64_t head_g = static_cast<int64_t>(sub_t0 + warp) * 16 + h;
+          const int64_t head_g =
+              static_cast<int64_t>(sub_t0 + warp) * DSV41_HEADS + head_base + h;
           const int sc_base = half * 8;
 #pragma unroll 1
           for (int cg = 0; cg < 8; ++cg) {
@@ -4639,7 +4692,8 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
           if (lane < 16) {
             float* p_dst =
                 partial_ptr +
-                ((static_cast<int64_t>(sub_t0 + warp) * 16 + h) * DSV41_PARTS + part) *
+                ((static_cast<int64_t>(sub_t0 + warp) * DSV41_HEADS + head_base + h) * DSV41_PARTS +
+                 part) *
                     kPartialStride;
             *reinterpret_cast<float2*>(p_dst + DSV41_DIM) =
                 make_float2((has_work && my_l > 0.0f) ? (my_m * kLn2) : -1e30f,
@@ -4905,7 +4959,8 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
                        dsv41_pack_e4m3x2(f[2 * q + 1].x * inv_sc, f[2 * q + 1].y * inv_sc))
                    << 16);
             }
-            const int64_t head_g = static_cast<int64_t>(sub_t0 + g) * 16 + h;
+            const int64_t head_g =
+                static_cast<int64_t>(sub_t0 + g) * DSV41_HEADS + head_base + h;
             *reinterpret_cast<uint4*>(out_codes_ptr + head_g * 512 + ch_off + c16 * 16) =
                 make_uint4(pk[0], pk[1], pk[2], pk[3]);
             if ((c16 & 1) == 0) {
@@ -5078,7 +5133,8 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
                        dsv41_pack_e4m3x2(f[2 * q + 1].x * inv_sc, f[2 * q + 1].y * inv_sc))
                    << 16);
             }
-            const int64_t head_g = static_cast<int64_t>(sub_t0 + g) * 16 + h;
+            const int64_t head_g =
+                static_cast<int64_t>(sub_t0 + g) * DSV41_HEADS + head_base + h;
             *reinterpret_cast<uint4*>(out_codes_ptr + head_g * 512 + ch_off + c16 * 16) =
                 make_uint4(pk[0], pk[1], pk[2], pk[3]);
             if ((c16 & 1) == 0) {
@@ -5104,7 +5160,8 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
           int g = gh >> 4;
           int h = gh & 15;
           __nv_bfloat16* dst =
-              out_ptr + (static_cast<int64_t>(sub_t0 + g) * 16 + h) * 512 + c8_idx * 8;
+              out_ptr +
+              (static_cast<int64_t>(sub_t0 + g) * DSV41_HEADS + head_base + h) * 512 + c8_idx * 8;
           *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(&s_epi[gh][c8_idx << 3]);
         }
       }
@@ -5120,7 +5177,9 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
           int h = gh & 15;
           float* p_dst =
               partial_ptr +
-              ((static_cast<int64_t>(sub_t0 + g) * 16 + h) * DSV41_PARTS + part) * kPartialStride;
+              ((static_cast<int64_t>(sub_t0 + g) * DSV41_HEADS + head_base + h) * DSV41_PARTS +
+               part) *
+                  kPartialStride;
           *reinterpret_cast<float4*>(p_dst + (c4 << 2)) = s_epi_f4[gh][c4 ^ (gh & 7)];
         }
       }

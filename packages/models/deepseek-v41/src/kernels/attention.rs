@@ -679,18 +679,21 @@ fn launch_attend_inv_quant(
         //   single-block-per-CTA `attend_h16_lean_cuda` (`PARTS=10`, 2 CTAs/SM, early PDL
         //   `launch_dependents`) + 4-warp `attend_reduce_inv_quant_cuda` (early PDL overlapping
         //   `wo_a`), beating 8-CTA cluster `h16_8w` by `-8.2 us/L` (BS=1) and `-4.8 us/L` (BS=8).
-        let use_g4 =
-            heads == 16 && ((topk == 512 && tokens >= 128) || (topk == 0 && tokens >= 256));
+        let head_groups = heads / 16;
+        let use_g4 = heads >= 16
+            && heads.is_multiple_of(16)
+            && ((topk == 512 && tokens >= if head_groups > 1 { 32 } else { 128 })
+                || (topk == 0 && tokens >= if head_groups > 1 { 64 } else { 256 }));
         // Hold `attend_h16_lean_cuda` off until its `1@198` (`nopage` + FP16) parity against
         // `h16_8w` (`PARTS=8` Cluster) passes the Shadow Sandbox (`l_inf <= 0.25`).
         let use_lean = false;
         let prededup = if use_g4 && topk == 512 { dedup } else { None };
         let use_h32 = !rope_q && !use_g4 && !use_lean && heads == 32 && tokens >= 9;
         let parts = if use_g4 {
-            let ng = tokens.div_ceil(4);
-            if topk == 512 && ng * 4 <= sms {
+            let ng = tokens.div_ceil(4) * head_groups;
+            if head_groups == 1 && topk == 512 && ng * 4 <= sms {
                 4
-            } else if ng * 2 <= sms {
+            } else if (topk == 512 || head_groups == 1) && ng * 2 <= sms {
                 2
             } else {
                 1
@@ -727,22 +730,20 @@ fn launch_attend_inv_quant(
             "attend_h16_8w_cuda"
         };
         // Fuse split-K reduction + inverse RoPE + MXFP8 quantization directly in Blackwell
-        // thread-block cluster DSMEM (`num_ctas = parts`) for `heads == 16` when `parts` is
-        // `2/4/8` (`g4_k64` at BS=16/32/64 via TMA bulk DSMEM, `h16_8w` for `parts in {2,4,8}`).
-        // The cluster merge computes the separate reducer's arithmetic in the same order (the
-        // denominator follows the reducer's shuffle tree), so both write the same bytes; at
-        // `parts == 8` (sparse, `tokens <= 32`) it replaces the partial store, the reducer
-        // launch and its read-back.
-        let cluster_reduce = heads == 16
-            && ((use_g4 && matches!(parts, 2 | 4))
-                || (!use_g4 && !use_lean && !use_h32 && matches!(parts, 2 | 4 | 8)));
+        // thread-block cluster DSMEM (`num_ctas = parts`):
+        // - `g4_k64`: `parts in {2, 4}` for `heads == 16`, or exact FP32 `parts == 2` for
+        //   multi-head-group `DEP` (`heads == 64`, `head_groups == 4`).
+        // - `h16_8w`: `parts in {2, 4, 8}` for `heads == 16`.
+        let cluster_reduce = (use_g4
+            && ((head_groups == 1 && matches!(parts, 2 | 4)) || (head_groups > 1 && parts == 2)))
+            || (heads == 16 && !use_g4 && !use_lean && !use_h32 && matches!(parts, 2 | 4 | 8));
         let grid_blocks = if use_g4 {
             let cap = if cluster_reduce {
                 (sms / parts) * parts
             } else {
                 sms
             };
-            [(tokens.div_ceil(4) * parts).min(cap), 1, 1]
+            [(tokens.div_ceil(4) * head_groups * parts).min(cap), 1, 1]
         } else if use_h32 {
             [(tokens * parts).min(2 * sms), 1, 1]
         } else if cluster_reduce {

@@ -313,7 +313,15 @@ pub(super) fn select_sm100_tcgen05_schedule(
     }
     let base_tiles = n_tiles * rows.div_ceil(bm);
     let k_slabs = depth / 128;
-    let max_sp = (sms / base_tiles.max(1)).min(k_slabs / 4);
+    // Deep-K projections (`depth > 2048`, e.g., unsharded DEP `wo_b` K=8192 and `main_proj`
+    // K=15360) already pay for split-K reduction; target the kernel's 2-CTA/SM wave budget
+    // (`__launch_bounds__(224, (BM >= 64) ? 2 : 3)`) so `base_tiles < sms` fills all SMs.
+    let target_ctas = if depth > 2048 && base_tiles < sms {
+        2 * sms
+    } else {
+        sms
+    };
+    let max_sp = (target_ctas / base_tiles.max(1)).min(k_slabs / 4);
     let sp = if max_sp <= 1 {
         1usize
     } else {

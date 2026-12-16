@@ -746,6 +746,16 @@ mod tests {
             linear::select_sm100_tcgen05_schedule(1, 64, 5120, 2048, true, 128, 64),
             (64, 1)
         );
+        // Deep-K projections (`depth > 2048`, e.g., DEP4 unsharded `wo_b` K=8192 and DSpark
+        // `main_proj` K=15360) fill the 2-CTA/SM wave budget instead of stalling at 54% occupancy.
+        assert_eq!(
+            linear::select_sm100_tcgen05_schedule(1, 64, 5120, 8192, true, 128, 148),
+            (64, 4)
+        );
+        assert_eq!(
+            linear::select_sm100_tcgen05_schedule(1, 64, 5120, 15360, true, 128, 148),
+            (64, 6)
+        );
         // Publish (`max_bm = 64`) never returns BM=128 even when rows > 64 on wide SM counts.
         let (pub_bm, _) = linear::select_sm100_tcgen05_schedule(1, 96, 5120, 2048, true, 64, 256);
         assert!(matches!(pub_bm, 32 | 64));

@@ -627,10 +627,12 @@ impl Attention {
                 },
             )?;
             drop(projections);
+            let g4_heads = heads >= 16 && heads.is_multiple_of(16);
+            let g4_sparse_tokens = if heads > 16 { 32 } else { 128 };
             if sm100
                 && dim == 512
-                && tokens >= 128
-                && heads == 16
+                && tokens >= g4_sparse_tokens
+                && g4_heads
                 && sel.width() == 512
                 && rotation.freq.len() == 32
                 && query.dtype() == DType::Bf16
@@ -710,10 +712,12 @@ impl Attention {
                 codes: &mut att_codes,
                 scales: &mut att_scales,
             };
+            let g4_heads = heads >= 16 && heads.is_multiple_of(16);
+            let g4_sparse_tokens = if heads > 16 { 32 } else { 128 };
             let prededup = match (fuse_rope_q, source, batch.dedup.as_ref()) {
                 (true, Some(s), Some((d_ratio, d_window, meta, upack)))
-                    if tokens >= 128
-                        && heads == 16
+                    if tokens >= g4_sparse_tokens
+                        && g4_heads
                         && list.width() == 512
                         && *d_ratio == s.ratio
                         && *d_window == self.window =>
