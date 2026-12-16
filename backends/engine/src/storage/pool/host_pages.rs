@@ -195,8 +195,29 @@ impl HostPart {
         background: &Background,
         active_units: u32,
     ) -> Result<()> {
+        self.ensure_registered_units_guarded(background, active_units, 0, &|| false)
+    }
+
+    /// Incrementally registers host segments covering `0..active_units` while enforcing a
+    /// per-segment host memory reserve floor (`min_available_bytes`) and aborting immediately if
+    /// `should_abort()` becomes true, yielding every `cuMemHostRegister_v2` call via
+    /// [`Background::with_step_slack`].
+    pub(crate) fn ensure_registered_units_guarded(
+        &self,
+        background: &Background,
+        active_units: u32,
+        min_available_bytes: u64,
+        should_abort: &dyn Fn() -> bool,
+    ) -> Result<()> {
         let clamped = active_units.min(self.units);
-        background.with_step_slack(|slack_bg| self.storage.ensure_host_units(slack_bg, clamped))
+        background.with_step_slack(|slack_bg| {
+            self.storage.ensure_host_units_guarded(
+                slack_bg,
+                clamped,
+                min_available_bytes,
+                should_abort,
+            )
+        })
     }
 
     /// The base host address of this part's mapping, used to qualify host-tier pages in traces.
@@ -347,8 +368,6 @@ impl<T> HostPartCache<T> {
                         guard.live = Arc::downgrade(&held);
                         if retain {
                             guard.retained = Some(Arc::clone(&held));
-                        } else {
-                            stale_to_drop = guard.retained.take();
                         }
                         Ok(held)
                     }
@@ -385,6 +404,33 @@ impl<T> HostPartCache<T> {
         self.get_or_resolve(key, false, on_hit, |_| {
             Ok(ResolveOutcome::Fresh(on_miss()?))
         })
+    }
+
+    /// Promotes `held` into `slot.retained` if `key`'s slot still points to `held` (no concurrent
+    /// replacement occurred while registering). Used by two-phase callers after all sibling parts
+    /// have been admitted and registered so failed/aborted bindings never leak strong retained
+    /// registrations into the resident engine process.
+    fn retain_part(&self, key: &PartKey, held: &Arc<T>) {
+        let slot = {
+            let parts = service::lock(&self.parts);
+            parts.get(key).cloned()
+        };
+        let Some(slot) = slot else {
+            return;
+        };
+        let stale = {
+            let mut guard = service::lock(&slot);
+            if guard
+                .live
+                .upgrade()
+                .is_some_and(|live| Arc::ptr_eq(&live, held))
+            {
+                guard.retained.replace(Arc::clone(held))
+            } else {
+                None
+            }
+        };
+        drop(stale);
     }
 
     /// Removes `key` from the map only if the map holds the sole [`Arc`] handle to the slot
@@ -492,21 +538,22 @@ pub(crate) struct HostParts {
 }
 
 impl HostParts {
-    /// The process's mapping of part `part` of host region `region`, `bytes` of every unit,
-    /// mapped through `client` and registered with `device` when no live or verified same-inode
-    /// retained mapping exists. When already live or same-inode retained, ensures segments up to
-    /// `active_units` are registered without re-mapping or re-registering existing segments.
+    /// Phase 1 of two-phase host-part binding: acquires the part's sparse `memfd` from the
+    /// Storage Server (checking server-side host admission), verifies OS `(st_dev, st_ino)`
+    /// against any live or retained mapping, and maps the sparse address range with
+    /// `active_units = 0` (**zero pages faulted, zero `cuMemHostRegister_v2` calls**).
     ///
-    /// # Errors
-    ///
-    /// A part the process mapped with other bytes of a unit, or mapping/registration errors.
-    pub(crate) fn map(
+    /// Does NOT insert a freshly mapped part into `slot.retained`; callers MUST invoke
+    /// [`Self::retain`] only after all sibling ranks' Phase 1 admissions and Phase 2
+    /// registrations succeed, so a failed or cancelled epoch leaks zero retained pinned mappings
+    /// into the resident process.
+    pub(crate) fn map_unregistered(
         &self,
         background: &Background,
         client: &StorageClient,
         device: DeviceId,
         (region, part): (&str, u32),
-        (bytes, active_units): (u64, Option<u32>),
+        bytes: u64,
         numa_node: Option<u32>,
     ) -> Result<Arc<HostPart>> {
         let key = (
@@ -518,7 +565,7 @@ impl HostParts {
         let mut reused_retained = false;
         let held = self.cache.get_or_resolve(
             key,
-            true,
+            false,
             |held| {
                 if held.bytes != bytes {
                     return Err(Error::Invalid(format!(
@@ -549,26 +596,70 @@ impl HostParts {
                 Ok(ResolveOutcome::Fresh(fresh))
             },
         )?;
-        let initial_active = active_units.unwrap_or(held.units).min(held.units);
-        held.ensure_registered_units(background, initial_active)?;
         if mapped_fresh {
             tracing::info!(
                 region,
-                active_units = initial_active,
                 limit_units = held.units,
                 bytes,
                 numa_node,
-                "mapped the rank's part of a host region"
+                "mapped the rank's part of a host region (unregistered)"
             );
         } else if reused_retained {
             tracing::info!(
                 region,
-                active_units = initial_active,
                 limit_units = held.units,
                 bytes,
                 "reused retained host region part after verifying OS memfd identity"
             );
         }
+        Ok(held)
+    }
+
+    /// Commits `held` into strong cross-epoch retention once admission and CUDA registration
+    /// succeed for all local parts of the binding.
+    pub(crate) fn retain(
+        &self,
+        deployment: Option<&str>,
+        region: &str,
+        part: u32,
+        held: &Arc<HostPart>,
+    ) {
+        let key = (deployment.map(str::to_owned), region.to_owned(), part);
+        self.cache.retain_part(&key, held);
+    }
+
+    /// The process's mapping of part `part` of host region `region`, `bytes` of every unit,
+    /// mapped through `client` and registered with `device` when no live or verified same-inode
+    /// retained mapping exists. When already live or same-inode retained, ensures segments up to
+    /// `active_units` are registered without re-mapping or re-registering existing segments.
+    ///
+    /// Retains a freshly mapped part only after registration succeeds, pruning dead slots on
+    /// error so failed registrations never leak pinned host memory in the resident process.
+    ///
+    /// # Errors
+    ///
+    /// A part the process mapped with other bytes of a unit, or mapping/registration errors.
+    pub(crate) fn map(
+        &self,
+        background: &Background,
+        client: &StorageClient,
+        device: DeviceId,
+        (region, part): (&str, u32),
+        (bytes, active_units): (u64, Option<u32>),
+        numa_node: Option<u32>,
+    ) -> Result<Arc<HostPart>> {
+        let held =
+            self.map_unregistered(background, client, device, (region, part), bytes, numa_node)?;
+        let initial_active = active_units.unwrap_or(held.units).min(held.units);
+        let reserve = client.host_storage().map(|host| host.reserve).unwrap_or(0);
+        if let Err(err) =
+            held.ensure_registered_units_guarded(background, initial_active, reserve, &|| false)
+        {
+            drop(held);
+            self.prune(Some(client.deployment()), region, part);
+            return Err(err);
+        }
+        self.retain(Some(client.deployment()), region, part, &held);
         Ok(held)
     }
 
@@ -1287,5 +1378,86 @@ mod tests {
             let hit_part = hit_thread.join().expect("hit thread finishes");
             assert!(Arc::ptr_eq(&initial, &hit_part));
         });
+    }
+
+    /// Two-phase host-part binding: an uncommitted part (`retain = false`) that fails before
+    /// `retain_part` drops immediately with zero leaked retained entry, while a committed part
+    /// (`retain_part`) stays retained for subsequent same-inode reuse; reusing a previously
+    /// retained part with `retain = false` does NOT drop the pre-existing retention if the new
+    /// caller later aborts.
+    #[test]
+    fn two_phase_uncommitted_part_drops_cleanly_while_committed_part_retains() {
+        let cache = HostPartCache::<FakePart>::default();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let key = (Some("dep".to_owned()), "host kv 0".to_owned(), 0);
+
+        // Phase 1 miss with `retain = false`, followed by simulated Phase 1/2 failure -> must drop
+        // immediately and leave zero retained entry.
+        let aborted = cache
+            .get_or_resolve(
+                key.clone(),
+                false,
+                |_| panic!("must miss"),
+                |_| {
+                    Ok(ResolveOutcome::Fresh(FakePart {
+                        bytes: 4096,
+                        registered_units: AtomicU32::new(0),
+                        drops: Arc::clone(&drops),
+                    }))
+                },
+            )
+            .expect("phase 1 map");
+        drop(aborted);
+        cache.prune_key(&key);
+        assert_eq!(drops.load(Ordering::Acquire), 1);
+        assert!(service::lock(&cache.parts).is_empty());
+
+        // Phase 1 + Phase 2 succeed -> `retain_part` promotes it into strong cross-epoch retention.
+        let committed = cache
+            .get_or_resolve(
+                key.clone(),
+                false,
+                |_| panic!("must miss after prune"),
+                |_| {
+                    Ok(ResolveOutcome::Fresh(FakePart {
+                        bytes: 4096,
+                        registered_units: AtomicU32::new(16),
+                        drops: Arc::clone(&drops),
+                    }))
+                },
+            )
+            .expect("committed map");
+        cache.retain_part(&key, &committed);
+        drop(committed);
+        assert_eq!(
+            drops.load(Ordering::Acquire),
+            1,
+            "committed part stays retained"
+        );
+
+        // Next epoch reuses the retained part in Phase 1 (`retain = false`) and then aborts:
+        // pre-existing retention MUST survive.
+        let reused = cache
+            .get_or_resolve(
+                key.clone(),
+                false,
+                |_| Ok(()),
+                |retained| {
+                    Ok(ResolveOutcome::Reuse(Arc::clone(
+                        retained.expect("retained"),
+                    )))
+                },
+            )
+            .expect("reuse retained");
+        drop(reused);
+        cache.prune_key(&key);
+        assert_eq!(
+            drops.load(Ordering::Acquire),
+            1,
+            "aborting a reusing epoch must not evict pre-existing retention"
+        );
+
+        cache.evict_region(Some("dep"), "host kv 0");
+        assert_eq!(drops.load(Ordering::Acquire), 2);
     }
 }

@@ -449,7 +449,7 @@ fn update(background: &Background, server: &StorageServer) -> (Engine, EngineArg
     let mut reader = serving.clone();
     reader.epoch = READER;
     reader.engine = READER;
-    let reader = layout(&reader, &loaded(background, &reader)).unwrap();
+    let reader = layout(&reader, &loaded(background, &reader), None).unwrap();
 
     let engine = start_on_meta(background, server, &serving);
     open_admission(background, &engine);
@@ -609,13 +609,13 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
         reader.engine = READER;
         held(
             &server,
-            &layout(&reader, &loaded(background, &reader)).unwrap(),
+            &layout(&reader, &loaded(background, &reader), None).unwrap(),
             &engine,
         );
         let mut successor = launch.clone();
         successor.epoch = 2;
         let next_ranks = loaded(background, &successor);
-        let next_open = layout(&successor, &next_ranks).unwrap();
+        let next_open = layout(&successor, &next_ranks, None).unwrap();
         let next = StorageClient::connect_head(
             &server.socket,
             DEPLOYMENT,
@@ -1042,7 +1042,7 @@ fn a_meta_start_of_a_model_of_overwritten_contexts_lays_out_their_classes_alone(
         open_admission(background, &engine);
         let mut successor = launch.clone();
         successor.epoch = 2;
-        let next_open = layout(&successor, &loaded(background, &successor)).unwrap();
+        let next_open = layout(&successor, &loaded(background, &successor), None).unwrap();
         let next = StorageClient::connect_head(
             &server.socket,
             DEPLOYMENT,
@@ -1169,7 +1169,7 @@ fn shares_regions_is_none_without_device_kv_regions_and_reports_peer_segments_ot
 
         let mut args = launch();
         args.engine_config.device.device = proto::config::DeviceKind::Meta;
-        let text_open = layout(&args, &loaded(background, &args)).unwrap();
+        let text_open = layout(&args, &loaded(background, &args), None).unwrap();
         let kv = kv_regions(&text_open);
         assert!(!kv.is_empty());
 

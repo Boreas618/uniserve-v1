@@ -1000,7 +1000,13 @@ pub(crate) fn start(
             Some(predecessor) => epoch::open_transfers(&head, predecessor)?,
             None => None,
         };
-        let pairs = head.open(layout(launch, &ranks)?)?;
+        let host_room = head.host_storage().ok().map(|host| {
+            let pin_room = platform::host::available_pin_memory()
+                .ok()
+                .map_or(u64::MAX, |avail| avail.saturating_sub(host.reserve));
+            host.room().min(pin_room)
+        });
+        let pairs = head.open(layout(launch, &ranks, host_room)?)?;
         let (open, opened) = head
             .session()
             .context("the session with the buffer pool is not open")?;

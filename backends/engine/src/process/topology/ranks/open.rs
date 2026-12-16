@@ -994,13 +994,23 @@ pub(crate) fn bind(
 ) -> Result<Vec<Place>> {
     let place = matches!(placing, Placing::Here);
     let mut places = Vec::new();
-    // Each rank takes its parts of the host KV regions on a thread of its own, so parts of other
-    // indices or regions are mapped and registered at the same time. A part several ranks of the
-    // process copy with (ranks of one index in several groups, as every one-rank group of a
-    // data-parallel deployment copies with part 0) is mapped and registered once, by the first
-    // rank to reach it, and the others wait for that mapping and share it: the registration is
-    // portable, page-locked for every device's context of the process, where a mapping of each
-    // rank's own would register the part once per rank that shares it.
+    // Two-phase host-tier binding prevents a partial multi-rank admission from faulting and
+    // page-locking hundreds of GiB of host RAM when a sibling rank is refused:
+    //
+    // - Phase 1 (zero-fault atomic local admission): acquire every distinct local `(region, part)`
+    //   memfd from the Storage Server (`Request::HostPart`) and map its sparse address range with
+    //   `active_units = 0` and `retain = false` (ZERO pages faulted, ZERO `cuMemHostRegister_v2`
+    //   calls). If ANY local rank's part exceeds host memory admission, Phase 1 fails in <1 ms,
+    //   drops every uncommitted mapping without leaking `slot.retained`, and never perturbs a
+    //   co-resident live serving epoch.
+    // - Phase 2 (cancellable, sibling-aborting, headroom-guarded registration): only after EVERY
+    //   local part is admitted, register each distinct `(region, part)` in parallel while checking
+    //   `abort || cancel` and the Storage Server's configured `host_reserve` before every segment.
+    //   Any failure or cancellation flips `abort` so all sibling threads halt at the next 2 MiB
+    //   chunk / 32 MiB segment boundary, and uncommitted parts drop cleanly.
+    // - Commit: only after Phase 1 and Phase 2 succeed for all local parts, promote them into
+    //   `HostParts` cross-epoch retention and install each rank's `HostCache` under
+    //   `Mutex<KvStorage>` without holding that mutex across IPC or `cuMemHostRegister_v2`.
     let mut host_tasks = Vec::with_capacity(ranks.len());
     for rank in ranks.iter() {
         let task = (|| -> Result<Option<_>> {
@@ -1020,8 +1030,20 @@ pub(crate) fn bind(
                 .iter()
                 .map(|region| {
                     region.map(|index| {
-                        let held = &layout.regions[usize::from(index)];
-                        (held.name.clone(), held.part_bytes, held.units)
+                        let idx = usize::from(index);
+                        let held = &layout.regions[idx];
+                        // When reopening a pre-existing permanent host region whose authoritative
+                        // `BufferPool` limit exceeds this epoch's requested units (e.g. same-layout
+                        // succession after auto-sizing), register up to the authoritative limit so
+                        // every active unit the pool can hand out lies in a registered segment.
+                        let active = opened
+                            .limits
+                            .get(idx)
+                            .copied()
+                            .filter(|&limit| limit > 0)
+                            .unwrap_or(held.units)
+                            .max(held.units);
+                        (held.name.clone(), held.part_bytes, active)
                     })
                 })
                 .collect();
@@ -1037,63 +1059,197 @@ pub(crate) fn bind(
         })()?;
         host_tasks.push(task);
     }
-    let host_ctx = crate::process::control::host::EpochContext::current();
-    let host_registrations: Vec<Result<Vec<Place>>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = host_tasks
-            .into_iter()
-            .map(|task| {
-                let host_ctx = host_ctx.clone();
-                background.spawn_in(scope, move |background| -> Result<Vec<Place>> {
-                    let _ctx = host_ctx.enter();
-                    let Some((client, cache, device, host, part, names)) = task else {
-                        return Ok(Vec::new());
-                    };
-                    let name_refs: Vec<Option<crate::storage::pool::host::HostRegionConfig<'_>>> =
-                        names
-                            .iter()
-                            .map(|named| {
-                                named.as_ref().map(|(name, part_bytes, active_units)| {
-                                    crate::storage::pool::host::HostRegionConfig {
-                                        name: name.as_str(),
-                                        part_bytes: *part_bytes,
-                                        active_units: *active_units,
-                                    }
-                                })
-                            })
-                            .collect();
-                    let stream = Stream::with_transfer_priority(device)
-                        .with_context(|| format!("creating device {}'s copy stream", device.0))?;
-                    service::lock(&cache)
-                        .map_host_parts(background, (mapped, &client), (&name_refs, part), stream)
-                        .context("mapping the rank's parts of the host KV regions")?;
-                    let mut placed: Vec<Place> = Vec::new();
-                    for (name, _, _) in names.into_iter().flatten() {
-                        if !placed.iter().any(|held| held.region == name) {
-                            placed.push(Place {
-                                region: name,
-                                memory: host.clone(),
-                                part,
-                                runs: Vec::new(),
-                                layout: None,
-                            });
-                        }
+
+    let host_reserve = host_tasks
+        .iter()
+        .flatten()
+        .next()
+        .and_then(|(client, ..)| client.host_storage().ok())
+        .map_or(0, |host| host.reserve);
+
+    // Phase 1: acquire and sparse-map every distinct local `(deployment, region, part)` before
+    // faulting or registering a single page.
+    let mut distinct_parts: std::collections::BTreeMap<
+        (String, String, u32),
+        (Arc<crate::storage::pool::host_pages::HostPart>, u32),
+    > = std::collections::BTreeMap::new();
+    let mut phase1_ranks = Vec::with_capacity(host_tasks.len());
+    let phase1_result: Result<()> = (|| {
+        for task in host_tasks {
+            let Some((client, cache, device, host, part, names)) = task else {
+                phase1_ranks.push(None);
+                continue;
+            };
+            let deployment = client.deployment().to_owned();
+            let numa_node = crate::storage::pool::host_pages::numa_node(device);
+            let mut rank_parts: std::collections::BTreeMap<
+                String,
+                Arc<crate::storage::pool::host_pages::HostPart>,
+            > = std::collections::BTreeMap::new();
+            for (name, part_bytes, active_units) in names.iter().flatten() {
+                let key = (deployment.clone(), name.clone(), part);
+                let held = if let Some((existing, units)) = distinct_parts.get_mut(&key) {
+                    *units = (*units).max(*active_units);
+                    Arc::clone(existing)
+                } else {
+                    let mapped_part = mapped
+                        .map_unregistered(
+                            background,
+                            &client,
+                            device,
+                            (name.as_str(), part),
+                            *part_bytes,
+                            numa_node,
+                        )
+                        .context("admitting and mapping the rank's parts of the host KV regions")?;
+                    distinct_parts.insert(key, (Arc::clone(&mapped_part), *active_units));
+                    mapped_part
+                };
+                rank_parts.entry(name.clone()).or_insert(held);
+            }
+            phase1_ranks.push(Some((cache, device, host, part, names, rank_parts)));
+        }
+        Ok(())
+    })();
+
+    let prune_uncommitted = |distinct: std::collections::BTreeMap<
+        (String, String, u32),
+        (Arc<crate::storage::pool::host_pages::HostPart>, u32),
+    >| {
+        let keys: Vec<(String, String, u32)> = distinct.keys().cloned().collect();
+        drop(distinct);
+        for (deployment, region, part) in keys {
+            mapped.prune(Some(&deployment), &region, part);
+        }
+    };
+
+    if let Err(err) = phase1_result {
+        drop(phase1_ranks);
+        prune_uncommitted(distinct_parts);
+        return Err(err);
+    }
+
+    // Phase 2: register all distinct local parts in parallel with sibling abort + epoch cancel +
+    // per-segment host reserve enforcement.
+    if !distinct_parts.is_empty() {
+        let host_ctx = crate::process::control::host::EpochContext::current();
+        let epoch_cancel = crate::process::control::host::current_cancel();
+        let sibling_abort = AtomicBool::new(false);
+        let reg_results: Vec<std::result::Result<(), crate::error::Error>> =
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = distinct_parts
+                    .values()
+                    .map(|(held, active_units)| {
+                        let host_ctx = host_ctx.clone();
+                        let epoch_cancel = epoch_cancel.clone();
+                        let held = Arc::clone(held);
+                        let active_units = *active_units;
+                        let sibling_abort = &sibling_abort;
+                        background.spawn_in(scope, move |background| {
+                            let _ctx = host_ctx.enter();
+                            let should_abort = || {
+                                sibling_abort.load(Ordering::Acquire)
+                                    || epoch_cancel.as_deref().is_some_and(|c| c.is_cancelled())
+                            };
+                            let result = held.ensure_registered_units_guarded(
+                                background,
+                                active_units,
+                                host_reserve,
+                                &should_abort,
+                            );
+                            if result.is_err() {
+                                sibling_abort.store(true, Ordering::Release);
+                            }
+                            result
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().unwrap_or_else(|_| {
+                            Err(crate::error::Error::State(
+                                "host KV registration thread panicked",
+                            ))
+                        })
+                    })
+                    .collect()
+            });
+
+        // Prefer the first non-Cancelled primary error over secondary sibling cancellations.
+        let mut primary_err: Option<crate::error::Error> = None;
+        let mut cancel_err: Option<crate::error::Error> = None;
+        for res in reg_results {
+            if let Err(err) = res {
+                if matches!(
+                    err,
+                    crate::error::Error::Cuda(platform::Error::Cancelled(_))
+                ) {
+                    if cancel_err.is_none() {
+                        cancel_err = Some(err);
                     }
-                    Ok(placed)
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("host KV registration thread panicked"))?
-            })
-            .collect()
-    });
-    let mut host_places: Vec<Vec<Place>> = Vec::with_capacity(host_registrations.len());
-    for mapped in host_registrations {
-        host_places.push(mapped?);
+                } else if primary_err.is_none() {
+                    primary_err = Some(err);
+                }
+            }
+        }
+        if let Some(err) = primary_err.or(cancel_err) {
+            drop(phase1_ranks);
+            prune_uncommitted(distinct_parts);
+            return Err(anyhow::Error::from(err)
+                .context("registering the rank's parts of the host KV regions"));
+        }
+    }
+
+    // Commit: promote all admitted & registered parts into cross-epoch retention and install
+    // each rank's `HostCache`.
+    let mut host_places: Vec<Vec<Place>> = Vec::with_capacity(phase1_ranks.len());
+    let mut installed_caches: Vec<
+        Option<(Arc<Mutex<KvStorage>>, crate::storage::pool::host::HostCache)>,
+    > = Vec::with_capacity(phase1_ranks.len());
+    let stream_result: Result<()> = (|| {
+        for entry in phase1_ranks {
+            let Some((cache, device, host, part, names, rank_parts)) = entry else {
+                installed_caches.push(None);
+                host_places.push(Vec::new());
+                continue;
+            };
+            let stream = Stream::with_transfer_priority(device)
+                .with_context(|| format!("creating device {}'s copy stream", device.0))?;
+            let class_names: Vec<Option<String>> = names
+                .iter()
+                .map(|named| named.as_ref().map(|(name, _, _)| name.clone()))
+                .collect();
+            let host_cache =
+                crate::storage::pool::host::HostCache::from_parts(rank_parts, class_names, stream);
+            installed_caches.push(Some((cache, host_cache)));
+            let mut placed: Vec<Place> = Vec::new();
+            for (name, _, _) in names.into_iter().flatten() {
+                if !placed.iter().any(|held| held.region == name) {
+                    placed.push(Place {
+                        region: name,
+                        memory: host.clone(),
+                        part,
+                        runs: Vec::new(),
+                        layout: None,
+                    });
+                }
+            }
+            host_places.push(placed);
+        }
+        Ok(())
+    })();
+    if let Err(err) = stream_result {
+        drop(installed_caches);
+        prune_uncommitted(distinct_parts);
+        return Err(err);
+    }
+
+    for ((deployment, region, part), (held, _)) in &distinct_parts {
+        mapped.retain(Some(deployment), region, *part, held);
+    }
+    for (cache, host_cache) in installed_caches.into_iter().flatten() {
+        service::lock(&cache).install_host_cache(host_cache);
     }
 
     for (rank, mapped_host) in ranks.iter_mut().zip(host_places) {

@@ -695,6 +695,15 @@ impl StorageClient {
         Ok((self.of_deployment(gpu, usage.quotas), usage.host))
     }
 
+    /// What the host admits of new host storage (available memory, configured reserve, unallocated
+    /// promises, and unnamed reclaimable bytes), without querying any GPU quota.
+    pub(crate) fn host_storage(&self) -> Result<HostStorage> {
+        let usage = self
+            .usage_raw(Vec::new())
+            .map_err(|error| storage_error("reading host storage headroom", error))?;
+        Ok(usage.host)
+    }
+
     /// The bytes the ledger counts on the GPU of `device`: every reservation of every quota of
     /// the GPU, each deployment's and the Transfer Server's, whichever epoch holds it.
     pub(crate) fn gpu_ledger(&self, device: DeviceId) -> Result<u64> {

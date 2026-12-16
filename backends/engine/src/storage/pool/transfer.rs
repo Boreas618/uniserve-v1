@@ -4,20 +4,18 @@
 use std::sync::{Arc, Mutex};
 
 use platform::{
-    Background, CopyBatch, CudaEvent, Event, EventFlags, Lease, Pending, Pitched, PitchedBatch,
-    SmCopyBatch, Stream,
+    CopyBatch, CudaEvent, Event, EventFlags, Lease, Pending, Pitched, PitchedBatch, SmCopyBatch,
+    Stream,
 };
 use service::lock;
 use storage::runtime::Page;
 
-use super::host::{HostCache, HostRegionConfig};
-use super::host_pages::HostParts;
+use super::host::HostCache;
 use super::layout;
 use super::per_page::push_matching_moves;
 use super::{BlockCopy, KvStorage};
 use crate::error::{Error, Result};
 use crate::profiling::copies::{CopyTiming, TimedCopy};
-use crate::storage::client::StorageClient;
 
 impl KvStorage {
     /// Copies each page of `moves` to its new place, `(from, to)` across the arena's sub-region(s),
@@ -206,37 +204,13 @@ impl KvStorage {
         Ok(())
     }
 
-    /// Takes the rank's part `part` of each class's host region (`regions`, by class: the
-    /// region's name and the bytes of the rank's part of a unit, `None` for a class with no host
-    /// copy) from the process's mappings `mapped`, which map a part through `client` when no
-    /// rank of the process mapped it before; the copies run on `stream`.
-    ///
-    /// # Errors
-    ///
-    /// An arena that holds no device, the server's refusal of a part, or a part the process
-    /// mapped with other bytes of a unit.
-    pub(crate) fn map_host_parts(
-        &mut self,
-        background: &Background,
-        (mapped, client): (&HostParts, &StorageClient),
-        (regions, part): (&[Option<HostRegionConfig<'_>>], u32),
-        stream: Stream,
-    ) -> Result<()> {
-        let device = self.arena.device_id().ok_or(Error::State(
-            "the arena holds no device to copy host pages with",
-        ))?;
-        let mut host = HostCache::map(
-            background,
-            (mapped, client),
-            device,
-            (regions, part),
-            stream,
-        )?;
+    /// Installs a pre-admitted and CUDA-registered [`HostCache`] onto this rank's arena without
+    /// running Storage Server RPCs or `cuMemHostRegister_v2` under `Mutex<KvStorage>`.
+    pub(crate) fn install_host_cache(&mut self, mut host: HostCache) {
         if let Some(stated) = &self.regions {
             host.numbered(&stated.host);
         }
         self.host = Some(host);
-        Ok(())
     }
 
     /// Issues `copies`, each from a page to a page, between the arena's region and the host tier

@@ -1474,6 +1474,42 @@ fn a_host_region_is_admitted_part_by_part_as_its_ranks_take_them() {
     }
 }
 
+/// A brand-new host region whose `Request::HostPart` admission fails is retired and purged when
+/// its failed session closes, rather than lingering in `unnamed_host_regions` with orphaned
+/// partial parts and unallocated promises.
+#[test]
+fn a_failed_host_part_admission_purges_uncommitted_region_on_session_close() {
+    let server = Running::reserving(u64::MAX);
+    let claim = head(&server.socket)
+        .claim(Claimant::Head, 0, vec![scope("prefill", 0)], Vec::new())
+        .unwrap();
+
+    {
+        let mut engine = engine_head(&server.socket, 0, claim);
+        engine.open_pool(layout(0)).unwrap();
+        let mut part = rank(&server.socket, "prefill", 0, claim);
+        let refused = part.host_part("host".into(), 0, 16, None);
+        assert!(
+            matches!(
+                refused,
+                Err(::storage::Error::Server {
+                    kind: ErrorKind::Resource,
+                    ..
+                })
+            ),
+            "expected Resource refusal for host part under full reserve, got {refused:?}"
+        );
+        engine.close_pool().unwrap();
+    }
+
+    // Closing the failed session immediately purged `"host"` rather than parking it in
+    // `unnamed_host_regions`.
+    let mut operator = head(&server.socket);
+    let usage = operator.usage(Vec::new()).unwrap();
+    assert_eq!(usage.host.unnamed, 0);
+    assert_eq!(usage.host.unallocated, 0);
+}
+
 /// The host storage a server reports counts what a host region no session names returns as it
 /// retires: once the only session that named the region closes, a connection of the version that
 /// states it is told the bytes the region's part promises, and one of an older version is told

@@ -109,7 +109,11 @@ pub(super) fn short(digest: &[u8; 32]) -> String {
 /// # Errors
 ///
 /// No rank, or as the layout of the ranks' kind refuses.
-pub(crate) fn layout(launch: &EngineArgs, ranks: &[LoadedRank]) -> Result<Open> {
+pub(crate) fn layout(
+    launch: &EngineArgs,
+    ranks: &[LoadedRank],
+    host_room: Option<u64>,
+) -> Result<Open> {
     let first = ranks.first().context("this process loaded no rank")?;
     let Loaded::Text(text) = &first.loaded;
     let cache = Arc::clone(service::lock(&text.cache).layout());
@@ -130,6 +134,7 @@ pub(crate) fn layout(launch: &EngineArgs, ranks: &[LoadedRank]) -> Result<Open> 
         (&cache, text.units, text.unit),
         tensor,
         (slots, slot_bytes),
+        host_room,
     )
 }
 
@@ -176,6 +181,7 @@ pub fn text_layout(
     (cache, units, unit): (&CacheLayout, u32, u64),
     tensor: u32,
     (slots, slot_bytes): (u32, u64),
+    host_room: Option<u64>,
 ) -> Result<Open> {
     let config = &launch.engine_config;
     let groups = &config.parallel.worker_groups;
@@ -192,7 +198,15 @@ pub fn text_layout(
     let kv = &config.kv_cache;
     let host_regions: Vec<Option<u8>> = if kv.host_tier && kv.prefix_caching {
         let arenas = schedulers.len() as u64;
-        let sized = host_blocks(cache, u64::from(units) * unit, tensor, arenas, kv);
+        let parts_per_host = max_parts_per_host(groups, tensor);
+        let sized = host_blocks(
+            cache,
+            u64::from(units) * unit,
+            (tensor, parts_per_host),
+            arenas,
+            kv,
+            host_room,
+        );
         let mut stated = Vec::with_capacity(sized.len());
         for (class, blocks) in sized.into_iter().enumerate() {
             stated.push(Some(region_index(&regions)?));
@@ -361,10 +375,31 @@ pub fn text_layout(
     })
 }
 
+/// Maximum number of distinct host-region part indices held on any single host across all worker
+/// groups (`<= tensor`). On a single-host TP4 deployment every host holds all 4 parts (`4`); on a
+/// 2-host TP8 deployment each host holds 4 of the 8 parts (`4`).
+fn max_parts_per_host(groups: &[proto::config::WorkerGroupConfig], tensor: u64) -> u64 {
+    let mut by_host: std::collections::BTreeMap<&str, std::collections::BTreeSet<usize>> =
+        std::collections::BTreeMap::new();
+    for group in groups {
+        for (part, member) in member_order(group).into_iter().enumerate() {
+            if let Some(rank) = group.ranks.get(member) {
+                by_host.entry(rank.host.as_str()).or_default().insert(part);
+            }
+        }
+    }
+    by_host
+        .values()
+        .map(|parts| parts.len() as u64)
+        .max()
+        .unwrap_or(tensor)
+        .clamp(1, tensor.max(1))
+}
+
 /// The units of each class's host region for a cache laid out as `cache`, whose arena takes
-/// `arena_bytes` on one rank, split over `tensor` ranks, served by `arenas` schedulers each of an
-/// arena of its own, by the deployment's `kv` options. A unit holds a block's host copy on one
-/// rank (`Class::host_bytes`).
+/// `arena_bytes` on one rank, split over `tensor` ranks (at most `parts_per_host` parts on any
+/// single host), served by `arenas` schedulers each of an arena of its own, by the deployment's
+/// `kv` options. A unit holds a block's host copy on one rank (`Class::host_bytes`).
 ///
 /// The tier holds cached prefixes, and a prefix is a hit only as deep as every class holds its
 /// blocks of it, so the tier is split by what a prefix takes of each class. Over a period of
@@ -379,27 +414,30 @@ pub fn text_layout(
 /// have room for every checkpoint those prefixes can store, which never limits how deep a prefix
 /// hits:
 ///
-/// - `host_gib` states the tier's bytes on the host: the periods they hold, a period taking every
-///   class's blocks of it on every rank of a group;
-/// - otherwise `host_ratio` times the periods of every scheduler's arena, which holds every
-///   class's blocks on one rank.
+/// - When `host_gib` is explicitly stated, it states the tier's exact bytes on the host: the
+///   periods they hold, a period taking every class's blocks of it on every rank of a group. The
+///   explicit size is never silently shrunk; the host's Storage Server admits or refuses the
+///   region's parts against live available host memory less its reserve.
+/// - When `host_gib` is omitted (automatic sizing via `host_ratio`), the desired size is
+///   `host_ratio` times the periods of every scheduler's arena, bounded by the host's live
+///   available memory room `host_room / 2` across `parts_per_host` (the structural two-epoch
+///   succession coexistence invariant: predecessor and successor host tiers fit simultaneously
+///   inside live available memory minus `host_reserve` without triggering direct-reclaim stalls
+///   or OOM).
 ///
 /// The checkpoint interval is the epoch's as it starts: a later change of it, which takes effect
 /// at a step, keeps the regions the epoch opened. The checkpoint a request keeps where its prompt
 /// ends, when that position is no multiple of the interval, is one per prefix rather than per
 /// period, and takes the place of another block of its class as the tier evicts.
 ///
-/// Every class takes at least one block. The size is kept as the options state it: the host's
-/// Storage Server admits each part of a region whole as a rank takes it, against the host memory
-/// it measures available then less its reserve, and refuses a part that does not fit with the
-/// bytes it lacks, so an epoch whose host tier the host cannot hold fails to open instead of
-/// serving with a smaller tier than its deployment states.
+/// Every class takes at least one block.
 fn host_blocks(
     cache: &CacheLayout,
     arena_bytes: u64,
-    tensor: u64,
+    (tensor, parts_per_host): (u64, u64),
     arenas: u64,
     kv: &KvCacheConfig,
+    host_room: Option<u64>,
 ) -> Vec<u32> {
     let blocks = period_blocks(cache, kv.checkpoint_interval.get());
     // Each class: its blocks of a period and the bytes one host copy takes on one rank.
@@ -416,6 +454,40 @@ fn host_blocks(
         .sum::<u128>()
         .max(1);
 
+    // When `host_gib` is omitted, cap the ratio-derived period count by `host_room / 2` per host
+    // (the structural two-epoch coexistence ceiling: predecessor + successor host tiers fit
+    // simultaneously in `host_room` without driving the node into reclaim stalls or OOM).
+    let auto_period_cap: Option<u128> = if kv.host_gib.is_none() {
+        host_room.map(|room| {
+            let per_host_budget = u128::from(room / 2);
+            let bytes_per_period_on_host =
+                period_bytes.saturating_mul(u128::from(parts_per_host.max(1)));
+            per_host_budget / bytes_per_period_on_host.max(1)
+        })
+    } else {
+        None
+    };
+    let desired_auto_periods =
+        arena_bytes as f64 * arenas as f64 / period_bytes as f64 * kv.host_ratio;
+    if let Some(cap) = auto_period_cap
+        && (desired_auto_periods as u128) > cap
+    {
+        let desired_bytes = (desired_auto_periods as u128)
+            .saturating_mul(period_bytes)
+            .saturating_mul(u128::from(parts_per_host.max(1)));
+        let capped_bytes = cap
+            .saturating_mul(period_bytes)
+            .saturating_mul(u128::from(parts_per_host.max(1)));
+        tracing::info!(
+            host_ratio = kv.host_ratio,
+            host_room_bytes = host_room.unwrap_or(0),
+            parts_per_host,
+            desired_host_bytes = desired_bytes,
+            capped_host_bytes = capped_bytes,
+            "clamped auto-sized host KV tier to half of live host memory room for two-epoch coexistence"
+        );
+    }
+
     copied
         .iter()
         .map(|&(blocks, _)| {
@@ -425,9 +497,11 @@ fn host_blocks(
                     tier * u128::from(blocks) / (period_bytes * u128::from(tensor))
                 }
                 None => {
-                    let periods = arena_bytes as f64 * arenas as f64 / period_bytes as f64
-                        * kv.host_ratio;
-                    (periods * blocks as f64) as u128
+                    let uncapped = (desired_auto_periods * blocks as f64) as u128;
+                    match auto_period_cap {
+                        Some(cap) => uncapped.min(cap.saturating_mul(u128::from(blocks))),
+                        None => uncapped,
+                    }
                 }
             };
             u32::try_from(units.max(1)).unwrap_or(u32::MAX)

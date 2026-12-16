@@ -71,7 +71,7 @@ fn rank_cache_of(kv_heads: usize, tensor: usize, stored: DType) -> CacheLayout {
 /// The layout of the session of `launch`'s groups of `tensor` ranks, each rank laying its cache
 /// out as `cache`.
 fn session(launch: &EngineArgs, cache: &CacheLayout, tensor: u32) -> Open {
-    text_layout(launch, (cache, UNITS, UNIT), tensor, (4, 1 << 20)).unwrap()
+    text_layout(launch, (cache, UNITS, UNIT), tensor, (4, 1 << 20), None).unwrap()
 }
 
 /// The bytes one block of each class of `cache` takes on one rank: its pages, back to back.
@@ -402,7 +402,7 @@ fn overwritten_only_media_layout_omits_dual_ro_region_under_write_protection_alw
         }]],
     );
     let media_cache = CacheLayout::new(&[video, audio], 1, DType::F32).unwrap();
-    let media_open = text_layout(&launch, (&media_cache, 20, UNIT), 2, (1, 0)).unwrap();
+    let media_open = text_layout(&launch, (&media_cache, 20, UNIT), 2, (1, 0), None).unwrap();
 
     // Every overwritten class maps to a single writable KV region (no unused `ro` region).
     assert!(
@@ -418,9 +418,49 @@ fn overwritten_only_media_layout_omits_dual_ro_region_under_write_protection_alw
 
     // Hybrid (appended + overwritten) layouts still retain `[kv_rw, kv_ro]` under Always.
     let hybrid_cache = rank_cache(2, DType::BF16);
-    let hybrid_open = text_layout(&launch, (&hybrid_cache, UNITS, UNIT), 2, (4, 1 << 20)).unwrap();
+    let hybrid_open =
+        text_layout(&launch, (&hybrid_cache, UNITS, UNIT), 2, (4, 1 << 20), None).unwrap();
     assert_eq!(hybrid_open.groups[0].regions[0].len(), 2);
     assert_eq!(hybrid_open.groups[0].regions[1].len(), 2);
     let kv_ro = usize::from(hybrid_open.groups[0].regions[0][1]);
     assert!(hybrid_open.regions[kv_ro].name.ends_with(" ro"));
+}
+
+/// When `host_gib` is omitted (`host_ratio` auto-sizing), `text_layout` caps the host tier to
+/// `host_room / 2` across `parts_per_host` (two-epoch coexistence invariant) so default
+/// `host_ratio = 2.0` never requests more host RAM than the node can hold; an explicit `host_gib`
+/// is kept verbatim and left to Storage Server admission.
+#[test]
+fn auto_host_ratio_clamps_to_half_of_live_host_room_while_explicit_host_gib_stays_exact() {
+    let cache = rank_cache(2, DType::BF16);
+    let [attention, state] = block_bytes(&cache)[..] else {
+        panic!("expected two classes");
+    };
+    let period_bytes = attention + state;
+    // TP2 single-host layout: 2 parts on this host.
+    let mut launch = layout_launch(2, 2);
+    launch.engine_config.kv_cache.host_gib = None;
+    launch.engine_config.kv_cache.host_ratio = 2.0;
+
+    // Supply a tight `host_room` equal to `2 * 10 * (period_bytes * 2)` so `host_room / 2` holds
+    // exactly 10 periods across both local parts (far below the uncapped ratio count).
+    let room = 2 * 10 * period_bytes * 2;
+    let clamped = text_layout(&launch, (&cache, UNITS, UNIT), 2, (4, 1 << 20), Some(room)).unwrap();
+    let clamped_units: Vec<u32> = host_regions(&clamped, 2)
+        .iter()
+        .map(|region| region.units)
+        .collect();
+    assert_eq!(clamped_units, vec![10, 10]);
+
+    // Explicit `host_gib = 1` ignores `room` and keeps the operator's exact size (left to
+    // Storage Server admission to accept or refuse cleanly).
+    launch.engine_config.kv_cache.host_gib = Some(std::num::NonZeroU64::MIN);
+    let explicit =
+        text_layout(&launch, (&cache, UNITS, UNIT), 2, (4, 1 << 20), Some(room)).unwrap();
+    let explicit_units: Vec<u32> = host_regions(&explicit, 2)
+        .iter()
+        .map(|region| region.units)
+        .collect();
+    let expected_explicit = ((1u64 << 30) / (period_bytes * 2)) as u32;
+    assert_eq!(explicit_units, vec![expected_explicit, expected_explicit]);
 }

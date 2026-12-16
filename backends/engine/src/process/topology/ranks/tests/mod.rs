@@ -92,7 +92,7 @@ pub(crate) fn loaded(background: &Background, launch: &EngineArgs) -> Vec<Loaded
 
 /// The layout of the session of `ranks`, `launch`'s ranks of one group of one rank.
 fn stated(launch: &EngineArgs, ranks: &[LoadedRank]) -> storage::runtime::Open {
-    layout(launch, ranks).unwrap()
+    layout(launch, ranks, None).unwrap()
 }
 
 /// The head of the engine of launch `generation` of `epoch` at `server`, under the deployment's

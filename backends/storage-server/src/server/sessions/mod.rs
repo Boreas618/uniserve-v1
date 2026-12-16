@@ -320,6 +320,17 @@ pub(in crate::server) struct HostRegionRecord {
     /// whole range.
     #[serde(default)]
     active: Option<u32>,
+    /// Epoch that newly created this host region before it was committed (`Request::Publish`) or
+    /// named by another epoch. Cleared once committed or shared; if that epoch rolls back or fails
+    /// host-part admission before any other session names it, the region is retired and released
+    /// immediately instead of lingering in `unnamed_host_regions` and poisoning the region name's
+    /// unit limit.
+    #[serde(default)]
+    pub(in crate::server) created_by_epoch: Option<u64>,
+    /// Set in memory when `Request::HostPart` admission fails on a newly created uncommitted
+    /// region so closing the failed session purges the half-admitted region immediately.
+    #[serde(skip)]
+    pub(in crate::server) admission_failed: bool,
 }
 
 impl HostRegionRecord {
@@ -787,9 +798,19 @@ impl Sessions {
     /// The head published `epochs` of `deployment`: their updates are committed synchronously on
     /// the buffer-pool thread before `Request::Publish` replies, so every block they committed on
     /// trial is atomically visible to every epoch when the publish returns.
-    pub(super) fn commit_updates(&self, deployment: &str, epochs: Vec<u64>) {
+    pub(super) fn commit_updates(&mut self, deployment: &str, epochs: Vec<u64>) {
         if epochs.is_empty() {
             return;
+        }
+        for ((dep, _), record) in &mut self.persistent.host_regions {
+            if dep == deployment
+                && record
+                    .created_by_epoch
+                    .is_some_and(|created| epochs.contains(&created))
+            {
+                record.created_by_epoch = None;
+                record.admission_failed = false;
+            }
         }
         let named = deployment.to_owned();
         if let Err(error) = self
@@ -802,8 +823,9 @@ impl Sessions {
 
     /// The head retired `epoch` of `deployment` on trial: its update is
     /// rolled back, and what it made in the buffer pool is evicted once its
-    /// last session is closed.
-    pub(super) fn roll_back(&mut self, deployment: &str, epoch: u64) {
+    /// last session is closed. Returns any host-region parts of unnamed regions
+    /// newly created by `epoch` that were immediately retired and released.
+    pub(super) fn roll_back(&mut self, deployment: &str, epoch: u64) -> Vec<(StorageId, u64)> {
         let session = (deployment.to_owned(), epoch);
         let held = self
             .persistent
@@ -812,11 +834,92 @@ impl Sessions {
             .any(|(of, at, _)| of == deployment && *at == epoch);
         if held {
             self.persistent.rolled.insert(session);
-            return;
+            return Vec::new();
         }
         let named = deployment.to_owned();
         self.thread
             .send(move |pools| pools.roll_back(&named, epoch));
+        self.purge_failed_unnamed_regions(deployment, Some(epoch))
+    }
+
+    /// Marks a newly created, uncommitted host region as having failed `Request::HostPart` host
+    /// memory admission so closing its session retires and releases its partial parts immediately
+    /// instead of parking an oversized limit in `unnamed_host_regions`.
+    pub(super) fn mark_host_admission_failed(&mut self, deployment: &str, region: &str) {
+        if let Some(record) = self
+            .persistent
+            .host_regions
+            .get_mut(&(deployment.to_owned(), region.to_owned()))
+            && record.created_by_epoch.is_some()
+        {
+            record.admission_failed = true;
+        }
+    }
+
+    /// Retires and releases unnamed host regions of `deployment` that either failed admission
+    /// while uncommitted or were newly created by `rolled_epoch` (a rolled-back candidate epoch),
+    /// returning their `(StorageId, pool_id)` pairs for asynchronous `memfd` release.
+    fn purge_failed_unnamed_regions(
+        &mut self,
+        deployment: &str,
+        rolled_epoch: Option<u64>,
+    ) -> Vec<(StorageId, u64)> {
+        let candidates: Vec<String> = self
+            .persistent
+            .host_regions
+            .iter()
+            .filter_map(|((dep, region), record)| {
+                if dep != deployment || record.retiring {
+                    return None;
+                }
+                let failed = record.admission_failed
+                    || (rolled_epoch.is_some() && record.created_by_epoch == rolled_epoch);
+                if !failed {
+                    return None;
+                }
+                let still_named = self.persistent.engines.iter().any(|((of, ..), session)| {
+                    of == deployment && session.host_regions.contains(region)
+                });
+                (!still_named).then(|| region.clone())
+            })
+            .collect();
+
+        let mut released = Vec::new();
+        for region in candidates {
+            let key = (deployment.to_owned(), region.clone());
+            self.persistent
+                .unnamed_host_regions
+                .retain(|held| *held != key);
+            let (named, name) = (deployment.to_owned(), region.clone());
+            match self
+                .thread
+                .call(move |pools| pools.retire_region(&named, &name))
+            {
+                Ok(true) => {
+                    tracing::info!(
+                        deployment,
+                        region,
+                        ?rolled_epoch,
+                        "retiring and releasing failed/uncommitted host region immediately"
+                    );
+                    released.extend(self.release_region(deployment, &region));
+                }
+                Ok(false) => {
+                    if let Some(record) = self.persistent.host_regions.get_mut(&key) {
+                        record.retiring = true;
+                    }
+                }
+                Err(error) => {
+                    tracing::error!(
+                        deployment,
+                        region,
+                        %error,
+                        "the buffer pools' thread did not retire a failed host region"
+                    );
+                }
+            }
+        }
+        released
     }
 
     /// Transfers to epoch `to` of `deployment` every lend of epoch `from` that lies in host memory
@@ -1430,6 +1533,8 @@ impl Sessions {
                     parts: BTreeMap::new(),
                     reservations: BTreeMap::new(),
                     active: None,
+                    created_by_epoch: Some(epoch),
+                    admission_failed: false,
                 },
             );
         }
@@ -1458,6 +1563,13 @@ impl Sessions {
                 .get_mut(&(deployment.to_owned(), region_name.clone()))
             {
                 record.retiring = false;
+                if record
+                    .created_by_epoch
+                    .is_some_and(|created| created != epoch)
+                {
+                    record.created_by_epoch = None;
+                    record.admission_failed = false;
+                }
             }
         }
         self.persistent.engines.insert(
@@ -1818,6 +1930,8 @@ impl Sessions {
                 parts: BTreeMap::new(),
                 reservations: BTreeMap::new(),
                 active: None,
+                created_by_epoch: None,
+                admission_failed: false,
             }),
         };
         record.active = Some(units);
@@ -2054,9 +2168,9 @@ impl Sessions {
     /// processes: the server's ledger closed it, at its opener's [`Request::Close`] or once the
     /// processes of an engine whose opener's connection closed are out, so no worker of the
     /// engine still writes its blocks. Returns once the pool closed it.
-    pub(super) fn close_engine(&mut self, engine: &Engine) -> bool {
+    pub(super) fn close_engine(&mut self, engine: &Engine) -> Vec<(StorageId, u64)> {
         let Some(session) = self.persistent.engines.remove(engine) else {
-            return false;
+            return Vec::new();
         };
         let pool = session.pool;
         // The host regions the session named that no other session names become unnamed, after
@@ -2111,7 +2225,7 @@ impl Sessions {
         if let Err(error) = closed {
             tracing::error!(%error, "the buffer pools' thread did not close a session");
         }
-        true
+        self.purge_failed_unnamed_regions(&engine.0, rolled.then_some(engine.1))
     }
 
     /// See [`Request::Place`], after verifying the worker holds a current claim.

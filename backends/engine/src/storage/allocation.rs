@@ -527,14 +527,19 @@ impl<R> HostSegmentTable<R> {
     /// mutex. When another thread already holds `slot.init`, waits for it without running a
     /// concurrent `madvise` against its in-flight `cuMemHostRegister_v2`, falling back to
     /// prefault-and-register only if the prior holder failed to publish a registration.
+    ///
+    /// Checks `should_abort()` before prefaulting and again before entering `register`, and
+    /// propagates any `prefault` error (`ENOMEM` / host-headroom exhaustion / cancellation)
+    /// immediately without calling `register`.
     fn ensure_segment_with_prefault<P, F>(
         &self,
         idx: usize,
+        should_abort: &dyn Fn() -> bool,
         mut prefault: P,
         mut register: F,
     ) -> Result<&R>
     where
-        P: FnMut(usize, usize),
+        P: FnMut(usize, usize) -> Result<()>,
         F: FnMut(usize, usize) -> Result<R>,
     {
         let slot = self.slots.get(idx).ok_or_else(|| {
@@ -552,17 +557,20 @@ impl<R> HostSegmentTable<R> {
             if let Some(reg) = slot.reg.get() {
                 return Ok(reg);
             }
+            if should_abort() {
+                return Err(platform::Error::Cancelled("host region registration").into());
+            }
             // Probe `slot.init` without blocking: if another thread already holds it, that
             // thread already prefaulted the range and is registering it, so wait for its
             // publication instead of issuing a redundant concurrent `madvise`.
             match slot.init.try_lock() {
                 Ok(probe) => {
                     drop(probe);
-                    prefault(start, len);
+                    prefault(start, len)?;
                 }
                 Err(std::sync::TryLockError::Poisoned(poison)) => {
                     drop(poison.into_inner());
-                    prefault(start, len);
+                    prefault(start, len)?;
                 }
                 Err(std::sync::TryLockError::WouldBlock) => {
                     let _guard = lock(&slot.init);
@@ -574,9 +582,15 @@ impl<R> HostSegmentTable<R> {
                     continue;
                 }
             }
+            if should_abort() {
+                return Err(platform::Error::Cancelled("host region registration").into());
+            }
             let _guard = lock(&slot.init);
             if let Some(reg) = slot.reg.get() {
                 return Ok(reg);
+            }
+            if should_abort() {
+                return Err(platform::Error::Cancelled("host region registration").into());
             }
             let reg = register(start, len)?;
             let _ = slot.reg.set(reg);
@@ -591,7 +605,7 @@ impl<R> HostSegmentTable<R> {
     where
         F: FnMut(usize, usize) -> Result<R>,
     {
-        self.ensure_units_with_prefault(active_units, |_, _| {}, register)
+        self.ensure_units_with_prefault(active_units, &|| false, |_, _| Ok(()), register)
     }
 
     /// Ensures every segment covering `0..active_units` is registered.
@@ -599,14 +613,17 @@ impl<R> HostSegmentTable<R> {
     /// Pass 1 skips any unregistered segment whose `slot.init` is currently held by a sibling
     /// thread so concurrent ranks prefault and register distinct segments in parallel rather than
     /// stampeding onto segment 0's mutex in lockstep; Pass 2 awaits any deferred segments.
+    /// Both passes check `should_abort()` before every segment so sibling failures or epoch
+    /// cancellation halt within one segment instead of pinning hundreds of GiB.
     fn ensure_units_with_prefault<P, F>(
         &self,
         active_units: u32,
+        should_abort: &dyn Fn() -> bool,
         mut prefault: P,
         mut register: F,
     ) -> Result<()>
     where
-        P: FnMut(usize, usize),
+        P: FnMut(usize, usize) -> Result<()>,
         F: FnMut(usize, usize) -> Result<R>,
     {
         let target = active_units.min(self.limit_units);
@@ -619,6 +636,9 @@ impl<R> HostSegmentTable<R> {
             if slot.reg.get().is_some() {
                 continue;
             }
+            if should_abort() {
+                return Err(platform::Error::Cancelled("host region registration").into());
+            }
             if matches!(
                 slot.init.try_lock(),
                 Err(std::sync::TryLockError::WouldBlock)
@@ -626,10 +646,15 @@ impl<R> HostSegmentTable<R> {
                 deferred.push(idx);
                 continue;
             }
-            let _ = self.ensure_segment_with_prefault(idx, &mut prefault, &mut register)?;
+            let _ =
+                self.ensure_segment_with_prefault(idx, should_abort, &mut prefault, &mut register)?;
         }
         for idx in deferred {
-            let _ = self.ensure_segment_with_prefault(idx, &mut prefault, &mut register)?;
+            if should_abort() {
+                return Err(platform::Error::Cancelled("host region registration").into());
+            }
+            let _ =
+                self.ensure_segment_with_prefault(idx, should_abort, &mut prefault, &mut register)?;
         }
         Ok(())
     }
@@ -826,7 +851,19 @@ impl HostMapping {
     /// Ensures every fixed-stride segment covering `0..active_units` is registered with CUDA.
     /// Already-registered segments are skipped in O(1); newly active segments register one by one,
     /// releasing `driver_gate` between segments.
-    fn ensure_registered_units(&self, background: &Background, active_units: u32) -> Result<()> {
+    ///
+    /// Before prefaulting each newly active segment of `len` bytes:
+    /// - checks `should_abort()` (propagated into every 2 MiB `madvise` chunk as well);
+    /// - when `min_available_bytes > 0`, verifies [`platform::host::available_pin_memory`] still
+    ///   exceeds `len + min_available_bytes` so a host-tier registration never drives the host
+    ///   below the Storage Server's configured `host_reserve` into direct-reclaim stalls or OOM.
+    fn ensure_registered_units_guarded(
+        &self,
+        background: &Background,
+        active_units: u32,
+        min_available_bytes: u64,
+        should_abort: &dyn Fn() -> bool,
+    ) -> Result<()> {
         let HostRegistrations::Segmented {
             device,
             read_only,
@@ -841,7 +878,24 @@ impl HostMapping {
             .filter(|&g| g > 0);
         table.ensure_units_with_prefault(
             active_units,
+            should_abort,
             |offset, len| {
+                if min_available_bytes > 0 {
+                    let available = platform::host::available_pin_memory().map_err(|err| {
+                        platform::Error::HostMemory(format!(
+                            "reading available host memory before registering {len} bytes: {err}"
+                        ))
+                    })?;
+                    let required = (len as u64).saturating_add(min_available_bytes);
+                    if available < required {
+                        return Err(platform::Error::HostMemory(format!(
+                            "pinning {len}-byte host segment requires {required} bytes available \
+                             (including {min_available_bytes}-byte host reserve), but only \
+                             {available} bytes remain"
+                        ))
+                        .into());
+                    }
+                }
                 // SAFETY: `[base + offset, base + offset + len)` lies strictly within
                 // `self._memory`, which stays mapped for the lifetime of `&self`.
                 unsafe {
@@ -850,13 +904,15 @@ impl HostMapping {
                         len,
                         *read_only,
                         prefault_chunk.unwrap_or(len),
-                    );
+                        should_abort,
+                    )?;
                 }
+                Ok(())
             },
             |offset, len| {
                 // SAFETY: `[base + offset, base + offset + len)` lies strictly within
                 // `self._memory`, which the registration keeps mapped, fixed-stride slots never
-                // overlap, and `prefault_range` ran immediately before acquiring `slot.init`.
+                // overlap, and `prefault_range_chunked` ran immediately before acquiring `slot.init`.
                 unsafe {
                     HostRegistration::register_prefaulted(
                         background,
@@ -870,6 +926,10 @@ impl HostMapping {
                 }
             },
         )
+    }
+
+    fn ensure_registered_units(&self, background: &Background, active_units: u32) -> Result<()> {
+        self.ensure_registered_units_guarded(background, active_units, 0, &|| false)
     }
 
     /// Resolves `[offset, offset + bytes)` within a single live CUDA host registration.
@@ -2165,19 +2225,27 @@ impl Storage {
         }))
     }
 
-    /// Incrementally registers any host segments covering `0..active_units` that have not been
-    /// registered yet (O(1) no-op for segments already registered).
-    pub(crate) fn ensure_host_units(
+    /// Incrementally registers host segments covering `0..active_units` while enforcing a
+    /// per-segment host memory reserve floor (`min_available_bytes`) and aborting immediately if
+    /// `should_abort()` becomes true.
+    pub(crate) fn ensure_host_units_guarded(
         &self,
         background: &Background,
         active_units: u32,
+        min_available_bytes: u64,
+        should_abort: &dyn Fn() -> bool,
     ) -> Result<()> {
         let Kind::HostMapped(mapping) = &self.kind else {
             return Err(Error::State(
                 "ensure_host_units requires host-mapped storage",
             ));
         };
-        mapping.ensure_registered_units(background, active_units)
+        mapping.ensure_registered_units_guarded(
+            background,
+            active_units,
+            min_available_bytes,
+            should_abort,
+        )
     }
 
     /// Returns a page-locked [`Lease`] over `[offset, offset + bytes)` of a host-mapped storage,
@@ -2679,6 +2747,7 @@ mod tests {
             t1_table
                 .ensure_units_with_prefault(
                     4,
+                    &|| false,
                     |off, _len| {
                         let idx = off / (4 * part_bytes);
                         // Prefault must run while `slot.init` is NOT held.
@@ -2687,6 +2756,7 @@ mod tests {
                             "prefault must run outside slot.init for segment {idx}"
                         );
                         t1_prefaults[idx].fetch_add(1, Ordering::Relaxed);
+                        Ok(())
                     },
                     |off, len| {
                         let idx = off / (4 * part_bytes);
@@ -2709,6 +2779,7 @@ mod tests {
             t2_table
                 .ensure_units_with_prefault(
                     8,
+                    &|| false,
                     |off, _len| {
                         let idx = off / (4 * part_bytes);
                         assert!(
@@ -2716,6 +2787,7 @@ mod tests {
                             "sibling prefault must run outside slot.init for segment {idx}"
                         );
                         t2_prefaults[idx].fetch_add(1, Ordering::Relaxed);
+                        Ok(())
                     },
                     |off, len| {
                         let idx = off / (4 * part_bytes);
@@ -2768,9 +2840,11 @@ mod tests {
         let t1 = std::thread::spawn(move || {
             let err = t1_table.ensure_units_with_prefault(
                 4,
+                &|| false,
                 |_, _| {
                     assert!(t1_table.slots[0].init.try_lock().is_ok());
                     t1_prefaults.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
                 },
                 |_, _| {
                     entered_tx.send(()).expect("signal entered");
@@ -2789,6 +2863,7 @@ mod tests {
             t2_table
                 .ensure_units_with_prefault(
                     4,
+                    &|| false,
                     |_, _| {
                         // After waking from thread 1's failed lock hold, thread 2 must drop
                         // `slot.init` before running its own prefault.
@@ -2797,6 +2872,7 @@ mod tests {
                             "retry prefault after failed holder must run outside slot.init"
                         );
                         t2_prefaults.fetch_add(1, Ordering::Relaxed);
+                        Ok(())
                     },
                     |off, len| Ok((off, len)),
                 )
@@ -2811,6 +2887,62 @@ mod tests {
         t2.join().expect("t2 join");
 
         assert_eq!(prefault_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(table.registered_bytes(), 4 * part_bytes);
+    }
+
+    #[test]
+    fn host_segment_table_aborts_immediately_on_cancel_or_prefault_oom() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let part_bytes = 4_096usize;
+        let table = super::HostSegmentTable::<(usize, usize)>::new(16, part_bytes, 4)
+            .expect("valid segment table");
+
+        // Case 1: abort signal fires after segment 0 -> segments 1..4 are never prefaulted or registered.
+        let abort = AtomicBool::new(false);
+        let registered = AtomicUsize::new(0);
+        let err = table
+            .ensure_units_with_prefault(
+                16,
+                &|| abort.load(Ordering::Acquire),
+                |_, _| Ok(()),
+                |off, len| {
+                    registered.fetch_add(1, Ordering::Relaxed);
+                    abort.store(true, Ordering::Release);
+                    Ok((off, len))
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, super::Error::Cuda(platform::Error::Cancelled(_))),
+            "{err:?}"
+        );
+        assert_eq!(registered.load(Ordering::Relaxed), 1);
+        assert_eq!(table.registered_bytes(), 4 * part_bytes);
+
+        // Case 2: prefault refuses segment 1 (simulated ENOMEM / host reserve floor) -> `register`
+        // is never invoked for segment 1 or subsequent segments.
+        let err = table
+            .ensure_units_with_prefault(
+                16,
+                &|| false,
+                |off, _| {
+                    if off == 4 * part_bytes {
+                        return Err(platform::Error::HostMemory("simulated ENOMEM".into()).into());
+                    }
+                    Ok(())
+                },
+                |off, len| {
+                    registered.fetch_add(1, Ordering::Relaxed);
+                    Ok((off, len))
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, super::Error::Cuda(platform::Error::HostMemory(_))),
+            "{err:?}"
+        );
+        assert_eq!(registered.load(Ordering::Relaxed), 1);
         assert_eq!(table.registered_bytes(), 4 * part_bytes);
     }
 }

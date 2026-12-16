@@ -3534,6 +3534,8 @@ mod tests {
                 parts: BTreeMap::new(),
                 reservations: BTreeMap::new(),
                 active: None,
+                created_by_epoch: None,
+                admission_failed: false,
             },
         );
 

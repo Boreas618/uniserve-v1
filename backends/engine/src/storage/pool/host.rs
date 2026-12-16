@@ -20,14 +20,6 @@ use super::host_pages::{self, HostPart, HostParts};
 use crate::error::{Error, Result};
 use crate::storage::client::StorageClient;
 
-/// Declared mapping parameters of one permanent host KV region on this rank.
-#[derive(Clone, Copy)]
-pub(crate) struct HostRegionConfig<'a> {
-    pub(crate) name: &'a str,
-    pub(crate) part_bytes: u64,
-    pub(crate) active_units: u32,
-}
-
 /// One temporary switch-time host part mapped and registered outside `KvStorage`'s mutex, ready
 /// for microsecond installation into [`HostCache`].
 pub(crate) struct MappedTemporaryHost {
@@ -170,53 +162,17 @@ pub(crate) struct HostCache {
 }
 
 impl HostCache {
-    /// Takes part `part` (the rank's index in its worker group) of each host region of `regions`
-    /// (by class: the region's name and the bytes of one unit of the rank's part, `None` for a
-    /// class with no host copy) from the process's mappings `mapped`, which map a part at the
-    /// rank's host's Storage Server through `client`, registered with `device`, when no rank of
-    /// the process mapped it before. The copies run on `stream`.
-    ///
-    /// # Errors
-    ///
-    /// The server's refusal of a part, a part of no unit, or a part the process mapped with
-    /// other bytes of a unit.
-    pub(crate) fn map(
-        background: &Background,
-        (mapped, client): (&HostParts, &StorageClient),
-        device: DeviceId,
-        (regions, part): (&[Option<HostRegionConfig<'_>>], u32),
+    /// Constructs a [`HostCache`] from already-admitted and CUDA-registered parts (two-phase
+    /// startup binding) without holding `Mutex<KvStorage>` across IPC or `cuMemHostRegister_v2`.
+    pub(crate) fn from_parts(
+        parts: BTreeMap<String, Arc<HostPart>>,
+        classes: Vec<Option<String>>,
         stream: Stream,
-    ) -> Result<Self> {
-        // A part the device's rank index creates lies on the host NUMA node closest to the
-        // device, so the copies between them cross no link between nodes.
-        let numa_node = host_pages::numa_node(device);
-
-        let mut parts = BTreeMap::new();
-        for spec in regions.iter().flatten() {
-            if parts.contains_key(spec.name) {
-                continue;
-            }
-            let held = mapped.map(
-                background,
-                client,
-                device,
-                (spec.name, part),
-                (spec.part_bytes, Some(spec.active_units)),
-                numa_node,
-            )?;
-            parts.insert(spec.name.to_owned(), held);
-        }
-
-        Ok(Self {
-            index: HostIndex::new(
-                parts,
-                regions
-                    .iter()
-                    .map(|region| region.map(|spec| spec.name.to_owned()))
-                    .collect(),
-            ),
+    ) -> Self {
+        Self {
+            index: HostIndex::new(parts, classes),
             stream,
-        })
+        }
     }
 
     /// An empty host tier over `stream` for a deployment running with `host_tier = false` that

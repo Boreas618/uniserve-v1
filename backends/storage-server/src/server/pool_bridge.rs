@@ -237,7 +237,11 @@ impl Server {
                 .promised_units(&deployment, region)
                 .unwrap_or(limit),
         ) * bytes;
-        self.admit_host(promised)?;
+        if let Err(refusal) = self.admit_host(promised) {
+            self.sessions
+                .mark_host_admission_failed(&deployment, region);
+            return Err(refusal);
+        }
         let (descriptor, _) =
             memory::shared_memory("hlse-host-region", total, numa_node, false).map_err(resource)?;
         let storage = self.store.alloc_part(Backing {
@@ -331,7 +335,8 @@ impl Server {
     /// storage needs their memory ([`Self::admit_host`]). Its epoch, if a claim retired it
     /// meanwhile, is no longer live: what it left in the pool's tables leaves them.
     pub(super) fn close_engine(&mut self, engine: &sessions::Engine) {
-        let _ = self.sessions.close_engine(engine);
+        let released = self.sessions.close_engine(engine);
+        self.release_host_parts(released);
         self.reclaim_segments(&engine.0);
     }
 

@@ -177,6 +177,15 @@ pub enum Error {
     #[error("storage quota refused: {0}")]
     Quota(String),
 
+    /// Host memory prefaulting or pinning failed (e.g. `ENOMEM` or insufficient host headroom).
+    #[error("host memory exhausted: {0}")]
+    HostMemory(String),
+
+    /// A long-running host or device preparation operation was aborted because its caller
+    /// cancelled it.
+    #[error("{0} was cancelled")]
+    Cancelled(&'static str),
+
     /// A batched VMM unmap or migration failed partway through after unmapping one or more virtual
     /// address aliases, leaving device address space diverged from the caller's model.
     ///

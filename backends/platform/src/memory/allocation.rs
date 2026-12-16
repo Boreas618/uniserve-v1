@@ -18,19 +18,34 @@ use crate::{
 /// BEFORE entering `driver_gate`, chunked into `chunk_bytes` slices so each `madvise` syscall
 /// releases Linux `mm->mmap_lock` promptly instead of stalling concurrent `cuMemHostRegister_v2`
 /// calls across a multi-hundred-MiB segment.
-fn prefault_host_range_chunked(pointer: *mut u8, len: usize, read_only: bool, chunk_bytes: usize) {
+///
+/// Checks `should_abort()` before every chunk so a cancelled preparation or sibling failure halts
+/// within one chunk (`DeviceAllocation::granularity`, 2 MiB on Hopper/Blackwell), and propagates
+/// kernel `ENOMEM` immediately as [`Error::HostMemory`] instead of plowing into
+/// `cuMemHostRegister_v2`.
+fn prefault_host_range_chunked(
+    pointer: *mut u8,
+    len: usize,
+    read_only: bool,
+    chunk_bytes: usize,
+    should_abort: &dyn Fn() -> bool,
+) -> Result<()> {
     if len == 0 {
-        return;
+        return Ok(());
     }
     let step = chunk_bytes.max(1);
     let mut offset = 0usize;
     while offset < len {
+        if should_abort() {
+            return Err(Error::Cancelled("host memory prefault"));
+        }
         let slice = (len - offset).min(step);
         // SAFETY: `[pointer + offset, pointer + offset + slice)` is a subslice of the
         // caller-owned live mapping `[pointer, pointer + len)`.
-        prefault_host_range(unsafe { pointer.add(offset) }, slice, read_only);
+        prefault_host_range(unsafe { pointer.add(offset) }, slice, read_only)?;
         offset += slice;
     }
+    Ok(())
 }
 
 /// Non-destructively faults physical pages and installs PTEs for `[pointer, pointer + len)`
@@ -41,36 +56,67 @@ fn prefault_host_range_chunked(pointer: *mut u8, len: usize, read_only: bool, ch
 /// page allocation and zero-fill from holding `driver_gate` across tens of milliseconds.
 /// When `read_only` is false, tries `MADV_POPULATE_WRITE` first so writable `memfd` pages allocate
 /// on the caller's NUMA node, falling back to `MADV_POPULATE_READ` when the underlying `mmap` is
-/// `PROT_READ` (e.g. read-only mappings registered via [`HostRegistration::new`] on GPUs whose
-/// driver reports `ReadOnlyHostRegisterSupported == 0`).
-fn prefault_host_range(pointer: *mut u8, len: usize, read_only: bool) {
+/// `PROT_READ` (`EACCES`, e.g. read-only mappings registered via [`HostRegistration::new`] on GPUs
+/// whose driver reports `ReadOnlyHostRegisterSupported == 0`).
+///
+/// Kernel `ENOMEM` is returned immediately as [`Error::HostMemory`] so callers never enter
+/// `cuMemHostRegister_v2` on a range the kernel already failed to fault; `EINVAL` / `ENOSYS`
+/// (older kernels lacking `MADV_POPULATE_*`) are ignored as best-effort.
+fn prefault_host_range(pointer: *mut u8, len: usize, read_only: bool) -> Result<()> {
     if len == 0 {
-        return;
+        return Ok(());
     }
     #[cfg(target_os = "linux")]
     {
+        let classify = |advice: &'static str, err: std::io::Error| -> Result<()> {
+            match err.raw_os_error() {
+                Some(libc::ENOMEM) => Err(Error::HostMemory(format!(
+                    "madvise({advice}, {len} bytes) failed with ENOMEM: host memory exhausted"
+                ))),
+                // Older kernels (< 5.14) without `MADV_POPULATE_*` return EINVAL/ENOSYS.
+                Some(libc::EINVAL | libc::ENOSYS) => Ok(()),
+                _ => Ok(()),
+            }
+        };
         if read_only {
             // SAFETY: `[pointer, pointer + len)` is a live mapping owned by the caller;
-            // `MADV_POPULATE_READ` is non-destructive and best-effort.
-            unsafe {
-                let _ = libc::madvise(pointer.cast(), len, libc::MADV_POPULATE_READ);
+            // `MADV_POPULATE_READ` is non-destructive.
+            let status = unsafe { libc::madvise(pointer.cast(), len, libc::MADV_POPULATE_READ) };
+            if status != 0 {
+                return classify("MADV_POPULATE_READ", std::io::Error::last_os_error());
             }
         } else {
             // SAFETY: `[pointer, pointer + len)` is a live mapping owned by the caller;
             // `MADV_POPULATE_WRITE` is non-destructive and falls back to `MADV_POPULATE_READ`
-            // if the mapping is `PROT_READ`.
+            // when the mapping is `PROT_READ`.
             let status = unsafe { libc::madvise(pointer.cast(), len, libc::MADV_POPULATE_WRITE) };
             if status != 0 {
-                // SAFETY: same live range; `MADV_POPULATE_READ` is non-destructive and best-effort.
-                unsafe {
-                    let _ = libc::madvise(pointer.cast(), len, libc::MADV_POPULATE_READ);
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ENOMEM) {
+                    return Err(Error::HostMemory(format!(
+                        "madvise(MADV_POPULATE_WRITE, {len} bytes) failed with ENOMEM: \
+                         host memory exhausted"
+                    )));
+                }
+                if err.raw_os_error() == Some(libc::EINVAL)
+                    || err.raw_os_error() == Some(libc::ENOSYS)
+                {
+                    return Ok(());
+                }
+                // SAFETY: same live range; `MADV_POPULATE_READ` is non-destructive.
+                let ro_status =
+                    unsafe { libc::madvise(pointer.cast(), len, libc::MADV_POPULATE_READ) };
+                if ro_status != 0 {
+                    return classify("MADV_POPULATE_READ", std::io::Error::last_os_error());
                 }
             }
         }
+        Ok(())
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (pointer, len, read_only);
+        Ok(())
     }
 }
 
@@ -501,6 +547,9 @@ impl HostRegistration {
     /// per-segment initialization locks without holding Linux `mm->mmap_lock` across an entire
     /// segment while sibling threads run `cuMemHostRegister_v2`.
     ///
+    /// Checks `should_abort()` before every chunk and returns [`Error::Cancelled`] on abort or
+    /// [`Error::HostMemory`] if the kernel returns `ENOMEM`.
+    ///
     /// # Safety
     /// `[pointer, pointer + bytes)` must be a live mapping owned by the caller for the duration
     /// of the call.
@@ -509,24 +558,14 @@ impl HostRegistration {
         bytes: usize,
         read_only: bool,
         chunk_bytes: usize,
-    ) {
-        prefault_host_range_chunked(pointer, bytes, read_only, chunk_bytes);
-    }
-
-    /// Non-destructively prefaults host pages covering `[pointer, pointer + bytes)` so a caller
-    /// can fault sparse `memfd` mappings outside per-segment initialization locks before calling
-    /// [`HostRegistration::register_prefaulted`].
-    ///
-    /// # Safety
-    /// `[pointer, pointer + bytes)` must be a live mapping owned by the caller for the duration
-    /// of the call.
-    pub unsafe fn prefault_range(pointer: *mut u8, bytes: usize, read_only: bool) {
-        prefault_host_range(pointer, bytes, read_only);
+        should_abort: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        prefault_host_range_chunked(pointer, bytes, read_only, chunk_bytes, should_abort)
     }
 
     /// Registers `[pointer, pointer + bytes)` whose pages were already prefaulted by
-    /// [`HostRegistration::prefault_range`], skipping the redundant `madvise` walk inside the
-    /// caller's registration lock.
+    /// [`HostRegistration::prefault_range_chunked`], skipping the redundant `madvise` walk inside
+    /// the caller's registration lock.
     ///
     /// # Safety
     /// As for [`HostRegistration::new`].
@@ -587,7 +626,7 @@ impl HostRegistration {
                 .ok()
                 .filter(|&g| g > 0)
                 .unwrap_or(bytes);
-            prefault_host_range_chunked(pointer.as_ptr(), bytes, read_only, chunk);
+            prefault_host_range_chunked(pointer.as_ptr(), bytes, read_only, chunk, &|| false)?;
         }
 
         {
@@ -981,7 +1020,10 @@ impl From<&PeerMapping> for DeviceRange {
 
 #[cfg(test)]
 mod tests {
-    use super::prefault_host_range;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{prefault_host_range, prefault_host_range_chunked};
+    use crate::Error;
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -999,14 +1041,24 @@ mod tests {
             )
         };
         assert_ne!(rw, libc::MAP_FAILED);
-        prefault_host_range(rw.cast::<u8>(), len, false);
-        prefault_host_range(rw.cast::<u8>(), len, true);
+        prefault_host_range(rw.cast::<u8>(), len, false).unwrap();
+        prefault_host_range(rw.cast::<u8>(), len, true).unwrap();
         // SAFETY: `rw` was mapped with length `len` above.
         unsafe {
             assert_eq!(libc::mprotect(rw, len, libc::PROT_READ), 0);
         }
         // Must fall back cleanly from `MADV_POPULATE_WRITE` to `MADV_POPULATE_READ` on `PROT_READ`.
-        prefault_host_range(rw.cast::<u8>(), len, false);
+        prefault_host_range(rw.cast::<u8>(), len, false).unwrap();
+
+        // Aborting after 2 chunks stops before touching the remaining chunks.
+        let checks = AtomicUsize::new(0);
+        let err = prefault_host_range_chunked(rw.cast::<u8>(), len, true, 16 * 1024, &|| {
+            checks.fetch_add(1, Ordering::Relaxed) >= 2
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::Cancelled(_)), "{err:?}");
+        assert_eq!(checks.load(Ordering::Relaxed), 3);
+
         // SAFETY: `rw` was mapped with length `len` above.
         unsafe {
             assert_eq!(libc::munmap(rw, len), 0);

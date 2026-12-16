@@ -906,7 +906,8 @@ impl Server {
                     self.on_any_gpu_space_freed();
                 }
                 for old in rolled_back {
-                    self.sessions.roll_back(deployment, old);
+                    let released = self.sessions.roll_back(deployment, old);
+                    self.release_host_parts(released);
                 }
                 Ok(handling)
             }
