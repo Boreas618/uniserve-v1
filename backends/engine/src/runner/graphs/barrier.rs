@@ -325,15 +325,12 @@ impl LaunchBarrier {
                 }
                 Arc::clone(existing)
             } else {
-                // Reclaim every finished front epoch whose permits have all dropped before pushing
-                // the new step epoch (retaining unarrived future aborts until superseded).
-                while state
+                // Reclaim every finished epoch older than `step` whose permits have all dropped
+                // (not only at the front, so a single slow-draining earlier epoch cannot pin newer
+                // completed or aborted epochs behind it).
+                state
                     .epochs
-                    .front()
-                    .is_some_and(|e| e.step < step && e.is_reclaimable())
-                {
-                    state.epochs.pop_front();
-                }
+                    .retain(|e| e.step >= step || !e.is_reclaimable());
                 let created = Arc::new(Epoch::new(step, requested, strict, self.parties));
                 state.epochs.push_back(Arc::clone(&created));
                 created
@@ -492,13 +489,9 @@ impl LaunchBarrier {
                 Ordering::SeqCst,
             );
         } else {
-            while state
+            state
                 .epochs
-                .front()
-                .is_some_and(|e| e.step < step && e.is_reclaimable())
-            {
-                state.epochs.pop_front();
-            }
+                .retain(|e| e.step >= step || !e.is_reclaimable());
             state.epochs.push_back(Arc::new(Epoch::aborted(step)));
         }
         self.wake.notify_all();

@@ -2291,8 +2291,47 @@ fn plan_instantiate_executes_off_worker_in_deterministic_order_and_guards_renewa
 
         {
             let state = runner.graphs.state.borrow();
-            let graph = state.graphs.get(&(first_bucket, gen_num)).unwrap();
+            let graph = state.graphs.get(&(first_bucket.clone(), gen_num)).unwrap();
             assert_eq!(graph.executable.as_ref().unwrap().renewed(), Some(newer));
+            assert_eq!(graph.costs.bytes, Some(4096));
+        }
+
+        // Verify that planning a renewal of an already-instantiated stale executable strips the
+        // stale `CUgraphExec` immediately (preventing 2x graph VRAM bloat during off-worker
+        // instantiation) while preserving `costs.bytes` and refreshing cleanly on install.
+        {
+            let mut state = runner.graphs.state.borrow_mut();
+            let graph = state
+                .graphs
+                .get_mut(&(first_bucket.clone(), gen_num))
+                .unwrap();
+            graph
+                .executable
+                .as_mut()
+                .unwrap()
+                .set_renewed(Some(current.wrapping_sub(1)));
+        }
+        let renew_plans = runner.graphs.plan_instantiate_on(device).unwrap();
+        assert_eq!(renew_plans.len(), 1);
+        {
+            let state = runner.graphs.state.borrow();
+            let graph = state.graphs.get(&(first_bucket.clone(), gen_num)).unwrap();
+            assert_eq!(
+                graph.executable.as_ref().unwrap().renewed(),
+                None,
+                "stale executable must be stripped to template-only immediately upon planning"
+            );
+            assert_eq!(graph.costs.bytes, Some(4096));
+        }
+        let renew_built: Vec<_> = renew_plans
+            .into_iter()
+            .map(|plan| plan.execute(background).unwrap())
+            .collect();
+        runner.graphs.install_instantiated(renew_built);
+        {
+            let state = runner.graphs.state.borrow();
+            let graph = state.graphs.get(&(first_bucket, gen_num)).unwrap();
+            assert_eq!(graph.executable.as_ref().unwrap().renewed(), Some(current));
             assert_eq!(graph.costs.bytes, Some(4096));
         }
     });

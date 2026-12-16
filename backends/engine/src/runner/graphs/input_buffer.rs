@@ -35,10 +35,12 @@ enum Memory {
     Host(Vec<u8>),
 }
 
-/// One slot: its memory, and the event recorded on the stream behind the copies that read it.
-/// A slot whose event was never recorded, or has completed, is free.
+/// One slot: its memory, whether it was carved from the serving staging reservation on a burst,
+/// and the event recorded on the stream behind the copies that read it. A slot whose event was
+/// never recorded, or has completed, is free.
 struct Slot {
     memory: Memory,
+    carved: bool,
     event: CudaEvent,
 }
 
@@ -72,7 +74,7 @@ impl InputBuffer {
         let mut buffer = Self::over(Some(device), columns, values, slots)?;
         for _ in 0..slots {
             let memory = PinnedBuffer::new(background, device, buffer.slot_bytes())?;
-            buffer.push(Memory::Pinned(Arc::new(memory)));
+            buffer.push(Memory::Pinned(Arc::new(memory)), false);
         }
         Ok(buffer)
     }
@@ -86,7 +88,7 @@ impl InputBuffer {
         let mut buffer = Self::over(None, columns, values, slots)?;
         for _ in 0..slots {
             let memory = Memory::Host(vec![0; buffer.slot_bytes()]);
-            buffer.push(memory);
+            buffer.push(memory, false);
         }
         Ok(buffer)
     }
@@ -113,9 +115,10 @@ impl InputBuffer {
     }
 
     /// Adds a slot over `memory` and returns its index.
-    fn push(&mut self, memory: Memory) -> usize {
+    fn push(&mut self, memory: Memory, carved: bool) -> usize {
         self.slots.push(Slot {
             memory,
+            carved,
             event: CudaEvent::new(EventFlags::default()),
         });
         self.slots.len() - 1
@@ -130,11 +133,14 @@ impl InputBuffer {
     /// the slot.
     fn grow(&mut self) -> Result<usize> {
         let bytes = self.slot_bytes();
-        let memory = match self.device {
-            Some(device) => Memory::Pinned(Arc::new(PinnedBuffer::carve(device, bytes)?)),
-            None => Memory::Host(vec![0; bytes]),
+        let (memory, carved) = match self.device {
+            Some(device) => (
+                Memory::Pinned(Arc::new(PinnedBuffer::carve(device, bytes)?)),
+                true,
+            ),
+            None => (Memory::Host(vec![0; bytes]), false),
         };
-        Ok(self.push(memory))
+        Ok(self.push(memory, carved))
     }
 
     /// Adds a slot from a background thread holding `&Background`, drawing from the NUMA domain's
@@ -145,7 +151,7 @@ impl InputBuffer {
             Some(device) => Memory::Pinned(Arc::new(PinnedBuffer::new(background, device, bytes)?)),
             None => Memory::Host(vec![0; bytes]),
         };
-        Ok(self.push(memory))
+        Ok(self.push(memory, false))
     }
 
     /// The page-locked bytes one slot takes, which a replay carves from the rank's reservation
@@ -167,18 +173,52 @@ impl InputBuffer {
         self.device.is_none()
     }
 
+    /// Scans for a reusable free slot while returning any excess completed burst-carved slots
+    /// directly back to the serving staging reservation (calling no driver), preventing transient
+    /// bursts from permanently pinning reserved staging memory.
+    fn acquire_existing(&mut self) -> Result<Option<usize>> {
+        let mut chosen: Option<usize> = None;
+        let mut idx = 0;
+        while idx < self.slots.len() {
+            if self.slots[idx].event.query()? {
+                if !self.slots[idx].carved {
+                    // Prefer a pre-allocated base slot; if we previously picked a carved slot as
+                    // tentative fallback, reclaim it now that a base slot is free.
+                    if let Some(prev) = chosen.filter(|&prev| self.slots[prev].carved) {
+                        self.slots.remove(prev);
+                        idx -= 1;
+                        chosen = Some(idx);
+                    } else if chosen.is_none() {
+                        chosen = Some(idx);
+                    }
+                    idx += 1;
+                } else if chosen.is_none() {
+                    // Keep at most one completed carved slot in case all base slots are busy.
+                    chosen = Some(idx);
+                    idx += 1;
+                } else {
+                    // Excess completed carved slot: drop immediately to return its slice to the
+                    // serving staging reservation.
+                    self.slots.remove(idx);
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        Ok(chosen)
+    }
+
     /// Takes a slot for one replay and returns it: the first whose copies the stream has passed,
     /// or a new one carved from the current thread's active staging reservation when every slot is
-    /// still read. It never waits for the stream.
+    /// still read. Excess completed burst-carved slots are reclaimed back to the reservation on
+    /// every acquire. It never waits for the stream.
     ///
     /// # Errors
     ///
     /// When an event cannot be queried, or a new slot cannot be allocated.
     pub(crate) fn acquire(&mut self) -> Result<usize> {
-        for (index, slot) in self.slots.iter().enumerate() {
-            if slot.event.query()? {
-                return Ok(index);
-            }
+        if let Some(index) = self.acquire_existing()? {
+            return Ok(index);
         }
         self.grow()
     }
@@ -190,12 +230,15 @@ impl InputBuffer {
         &mut self,
         background: &platform::Background,
     ) -> Result<usize> {
-        for (index, slot) in self.slots.iter().enumerate() {
-            if slot.event.query()? {
-                return Ok(index);
-            }
+        if let Some(index) = self.acquire_existing()? {
+            return Ok(index);
         }
         self.grow_background(background)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slot_count(&self) -> usize {
+        self.slots.len()
     }
 
     /// The columns area of `slot`, which the runner fills with the bytes of its input tensors.
@@ -334,4 +377,40 @@ impl InputBuffer {
 /// `bytes` rounded up to the alignment of a slot's areas.
 fn aligned(bytes: u64) -> u64 {
     bytes.next_multiple_of(ALIGNMENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acquire_reclaims_excess_completed_carved_slots_and_prefers_base_slot() {
+        let mut buf = InputBuffer::host(256, 256, 2).unwrap();
+        assert_eq!(buf.slot_count(), 2);
+
+        // Simulate two transient burst-carved slots appended after the 2 pre-allocated base slots.
+        let bytes = buf.slot_bytes();
+        buf.push(Memory::Host(vec![0; bytes]), true);
+        buf.push(Memory::Host(vec![0; bytes]), true);
+        assert_eq!(buf.slot_count(), 4);
+
+        // All events are unrecorded (completed): acquire selects base slot 0 and reclaims both
+        // excess carved slots immediately back to the pool.
+        let chosen = buf.acquire().unwrap();
+        assert_eq!(chosen, 0);
+        assert_eq!(buf.slot_count(), 2);
+        assert!(!buf.slots[chosen].carved);
+
+        // Even if carved slots precede a free base slot, acquire reclaims all carved slots and
+        // returns the shifted index of the free base slot.
+        let mut reordered = InputBuffer::over(None, 256, 256, 1).unwrap();
+        let sz = reordered.slot_bytes();
+        reordered.push(Memory::Host(vec![0; sz]), true);
+        reordered.push(Memory::Host(vec![0; sz]), false);
+        reordered.push(Memory::Host(vec![0; sz]), true);
+        let idx = reordered.acquire().unwrap();
+        assert_eq!(idx, 0);
+        assert_eq!(reordered.slot_count(), 1);
+        assert!(!reordered.slots[idx].carved);
+    }
 }

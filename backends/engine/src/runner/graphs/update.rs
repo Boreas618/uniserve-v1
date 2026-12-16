@@ -1222,7 +1222,9 @@ impl Graphs {
             }
             state.staged_cold.insert((bucket.clone(), number), graph)
         };
-        drop(replaced);
+        if let Some(replaced) = replaced {
+            self.retire_unlaunched_graphs(vec![replaced]);
+        }
         Ok(())
     }
 
@@ -1254,7 +1256,9 @@ impl Graphs {
             .borrow_mut()
             .staged_cold
             .remove(&(bucket.clone(), number));
-        drop(dropped);
+        if let Some(dropped) = dropped {
+            self.retire_unlaunched_graphs(vec![dropped]);
+        }
     }
 
     /// Installs a cold bucket captured on demand for generation `number`, supporting steady
@@ -2041,38 +2045,106 @@ impl Graphs {
         self.plan_instantiate_on(cuda.stream.device())
     }
 
+    /// Retires unlaunched graphs off the worker thread so `cuGraphDestroy` / `cuGraphExecDestroy`
+    /// never acquires the process-wide NVIDIA driver lock on the serving worker thread.
+    fn retire_unlaunched_graphs(&self, retired: Vec<Graph>) {
+        if retired.is_empty() {
+            return;
+        }
+        if self.device.is_some() {
+            crate::reaper::run(move |_| {
+                drop(retired);
+                crate::heap::release();
+            });
+        } else {
+            drop(retired);
+        }
+    }
+
+    /// Retires replaced or stale executables off the worker thread: any executable that was
+    /// previously instantiated (`renewed().is_some()`) may still be executing on `cuda.stream`,
+    /// so it is parked behind a non-blocking stream point via [`platform::reclaim::park`] (or
+    /// quarantined if recording the point fails); uninstantiated templates are reaped directly on
+    /// the low-priority reaper thread.
+    fn retire_executables(&self, retired: Vec<Executable>) {
+        if retired.is_empty() {
+            return;
+        }
+        let Some(cuda) = &self.device else {
+            drop(retired);
+            return;
+        };
+        let may_be_in_flight = retired.iter().any(|exec| exec.renewed().is_some());
+        if may_be_in_flight {
+            match platform::Point::record(&cuda.stream) {
+                Ok(point) => platform::reclaim::park(vec![point], retired),
+                Err(_) => {
+                    // Never drop a potentially executing `CUgraphExec` synchronously on the worker
+                    // thread or before the stream drains; quarantine it for process lifetime.
+                    self.state.borrow_mut().stream_drains.mark_faulted();
+                    platform::reclaim::quarantine(retired);
+                }
+            }
+        } else {
+            crate::reaper::run(move |_| {
+                drop(retired);
+                crate::heap::release();
+            });
+        }
+    }
+
     /// As [`Self::plan_instantiate`], targeting an explicit `device` so unit tests can exercise
     /// the split plan/execute/install flow without a live CUDA stream.
+    ///
+    /// When a graph already holds a stale `CUgraphExec` (`renewed().is_some()` and
+    /// `needs_refresh()`), that executable can never be launched again (`replay_needs_refresh`
+    /// forces eager execution until refreshed). Replacing it immediately with a template-only
+    /// placeholder and parking the dead `CUgraphExec` for reclamation prevents 2x graph VRAM
+    /// bloat while off-worker instantiation builds the replacement executables.
     pub(super) fn plan_instantiate_on(
         &self,
         device: platform::DeviceId,
     ) -> Result<Vec<PendingInstantiation>> {
-        let state = self.state.borrow();
-        let mut keys: Vec<(Bucket, u64)> = state
-            .graphs
-            .iter()
-            .filter(|(_, graph)| graph.instantiated_ahead())
-            .map(|(key, _)| key.clone())
-            .collect();
-        keys.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let mut retired = Vec::new();
+        let plans = {
+            let mut state = self.state.borrow_mut();
+            let mut keys: Vec<(Bucket, u64)> = state
+                .graphs
+                .iter()
+                .filter(|(_, graph)| graph.instantiated_ahead())
+                .map(|(key, _)| key.clone())
+                .collect();
+            keys.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
 
-        let mut plans = Vec::with_capacity(keys.len());
-        for key in keys {
-            let Some(graph) = state.graphs.get(&key) else {
-                continue;
-            };
-            let Some(executable) = graph.executable.as_ref() else {
-                continue;
-            };
-            let first = executable.renewed().is_none();
-            let cloned = executable.clone_for_instantiation()?;
-            plans.push(PendingInstantiation {
-                key,
-                device,
-                executable: cloned,
-                first,
-            });
-        }
+            let mut plans = Vec::with_capacity(keys.len());
+            for key in keys {
+                let Some(graph) = state.graphs.get_mut(&key) else {
+                    continue;
+                };
+                let Some(executable) = graph.executable.as_ref() else {
+                    continue;
+                };
+                let was_instantiated = executable.renewed().is_some();
+                let first = !was_instantiated && graph.costs.bytes.is_none();
+                let cloned = executable.clone_for_instantiation()?;
+                if was_instantiated {
+                    // Strip the unlaunchable stale `CUgraphExec` right away while retaining its
+                    // uninstantiated template in `state.graphs` so aborts/retries stay intact.
+                    let placeholder = executable.clone_for_instantiation()?;
+                    if let Some(stale) = graph.executable.replace(placeholder) {
+                        retired.push(stale);
+                    }
+                }
+                plans.push(PendingInstantiation {
+                    key,
+                    device,
+                    executable: cloned,
+                    first,
+                });
+            }
+            plans
+        };
+        self.retire_executables(retired);
         Ok(plans)
     }
 
@@ -2080,7 +2152,8 @@ impl Graphs {
     /// back into `self.state` in microseconds (zero CUDA/NVML/RPC calls on the worker thread).
     ///
     /// Skips any graph that was evicted or already instantiated at a newer renewal count in the
-    /// meantime, returning replaced executables outside the `RefCell` borrow.
+    /// meantime, retiring replaced executables off the worker thread so `cuGraphExecDestroy`
+    /// never contends on the NVIDIA driver lock during serving steps.
     pub(crate) fn install_instantiated(&self, installed: Vec<InstantiatedGraph>) {
         if installed.is_empty() {
             return;
@@ -2108,7 +2181,7 @@ impl Graphs {
                 }
             }
         }
-        drop(replaced);
+        self.retire_executables(replaced);
     }
 
     /// Instantiates every graph these graphs hold that is not instantiated, each measuring the
@@ -2119,19 +2192,18 @@ impl Graphs {
     /// `Graph::instantiate` coordinates with serving collectives through
     /// `driver_gate::enter_driver_op`. Graphs that hold no device instantiate nothing.
     ///
+    /// Plans are executed and installed one bucket at a time so transient driver memory stays
+    /// bounded to a single bucket rather than buffering all instantiated graphs at once.
+    ///
     /// # Errors
     ///
     /// When the driver refuses an instantiation or the device's memory cannot be read.
     pub fn instantiate(&self, background: &platform::Background) -> Result<()> {
         let plans = self.plan_instantiate()?;
-        if plans.is_empty() {
-            return Ok(());
-        }
-        let mut done = Vec::with_capacity(plans.len());
         for plan in plans {
-            done.push(plan.execute(background)?);
+            let ready = plan.execute(background)?;
+            self.install_instantiated(vec![ready]);
         }
-        self.install_instantiated(done);
         Ok(())
     }
 
