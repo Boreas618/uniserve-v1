@@ -199,10 +199,10 @@ pub(crate) struct Host {
     /// Every registration the modules' `main`s made, in order: what an instance of a module
     /// loaded again must register again (`crate::Registry::reinstantiate_deployment`).
     pub(crate) registered: Vec<(String, String, Entry)>,
-    /// The key of the innermost kernel of the deployment's module whose call a trap unwound in
-    /// the call in progress: the registration the trap is the fault of, whatever registration
-    /// the base called.
-    pub(crate) unwound: Option<String>,
+    /// Whether a nested deployment kernel already unwound and settled via `table.end_call`
+    /// during the current host invocation, so outer frames record `deployment_ended` without
+    /// misattributing the fault to an enclosing registration.
+    pub(crate) unwound: bool,
     /// The registrations whose calls are in progress, the outermost first: a call into one of
     /// them is refused, since its implementation is borrowed by the call in progress.
     pub(crate) calls: Vec<Entry>,
@@ -341,7 +341,7 @@ pub(crate) fn new_store(objects: Objects, budget: Budget) -> Result<Store<Host>>
             .build(),
         observer: None,
         registered: Vec::new(),
-        unwound: None,
+        unwound: false,
         calls: Vec::new(),
         deployment_ended: None,
         taken_down: Vec::new(),

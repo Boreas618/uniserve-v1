@@ -815,30 +815,51 @@ fn call(
     let observed = caller.data().observer.is_some();
     let has_tracer = caller.data().objects.has_tracer();
     let has_compare = caller.data().objects.has_sanitizer_compare();
-    let needs_path = observed || has_tracer || has_compare;
     let start = observed.then(Clock::now);
 
     let caller_origin = caller.data().active_origin;
-    let resolved = caller
-        .data()
-        .table
-        .resolve_with_path(hlse::kernel::methods::NAME, key)
-        .map(|(path, entry)| {
-            let keep_path = needs_path || entry.origin == Origin::Deployment;
-            (keep_path.then(|| path.to_owned()), *entry)
-        });
 
-    let (path, module, result) = match resolved {
-        Some((path, entry)) => {
+    // Enter the kernel call through `hlse_core::Registry` so active call accounting and
+    // post-fault fallback run through the single verified table. Copy the matched mount path into
+    // a stack buffer for the common case (zero heap allocation on the hot path).
+    let mut path_buf = [0u8; INLINE_KEY_BYTES];
+    let mut path_heap: Option<String> = None;
+    let path_inline_len: usize;
+    let entered = match caller.data_mut().table.enter_call(KERNEL, key) {
+        Some((matched, entry)) => {
+            let entry = *entry;
+            if matched.len() <= INLINE_KEY_BYTES {
+                path_inline_len = matched.len();
+                path_buf[..path_inline_len].copy_from_slice(matched.as_bytes());
+            } else {
+                path_inline_len = 0;
+                path_heap = Some(matched.to_owned());
+            }
+            Some(entry)
+        }
+        None => {
+            path_inline_len = 0;
+            None
+        }
+    };
+
+    let (span_path, module, result) = match entered {
+        Some(entry) => {
+            let path_str: &str = match path_heap.as_deref() {
+                Some(owned) => owned,
+                None => std::str::from_utf8(&path_buf[..path_inline_len])?,
+            };
+
             if entry.origin == Origin::Deployment
                 && let Some(ended) = caller.data().deployment_ended.clone()
             {
+                caller.data_mut().table.end_call(KERNEL, path_str, false);
                 return Ok(failed(&mut caller, ended.to_string()));
             }
-            let path_str = path.as_deref().unwrap_or("");
             if let Some(tracer) = caller.data_mut().objects.tracer_mut()
                 && let Err(error) = tracer.begin_call(key, path_str)
             {
+                caller.data_mut().table.end_call(KERNEL, path_str, false);
                 return Ok(failed(&mut caller, error));
             }
             let same_instance = entry.origin == caller_origin;
@@ -852,7 +873,13 @@ fn call(
                     .sanitizer_compare_mut()
                     .is_some_and(|compare| compare.records());
             if recorded {
-                let (arguments, _) = decode_arguments(&mut caller, &memory, entries, count)?;
+                let (arguments, _) = match decode_arguments(&mut caller, &memory, entries, count) {
+                    Ok(decoded) => decoded,
+                    Err(error) => {
+                        caller.data_mut().table.end_call(KERNEL, path_str, false);
+                        return Err(error);
+                    }
+                };
                 let written: Vec<u32> = arguments
                     .iter()
                     .filter_map(|argument| match argument {
@@ -873,59 +900,96 @@ fn call(
                     .sanitizer_compare_mut()
                     .is_some_and(|compare| compare.compares(key));
 
-            // A trap out of the kernel's call is the fault of the innermost kernel of the
-            // deployment's module it unwound, which the registry takes down. Track the active
-            // kernel entry on `Host::calls` (which always unwinds on host return or trap) so
-            // same-entry re-entrancy is rejected before entering Wasm without mutating guest table
-            // state across trap boundaries.
+            // Track the active kernel entry on `Host::calls` so same-entry re-entrancy is refused
+            // before entering Wasm; settle `hlse_core::Registry::end_call` on every return or trap
+            // so the innermost faulted deployment kernel falls back directly through the verified
+            // registry state machine.
             let launched = if caller.data().calls.contains(&entry) {
                 Ok(Err(format!(
                     "the kernel covering `{key}` is already active on the call stack"
                 )))
             } else if compares {
-                let (arguments, outputs) = decode_arguments(&mut caller, &memory, entries, count)?;
-                caller.data_mut().calls.push(entry);
-                let launched = compared_module(
-                    &mut caller,
-                    &memory,
-                    key,
-                    entry,
-                    same_instance,
-                    typed,
-                    &arguments,
-                    &outputs,
-                );
-                caller.data_mut().calls.pop();
-                launched
+                match decode_arguments(&mut caller, &memory, entries, count) {
+                    Ok((arguments, outputs)) => {
+                        caller.data_mut().calls.push(entry);
+                        let launched = compared_module(
+                            &mut caller,
+                            &memory,
+                            key,
+                            entry,
+                            same_instance,
+                            typed,
+                            &arguments,
+                            &outputs,
+                        );
+                        caller.data_mut().calls.pop();
+                        launched
+                    }
+                    Err(error) => {
+                        caller.data_mut().table.end_call(KERNEL, path_str, false);
+                        return Err(error);
+                    }
+                }
             } else if same_instance {
                 caller.data_mut().calls.push(entry);
                 let launched = launch_same_instance(&mut caller, entry, typed);
                 caller.data_mut().calls.pop();
                 launched
             } else {
-                let (arguments, outputs) = decode_arguments(&mut caller, &memory, entries, count)?;
-                caller.data_mut().calls.push(entry);
-                let launched =
-                    launch_cross_instance(&mut caller, &memory, entry, &arguments, &outputs, key);
-                caller.data_mut().calls.pop();
-                launched
-            };
-            let result = launched.inspect_err(|_| {
-                let state = caller.data_mut();
-                if entry.origin == Origin::Deployment && state.unwound.is_none() {
-                    state.unwound = Some(path.clone().unwrap_or_else(|| key.to_owned()));
+                match decode_arguments(&mut caller, &memory, entries, count) {
+                    Ok((arguments, outputs)) => {
+                        caller.data_mut().calls.push(entry);
+                        let launched = launch_cross_instance(
+                            &mut caller,
+                            &memory,
+                            entry,
+                            &arguments,
+                            &outputs,
+                            key,
+                        );
+                        caller.data_mut().calls.pop();
+                        launched
+                    }
+                    Err(error) => {
+                        caller.data_mut().table.end_call(KERNEL, path_str, false);
+                        return Err(error);
+                    }
                 }
-            })?;
+            };
+
+            let result = match launched {
+                Ok(outcome) => {
+                    caller.data_mut().table.end_call(KERNEL, path_str, false);
+                    outcome
+                }
+                Err(error) => {
+                    let state = caller.data_mut();
+                    let mut expired = false;
+                    if entry.origin == Origin::Deployment {
+                        if state.deployment_ended.is_none() {
+                            state.deployment_ended = Some(peek_trap(state, &error));
+                        }
+                        if !state.unwound {
+                            state.unwound = true;
+                            expired = state.table.has_covered(KERNEL, path_str);
+                        }
+                    }
+                    if state.table.end_call(KERNEL, path_str, expired).is_some() {
+                        state
+                            .taken_down
+                            .push((KERNEL.to_owned(), path_str.to_owned()));
+                    }
+                    return Err(error);
+                }
+            };
 
             let ended = if recorded {
-                let path_str = path.as_deref().unwrap_or("");
                 caller
                     .data_mut()
                     .objects
                     .sanitizer_compare_mut()
                     .map_or(Ok(()), |compare| compare.end_recorded(key, path_str))
             } else if has_tracer {
-                let path_str = path.as_deref().unwrap_or("");
                 caller
                     .data_mut()
                     .objects
@@ -934,19 +998,27 @@ fn call(
             } else {
                 Ok(())
             };
-            (path, entry.origin == Origin::Deployment, result.and(ended))
+            (
+                observed.then(|| path_str.to_owned()),
+                entry.origin == Origin::Deployment,
+                result.and(ended),
+            )
         }
-        None => (
-            observed.then(|| key.to_owned()),
-            false,
-            Err(format!("no kernel covers `{key}`")),
-        ),
+        None => {
+            let message =
+                if let Some((path, _)) = caller.data().table.resolve_with_path(KERNEL, key) {
+                    format!("the mount point of the {KERNEL} at `{path}` lends no share")
+                } else {
+                    format!("no kernel covers `{key}`")
+                };
+            (observed.then(|| key.to_owned()), false, Err(message))
+        }
     };
 
     if let Some(start) = start {
         let span = Span {
-            interface: hlse::kernel::methods::NAME.to_owned(),
-            key: path.unwrap_or_default(),
+            interface: KERNEL.to_owned(),
+            key: span_path.unwrap_or_default(),
             method: hlse::kernel::methods::LAUNCH,
             module,
             start,
@@ -1053,8 +1125,8 @@ fn invoke_mounted(
         if state.deployment_ended.is_none() {
             state.deployment_ended = Some(peek_trap(state, err));
         }
-        if interface == KERNEL && state.unwound.is_none() {
-            state.unwound = Some(path.clone());
+        if interface == KERNEL && !state.unwound {
+            state.unwound = true;
         }
     }
     if state.table.end_call(&interface, &path, expired).is_some() {

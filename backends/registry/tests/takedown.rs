@@ -234,3 +234,197 @@ fn borrow_argument_aliases_write_and_inherit_is_atomic() {
     assert!(objects.handles().info(there).is_ok());
     objects.inherit(callee, caller, there, h).unwrap();
 }
+
+/// A deployment kernel mounted at prefix `"k"` that traps when invoked via a subkey
+/// (`"k/sub/variant"`) — whether called from the host (`Registry::call`) or from a built-in
+/// model (`hlse::call`) — settles through `hlse_core::Registry::end_call`, takes down the
+/// covering path `"k"`, leaves zero leaked active calls, and falls back to the built-in kernel.
+#[test]
+fn prefix_subkey_kernel_fault_settles_covering_path_via_end_call() {
+    // 1. Direct host call via subkey.
+    let mut reg = registry();
+    launch(&mut reg, "k/sub/variant").expect_err("deployment prefix kernel traps");
+    assert!(!reg.resolves_in_deployment("Kernel", "k"));
+    assert!(reg.resolves("Kernel", "k/sub/variant"));
+    assert_eq!(reg.table().active_calls("Kernel", "k"), 0);
+    assert_eq!(reg.taken_down(), [("Kernel".to_owned(), "k".to_owned())]);
+
+    // 2. Wasm-to-Wasm `hlse::call` from a built-in model via subkey `"k/sub"`.
+    let builtins_sub = {
+        let data = r#"
+            (data (i32.const 0) "Model")
+            (data (i32.const 8) "m")
+            (data (i32.const 16) "Kernel")
+            (data (i32.const 24) "k")
+            (data (i32.const 32) "k/sub")
+            (data (i32.const 48) "\00")
+            (data (i32.const 56) "\00\00")
+        "#;
+        let text = format!(
+            r#"(module
+                (@custom "hlse_abi" "{identity}")
+                (import "hlse" "register"
+                    (func $register (param i32 i32 i32 i32 i32 i32) (result i32)))
+                (import "hlse" "call"
+                    (func $call (param i32 i32 i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                {data}
+                (func (export "hlse_alloc") (param i32) (result i32) i32.const 1024)
+                (func (export "hlse_free") (param i32 i32))
+                (func (export "hlse_invoke")
+                    (param $dispatch i32) (param $entry i32) (param $method i32)
+                    (param $input i32) (param $len i32) (result i64)
+                    (if (i32.eq (local.get $entry) (i32.const 1))
+                        (then
+                            (drop (call $call (i32.const 32) (i32.const 5) (i32.const 0) (i32.const 0)
+                                (i32.const 0)))
+                            (return ({ok}))))
+                    (if (i32.eq (local.get $method) (i32.const 1)) (then (return ({none}))))
+                    {ok})
+                (func (export "main") (param i32 i32) (result i32)
+                    (drop (call $register (i32.const 0) (i32.const 5) (i32.const 8) (i32.const 1)
+                        (i32.const 1) (i32.const 0)))
+                    (drop (call $register (i32.const 16) (i32.const 6) (i32.const 24) (i32.const 1)
+                        (i32.const 2) (i32.const 0)))
+                    i32.const 0))"#,
+            identity = hlse::abi::IDENTITY,
+            ok = reply(48, 1),
+            none = reply(56, 2),
+        );
+        Module::new(&wat::parse_str(text).expect("wat parses")).expect("module compiles")
+    };
+    let mut reg2 = Registry::new(
+        Some(&builtins_sub),
+        Some(&deployment()),
+        Objects::new(
+            std::sync::Arc::new(registry::Unread),
+            std::sync::Arc::new(registry::Discard),
+            std::sync::Arc::new(registry::Unreachable),
+        ),
+        Budget::MODEL,
+    )
+    .expect("both modules load");
+    reg2.invoke("Model", "m", 0, &[])
+        .expect_err("deployment kernel traps via subkey inside model call");
+    assert!(!reg2.resolves_in_deployment("Kernel", "k"));
+    assert_eq!(reg2.table().active_calls("Model", "m"), 0);
+    assert_eq!(reg2.table().active_calls("Kernel", "k"), 0);
+    assert_eq!(reg2.taken_down(), [("Kernel".to_owned(), "k".to_owned())]);
+    reg2.invoke("Model", "m", 0, &[])
+        .expect("built-in kernel serves subsequent subkey call");
+}
+
+/// Calling a covered deployment kernel after `deployment_ended` is already set returns
+/// `Error::Ended` without spuriously taking down the kernel that never ran.
+#[test]
+fn ended_deployment_refuses_other_kernels_without_taking_them_down() {
+    let mut reg = registry();
+    launch(&mut reg, "trap").expect_err("uncovered kernel traps and ends deployment");
+    assert!(reg.deployment_ended().is_some());
+    assert!(reg.resolves_in_deployment("Kernel", "k"));
+
+    let err = launch(&mut reg, "k").expect_err("ended deployment refuses call to k");
+    assert!(matches!(err, Error::Ended(_)), "{err:?}");
+    assert!(
+        reg.resolves_in_deployment("Kernel", "k"),
+        "k never ran and must stay registered until reinstantiation"
+    );
+    assert!(reg.taken_down().is_empty());
+    assert_eq!(reg.table().active_calls("Kernel", "k"), 0);
+}
+
+/// When a deployment kernel `outer` launches a nested deployment kernel `inner` that traps, only
+/// the innermost faulted kernel `inner` is taken down through `end_call`; `outer` remains mounted
+/// after `reinstantiate_deployment` and both mount points balance back to zero active calls.
+#[test]
+fn nested_deployment_kernel_fault_takes_down_only_innermost_kernel() {
+    let make_module = |main: &str, invoke: &str| {
+        let data = r#"
+            (data (i32.const 0) "Kernel")
+            (data (i32.const 8) "outer")
+            (data (i32.const 16) "inner")
+            (data (i32.const 48) "\00")
+            (data (i32.const 56) "\00\00")
+        "#;
+        let text = format!(
+            r#"(module
+                (@custom "hlse_abi" "{identity}")
+                (import "hlse" "register"
+                    (func $register (param i32 i32 i32 i32 i32 i32) (result i32)))
+                (import "hlse" "call"
+                    (func $call (param i32 i32 i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                {data}
+                (func (export "hlse_alloc") (param i32) (result i32) i32.const 1024)
+                (func (export "hlse_free") (param i32 i32))
+                (func (export "hlse_invoke")
+                    (param $dispatch i32) (param $entry i32) (param $method i32)
+                    (param $input i32) (param $len i32) (result i64)
+                    {invoke})
+                (func (export "main") (param i32 i32) (result i32)
+                    {main}
+                    i32.const 0))"#,
+            identity = hlse::abi::IDENTITY,
+        );
+        Module::new(&wat::parse_str(text).expect("wat parses")).expect("module compiles")
+    };
+
+    let main_both = "(drop (call $register (i32.const 0) (i32.const 6) (i32.const 8) (i32.const 5) \
+                        (i32.const 1) (i32.const 0)))
+                     (drop (call $register (i32.const 0) (i32.const 6) (i32.const 16) (i32.const 5) \
+                        (i32.const 2) (i32.const 0)))";
+    let builtins_mod = make_module(
+        main_both,
+        &format!(
+            "(if (i32.eq (local.get $method) (i32.const 1)) (then (return ({none})))) {ok}",
+            ok = reply(48, 1),
+            none = reply(56, 2),
+        ),
+    );
+    let deploy_mod = make_module(
+        main_both,
+        &format!(
+            "(if (i32.eq (local.get $entry) (i32.const 1))
+                (then
+                    (drop (call $call (i32.const 16) (i32.const 5) (i32.const 0) (i32.const 0)
+                        (i32.const 0)))
+                    (return ({none}))))
+             unreachable",
+            none = reply(56, 2),
+        ),
+    );
+
+    let mut reg = Registry::new(
+        Some(&builtins_mod),
+        Some(&deploy_mod),
+        Objects::new(
+            std::sync::Arc::new(registry::Unread),
+            std::sync::Arc::new(registry::Discard),
+            std::sync::Arc::new(registry::Unreachable),
+        ),
+        Budget::MODEL,
+    )
+    .expect("both modules load");
+
+    launch(&mut reg, "outer").expect_err("inner deployment kernel traps");
+    assert_eq!(reg.table().active_calls("Kernel", "outer"), 0);
+    assert_eq!(reg.table().active_calls("Kernel", "inner"), 0);
+    assert!(
+        reg.resolves_in_deployment("Kernel", "outer"),
+        "outer kernel did not trap itself and must stay registered"
+    );
+    assert!(
+        !reg.resolves_in_deployment("Kernel", "inner"),
+        "innermost faulted kernel must be taken down via end_call"
+    );
+    assert_eq!(
+        reg.taken_down(),
+        [("Kernel".to_owned(), "inner".to_owned())]
+    );
+
+    reg.reinstantiate_deployment()
+        .expect("reinstantiation restores outer while inner stays fallen back");
+    assert!(reg.resolves_in_deployment("Kernel", "outer"));
+    assert!(!reg.resolves_in_deployment("Kernel", "inner"));
+    assert_eq!(launch(&mut reg, "outer"), Ok(Vec::new()));
+}

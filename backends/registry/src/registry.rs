@@ -272,36 +272,7 @@ impl Registry {
         method: u32,
         input: &[u8],
     ) -> Result<Vec<u8>> {
-        let path = match self.store.data_mut().table.enter_call(interface, key) {
-            Some((path, _)) => path.to_owned(),
-            None => {
-                if let Some(path) = self.covering(interface, key) {
-                    return Err(Error::Ended(format!(
-                        "the mount point of the {interface} at `{path}` lends no share"
-                    )));
-                }
-                return Err(Error::Unresolved {
-                    interface: interface.to_owned(),
-                    key: key.to_owned(),
-                });
-            }
-        };
-
-        let result = self.invoke_inner(interface, key, method, input, Some((interface, &path)));
-
-        let expired = matches!(&result, Err(Error::Fault(_) | Error::Ended(_)));
-        let state = self.store.data_mut();
-        if state.table.end_call(interface, &path, expired).is_some() {
-            let revealed = state.table.resolve(interface, &path).is_some();
-            tracing::warn!(
-                interface,
-                path,
-                revealed,
-                "a call ended without an answer: its mount point falls back"
-            );
-            state.taken_down.push((interface.to_owned(), path));
-        }
-        result
+        self.dispatch(interface, key, method, input, true)
     }
 
     /// The `(interface, path)` of every registration this registry took down, in order: what a
@@ -442,7 +413,8 @@ impl Registry {
         }
     }
 
-    /// Calls method `method` of the implementation of `interface` covering `key` on `input`.
+    /// Calls method `method` of the implementation of `interface` covering `key` on `input`,
+    /// holding an active call on its mount point in the core registry until the call returns.
     pub fn invoke(
         &mut self,
         interface: &str,
@@ -450,60 +422,104 @@ impl Registry {
         method: u32,
         input: &[u8],
     ) -> Result<Vec<u8>> {
-        self.invoke_inner(interface, key, method, input, None)
+        self.dispatch(interface, key, method, input, false)
     }
 
-    fn invoke_inner(
+    /// Single host dispatch path through `hlse_core::Registry`: enters an active call on the
+    /// resolved mount point, invokes the entry, and balances it with `end_call` on exit.
+    ///
+    /// When `expire_on_fault` is `true` ([`Self::lease`]), any fault or ended-instance error
+    /// marks the mount point faulty so `end_call` falls back once no active call remains.
+    /// Otherwise ([`Self::invoke`], [`Self::call`]), a deployment `Kernel` that traps itself
+    /// while covering another registration expires through `end_call`, while other interfaces
+    /// leave explicit post-fault unregistration to their host callers.
+    fn dispatch(
         &mut self,
         interface: &str,
         key: &str,
         method: u32,
         input: &[u8],
-        leased_point: Option<(&str, &str)>,
+        expire_on_fault: bool,
     ) -> Result<Vec<u8>> {
-        let entry = *self
-            .store
-            .data()
-            .table
-            .resolve(interface, key)
-            .ok_or_else(|| Error::Unresolved {
-                interface: interface.to_owned(),
-                key: key.to_owned(),
-            })?;
-        self.invoke_entry((interface, key), entry, method, input, leased_point, false)
+        let (path, entry) = match self.store.data_mut().table.enter_call(interface, key) {
+            Some((path, entry)) => (path.to_owned(), *entry),
+            None => {
+                if let Some(path) = self.covering(interface, key) {
+                    return Err(Error::Ended(format!(
+                        "the mount point of the {interface} at `{path}` lends no share"
+                    )));
+                }
+                return Err(Error::Unresolved {
+                    interface: interface.to_owned(),
+                    key: key.to_owned(),
+                });
+            }
+        };
+
+        let (result, kernel_trapped_self) =
+            self.invoke_entry((interface, key), &path, entry, method, input);
+
+        let state = self.store.data_mut();
+        let expired = if expire_on_fault {
+            matches!(&result, Err(Error::Fault(_) | Error::Ended(_)))
+        } else {
+            kernel_trapped_self && state.table.has_covered(interface, &path)
+        };
+        if state.table.end_call(interface, &path, expired).is_some() {
+            let revealed = state.table.resolve(interface, &path).is_some();
+            tracing::warn!(
+                interface,
+                path,
+                revealed,
+                "a call ended without an answer: its mount point falls back"
+            );
+            state.taken_down.push((interface.to_owned(), path));
+        }
+        result
     }
 
+    /// Executes `entry` for `(interface, key)` mounted at `resolved_path`.
+    ///
+    /// Returns `(outcome, kernel_trapped_self)` where `kernel_trapped_self` is `true` only when
+    /// this invocation itself ran a deployment `Kernel` that trapped (not a nested kernel already
+    /// unwound and settled by `imports::call` / `imports::invoke_mounted`, and not a pre-existing
+    /// `deployment_ended` refusal).
     fn invoke_entry(
         &mut self,
         (interface, key): (&str, &str),
+        resolved_path: &str,
         entry: Entry,
         method: u32,
         input: &[u8],
-        leased_point: Option<(&str, &str)>,
-        direct_builtin: bool,
-    ) -> Result<Vec<u8>> {
+    ) -> (Result<Vec<u8>>, bool) {
         let observed = self.store.data().observer.is_some();
         if entry.origin == Origin::Deployment
             && let Some(ended) = self.store.data().deployment_ended.clone()
         {
-            return Err(ended);
+            return (Err(ended), false);
         }
-        let exports = self
-            .store
-            .data()
-            .exports(entry.origin)
-            .ok_or_else(|| Error::Unresolved {
-                interface: interface.to_owned(),
-                key: key.to_owned(),
-            })?;
+        let exports = match self.store.data().exports(entry.origin) {
+            Some(exports) => exports,
+            None => {
+                return (
+                    Err(Error::Unresolved {
+                        interface: interface.to_owned(),
+                        key: key.to_owned(),
+                    }),
+                    false,
+                );
+            }
+        };
 
-        arm_budget(&mut self.store, self.budget)?;
+        if let Err(error) = arm_budget(&mut self.store, self.budget) {
+            return (Err(error), false);
+        }
         {
             let state = self.store.data_mut();
             state.activate(entry.origin);
             state.fault = None;
             state.panic = None;
-            state.unwound = None;
+            state.unwound = false;
             state.fuel_accumulated = 0;
         }
 
@@ -521,19 +537,9 @@ impl Registry {
             .saturating_add(accumulated)
             .saturating_add(self.budget.fuel.saturating_sub(left));
         if let Some(start) = start {
-            let resolved_path = if direct_builtin {
-                key.to_owned()
-            } else {
-                self.store
-                    .data()
-                    .table
-                    .resolve_with_path(interface, key)
-                    .map(|(path, _)| path.to_owned())
-                    .unwrap_or_default()
-            };
             let span = Span {
                 interface: interface.to_owned(),
-                key: resolved_path,
+                key: resolved_path.to_owned(),
                 method,
                 module: entry.origin == Origin::Deployment,
                 start,
@@ -543,33 +549,19 @@ impl Registry {
         }
 
         match result {
-            Ok(outcome) => outcome,
+            Ok(outcome) => (outcome, false),
             Err(error) => {
                 let classified = classify_trap(self.store.data_mut(), &error);
-                // The trap unwound the deployment's instance when it ran in it, or in a kernel
-                // of it the call launched; the innermost such kernel is the registration at
-                // fault, and a kernel called by the base is at fault itself.
-                let unwound = self.store.data_mut().unwound.take();
-                if entry.origin == Origin::Deployment || unwound.is_some() {
+                // The trap unwound the deployment's instance when it ran in it, or in a nested
+                // kernel of it that the call launched (whose own `end_call` already settled the
+                // innermost faulted deployment kernel).
+                let unwound = std::mem::replace(&mut self.store.data_mut().unwound, false);
+                if entry.origin == Origin::Deployment || unwound {
                     self.store.data_mut().deployment_ended = Some(classified.clone());
                 }
-                let faulted = unwound.or_else(|| {
-                    (entry.origin == Origin::Deployment && interface == KERNEL).then(|| {
-                        self.store
-                            .data()
-                            .table
-                            .resolve_with_path(interface, key)
-                            .map_or_else(|| key.to_owned(), |(path, _)| path.to_owned())
-                    })
-                });
-                // When called through `lease()`, the active mount point itself is settled by
-                // `table.end_call(..., expired)` once the call returns.
-                if let Some(kernel_path) = faulted
-                    && leased_point != Some((KERNEL, kernel_path.as_str()))
-                {
-                    self.take_down(KERNEL, &kernel_path);
-                }
-                Err(classified)
+                let kernel_trapped_self =
+                    !unwound && entry.origin == Origin::Deployment && interface == KERNEL;
+                (Err(classified), kernel_trapped_self)
             }
         }
     }
@@ -613,7 +605,8 @@ impl Registry {
                 key: key.to_owned(),
             })?;
         let input = abi::encode(arguments).map_err(|error| Error::Call(error.to_string()))?;
-        let output = self.invoke_entry((interface, key), entry, method, &input, None, true)?;
+        let (output, _) = self.invoke_entry((interface, key), key, entry, method, &input);
+        let output = output?;
 
         abi::decode(&output).map_err(|error| {
             Error::Call(format!(
