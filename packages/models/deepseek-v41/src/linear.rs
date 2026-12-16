@@ -535,6 +535,7 @@ impl Head {
         let projected = self.projection.forward(hidden, DType::F32)?;
 
         let shards = match self.ranks {
+            1 if projected.width() == self.vocabulary => return Ok(projected),
             1 => projected,
             ranks => {
                 let width = projected.width();

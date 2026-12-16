@@ -3,14 +3,14 @@
 use std::cell::{OnceCell, RefCell};
 
 use hlse::compute::Started;
-use layers::nn::{Embedding, RmsNorm, sample};
+use layers::nn::{Embedding, RmsNorm, distribution, sample};
 use layers::ops::{Accept, AcceptArgs, KEYS, KvWrite, KvWriteArgs, VALUES};
 use layers::prelude::*;
 use layers::step::{VERIFY, greedy, next_step};
 
 use crate::attention::{Attention, AttentionMetadata, MARK, PLANE_FIELDS, PLANES, PlaneMap, Rope};
 use crate::config::Config;
-use crate::dspark::{Captures, Dspark, TARGET_LAYERS};
+use crate::dspark::{Captures, Dspark, ProposeStep, TARGET_LAYERS};
 use crate::engram::{Engram, EngramPlan, Hashing, exchange_engram_lookups};
 use crate::hyper::{Connection, HcMixes, NormQuant, Streams};
 use crate::kernels::{ENGRAM_LATE_LEAD, is_sm10x};
@@ -325,11 +325,66 @@ pub struct DeepseekV41 {
     carries_drafter: bool,
 }
 
+/// Validates that `mesh` only requests parallelism axes implemented by `DeepseekV41`
+/// (tensor parallelism and optional expert sharding / expert exchange; no pipeline, sequence,
+/// or gather parallelism) and divides attention heads, output groups, and routed experts cleanly.
+fn validate_mesh(config: &Config, mesh: &DeviceMesh) -> Result<()> {
+    if mesh.pipeline.parts != 1 {
+        return Err(Error::new(format!(
+            "DeepSeek-V4.1 does not support pipeline parallelism (got {} pipeline stages)",
+            mesh.pipeline.parts
+        )));
+    }
+    if mesh.sequence.parts != 1 {
+        return Err(Error::new(format!(
+            "DeepSeek-V4.1 does not support sequence parallelism (got {} sequence shards)",
+            mesh.sequence.parts
+        )));
+    }
+    if mesh.gather.parts != 1 {
+        return Err(Error::new(format!(
+            "DeepSeek-V4.1 does not support gather parallelism (got {} gather ranks)",
+            mesh.gather.parts
+        )));
+    }
+    let tensor_parts = mesh.tensor.parts as usize;
+    let expert_parts = mesh.experts.parts as usize;
+    if mesh.exchange && expert_parts <= 1 {
+        return Err(Error::new(format!(
+            "DeepSeek-V4.1 expert exchange requires experts.parts > 1, got {expert_parts}"
+        )));
+    }
+    if !config
+        .attention
+        .num_attention_heads
+        .is_multiple_of(tensor_parts)
+    {
+        return Err(Error::new(format!(
+            "{} attention heads cannot shard evenly across {tensor_parts} tensor ranks",
+            config.attention.num_attention_heads
+        )));
+    }
+    if !config.attention.o_groups.is_multiple_of(tensor_parts) {
+        return Err(Error::new(format!(
+            "{} attention output groups cannot shard evenly across {tensor_parts} tensor ranks",
+            config.attention.o_groups
+        )));
+    }
+    if expert_parts > 1 && !config.moe.routed.num_experts.is_multiple_of(expert_parts) {
+        return Err(Error::new(format!(
+            "{} routed experts cannot shard evenly across {expert_parts} expert ranks",
+            config.moe.routed.num_experts
+        )));
+    }
+    Ok(())
+}
+
 impl Model for DeepseekV41 {
     type Contexts = DeepseekV41State;
 
     fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self> {
         let config = Config::read(checkpoint)?;
+        validate_mesh(&config, mesh)?;
         let weights = checkpoint.weights(DType::Bf16);
         if config.attention.compress_ratios.len() < config.num_hidden_layers {
             return Err(Error::new(format!(
@@ -505,13 +560,14 @@ impl Model for DeepseekV41 {
         };
         let normalized = carry.finish(&self.streams, &self.norm)?;
 
-        let chosen = if greedy(sampling) {
-            self.head.greedy_argmax(&normalized, logits_rows)?
+        let is_verify = batch.function() == VERIFY;
+        let reads_logits = is_verify && self.dspark.as_ref().is_some_and(Dspark::reads);
+        let (chosen, target_logits) = if !reads_logits && greedy(sampling) {
+            (self.head.greedy_argmax(&normalized, logits_rows)?, None)
         } else {
             let logits = self.head.forward(&normalized, logits_rows)?;
             let tokens = sample(&logits, sampling)?;
-            drop(logits);
-            tokens
+            (tokens, Some(logits))
         };
 
         let Some(dspark) = &self.dspark else {
@@ -520,7 +576,7 @@ impl Model for DeepseekV41 {
         captured.finish()?;
         let main_x = dspark.combine_hidden(&held, main_input.as_ref())?;
         drop((held, main_input));
-        self.finish_dspark(dspark, batch, chosen, normalized, main_x)
+        self.finish_dspark(dspark, batch, (chosen, target_logits), normalized, main_x)
     }
 
     fn compute_logits(&self, hidden: &Tensor) -> Result<Tensor> {
@@ -705,7 +761,7 @@ impl DeepseekV41 {
         &self,
         dspark: &Dspark,
         batch: &mut Batch<DeepseekV41State>,
-        chosen: Tensor,
+        (chosen, mut target_logits): (Tensor, Option<Tensor>),
         normalized: Tensor,
         main_x: Tensor,
     ) -> Result<Outputs> {
@@ -713,6 +769,15 @@ impl DeepseekV41 {
         let is_verify = batch.function() == VERIFY;
         let parents = batch.parents;
         let draws = batch.draws;
+        let propose_step = ProposeStep {
+            ids,
+            positions,
+            offsets,
+            logits: batch.logits,
+            following: batch.following,
+            sampling: batch.sampling,
+            draws,
+        };
         let drafter_ctx =
             batch.contexts.drafter.as_mut().ok_or_else(|| {
                 Error::new("DSpark drafter enabled without lent `drafter` context")
@@ -720,26 +785,39 @@ impl DeepseekV41 {
 
         if is_verify {
             let tokens = ids.len();
+            let unbound = Tensor::unbound();
+            let reads = dspark.reads();
+            let keeps = dspark.keeps();
+            if reads {
+                let target = target_logits.as_mut().ok_or_else(|| {
+                    Error::new("verification reads target distributions without target logits")
+                })?;
+                distribution(target)?;
+            }
             let mut commit = Tensor::temporary(&[tokens], DType::U32);
             let mut committed = Tensor::temporary(&[tokens], DType::U32);
             call::<Accept>(AcceptArgs {
-                chosen: &chosen,
+                chosen: if reads { &unbound } else { &chosen },
                 ids,
                 parents,
                 offsets,
                 rule: dspark.rule(),
                 rates: dspark.rates(),
                 draws,
-                target: &Tensor::unbound(),
-                draft: &Tensor::unbound(),
-                draft_rows: &Tensor::unbound(),
+                target: if reads {
+                    target_logits.as_ref().unwrap_or(&unbound)
+                } else {
+                    &unbound
+                },
+                draft: if keeps { batch.draft } else { &unbound },
+                draft_rows: if keeps { batch.draft_rows } else { &unbound },
                 commit: &mut commit,
                 committed: &mut committed,
             })?;
-            drop(chosen);
+            drop((chosen, target_logits));
 
             let proposal = dspark.propose(
-                (ids, positions, offsets),
+                &propose_step,
                 (&committed, Some(&commit)),
                 &main_x,
                 drafter_ctx,
@@ -753,8 +831,9 @@ impl DeepseekV41 {
                 .hidden(normalized));
         }
 
+        drop(target_logits);
         let proposal = dspark.propose(
-            (ids, positions, offsets),
+            &propose_step,
             (&chosen, None),
             &main_x,
             drafter_ctx,
@@ -891,5 +970,171 @@ impl DeepseekV41 {
         }
 
         Ok((tables, slots, planes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hlse::mesh::Projection;
+
+    fn test_config() -> Config {
+        Config::parse(include_bytes!("../tests/fixtures/config.json")).unwrap()
+    }
+
+    fn mesh(
+        tensor: Split,
+        pipeline: Split,
+        sequence: Split,
+        gather: Split,
+        experts: Split,
+        exchange: bool,
+    ) -> DeviceMesh {
+        DeviceMesh {
+            tensor,
+            pipeline,
+            sequence,
+            gather,
+            experts,
+            projection: Projection::Gather,
+            exchange,
+        }
+    }
+
+    #[test]
+    fn validate_mesh_accepts_tp_tep_dep_and_rejects_unsupported_axes() -> Result<()> {
+        let cfg = test_config();
+        // Valid: TP1, TP4, TEP4, DEP4.
+        validate_mesh(
+            &cfg,
+            &mesh(
+                Split::WHOLE,
+                Split::WHOLE,
+                Split::WHOLE,
+                Split::WHOLE,
+                Split::WHOLE,
+                false,
+            ),
+        )?;
+        validate_mesh(
+            &cfg,
+            &mesh(
+                Split::new(4, 0)?,
+                Split::WHOLE,
+                Split::WHOLE,
+                Split::WHOLE,
+                Split::WHOLE,
+                false,
+            ),
+        )?;
+        validate_mesh(
+            &cfg,
+            &mesh(
+                Split::new(4, 1)?,
+                Split::WHOLE,
+                Split::WHOLE,
+                Split::WHOLE,
+                Split::new(4, 1)?,
+                false,
+            ),
+        )?;
+        validate_mesh(
+            &cfg,
+            &mesh(
+                Split::WHOLE,
+                Split::WHOLE,
+                Split::WHOLE,
+                Split::WHOLE,
+                Split::new(4, 2)?,
+                true,
+            ),
+        )?;
+
+        // Invalid: pipeline, sequence, gather, exchange with 1 expert, non-divisible experts/heads.
+        assert!(
+            validate_mesh(
+                &cfg,
+                &mesh(
+                    Split::WHOLE,
+                    Split::new(2, 0)?,
+                    Split::WHOLE,
+                    Split::WHOLE,
+                    Split::WHOLE,
+                    false
+                )
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mesh(
+                &cfg,
+                &mesh(
+                    Split::WHOLE,
+                    Split::WHOLE,
+                    Split::new(2, 0)?,
+                    Split::WHOLE,
+                    Split::WHOLE,
+                    false
+                )
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mesh(
+                &cfg,
+                &mesh(
+                    Split::WHOLE,
+                    Split::WHOLE,
+                    Split::WHOLE,
+                    Split::new(2, 0)?,
+                    Split::WHOLE,
+                    false
+                )
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mesh(
+                &cfg,
+                &mesh(
+                    Split::WHOLE,
+                    Split::WHOLE,
+                    Split::WHOLE,
+                    Split::WHOLE,
+                    Split::WHOLE,
+                    true
+                )
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mesh(
+                &cfg,
+                &mesh(
+                    Split::WHOLE,
+                    Split::WHOLE,
+                    Split::WHOLE,
+                    Split::WHOLE,
+                    Split::new(5, 0)?,
+                    true
+                )
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mesh(
+                &cfg,
+                &mesh(
+                    Split::new(3, 0)?,
+                    Split::WHOLE,
+                    Split::WHOLE,
+                    Split::WHOLE,
+                    Split::WHOLE,
+                    false
+                )
+            )
+            .is_err()
+        );
+        Ok(())
     }
 }

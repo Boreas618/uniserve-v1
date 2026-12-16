@@ -22,11 +22,12 @@ use std::cell::OnceCell;
 use hlse::checkpoint::AxisRuns;
 use hlse::compute::Started;
 use hlse::model::Proposal;
-use hlse::progress::{Acceptance, Rule};
+use hlse::progress::{Acceptance, Drafting, Rule};
 use layers::nn::dspark::Markov;
 use layers::nn::{Embedding, RmsNorm};
-use layers::ops::{KvWrite, KvWriteArgs};
+use layers::ops::{DraftBlock as DraftBlockOp, DraftBlockArgs, KvWrite, KvWriteArgs};
 use layers::prelude::*;
+use layers::step::greedy;
 
 use crate::attention::{MARK, PLANE_FIELDS, Rope, WIN_STRIDE_BF16};
 use crate::config::{AttentionConfig, Config};
@@ -114,10 +115,14 @@ impl DraftAttention {
                 (scales.at("wkv").at("scale"), whole),
             ],
         )?;
+        // Slice `wkv` zero-copy from the tail of `wq_kv` instead of loading `wkv.{weight,scale}`
+        // a second time: dim 0 is contiguous and 1024B/256B aligned (`q_lora_rank = 1280`).
+        let wkv_weight = wq_kv_weight.narrow(0, q_lora_rank, dim)?;
+        let wkv_scale = wq_kv_scale.narrow(0, q_lora_rank / 32, dim / 32)?;
 
         Ok(Self {
             wq_kv: BlockScaled::from_parts(wq_kv_weight, Some(wq_kv_scale))?,
-            wkv: BlockScaled::new(fp8.at("wkv"), hidden, dim, Parallel::None)?,
+            wkv: BlockScaled::from_parts(wkv_weight, Some(wkv_scale))?,
             q_norm: weights
                 .at("q_norm")
                 .at("weight")
@@ -620,23 +625,35 @@ pub struct Dspark {
     /// `[depths]` F32 on the device: the rates a verification accepts the drafts by
     /// (`Checkpoint::acceptance`).
     rates: Tensor,
-    /// The rule a verification judges the drafts by: the target's choices, or the synthetic
-    /// rates.
+    /// The rule a verification judges the drafts by (`Standard`, `Synthetic`, or `Block`).
     rule: Rule,
+    /// How this drafter chooses each draft (`Argmax` or `Sampled`).
+    drafting: Drafting,
+    /// Whether a verification reads target distributions (`Rule::reads_distributions`).
+    reads: bool,
+    /// Whether this drafter keeps draft distributions (`Acceptance::keeps_distributions`).
+    keeps: bool,
     /// The drafts a verification checks: the deployment's, at most the [`DRAFT_TOKENS`] a
     /// proposal holds.
     drafts: usize,
 }
 
+/// Target step inputs forwarded to [`Dspark::propose`] for drafting and optional stochastic
+/// sampling (`Drafting::Sampled`).
+pub(crate) struct ProposeStep<'a> {
+    pub ids: &'a Tensor,
+    pub positions: &'a Tensor,
+    pub offsets: &'a Tensor,
+    pub logits: &'a Tensor,
+    pub following: &'a Tensor,
+    pub sampling: &'a Tensor,
+    pub draws: &'a Tensor,
+}
+
 impl Dspark {
     /// Opens the drafter at `weights`' `mtp.{0,1,2}`, whose verifications check `drafts` of its
     /// proposals (the deployment's, `Checkpoint::drafts`) and accept them as `acceptance` states
-    /// (`Checkpoint::acceptance`: the rule, and its rates, one a draft depth).
-    ///
-    /// # Errors
-    ///
-    /// Among others, an acceptance that reads distributions, which this drafter's argmax
-    /// proposals and the target's choices do not state (`Acceptance::by_choices`).
+    /// (`Checkpoint::acceptance`: the rule, drafting mode, and rates).
     pub fn open(
         config: &Config,
         weights: &Weights<'_>,
@@ -644,7 +661,10 @@ impl Dspark {
         drafts: usize,
         acceptance: &Acceptance,
     ) -> Result<Self> {
-        let rule = acceptance.by_choices()?;
+        let rule = acceptance.rule;
+        let drafting = acceptance.drafting;
+        let reads = rule.reads_distributions(drafting == Drafting::Sampled);
+        let keeps = acceptance.keeps_distributions();
         let rates = &acceptance.rates;
         let dspark = &config.dspark;
         let n_layers = dspark.num_nextn_predict_layers;
@@ -694,6 +714,9 @@ impl Dspark {
             eps,
             rates,
             rule,
+            drafting,
+            reads,
+            keeps,
             drafts: drafts.min(DRAFT_TOKENS),
         })
     }
@@ -706,6 +729,16 @@ impl Dspark {
     /// The rule a verification judges this drafter's proposals by (`AcceptArgs::rule`).
     pub fn rule(&self) -> Rule {
         self.rule
+    }
+
+    /// Whether verification reads target probability distributions (`Rule::reads_distributions`).
+    pub fn reads(&self) -> bool {
+        self.reads
+    }
+
+    /// Whether proposals keep draft probability distributions (`Acceptance::keeps_distributions`).
+    pub fn keeps(&self) -> bool {
+        self.keeps
     }
 
     /// The rates a verification accepts this drafter's proposals by, one a draft depth
@@ -794,17 +827,18 @@ impl Dspark {
 
     /// Runs DSpark inside `DeepseekV41::forward`: prepares next token ids and last-standing
     /// indices, writes context KV for all 3 stages, evaluates all 3 DSpark layers once on
-    /// `[anchor, noise, noise]`, runs the 3-step Markov chain, and returns `Proposal`.
+    /// `[anchor, noise, noise]`, runs the 3-step Markov chain (greedy or lossless stochastic
+    /// sampling per `Acceptance`), and returns `Proposal`.
     pub(crate) fn propose(
         &self,
-        batch: (&Tensor, &Tensor, &Tensor),
+        step: &ProposeStep<'_>,
         committed: (&Tensor, Option<&Tensor>),
         main_x: &Tensor,
         drafter: &mut Context,
         target: (&Embedding, &Head),
         shared: (&Streams, &Rope),
     ) -> Result<Proposal> {
-        let (ids, positions, offsets) = batch;
+        let (ids, positions, offsets) = (step.ids, step.positions, step.offsets);
         let (chosen_or_committed, commit) = committed;
         let (target_embed, target_head) = target;
         let (streams, rope) = shared;
@@ -812,6 +846,19 @@ impl Dspark {
         let rows = offsets.len().saturating_sub(1);
         let vocab = target_head.vocabulary();
         let vocab_cap = vocab.saturating_sub(1);
+        let sampled = self.drafting == Drafting::Sampled;
+        if sampled {
+            let draft_draws = step
+                .draws
+                .shape()
+                .first()
+                .map_or(0, |held| held.saturating_sub(2));
+            if draft_draws < DRAFT_TOKENS {
+                return Err(Error::new(format!(
+                    "a sampled DSpark chain of {DRAFT_TOKENS} drafts from {draft_draws} draft draws a token"
+                )));
+            }
+        }
 
         // 1. Bind the single-plane draft cache (`layer = 0`, `MARK = 16`, `width = 1216`): the mark
         //    raises the written flag of every page the step's tokens write, and the plane is a
@@ -965,7 +1012,8 @@ impl Dspark {
         ));
 
         // 5. Project local vocab shards for all `rows * D` block tokens and run the 3-step
-        //    distributed local-top-1 Markov chain (gathers 8 B/row instead of 397 MB/step).
+        //    Markov chain (greedy argmax by default, or lossless stochastic sampling when
+        //    `Drafting::Sampled`, retaining `[rows, 3, vocab]` FP32 distributions when `keeps`).
         let normalized = match final_normalized {
             Some(normed) => normed,
             None => {
@@ -988,11 +1036,75 @@ impl Dspark {
                 self.markov.shard()
             )));
         }
-        let drafts = self
-            .markov
-            .greedy(&local_base, &anchor_ids, DRAFT_TOKENS, |local_best| {
-                lamport_reduce_argmax(local_best, ranks, vocab)
+
+        let mut distributions = match self.keeps {
+            true => Some(Tensor::temporary(&[rows, DRAFT_TOKENS, vocab], DType::F32)),
+            false => None,
+        };
+        let all_greedy = greedy(step.sampling);
+        let drafts = if sampled && (self.keeps || !all_greedy) {
+            let mut temperatures = Tensor::temporary(&[rows], DType::F32);
+            let mut uniforms = Tensor::temporary(&[DRAFT_TOKENS, rows], DType::F32);
+            let mut unused_anchors = Tensor::temporary(&[rows], DType::U32);
+            let mut unused_ids = Tensor::temporary(&[rows, DRAFT_TOKENS], DType::U32);
+            let mut unused_pos = Tensor::temporary(&[rows, DRAFT_TOKENS], DType::I32);
+            let mut unused_lengths = Tensor::temporary(&[rows], DType::U32);
+            let mut unused_offsets = Tensor::temporary(&[rows + 1], DType::U32);
+            let mut unused_queries = Tensor::temporary(&[rows], DType::U32);
+            let mut unused_parents = Tensor::temporary(&[rows, DRAFT_TOKENS], DType::I32);
+            let unbound = Tensor::unbound();
+            call::<DraftBlockOp>(DraftBlockArgs {
+                positions,
+                offsets,
+                logits: step.logits,
+                chosen: chosen_or_committed,
+                commit: commit.unwrap_or(&unbound),
+                following: step.following,
+                parameters: step.sampling,
+                draws: step.draws,
+                anchors: &mut unused_anchors,
+                ids: &mut unused_ids,
+                block_positions: &mut unused_pos,
+                lengths: &mut unused_lengths,
+                block_offsets: &mut unused_offsets,
+                queries: &mut unused_queries,
+                temperatures: &mut temperatures,
+                uniforms: &mut uniforms,
+                parents: &mut unused_parents,
+                mask: self.noise_token_id,
+                vocabulary: vocab,
             })?;
+            drop((
+                unused_anchors,
+                unused_ids,
+                unused_pos,
+                unused_lengths,
+                unused_offsets,
+                unused_queries,
+                unused_parents,
+            ));
+            let res = match distributions.as_mut() {
+                Some(kept) => self.markov.sample(
+                    &local_base,
+                    &anchor_ids,
+                    (&temperatures, &uniforms),
+                    Some(kept),
+                )?,
+                None => self.markov.draw(
+                    &local_base,
+                    &anchor_ids,
+                    (&temperatures, &uniforms),
+                    |local_best| lamport_reduce_argmax(local_best, ranks, vocab),
+                )?,
+            };
+            drop((temperatures, uniforms));
+            res
+        } else {
+            self.markov
+                .greedy(&local_base, &anchor_ids, DRAFT_TOKENS, |local_best| {
+                    lamport_reduce_argmax(local_best, ranks, vocab)
+                })?
+        };
         drop((local_base, anchor_ids));
 
         // 6. Pack `[d0, d1, d2]` into `Proposal { tokens: [rows, 3] U32, parents: [rows, 3] I32 }`.
@@ -1007,7 +1119,11 @@ impl Dspark {
             vocab_cap,
         })?;
 
-        Ok(Proposal::new(prop_tokens, prop_parents))
+        let proposal = Proposal::new(prop_tokens, prop_parents);
+        Ok(match distributions {
+            Some(distributions) => proposal.drawn_from(distributions),
+            None => proposal,
+        })
     }
 }
 
@@ -1046,5 +1162,34 @@ mod tests {
             );
         }
         assert!(TargetLayers::new(&[0, 1, 39], LAYERS).is_ok());
+    }
+
+    #[test]
+    fn acceptance_matrix_supports_all_rules_and_drafting_modes() {
+        for (rule, drafting, expected_reads, expected_keeps) in [
+            (Rule::Standard, Drafting::Argmax, false, false),
+            (Rule::Standard, Drafting::Sampled, true, true),
+            (Rule::Synthetic, Drafting::Argmax, false, false),
+            (Rule::Synthetic, Drafting::Sampled, false, false),
+            (Rule::Block, Drafting::Argmax, true, false),
+            (Rule::Block, Drafting::Sampled, true, true),
+        ] {
+            let acceptance = Acceptance {
+                rule,
+                drafting,
+                rates: if rule == Rule::Synthetic {
+                    vec![0.8, 0.6, 0.4]
+                } else {
+                    Vec::new()
+                },
+            };
+            assert_eq!(
+                acceptance
+                    .rule
+                    .reads_distributions(acceptance.drafting == Drafting::Sampled),
+                expected_reads
+            );
+            assert_eq!(acceptance.keeps_distributions(), expected_keeps);
+        }
     }
 }
