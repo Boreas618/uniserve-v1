@@ -5,7 +5,7 @@ use hlse::compute::{self, Arg, Constant, File, Grid, Source, Started, Value};
 use hlse::kernel::{Kernel, call};
 use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, register};
-use layers::ops::TensorExt;
+use layers::ops::{Gemm, GemmArgs, TensorExt};
 
 use super::kv::page_stride;
 use super::{ATTEND_SM100, Param, capability_at_least, device_sms, launch, warps};
@@ -1010,9 +1010,10 @@ impl Kernel<DsparkMarkovChainBf16> for DsparkMarkovChainBf16Kernel {
         }
         let stride = a.base.width();
         let vocab = a.embed.len();
+        let bias_stride = a.head.len();
         if a.columns == 0
             || a.columns > stride
-            || a.columns > a.head.len()
+            || a.columns > bias_stride
             || a.head.width() != 256
             || a.embed.width() != 256
             || a.base.dtype() != DType::Bf16
@@ -1026,31 +1027,76 @@ impl Kernel<DsparkMarkovChainBf16> for DsparkMarkovChainBf16Kernel {
                 "dspark_markov_chain_bf16: incompatible operand shapes or dtypes",
             ));
         }
-        let tiles = a.columns.div_ceil(128);
-        let parts = tiles.min(device_sms()?.saturating_mul(2)).max(1);
-        let partial_rows = rows.min(128);
-        let mut partial = Tensor::temporary(&[partial_rows, parts, 2], DType::I32);
+
+        // Size partial argmax slices to saturate device SMs (~5 CTAs/SM) while capping `parts` at
+        // 128 so `dspark_markov_reduce_write_gather_kernel` always finishes in one 128-thread pass.
+        let sms = device_sms()?.max(1);
+        let max_parts = a.columns.div_ceil(1024).clamp(1, 128);
+        let parts = sms.saturating_mul(5).div_ceil(rows).clamp(1, max_parts);
+
+        let mut prev_embeds = Tensor::temporary(&[rows, 256], DType::Bf16);
+        let mut bias = Tensor::temporary(&[rows, bias_stride], DType::Bf16);
+        let mut partial = Tensor::temporary(&[rows, parts, 2], DType::I32);
         let module = compute::module(DSPARK_MARKOV_BF16_SM100, &[])?;
+
+        // Phase 0: gather initial `[rows, 256]` BF16 anchor embeddings before depth 0.
         compute::launch(
             &module,
             Grid::linear(1),
             &mut [
                 Arg::Read(a.embed),
                 Arg::Read(a.anchors),
-                Arg::Read(a.head),
                 Arg::Read(a.base),
+                Arg::Read(&bias),
+                Arg::Write(&mut prev_embeds),
                 Arg::Write(&mut partial),
                 Arg::Write(a.tokens_out),
                 Arg::Write(a.parents_out),
                 Arg::from(rows),
                 Arg::from(stride),
+                Arg::from(bias_stride),
                 Arg::from(a.columns),
                 Arg::from(a.first),
+                Arg::from(0usize),
                 Arg::from(a.drafts),
                 Arg::from(vocab),
                 Arg::from(parts),
+                Arg::from(0usize),
             ],
-        )
+        )?;
+
+        for step in 0..a.drafts {
+            // Project `bias = prev_embeds @ head^T` via Blackwell 2SM cuBLASLt (`Gemm`).
+            call::<Gemm>(GemmArgs::nxk(&prev_embeds, a.head, &mut bias))?;
+
+            // Phase 1: coalesced streaming `base + bias` partial argmax, single-pass reduction
+            // directly into `Proposal::{tokens, parents}`, and fused next-depth embedding gather.
+            compute::launch(
+                &module,
+                Grid::linear(1),
+                &mut [
+                    Arg::Read(a.embed),
+                    Arg::Read(a.anchors),
+                    Arg::Read(a.base),
+                    Arg::Read(&bias),
+                    Arg::Write(&mut prev_embeds),
+                    Arg::Write(&mut partial),
+                    Arg::Write(a.tokens_out),
+                    Arg::Write(a.parents_out),
+                    Arg::from(rows),
+                    Arg::from(stride),
+                    Arg::from(bias_stride),
+                    Arg::from(a.columns),
+                    Arg::from(a.first),
+                    Arg::from(step),
+                    Arg::from(a.drafts),
+                    Arg::from(vocab),
+                    Arg::from(parts),
+                    Arg::from(1usize),
+                ],
+            )?;
+        }
+        Ok(())
     }
 }
 
