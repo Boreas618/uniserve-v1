@@ -235,6 +235,7 @@ def compile(request):
             },
         )
         signature = _attend_signature(fuse_quant, rope_q, False)
+        signature["tok_offset"] = "i64"
         cuda.cubin(
             request,
             unit,

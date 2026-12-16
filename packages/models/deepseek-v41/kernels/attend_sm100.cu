@@ -5230,18 +5230,21 @@ struct alignas(16) H64Meta {
   float s_cos[4][32];    //   512 B (off    0; replicated across 4 rows for `g4_stage_q_4w`)
   float s_sin[4][32];    //   512 B (off  512)
   float s_sink[64];      //   256 B (off 1024)
-  uint64_t s_gmask[3];   //    24 B (off 1280)
-  uint64_t s_pad0;       //     8 B (off 1304)
-  uint64_t s_mbars[14];  //   112 B (off 1312)
-  int32_t s_win_pg[4];   //    16 B (off 1424)
-  int32_t s_req;         //     4 B (off 1440)
-  int32_t s_pos;         //     4 B (off 1444)
-  int32_t s_wstart;      //     4 B (off 1448)
-  int32_t s_nent;        //     4 B (off 1452)
-  uint32_t s_tmem;       //     4 B (off 1456)
-  uint32_t s_pad1[3];    //    12 B (off 1460)
+  float s_freq[32];      //   128 B (off 1280; YaRN-adjusted RoPE frequencies, frees 1 reg/thr)
+  uint64_t s_gmask[3];   //    24 B (off 1408)
+  uint64_t s_pad0;       //     8 B (off 1432)
+  uint64_t s_mbars[14];  //   112 B (off 1440)
+  int64_t s_u_cta_lo;    //     8 B (off 1552; SPLITKV CTA block range, avoids 64-bit reg spills)
+  int64_t s_u_cta_hi;    //     8 B (off 1560)
+  int32_t s_win_pg[4];   //    16 B (off 1568)
+  int32_t s_req;         //     4 B (off 1584)
+  int32_t s_pos;         //     4 B (off 1588)
+  int32_t s_wstart;      //     4 B (off 1592)
+  int32_t s_nent;        //     4 B (off 1596)
+  uint32_t s_tmem;       //     4 B (off 1600)
+  uint32_t s_pad1[3];    //    12 B (off 1604)
 };
-static_assert(sizeof(H64Meta) == 1472, "H64Meta size mismatch");
+static_assert(sizeof(H64Meta) == 1616, "H64Meta size mismatch");
 static_assert(223232 + sizeof(H64Meta) <= 225280, "h64_k64 SMEM exceeds 225,280 B budget");
 
 }  // namespace
@@ -5275,7 +5278,8 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
     float scale,
     float factor,
     float low,
-    float high) {
+    float high,
+    int64_t tok_offset) {
 #if !DSV41_SPLITKV
   (void)partial_ptr;
 #endif
@@ -5319,88 +5323,67 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
   auto& s_win_pg = meta->s_win_pg;
   uint32_t* s_tmem = &meta->s_tmem;
 
-  const uint32_t mb_kfull_base = smem_u32(&s_mbars[0]);
-  const uint32_t mb_kemp_base = smem_u32(&s_mbars[3]);
-  const uint32_t mb_qkdone = smem_u32(&s_mbars[6]);
-  const uint32_t mb_pvdone = smem_u32(&s_mbars[7]);
-  const uint32_t mb_qdone = smem_u32(&s_mbars[8]);
+  // Keep a single live SMEM base register for all 14 mbarriers (indices 0..13) instead of 10
+  // separate live address registers to eliminate stack spills in PARTS=1 and SPLITKV=1.
+  const uint32_t mb_base = smem_u32(s_mbars);
+  auto mb_addr = [&](uint32_t idx) __attribute__((always_inline)) -> uint32_t {
+    return mb_base + idx * 8u;
+  };
+  constexpr uint32_t kMbKfull = 0u;
+  constexpr uint32_t kMbKemp = 3u;
+  constexpr uint32_t kMbQkdone = 6u;
+  constexpr uint32_t kMbPvdone = 7u;
+  constexpr uint32_t kMbQdone = 8u;
+  [[maybe_unused]] constexpr uint32_t kMbLdone = 9u;
+  [[maybe_unused]] constexpr uint32_t kMbDsmem = 10u;
+  constexpr uint32_t kMbSemp = 11u;
+  constexpr uint32_t kMbPfull = 12u;
+  constexpr uint32_t kMbQstaged = 13u;
+
+  auto init_all_mbars = [&]() __attribute__((always_inline)) {
+    mbar_init(mb_addr(kMbKfull + 0u), 8);
+    mbar_init(mb_addr(kMbKfull + 1u), 8);
+    mbar_init(mb_addr(kMbKfull + 2u), 8);
+    mbar_init(mb_addr(kMbKemp + 0u), 1);
+    mbar_init(mb_addr(kMbKemp + 1u), 1);
+    mbar_init(mb_addr(kMbKemp + 2u), 1);
+    mbar_init(mb_addr(kMbQkdone), 1);
+    mbar_init(mb_addr(kMbPvdone), 1);
+    mbar_init(mb_addr(kMbQdone), 1);
 #if DSV41_TOPK != 0
-  const uint32_t mb_ldone = smem_u32(&s_mbars[9]);
+    mbar_init(mb_addr(kMbLdone), 1);
 #endif
 #if DSV41_CLUSTER_REDUCE
-  const uint32_t mb_dsmem = smem_u32(&s_mbars[10]);
+    mbar_init(mb_addr(kMbDsmem), 1);
 #endif
-  const uint32_t mb_semp = smem_u32(&s_mbars[11]);
-  const uint32_t mb_pfull = smem_u32(&s_mbars[12]);
-  const uint32_t mb_qstaged = smem_u32(&s_mbars[13]);
-
-#if DSV41_SPLITKV
-  const int64_t split_ctas = static_cast<int64_t>(gridDim.x);
-  const int64_t total_units = tokens * kBpt;
-  const int64_t cta_id = static_cast<int64_t>(blockIdx.x);
-  const int64_t u_cta_lo = (cta_id * total_units) / split_ctas;
-  const int64_t u_cta_hi = ((cta_id + 1) * total_units) / split_ctas;
-  const int64_t max_parts = (((kBpt - 1) * split_ctas + total_units - 1) / total_units) + 1;
-  const bool has_cta_work = (u_cta_lo < u_cta_hi);
-  const int32_t tok_lo = has_cta_work ? static_cast<int32_t>(u_cta_lo / kBpt) : 0;
-  const int32_t tok_hi = has_cta_work ? static_cast<int32_t>((u_cta_hi - 1) / kBpt) : -1;
-#else
-  const int64_t total_work = tokens * DSV41_PARTS;
-  const bool has_cta_work = (static_cast<int64_t>(blockIdx.x) < total_work);
-#endif
-
-  // PDL prologue: preload immutable checkpoint constants (`freq_ptr` + YaRN, `sink_ptr[0..63]`)
-  // and initialize CTA-local mbarriers before `griddepcontrol.wait`.
-  float freq_reg = 0.0f;
-  if (warp < 4) {
-    freq_reg = __ldg(freq_ptr + lane);
-    if constexpr (DSV41_YARN != 0) {
-      freq_reg = dsv41_yarn_freq(freq_reg, lane, factor, low, high);
-    }
-  }
-  if (tid < 64) {
-    s_sink[tid] = __ldg(sink_ptr + tid);
-  }
-  if (has_cta_work && tid == 32) {
-    mbar_init(mb_kfull_base + 0u, 8);
-    mbar_init(mb_kfull_base + 8u, 8);
-    mbar_init(mb_kfull_base + 16u, 8);
-    mbar_init(mb_kemp_base + 0u, 1);
-    mbar_init(mb_kemp_base + 8u, 1);
-    mbar_init(mb_kemp_base + 16u, 1);
-    mbar_init(mb_qkdone, 1);
-    mbar_init(mb_pvdone, 1);
-    mbar_init(mb_qdone, 1);
-#if DSV41_TOPK != 0
-    mbar_init(mb_ldone, 1);
-#endif
-#if DSV41_CLUSTER_REDUCE
-    mbar_init(mb_dsmem, 1);
-#endif
-    mbar_init(mb_semp, 4);
-    mbar_init(mb_pfull, 4);
-    mbar_init(mb_qstaged, 4);
+    mbar_init(mb_addr(kMbSemp), 4);
+    mbar_init(mb_addr(kMbPfull), 4);
+    mbar_init(mb_addr(kMbQstaged), 4);
     asm volatile("fence.mbarrier_init.release.cluster;");
-  }
+  };
 
-  // Dependency wait: touch step-written buffers and TMEM strictly below.
-  asm volatile("griddepcontrol.wait;" : : : "memory");
-  if (warp == 0) {
-    uint32_t a = smem_u32(s_tmem);
-    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 512;" : : "r"(a));
-    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
-  }
-  if (has_cta_work && tid == 32) {
-#if DSV41_SPLITKV
-    const int32_t tok0 = tok_lo;
-#else
-    const int32_t tok0 = static_cast<int32_t>(
-        (DSV41_PARTS == 1) ? static_cast<int64_t>(blockIdx.x)
-                           : (static_cast<int64_t>(blockIdx.x) / DSV41_PARTS));
+  auto inval_loop_mbars = [&]() __attribute__((always_inline)) {
+    mbar_inval(mb_addr(kMbKfull + 0u));
+    mbar_inval(mb_addr(kMbKfull + 1u));
+    mbar_inval(mb_addr(kMbKfull + 2u));
+    mbar_inval(mb_addr(kMbKemp + 0u));
+    mbar_inval(mb_addr(kMbKemp + 1u));
+    mbar_inval(mb_addr(kMbKemp + 2u));
+    mbar_inval(mb_addr(kMbQkdone));
+    mbar_inval(mb_addr(kMbPvdone));
+    mbar_inval(mb_addr(kMbQdone));
+#if DSV41_TOPK != 0
+    mbar_inval(mb_addr(kMbLdone));
 #endif
-    const int32_t r0 = find_request(offsets_ptr, static_cast<int32_t>(requests), tok0);
-    const int64_t sl0 = ld_g_i64(slots_ptr + tok0);
-    const int32_t p0 = ld_g_i32(positions_ptr + tok0);
+    mbar_inval(mb_addr(kMbSemp));
+    mbar_inval(mb_addr(kMbPfull));
+    mbar_inval(mb_addr(kMbQstaged));
+  };
+
+  auto load_tok_meta = [&](int32_t g_tok) __attribute__((always_inline)) {
+    const int32_t r0 = find_request(offsets_ptr, static_cast<int32_t>(requests), g_tok);
+    const int64_t sl0 = ld_g_i64(slots_ptr + g_tok);
+    const int32_t p0 = ld_g_i32(positions_ptr + g_tok);
     meta->s_req = r0;
     if (sl0 < 0 || p0 < 0) {
       meta->s_pos = -1;
@@ -5425,84 +5408,97 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
         s_win_pg[k] = (pgi < pitch) ? ld_g_i32(tbl0 + pgi) : -1;
       }
     }
+  };
+
+#if DSV41_SPLITKV
+  const int64_t split_ctas = static_cast<int64_t>(gridDim.x);
+  const int64_t total_units = tokens * kBpt;
+  const int64_t cta_id = static_cast<int64_t>(blockIdx.x);
+  const int64_t u_cta_lo0 = (cta_id * total_units) / split_ctas;
+  const int64_t u_cta_hi0 = ((cta_id + 1) * total_units) / split_ctas;
+  const int64_t max_parts = (((kBpt - 1) * split_ctas + total_units - 1) / total_units) + 1;
+  const bool has_cta_work = (u_cta_lo0 < u_cta_hi0);
+  const int32_t tok_lo = has_cta_work ? static_cast<int32_t>(u_cta_lo0 / kBpt) : 0;
+  const int32_t tok_hi = has_cta_work ? static_cast<int32_t>((u_cta_hi0 - 1) / kBpt) : -1;
+  if (tid == 0) {
+    meta->s_u_cta_lo = u_cta_lo0;
+    meta->s_u_cta_hi = u_cta_hi0;
+  }
+#else
+  const int32_t total_work = static_cast<int32_t>(tokens * DSV41_PARTS);
+  const bool has_cta_work = (static_cast<int32_t>(blockIdx.x) < total_work);
+#endif
+
+  // PDL prologue: preload immutable checkpoint constants (`freq_ptr` + YaRN, `sink_ptr[0..63]`)
+  // and initialize CTA-local mbarriers before `griddepcontrol.wait`.
+  if (tid < 32) {
+    float freq_v = __ldg(freq_ptr + tid);
+    if constexpr (DSV41_YARN != 0) {
+      freq_v = dsv41_yarn_freq(freq_v, tid, factor, low, high);
+    }
+    meta->s_freq[tid] = freq_v;
+  }
+  if (tid < 64) {
+    s_sink[tid] = __ldg(sink_ptr + tid);
+  }
+  if (has_cta_work && tid == 32) {
+    init_all_mbars();
+  }
+
+  // Dependency wait: touch step-written buffers and TMEM strictly below.
+  asm volatile("griddepcontrol.wait;" : : : "memory");
+  if (warp == 0) {
+    uint32_t a = smem_u32(s_tmem);
+    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 512;" : : "r"(a));
+    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
+  }
+  if (has_cta_work && tid == 32) {
+#if DSV41_SPLITKV
+    const int32_t tok0 = static_cast<int32_t>(tok_offset + tok_lo);
+#else
+    const int32_t tok0 = static_cast<int32_t>(
+        tok_offset + ((DSV41_PARTS == 1) ? static_cast<int64_t>(blockIdx.x)
+                                         : (static_cast<int64_t>(blockIdx.x) / DSV41_PARTS)));
+#endif
+    load_tok_meta(tok0);
   }
   __syncthreads();
 
   const uint32_t tmem = *s_tmem;
   constexpr uint32_t IDESC_QK = (4u << 24) | (8u << 17) | (1u << 4);
   constexpr uint32_t IDESC_PV_W = (4u << 24) | (32u << 17) | (1u << 16) | (1u << 4);
-  const float scale_log2 = scale * kLog2e;
 
 #if DSV41_SPLITKV
-  for (int32_t tok = tok_lo; tok <= tok_hi; ++tok) {
-    const int64_t tok_u0 = static_cast<int64_t>(tok) * kBpt;
+  for (int32_t local_tok = tok_lo; local_tok <= tok_hi; ++local_tok) {
+    const int64_t u_cta_lo = meta->s_u_cta_lo;
+    const int64_t u_cta_hi = meta->s_u_cta_hi;
+    const int32_t tok = static_cast<int32_t>(tok_offset + local_tok);
+    const int64_t tok_u0 = static_cast<int64_t>(local_tok) * kBpt;
     const int32_t b_lo = static_cast<int32_t>(max(u_cta_lo, tok_u0) - tok_u0);
     const int32_t b_hi = static_cast<int32_t>(min(u_cta_hi, tok_u0 + kBpt) - tok_u0);
     const int64_t c_first = ((tok_u0 + 1) * split_ctas - 1) / total_units;
     const int64_t c_last = ((tok_u0 + kBpt) * split_ctas - 1) / total_units;
     const int32_t n_parts = static_cast<int32_t>(c_last - c_first + 1);
     const int32_t p_idx = static_cast<int32_t>(cta_id - c_first);
-    const bool need_reinit = (tok > tok_lo);
 #else
-  for (int64_t work = blockIdx.x; work < total_work; work += gridDim.x) {
-    const int32_t tok = static_cast<int32_t>((DSV41_PARTS == 1) ? work : (work / DSV41_PARTS));
+  for (int32_t work = static_cast<int32_t>(blockIdx.x); work < total_work;
+       work += static_cast<int32_t>(gridDim.x)) {
+    const int32_t local_tok = (DSV41_PARTS == 1) ? work : (work / DSV41_PARTS);
+    const int32_t tok = static_cast<int32_t>(tok_offset) + local_tok;
     const int part = (DSV41_PARTS == 1) ? 0 : static_cast<int>(work % DSV41_PARTS);
-    const bool need_reinit = (work > blockIdx.x);
-#endif
-
+#if DSV41_CLUSTER_REDUCE
+    const bool need_reinit = (work > static_cast<int32_t>(blockIdx.x));
     if (need_reinit) {
       if (tid == 0) {
-        const int32_t r0 = find_request(offsets_ptr, static_cast<int32_t>(requests), tok);
-        const int64_t sl0 = ld_g_i64(slots_ptr + tok);
-        const int32_t p0 = ld_g_i32(positions_ptr + tok);
-        meta->s_req = r0;
-        if (sl0 < 0 || p0 < 0) {
-          meta->s_pos = -1;
-          meta->s_wstart = 0;
-          meta->s_nent = 0;
-#pragma unroll
-          for (int k = 0; k < 4; ++k) s_win_pg[k] = -1;
-        } else {
-          const int32_t ws0 = max(0, p0 + 1 - static_cast<int32_t>(DSV41_WINDOW));
-          meta->s_pos = p0;
-          meta->s_wstart = ws0;
-#if DSV41_TOPK != 0
-          meta->s_nent = min((p0 + 1) / DSV41_RATIO, static_cast<int32_t>(DSV41_TOPK));
-#else
-          meta->s_nent = 0;
-#endif
-          const int32_t* tbl0 = tables_ptr + static_cast<int64_t>(r0) * pitch;
-          const int32_t p0_pg = ws0 / DSV41_PAGE;
-#pragma unroll
-          for (int k = 0; k < 4; ++k) {
-            const int32_t pgi = p0_pg + k;
-            s_win_pg[k] = (pgi < pitch) ? ld_g_i32(tbl0 + pgi) : -1;
-          }
-        }
+        load_tok_meta(tok);
       }
       if (tid == 32) {
-        mbar_init(mb_kfull_base + 0u, 8);
-        mbar_init(mb_kfull_base + 8u, 8);
-        mbar_init(mb_kfull_base + 16u, 8);
-        mbar_init(mb_kemp_base + 0u, 1);
-        mbar_init(mb_kemp_base + 8u, 1);
-        mbar_init(mb_kemp_base + 16u, 1);
-        mbar_init(mb_qkdone, 1);
-        mbar_init(mb_pvdone, 1);
-        mbar_init(mb_qdone, 1);
-#if DSV41_TOPK != 0
-        mbar_init(mb_ldone, 1);
-#endif
-#if DSV41_CLUSTER_REDUCE
-        mbar_init(mb_dsmem, 1);
-#endif
-        mbar_init(mb_semp, 4);
-        mbar_init(mb_pfull, 4);
-        mbar_init(mb_qstaged, 4);
-        asm volatile("fence.mbarrier_init.release.cluster;");
+        init_all_mbars();
       }
       __syncthreads();
     }
+#endif
+#endif
 
     const int32_t pos = meta->s_pos;
     const int32_t wstart = meta->s_wstart;
@@ -5550,14 +5546,52 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
         uint32_t emp_ph_mask = 0u;
 #if DSV41_TOPK != 0
         bool ldone_waited = false;
+        bool pref_ready = false;
+        uint8_t pref_v = 0u;
+        int32_t pref_pg = 0;
+        int32_t pref_off = 0;
+
+        auto prefetch_sparse_block = [&](int32_t target_block) __attribute__((always_inline)) {
+          pref_v = 0u;
+          pref_pg = 0;
+          pref_off = 0;
+          if (hl < 4) {
+            const int32_t idx = (target_block - win_blocks) * kBN + r_base + hl;
+            const int32_t grp = (idx < nent) ? s_list[idx] : -1;
+            if (grp >= 0) {
+              const int32_t src = grp * DSV41_RATIO + (DSV41_RATIO - 1);
+              const int32_t pgi = src / DSV41_PAGE;
+              const int32_t pg = (static_cast<uint32_t>(pgi) < static_cast<uint32_t>(pitch))
+                                     ? ld_g_i32(req_table + pgi)
+                                     : -1;
+              if (pg >= 0) {
+                pref_v = 1u;
+                pref_pg = pg;
+                pref_off = src % DSV41_PAGE;
+                const int64_t prow = static_cast<int64_t>(pg) * page_stride +
+                                     static_cast<int64_t>(pref_off) * width;
+                const uint8_t* b =
+                    reinterpret_cast<const uint8_t*>(src_plane_ptr + prow + entry_off);
+                // Prefetch all 288 B of the NVFP4 row (256 B codes + 32 B E4M3 scales) into L2
+                // while the current block's dequantization and SMEM staging run.
+                prefetch_kv_l2(b);
+                prefetch_kv_l2(b + 128);
+                prefetch_kv_l2(b + 272);
+              }
+            }
+          }
+          pref_ready = true;
+        };
 #endif
         bool qstaged_waited = false;
 
         for (int32_t bi = 0; bi < nb_my; ++bi) {
 #if DSV41_SPLITKV
           const int32_t block = b_lo + bi;
+          [[maybe_unused]] const int32_t next_block = b_lo + bi + 1;
 #else
           const int32_t block = part + bi * DSV41_PARTS;
+          [[maybe_unused]] const int32_t next_block = part + (bi + 1) * DSV41_PARTS;
 #endif
 #if DSV41_TOPK != 0
           const bool is_win = (block < win_blocks);
@@ -5609,15 +5643,54 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
                 sc[k] = ld_g_u8(b + 512 + hl);
               }
             }
+            // Prefetch next window block's 528 B MXFP8 rows into L2 using SMEM-resident `s_win_pg`.
+            if (bi + 1 < nb_my && next_block < win_blocks) {
+              if (hl < 4) {
+                const int32_t nsrc = wstart + next_block * kBN + r_base + hl;
+                if (nsrc <= pos) {
+                  const int32_t npgi = nsrc / DSV41_PAGE;
+                  const int32_t nrel = npgi - win_base_pg;
+                  const int32_t npg =
+                      (static_cast<uint32_t>(nrel) < 4u)
+                          ? s_win_pg[nrel]
+                          : ((static_cast<uint32_t>(npgi) < static_cast<uint32_t>(pitch))
+                                 ? ld_g_i32(req_table + npgi)
+                                 : -1);
+                  if (npg >= 0) {
+                    const int64_t nprow = static_cast<int64_t>(npg) * page_stride +
+                                          static_cast<int64_t>(nsrc % DSV41_PAGE) * width;
+                    const uint8_t* nb =
+                        reinterpret_cast<const uint8_t*>(win_plane_ptr + nprow + window_off);
+                    prefetch_kv_l2(nb);
+                    prefetch_kv_l2(nb + 128);
+                    prefetch_kv_l2(nb + 256);
+                    prefetch_kv_l2(nb + 384);
+                    prefetch_kv_l2(nb + 512);
+                  }
+                }
+              }
+            }
+#if DSV41_TOPK != 0
+            // When transitioning from the final window block to the first sparse block, resolve
+            // page tables and launch L2 prefetches for the first sparse block during window load.
+            if (bi + 1 < nb_my && next_block >= win_blocks) {
+              if (!ldone_waited) {
+                if (lane == 0) mbar_wait(mb_addr(kMbLdone), 0u);
+                __syncwarp();
+                ldone_waited = true;
+              }
+              prefetch_sparse_block(next_block);
+            }
+#endif
             if (bi >= 1 && !qstaged_waited) {
-              if (lane == 0) mbar_wait(mb_qstaged, 0u);
+              if (lane == 0) mbar_wait(mb_addr(kMbQstaged), 0u);
               __syncwarp();
               qstaged_waited = true;
             }
             if (bi >= 3) {
               if (lane == 0) {
                 mbar_wait(
-                    mb_kemp_base + static_cast<uint32_t>(buf) * 8u, (emp_ph_mask >> buf) & 1u);
+                    mb_addr(kMbKemp + static_cast<uint32_t>(buf)), (emp_ph_mask >> buf) & 1u);
               }
               __syncwarp();
               emp_ph_mask ^= (1u << buf);
@@ -5662,28 +5735,35 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
             }
 #if DSV41_TOPK != 0
           } else {
-            if (!ldone_waited) {
-              if (lane == 0) mbar_wait(mb_ldone, 0u);
-              __syncwarp();
-              ldone_waited = true;
-            }
-            const int32_t idx_base = (block - win_blocks) * kBN;
             uint8_t row_v = 0u;
             int32_t row_pg = 0;
             int32_t row_off = 0;
-            if (hl < 4) {
-              const int32_t idx = idx_base + r_base + hl;
-              const int32_t grp = (idx < nent) ? s_list[idx] : -1;
-              if (grp >= 0) {
-                const int32_t src = grp * DSV41_RATIO + (DSV41_RATIO - 1);
-                const int32_t pgi = src / DSV41_PAGE;
-                const int32_t pg = (static_cast<uint32_t>(pgi) < static_cast<uint32_t>(pitch))
-                                       ? ld_g_i32(req_table + pgi)
-                                       : -1;
-                if (pg >= 0) {
-                  row_v = 1u;
-                  row_pg = pg;
-                  row_off = src % DSV41_PAGE;
+            if (pref_ready) {
+              row_v = pref_v;
+              row_pg = pref_pg;
+              row_off = pref_off;
+              pref_ready = false;
+            } else {
+              if (!ldone_waited) {
+                if (lane == 0) mbar_wait(mb_addr(kMbLdone), 0u);
+                __syncwarp();
+                ldone_waited = true;
+              }
+              const int32_t idx_base = (block - win_blocks) * kBN;
+              if (hl < 4) {
+                const int32_t idx = idx_base + r_base + hl;
+                const int32_t grp = (idx < nent) ? s_list[idx] : -1;
+                if (grp >= 0) {
+                  const int32_t src = grp * DSV41_RATIO + (DSV41_RATIO - 1);
+                  const int32_t pgi = src / DSV41_PAGE;
+                  const int32_t pg = (static_cast<uint32_t>(pgi) < static_cast<uint32_t>(pitch))
+                                         ? ld_g_i32(req_table + pgi)
+                                         : -1;
+                  if (pg >= 0) {
+                    row_v = 1u;
+                    row_pg = pg;
+                    row_off = src % DSV41_PAGE;
+                  }
                 }
               }
             }
@@ -5710,15 +5790,20 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
                 sc[k] = ld_g_u16(reinterpret_cast<const uint16_t*>(b + 256 + hl * 2));
               }
             }
+            // Overlap next sparse block's page-table lookup and L2 prefetches with current block's
+            // HBM flight, `mb_kemp` wait, and NVFP4 dequantization.
+            if (bi + 1 < nb_my) {
+              prefetch_sparse_block(next_block);
+            }
             if (bi >= 1 && !qstaged_waited) {
-              if (lane == 0) mbar_wait(mb_qstaged, 0u);
+              if (lane == 0) mbar_wait(mb_addr(kMbQstaged), 0u);
               __syncwarp();
               qstaged_waited = true;
             }
             if (bi >= 3) {
               if (lane == 0) {
                 mbar_wait(
-                    mb_kemp_base + static_cast<uint32_t>(buf) * 8u, (emp_ph_mask >> buf) & 1u);
+                    mb_addr(kMbKemp + static_cast<uint32_t>(buf)), (emp_ph_mask >> buf) & 1u);
               }
               __syncwarp();
               emp_ph_mask ^= (1u << buf);
@@ -5772,13 +5857,13 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
           asm volatile("fence.proxy.async.shared::cta;" : : : "memory");
           __syncwarp();
           if (lane == 0) {
-            mbar_arrive(mb_kfull_base + static_cast<uint32_t>(buf) * 8u);
+            mbar_arrive(mb_addr(kMbKfull + static_cast<uint32_t>(buf)));
           }
           buf = (buf == 2) ? 0 : (buf + 1);
         }
 #if DSV41_TOPK != 0
         if (has_sparse_tma && !ldone_waited) {
-          if (lane == 0) mbar_wait(mb_ldone, 0u);
+          if (lane == 0) mbar_wait(mb_addr(kMbLdone), 0u);
           __syncwarp();
         }
 #endif
@@ -5786,26 +5871,30 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
     } else if (warp == 12) {
       if (has_work) {
         if (tid == 384) {
-          // Single contiguous 64 KiB 1D TMA load for all 64 heads of token `tok` (`Q -> s_k1`),
-          // plus compact `<= 2 KiB` 1D TMA load for its sparse selection (`list -> s_list`).
+          // Single contiguous 64 KiB 1D TMA load for all 64 heads of token `tok` (`Q -> s_k1`)
+          // using L2 `evict_first` so single-use `Q` (18+ MB/layer) does not evict shared KV
+          // planes from L2, plus compact `<= 2 KiB` L2-cached 1D TMA load for `list -> s_list`.
+          uint64_t q_l2_policy;
+          asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(q_l2_policy));
           asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
                        :
-                       : "r"(mb_qdone), "r"(65536u));
+                       : "r"(mb_addr(kMbQdone)), "r"(65536u));
           asm volatile(
-              "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes "
-              "[%0], [%1], %2, [%3];"
+              "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint "
+              "[%0], [%1], %2, [%3], %4;"
               :
               : "r"(smem_u32(s_k1)),
                 "l"(q_ptr + static_cast<int64_t>(tok) * 64 * 512),
                 "r"(65536u),
-                "r"(mb_qdone)
+                "r"(mb_addr(kMbQdone)),
+                "l"(q_l2_policy)
               : "memory");
 #if DSV41_TOPK != 0
           if (has_sparse_tma) {
             const uint32_t l_bytes = static_cast<uint32_t>((nent + 3) & ~3) * 4u;
             asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
                          :
-                         : "r"(mb_ldone), "r"(l_bytes));
+                         : "r"(mb_addr(kMbLdone)), "r"(l_bytes));
             asm volatile(
                 "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes "
                 "[%0], [%1], %2, [%3];"
@@ -5813,7 +5902,7 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
                 : "r"(smem_u32(s_list)),
                   "l"(list_ptr + static_cast<int64_t>(tok) * DSV41_TOPK),
                   "r"(l_bytes),
-                  "r"(mb_ldone)
+                  "r"(mb_addr(kMbLdone))
                 : "memory");
           }
 #endif
@@ -5825,13 +5914,13 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
         uint32_t pfull_ph = 0u;
 
         if (lane == 0) {
-          mbar_wait(mb_qstaged, 0u);
-          mbar_wait(mb_kfull_base + 0u, 0u);
+          mbar_wait(mb_addr(kMbQstaged), 0u);
+          mbar_wait(mb_addr(kMbKfull + 0u), 0u);
         }
         __syncwarp();
         kf_ph_mask ^= 1u;
         if (elect_one()) {
-          g4_issue_qk(tmem, smem_raw, s_q_tail, IDESC_QK, mb_qkdone);
+          g4_issue_qk(tmem, smem_raw, s_q_tail, IDESC_QK, mb_addr(kMbQkdone));
         }
 
         for (int32_t bi = 0; bi < nb_my; ++bi) {
@@ -5840,12 +5929,12 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
           bool qk_next_issued = false;
 
           if (bi + 1 < nb_my) {
-            if (lane == 0) mbar_wait(mb_semp, semp_ph);
+            if (lane == 0) mbar_wait(mb_addr(kMbSemp), semp_ph);
             __syncwarp();
             semp_ph ^= 1u;
             uint32_t ready = 0u;
             if (lane == 0) {
-              uint32_t fb = mb_kfull_base + static_cast<uint32_t>(next_buf) * 8u;
+              uint32_t fb = mb_addr(kMbKfull + static_cast<uint32_t>(next_buf));
               uint32_t fph = (kf_ph_mask >> next_buf) & 1u;
               asm volatile(
                   "{ .reg .pred q; mbarrier.try_wait.parity.shared::cta.b64 q, [%1], %2; "
@@ -5860,13 +5949,13 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
               if (elect_one()) {
                 g4_issue_qk(
                     tmem, smem_raw + (static_cast<uint32_t>(next_buf) << 16), s_q_tail, IDESC_QK,
-                    mb_qkdone);
+                    mb_addr(kMbQkdone));
               }
               qk_next_issued = true;
             }
           }
 
-          if (lane == 0) mbar_wait(mb_pfull, pfull_ph);
+          if (lane == 0) mbar_wait(mb_addr(kMbPfull), pfull_ph);
           __syncwarp();
           pfull_ph ^= 1u;
           if (elect_one()) {
@@ -5883,14 +5972,14 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
               tcgen05_mma_f16(col0, dp + k * 2, dv0 + k * 128, IDESC_PV_W, af);
               tcgen05_mma_f16(col1, dp + k * 2, dv1 + k * 128, IDESC_PV_W, af);
             }
-            tcgen05_commit(mb_kemp_base + static_cast<uint32_t>(buf) * 8u);
-            tcgen05_commit(mb_pvdone);
+            tcgen05_commit(mb_addr(kMbKemp + static_cast<uint32_t>(buf)));
+            tcgen05_commit(mb_addr(kMbPvdone));
           }
 
           if (bi + 1 < nb_my && !qk_next_issued) {
             if (lane == 0) {
               mbar_wait(
-                  mb_kfull_base + static_cast<uint32_t>(next_buf) * 8u,
+                  mb_addr(kMbKfull + static_cast<uint32_t>(next_buf)),
                   (kf_ph_mask >> next_buf) & 1u);
             }
             __syncwarp();
@@ -5898,7 +5987,7 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
             if (elect_one()) {
               g4_issue_qk(
                   tmem, smem_raw + (static_cast<uint32_t>(next_buf) << 16), s_q_tail, IDESC_QK,
-                  mb_qkdone);
+                  mb_addr(kMbQkdone));
             }
           }
           buf = next_buf;
@@ -5908,7 +5997,7 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
           int32_t drain = min(nb_my, 3);
           for (int32_t d = 0; d < drain; ++d) {
             int32_t b_idx = nb_my - 1 - d;
-            uint32_t mb = mb_kemp_base + static_cast<uint32_t>(b_idx % 3) * 8u;
+            uint32_t mb = mb_addr(kMbKemp + static_cast<uint32_t>(b_idx % 3));
             uint32_t ph = static_cast<uint32_t>((b_idx / 3) & 1);
             mbar_wait(mb, ph);
           }
@@ -5920,17 +6009,18 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
       {
         float pos_f = static_cast<float>(max(0, pos));
         float s, c;
-        dsv41_sincosf(pos_f * freq_reg, &s, &c);
+        dsv41_sincosf(pos_f * meta->s_freq[lane], &s, &c);
         s_cos[warp][lane] = c;
         s_sin[warp][lane] = -s;
       }
       if (has_work) {
-        if (lane == 0) mbar_wait(mb_qdone, 0u);
+        if (lane == 0) mbar_wait(mb_addr(kMbQdone), 0u);
         bar_sync_c();
         g4_stage_q_4w(s_k1, s_k2, s_q_tail, tmem, tid, warp, lane, 4, s_cos, s_sin);
-        if (lane == 0) mbar_arrive(mb_qstaged);
+        if (lane == 0) mbar_arrive(mb_addr(kMbQstaged));
       }
 
+      const float scale_log2 = scale * kLog2e;
       const uint32_t warp_row = static_cast<uint32_t>(warp) << 21;
       const int h = lane & 15;
       const int half = lane >> 4;
@@ -5943,7 +6033,7 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
 
       for (int32_t bi = 0; bi < nb_my; ++bi) {
         const int next_buf = (buf == 2) ? 0 : (buf + 1);
-        if (lane == 0) mbar_wait(mb_qkdone, qk_ph);
+        if (lane == 0) mbar_wait(mb_addr(kMbQkdone), qk_ph);
         __syncwarp();
         qk_ph ^= 1u;
         g4_tcgen05_fence_after();
@@ -5956,7 +6046,7 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
           asm volatile("tcgen05.wait::ld.sync.aligned;");
           g4_tcgen05_fence_before();
           if (bi + 1 < nb_my && lane == 0) {
-            mbar_arrive(mb_semp);
+            mbar_arrive(mb_addr(kMbSemp));
           }
 #pragma unroll
           for (int n = 0; n < 32; ++n) {
@@ -6044,7 +6134,7 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
         my_l = fmaf(my_l, my_al, psum);
 
         if (bi > 0) {
-          if (lane == 0) mbar_wait(mb_pvdone, pv_ph);
+          if (lane == 0) mbar_wait(mb_addr(kMbPvdone), pv_ph);
           __syncwarp();
           pv_ph ^= 1u;
           g4_tcgen05_fence_after();
@@ -6093,13 +6183,13 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
         asm volatile("fence.proxy.async.shared::cta;" : : : "memory");
         __syncwarp();
         if (lane == 0) {
-          mbar_arrive(mb_pfull);
+          mbar_arrive(mb_addr(kMbPfull));
         }
         buf = next_buf;
       }
 
       if (has_work) {
-        if (lane == 0) mbar_wait(mb_pvdone, pv_ph);
+        if (lane == 0) mbar_wait(mb_addr(kMbPvdone), pv_ph);
         __syncwarp();
         g4_tcgen05_fence_after();
       }
@@ -6107,7 +6197,8 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
 #if DSV41_CLUSTER_REDUCE
       c_m_ln2 = (has_work && my_l > 0.0f) ? (my_m * kLn2) : -1e30f;
       c_l = has_work ? my_l : 0.0f;
-#elif DSV41_SPLITKV
+#else
+#if DSV41_SPLITKV
       if (n_parts > 1) {
         if (has_work) {
           float4 (*s_part)[128] = reinterpret_cast<float4 (*)[128]>(s_k0);
@@ -6131,9 +6222,11 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
           }
           g4_tcgen05_fence_before();
         }
-      } else {
-        // Unsplit token inside SPLITKV: stage quantized MXFP8 codes + scales into dead `s_k0`
-        // for 12-warp coalesced `STG.E.128` flush (zero stack spills in SPLITKV mode).
+      } else
+#endif
+      {
+        // Stage quantized MXFP8 codes + scales into dead `s_k0` for 12-warp coalesced
+        // `STG.E.128` flush (eliminates 512 B/1 B strided 4-warp stores and register spills).
         uint4 (*s_epi_codes)[32] = reinterpret_cast<uint4 (*)[32]>(s_k0);
         uint64_t (*s_epi_scales)[2] = reinterpret_cast<uint64_t (*)[2]>(s_k0 + 32768);
         const float sink_val = s_sink[gh];
@@ -6197,66 +6290,6 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
         s_epi_scales[gh][half] = ec_pack;
         if (has_work) g4_tcgen05_fence_before();
       }
-#else
-      const float sink_val = s_sink[gh];
-      const float inv_l = (has_work && my_l > 0.0f)
-                              ? (1.0f / (my_l + __expf(sink_val - my_m * kLn2)))
-                              : 0.0f;
-      const int64_t head_g = static_cast<int64_t>(tok) * 64 + gh;
-      const int sc_base = half * 8;
-#pragma unroll 1
-      for (int cg = 0; cg < 8; ++cg) {
-        uint32_t rv[32];
-        if (has_work) {
-          tcgen05_ld_x32(rv, tmem + 0u + static_cast<uint32_t>(cg * 32) + warp_row);
-          asm volatile("tcgen05.wait::ld.sync.aligned;");
-        }
-        const int sc_idx = sc_base + cg;
-        float* fv = reinterpret_cast<float*>(rv);
-        float amax = 1e-4f;
-        if (sc_idx >= 14) {
-          const int pb = (sc_idx - 14) * 16;
-#pragma unroll
-          for (int p = 0; p < 16; ++p) {
-            float x0 = has_work ? (fv[2 * p + 0] * inv_l) : 0.0f;
-            float x1 = has_work ? (fv[2 * p + 1] * inv_l) : 0.0f;
-            __nv_bfloat162 b2 = __floats2bfloat162_rn(x0, x1);
-            float2 f = __bfloat1622float2(b2);
-            float c = s_cos[0][pb + p];
-            float neg_s = s_sin[0][pb + p];
-            __nv_bfloat162 r2 =
-                __floats2bfloat162_rn(f.x * c - f.y * neg_s, f.x * neg_s + f.y * c);
-            float2 rf = __bfloat1622float2(r2);
-            fv[2 * p + 0] = rf.x;
-            fv[2 * p + 1] = rf.y;
-            amax = fmaxf(amax, fmaxf(fabsf(rf.x), fabsf(rf.y)));
-          }
-        } else {
-#pragma unroll
-          for (int p = 0; p < 16; ++p) {
-            float x0 = has_work ? (fv[2 * p + 0] * inv_l) : 0.0f;
-            float x1 = has_work ? (fv[2 * p + 1] * inv_l) : 0.0f;
-            __nv_bfloat162 b2 = __floats2bfloat162_rn(x0, x1);
-            float2 f = __bfloat1622float2(b2);
-            fv[2 * p + 0] = f.x;
-            fv[2 * p + 1] = f.y;
-            amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
-          }
-        }
-        const uint8_t ec = dsv41_e8m0_pow2_ceil(amax * (1.0f / 448.0f));
-        const float inv = dsv41_inv_e8m0(ec);
-#pragma unroll
-        for (int p = 0; p < 8; ++p) {
-          const uint16_t lo = dsv41_pack_e4m3x2(fv[4 * p + 0] * inv, fv[4 * p + 1] * inv);
-          const uint16_t hi = dsv41_pack_e4m3x2(fv[4 * p + 2] * inv, fv[4 * p + 3] * inv);
-          rv[p] = static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
-        }
-        uint4* oc4 = reinterpret_cast<uint4*>(out_codes_ptr + head_g * 512 + sc_idx * 32);
-        oc4[0] = make_uint4(rv[0], rv[1], rv[2], rv[3]);
-        oc4[1] = make_uint4(rv[4], rv[5], rv[6], rv[7]);
-        out_scales_ptr[head_g * 16 + sc_idx] = ec;
-      }
-      if (has_work) g4_tcgen05_fence_before();
 #endif
     }
 
@@ -6289,25 +6322,11 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
             active_peers * static_cast<uint32_t>(64 * kChPerPart * 4);
         asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
                      :
-                     : "r"(mb_dsmem), "r"(exp_tx)
+                     : "r"(mb_addr(kMbDsmem)), "r"(exp_tx)
                      : "memory");
       }
       if (tid == 384) {
-        mbar_inval(mb_kfull_base + 0u);
-        mbar_inval(mb_kfull_base + 8u);
-        mbar_inval(mb_kfull_base + 16u);
-        mbar_inval(mb_kemp_base + 0u);
-        mbar_inval(mb_kemp_base + 8u);
-        mbar_inval(mb_kemp_base + 16u);
-        mbar_inval(mb_qkdone);
-        mbar_inval(mb_pvdone);
-        mbar_inval(mb_qdone);
-#if DSV41_TOPK != 0
-        mbar_inval(mb_ldone);
-#endif
-        mbar_inval(mb_semp);
-        mbar_inval(mb_pfull);
-        mbar_inval(mb_qstaged);
+        inval_loop_mbars();
       }
       __syncthreads();
       // Cluster barrier #1: all CTAs have finished main-loop `s_k0..s_k1`/`s_p` and armed `mb_dsmem`.
@@ -6324,7 +6343,8 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
 #pragma unroll
           for (int dp = 0; dp < DSV41_PARTS; ++dp) {
             if (dp != part) {
-              dsv41_stas_cluster_f2(&s_ml[part][gh], mb_dsmem, static_cast<uint32_t>(dp), ml_v);
+              dsv41_stas_cluster_f2(
+                  &s_ml[part][gh], mb_addr(kMbDsmem), static_cast<uint32_t>(dp), ml_v);
             }
           }
         }
@@ -6347,7 +6367,7 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
                     __uint_as_float(rv[4 * q4 + 0]), __uint_as_float(rv[4 * q4 + 1]),
                     __uint_as_float(rv[4 * q4 + 2]), __uint_as_float(rv[4 * q4 + 3]));
                 dsv41_stas_cluster_f4(
-                    &s_recv[part][gh][dsv41_sw_f4(gh, loc_c4_base + q4)], mb_dsmem,
+                    &s_recv[part][gh][dsv41_sw_f4(gh, loc_c4_base + q4)], mb_addr(kMbDsmem),
                     static_cast<uint32_t>(dp), v);
               }
             }
@@ -6369,7 +6389,7 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
         }
       }
       if (tid == 0) {
-        mbar_wait(mb_dsmem, 0u);
+        mbar_wait(mb_addr(kMbDsmem), 0u);
       }
       __syncthreads();
 
@@ -6470,7 +6490,7 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
     }
     dsv41_cluster_sync_relaxed();
     if (tid == 32) {
-      mbar_inval(mb_dsmem);
+      mbar_inval(mb_addr(kMbDsmem));
     }
     __syncthreads();
 #else
@@ -6478,7 +6498,7 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
 #if DSV41_SPLITKV
     if (n_parts > 1) {
       float* part_base =
-          partial_ptr + (static_cast<int64_t>(tok) * max_parts + p_idx) * 64 * kPartialStride;
+          partial_ptr + (static_cast<int64_t>(local_tok) * max_parts + p_idx) * 64 * kPartialStride;
       if (has_work) {
         const float4 (*s_part)[128] = reinterpret_cast<const float4 (*)[128]>(s_k0);
         const float2* s_part_ml = reinterpret_cast<const float2*>(s_p);
@@ -6498,7 +6518,9 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
         *reinterpret_cast<float2*>(part_base + tid * kPartialStride + DSV41_DIM) =
             make_float2(-1e30f, 0.0f);
       }
-    } else {
+    } else
+#endif
+    {
       const uint4 (*s_epi_codes)[32] = reinterpret_cast<const uint4 (*)[32]>(s_k0);
       const uint4* s_epi_scales_u4 = reinterpret_cast<const uint4*>(s_k0 + 32768);
       if (warp < 12) {
@@ -6515,23 +6537,24 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_h64_k64_cuda(
             s_epi_scales_u4[tid];
       }
     }
+    // Overlap next-token metadata loading (`tid == 385`) and mbarrier invalidate+reinit
+    // (`tid == 384`) inside idle warp 12 during the 12-warp `s_epi` / `s_part` global flush.
+#if DSV41_SPLITKV
+    const bool has_next = (local_tok < tok_hi);
+    const int32_t next_tok = static_cast<int32_t>(tok_offset) + local_tok + 1;
+#else
+    const int32_t next_work = work + static_cast<int32_t>(gridDim.x);
+    const bool has_next = (next_work < total_work);
+    const int32_t next_tok = static_cast<int32_t>(tok_offset) + next_work;
 #endif
     if (tid == 384) {
-      mbar_inval(mb_kfull_base + 0u);
-      mbar_inval(mb_kfull_base + 8u);
-      mbar_inval(mb_kfull_base + 16u);
-      mbar_inval(mb_kemp_base + 0u);
-      mbar_inval(mb_kemp_base + 8u);
-      mbar_inval(mb_kemp_base + 16u);
-      mbar_inval(mb_qkdone);
-      mbar_inval(mb_pvdone);
-      mbar_inval(mb_qdone);
-#if DSV41_TOPK != 0
-      mbar_inval(mb_ldone);
-#endif
-      mbar_inval(mb_semp);
-      mbar_inval(mb_pfull);
-      mbar_inval(mb_qstaged);
+      inval_loop_mbars();
+      if (has_next) {
+        init_all_mbars();
+      }
+    }
+    if (tid == 385 && has_next) {
+      load_tok_meta(next_tok);
     }
     __syncthreads();
 #endif

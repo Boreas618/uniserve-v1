@@ -642,6 +642,61 @@ impl Kernel<SelectionUnion> for SelectionUnionKernel {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum H64Plan {
+    /// Single launch (`parts == 1` or `parts in {2, 4}` exact-FP32 cluster DSMEM).
+    Single { parts: usize },
+    /// Even static split-KV across all `sms` CTAs + fused exact-FP32 reducer.
+    SplitKv,
+    /// Full SM-wave `PARTS=1` launch for `[0 .. full)` + zero-HBM exact-FP32 cluster DSMEM
+    /// (`tail_parts in {2, 4}`) launch for the straggler tail `[full .. tokens)`.
+    TailCluster { full: usize, tail_parts: usize },
+}
+
+/// Derives the wave-balanced launch plan for unsharded 64-head MQA attention (`attend_h64_k64_cuda`)
+/// from hardware SM count (`sms`), token batch (`tokens`), KV blocks per token (`bpt`), and `topk`.
+fn h64_dispatch_plan(tokens: usize, sms: usize, bpt: usize, topk: usize) -> H64Plan {
+    if topk == 0 {
+        let parts = if tokens < 32 && tokens * 2 <= sms {
+            2
+        } else {
+            1
+        };
+        return H64Plan::Single { parts };
+    }
+    if tokens * 4 <= sms {
+        return H64Plan::Single { parts: 4 };
+    }
+    if tokens * 2 <= sms {
+        return H64Plan::Single { parts: 2 };
+    }
+    if tokens <= sms {
+        return H64Plan::Single { parts: 1 };
+    }
+
+    let full = (tokens / sms) * sms;
+    let rem = tokens - full;
+    // Zero-HBM tail-cluster split-KV for straggler waves (`rem <= sms / 4` -> `PARTS=4` = 3 blk/SM
+    // across all multi-wave regimes; `sms / 4 < rem <= sms / 2` -> `PARTS=2` = 5 blk/SM for
+    // 3+ wave batches where FP32 partial HBM traffic makes full-batch `SplitKv` slower).
+    if rem > 0 && rem * 4 <= sms {
+        return H64Plan::TailCluster {
+            full,
+            tail_parts: 4,
+        };
+    }
+    if tokens < 2 * sms && tokens.div_ceil(sms) * bpt >= (tokens * bpt).div_ceil(sms) + 4 {
+        return H64Plan::SplitKv;
+    }
+    if tokens >= 2 * sms && rem > 0 && rem * 2 <= sms {
+        return H64Plan::TailCluster {
+            full,
+            tail_parts: 2,
+        };
+    }
+    H64Plan::Single { parts: 1 }
+}
+
 fn launch_attend_inv_quant(
     a: AttentionQuantArgs<'_>,
     rope_q: bool,
@@ -694,14 +749,16 @@ fn launch_attend_inv_quant(
         let use_lean = false;
         let prededup = if use_g4 && topk == 512 { dedup } else { None };
         let use_h32 = !rope_q && !use_h64 && !use_g4 && !use_lean && heads == 32 && tokens >= 9;
-        let parts = if use_h64 {
-            // Both `parts == 2` and `parts == 4` use exact FP32 `st.async` cluster DSMEM.
-            if topk == 512 && tokens * 4 <= sms {
-                4
-            } else if (topk == 512 || tokens < 32) && tokens * 2 <= sms {
-                2
-            } else {
-                1
+        let bpt = a.positions.div_ceil(64) + topk.div_ceil(64);
+        let h64_plan = if use_h64 {
+            Some(h64_dispatch_plan(tokens, sms, bpt, topk))
+        } else {
+            None
+        };
+        let parts = if let Some(plan) = h64_plan {
+            match plan {
+                H64Plan::Single { parts } => parts,
+                H64Plan::SplitKv | H64Plan::TailCluster { .. } => 1,
             }
         } else if use_g4 {
             let ng = tokens.div_ceil(4) * head_groups;
@@ -780,106 +837,169 @@ fn launch_attend_inv_quant(
         let (factor, low, high) = a.rotation.yarn.unwrap_or((1.0, 0.0, 1.0));
         let has_yarn = a.rotation.yarn.is_some();
 
-        // Static even split-KV for unsharded 64-head sparse attention (`attend_h64_k64_cuda`):
-        // in the 2-wave straggler regime (`sms < tokens < 2 * sms`), `PARTS=1` runs 1 full wave
-        // plus a small 2nd wave (`2 * bpt` blocks/SM). Balancing `tokens * bpt` KV blocks evenly
-        // across all `sms` CTAs eliminates the idle SMs (`tokens = 192`: 20 -> 13 blocks/SM,
-        // 74.6 -> 43.5 us = -1.24 ms/step) while keeping `partial` compact (`max_parts == 2`).
-        // At `tokens >= 2 * sms` (e.g., 384), FP32 partial HBM traffic outweighs the smaller
-        // relative wave imbalance, so those buckets stay on zero-HBM `PARTS=1`.
-        let bpt = a.positions.div_ceil(64) + topk.div_ceil(64);
-        let use_h64_splitkv = use_h64
-            && topk == 512
-            && parts == 1
-            && tokens > sms
-            && tokens < 2 * sms
-            && tokens.div_ceil(sms) * bpt >= (tokens * bpt).div_ceil(sms) + 4;
-
-        if use_h64_splitkv {
-            let split_ctas = sms;
-            let total_units = tokens * bpt;
-            let max_parts = ((bpt - 1) * split_ctas).div_ceil(total_units) + 1;
-            let mut partial = Tensor::temporary(&[tokens, max_parts, heads, dim + 4], DType::F32);
-            let fields = vec![
-                ("kernel", Value::Text(kernel_name)),
-                ("HEADS", Value::from(heads)),
-                ("DIM", Value::from(dim)),
-                ("WINDOW", Value::from(a.positions)),
-                ("TOPK", Value::from(topk)),
-                ("RATIO", Value::from(ratio)),
-                ("PARTS", Value::from(1usize)),
-                ("PAGE", Value::from(page_size)),
-                ("YARN", Value::Bool(has_yarn)),
-                ("FUSE_QUANT", Value::Bool(true)),
-                ("ROPE_Q", Value::Bool(rope_q)),
-                ("SPLITKV", Value::Bool(true)),
-            ];
-            let module = compute::module(ATTEND_SM100, &fields)?;
-            let mut args = vec![
-                Arg::Read(a.query),
-                Arg::Read(list_arg),
-                Arg::Read(a.win_plane),
-                Arg::Read(a.src_plane),
-                Arg::Read(a.place.tables),
-                Arg::Read(a.place.slots),
-                Arg::Read(a.sink),
-                Arg::Read(a.place.positions),
-                Arg::Read(a.place.offsets),
-                Arg::Read(a.rotation.freq),
-                Arg::Write(a.codes),
-                Arg::Write(a.scales),
-                Arg::Write(&mut partial),
-                Arg::from(requests),
-                Arg::from(tokens),
-                Arg::from(width),
-                Arg::from(pitch),
-                Arg::from(shared_stride(&[a.win_plane, a.src_plane])?),
-                Arg::from(a.window),
-                Arg::from(entry),
-                Arg::from(a.scale),
-                Arg::from(factor),
-                Arg::from(low),
-                Arg::from(high),
-            ];
-            compute::launch(
-                &module,
-                Grid {
-                    blocks: [split_ctas, 1, 1],
-                },
-                &mut args,
-            )?;
-
-            let reduce_mod = compute::module(
-                ATTEND_SM100,
-                &[
-                    ("kernel", Value::Text("attend_h64_splitkv_reduce_cuda")),
+        if let Some(plan) = h64_plan {
+            let page_stride = shared_stride(&[a.win_plane, a.src_plane])?;
+            let mut launch_h64_slice = |slice_tokens: usize,
+                                        slice_offset: usize,
+                                        slice_parts: usize,
+                                        slice_cluster: bool|
+             -> Result<()> {
+                let mut partial = Tensor::temporary(&[1], DType::F32);
+                let mut fields = vec![
+                    ("kernel", Value::Text(kernel_name)),
                     ("HEADS", Value::from(heads)),
                     ("DIM", Value::from(dim)),
                     ("WINDOW", Value::from(a.positions)),
                     ("TOPK", Value::from(topk)),
+                    ("RATIO", Value::from(ratio)),
+                    ("PARTS", Value::from(slice_parts)),
+                    ("PAGE", Value::from(page_size)),
                     ("YARN", Value::Bool(has_yarn)),
-                ],
-            )?;
-            let mut rargs = vec![
-                Arg::Read(&partial),
-                Arg::Read(a.sink),
-                Arg::Read(a.place.positions),
-                Arg::Read(a.rotation.freq),
-                Arg::Write(a.codes),
-                Arg::Write(a.scales),
-                Arg::from(tokens),
-                Arg::from(split_ctas),
-                Arg::from(factor),
-                Arg::from(low),
-                Arg::from(high),
-            ];
-            return compute::launch(
-                &reduce_mod,
-                Grid {
-                    blocks: [tokens, 4, 1],
-                },
-                &mut rargs,
-            );
+                    ("FUSE_QUANT", Value::Bool(true)),
+                    ("ROPE_Q", Value::Bool(rope_q)),
+                ];
+                if slice_cluster {
+                    fields.push(("CLUSTER_REDUCE", Value::Bool(true)));
+                }
+                let module = compute::module(ATTEND_SM100, &fields)?;
+                let mut args = vec![
+                    Arg::Read(a.query),
+                    Arg::Read(list_arg),
+                    Arg::Read(a.win_plane),
+                    Arg::Read(a.src_plane),
+                    Arg::Read(a.place.tables),
+                    Arg::Read(a.place.slots),
+                    Arg::Read(a.sink),
+                    Arg::Read(a.place.positions),
+                    Arg::Read(a.place.offsets),
+                    Arg::Read(a.rotation.freq),
+                    Arg::Write(a.codes),
+                    Arg::Write(a.scales),
+                    Arg::Write(&mut partial),
+                    Arg::from(requests),
+                    Arg::from(slice_tokens),
+                    Arg::from(width),
+                    Arg::from(pitch),
+                    Arg::from(page_stride),
+                    Arg::from(a.window),
+                    Arg::from(entry),
+                    Arg::from(a.scale),
+                    Arg::from(factor),
+                    Arg::from(low),
+                    Arg::from(high),
+                    Arg::from(slice_offset),
+                ];
+                let cap = if slice_cluster {
+                    (sms / slice_parts) * slice_parts
+                } else {
+                    sms
+                };
+                compute::launch(
+                    &module,
+                    Grid {
+                        blocks: [(slice_tokens * slice_parts).min(cap), 1, 1],
+                    },
+                    &mut args,
+                )
+            };
+
+            return match plan {
+                H64Plan::Single { parts } => {
+                    launch_h64_slice(tokens, 0, parts, matches!(parts, 2 | 4))
+                }
+                H64Plan::TailCluster { full, tail_parts } => {
+                    launch_h64_slice(full, 0, 1, false)?;
+                    launch_h64_slice(tokens - full, full, tail_parts, true)
+                }
+                H64Plan::SplitKv => {
+                    let split_ctas = sms;
+                    let total_units = tokens * bpt;
+                    let max_parts = ((bpt - 1) * split_ctas).div_ceil(total_units) + 1;
+                    let mut partial =
+                        Tensor::temporary(&[tokens, max_parts, heads, dim + 4], DType::F32);
+                    let fields = vec![
+                        ("kernel", Value::Text(kernel_name)),
+                        ("HEADS", Value::from(heads)),
+                        ("DIM", Value::from(dim)),
+                        ("WINDOW", Value::from(a.positions)),
+                        ("TOPK", Value::from(topk)),
+                        ("RATIO", Value::from(ratio)),
+                        ("PARTS", Value::from(1usize)),
+                        ("PAGE", Value::from(page_size)),
+                        ("YARN", Value::Bool(has_yarn)),
+                        ("FUSE_QUANT", Value::Bool(true)),
+                        ("ROPE_Q", Value::Bool(rope_q)),
+                        ("SPLITKV", Value::Bool(true)),
+                    ];
+                    let module = compute::module(ATTEND_SM100, &fields)?;
+                    let mut args = vec![
+                        Arg::Read(a.query),
+                        Arg::Read(list_arg),
+                        Arg::Read(a.win_plane),
+                        Arg::Read(a.src_plane),
+                        Arg::Read(a.place.tables),
+                        Arg::Read(a.place.slots),
+                        Arg::Read(a.sink),
+                        Arg::Read(a.place.positions),
+                        Arg::Read(a.place.offsets),
+                        Arg::Read(a.rotation.freq),
+                        Arg::Write(a.codes),
+                        Arg::Write(a.scales),
+                        Arg::Write(&mut partial),
+                        Arg::from(requests),
+                        Arg::from(tokens),
+                        Arg::from(width),
+                        Arg::from(pitch),
+                        Arg::from(page_stride),
+                        Arg::from(a.window),
+                        Arg::from(entry),
+                        Arg::from(a.scale),
+                        Arg::from(factor),
+                        Arg::from(low),
+                        Arg::from(high),
+                        Arg::from(0usize),
+                    ];
+                    compute::launch(
+                        &module,
+                        Grid {
+                            blocks: [split_ctas, 1, 1],
+                        },
+                        &mut args,
+                    )?;
+
+                    let reduce_mod = compute::module(
+                        ATTEND_SM100,
+                        &[
+                            ("kernel", Value::Text("attend_h64_splitkv_reduce_cuda")),
+                            ("HEADS", Value::from(heads)),
+                            ("DIM", Value::from(dim)),
+                            ("WINDOW", Value::from(a.positions)),
+                            ("TOPK", Value::from(topk)),
+                            ("YARN", Value::Bool(has_yarn)),
+                        ],
+                    )?;
+                    let mut rargs = vec![
+                        Arg::Read(&partial),
+                        Arg::Read(a.sink),
+                        Arg::Read(a.place.positions),
+                        Arg::Read(a.rotation.freq),
+                        Arg::Write(a.codes),
+                        Arg::Write(a.scales),
+                        Arg::from(tokens),
+                        Arg::from(split_ctas),
+                        Arg::from(factor),
+                        Arg::from(low),
+                        Arg::from(high),
+                    ];
+                    compute::launch(
+                        &reduce_mod,
+                        Grid {
+                            blocks: [tokens, 4, 1],
+                        },
+                        &mut rargs,
+                    )
+                }
+            };
         }
 
         if parts == 1 || cluster_reduce {
@@ -1093,4 +1213,98 @@ pub(super) fn register() {
     register::kernel::<AttendRopeInvQuant>("", AttendRopeInvQuantKernel);
     register::kernel::<SelectionUnion>("", SelectionUnionKernel);
     register::kernel::<AttendRopeInvQuantDedup>("", AttendRopeInvQuantDedupKernel);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h64_dispatch_plan_covers_all_wave_regimes() {
+        let sms = 148;
+        let bpt = 10;
+
+        // Single-wave cluster and PARTS=1 regimes.
+        assert_eq!(
+            h64_dispatch_plan(36, sms, bpt, 512),
+            H64Plan::Single { parts: 4 }
+        );
+        assert_eq!(
+            h64_dispatch_plan(72, sms, bpt, 512),
+            H64Plan::Single { parts: 2 }
+        );
+        assert_eq!(
+            h64_dispatch_plan(96, sms, bpt, 512),
+            H64Plan::Single { parts: 1 }
+        );
+        assert_eq!(
+            h64_dispatch_plan(148, sms, bpt, 512),
+            H64Plan::Single { parts: 1 }
+        );
+
+        // 2-wave straggler: rem <= sms/4 uses zero-HBM TailCluster(4); mid-wave uses SplitKv;
+        // near-full 2-wave uses zero-HBM PARTS=1.
+        assert_eq!(
+            h64_dispatch_plan(166, sms, bpt, 512),
+            H64Plan::TailCluster {
+                full: 148,
+                tail_parts: 4
+            }
+        );
+        assert_eq!(h64_dispatch_plan(192, sms, bpt, 512), H64Plan::SplitKv);
+        assert_eq!(h64_dispatch_plan(234, sms, bpt, 512), H64Plan::SplitKv);
+        assert_eq!(
+            h64_dispatch_plan(288, sms, bpt, 512),
+            H64Plan::Single { parts: 1 }
+        );
+        assert_eq!(
+            h64_dispatch_plan(296, sms, bpt, 512),
+            H64Plan::Single { parts: 1 }
+        );
+
+        // 3-wave and 4-wave stragglers use zero-HBM TailCluster(4) or TailCluster(2).
+        assert_eq!(
+            h64_dispatch_plan(312, sms, bpt, 512),
+            H64Plan::TailCluster {
+                full: 296,
+                tail_parts: 4
+            }
+        );
+        assert_eq!(
+            h64_dispatch_plan(360, sms, bpt, 512),
+            H64Plan::TailCluster {
+                full: 296,
+                tail_parts: 2
+            }
+        );
+        assert_eq!(
+            h64_dispatch_plan(384, sms, bpt, 512),
+            H64Plan::Single { parts: 1 }
+        );
+        assert_eq!(
+            h64_dispatch_plan(468, sms, bpt, 512),
+            H64Plan::TailCluster {
+                full: 444,
+                tail_parts: 4
+            }
+        );
+        assert_eq!(
+            h64_dispatch_plan(4096, sms, bpt, 512),
+            H64Plan::Single { parts: 1 }
+        );
+
+        // Window-only SWA stays single-launch.
+        assert_eq!(
+            h64_dispatch_plan(16, sms, 2, 0),
+            H64Plan::Single { parts: 2 }
+        );
+        assert_eq!(
+            h64_dispatch_plan(96, sms, 2, 0),
+            H64Plan::Single { parts: 1 }
+        );
+        assert_eq!(
+            h64_dispatch_plan(312, sms, 2, 0),
+            H64Plan::Single { parts: 1 }
+        );
+    }
 }
