@@ -676,23 +676,29 @@ fn h64_dispatch_plan(tokens: usize, sms: usize, bpt: usize, topk: usize) -> H64P
 
     let full = (tokens / sms) * sms;
     let rem = tokens - full;
-    // Zero-HBM tail-cluster split-KV for straggler waves (`rem <= sms / 4` -> `PARTS=4` = 3 blk/SM
-    // across all multi-wave regimes; `sms / 4 < rem <= sms / 2` -> `PARTS=2` = 5 blk/SM for
-    // 3+ wave batches where FP32 partial HBM traffic makes full-batch `SplitKv` slower).
+    // Zero-HBM tail-cluster split-KV for straggler waves across all multi-wave regimes:
+    // - `rem <= sms / 4` -> `PARTS=4` (3 blk/SM, 0 HBM partials, 0 reduce launch);
+    // - `sms / 4 < rem <= sms / 2` -> `PARTS=2` (5 blk/SM, 0 HBM partials, beats HBM `SplitKv`
+    //   at `c=128` `M=192` where `SplitKv` writes 25 MB FP32 partials + launches `attend_reduce`);
+    // - `rem > sms / 2` -> `Single { parts: 1 }` (full wave, 0 HBM partials, matching FlashMLA's
+    //   `SPLIT_KV_MIN_TOPK = 641` no-HBM-split threshold for `128 + 512 = 640` keys).
     if rem > 0 && rem * 4 <= sms {
         return H64Plan::TailCluster {
             full,
             tail_parts: 4,
         };
     }
-    if tokens < 2 * sms && tokens.div_ceil(sms) * bpt >= (tokens * bpt).div_ceil(sms) + 4 {
-        return H64Plan::SplitKv;
-    }
-    if tokens >= 2 * sms && rem > 0 && rem * 2 <= sms {
+    if rem > 0 && rem * 2 <= sms {
         return H64Plan::TailCluster {
             full,
             tail_parts: 2,
         };
+    }
+    if bpt > 10
+        && tokens < 2 * sms
+        && tokens.div_ceil(sms) * bpt >= (tokens * bpt).div_ceil(sms) + 4
+    {
+        return H64Plan::SplitKv;
     }
     H64Plan::Single { parts: 1 }
 }
@@ -1242,8 +1248,8 @@ mod tests {
             H64Plan::Single { parts: 1 }
         );
 
-        // 2-wave straggler: rem <= sms/4 uses zero-HBM TailCluster(4); mid-wave uses SplitKv;
-        // near-full 2-wave uses zero-HBM PARTS=1.
+        // 2-wave straggler: zero-HBM TailCluster(4) for rem <= sms/4, TailCluster(2) for
+        // sms/4 < rem <= sms/2 (c=128 M=192), and zero-HBM Single(1) above sms/2 (bpt <= 10).
         assert_eq!(
             h64_dispatch_plan(166, sms, bpt, 512),
             H64Plan::TailCluster {
@@ -1251,8 +1257,18 @@ mod tests {
                 tail_parts: 4
             }
         );
-        assert_eq!(h64_dispatch_plan(192, sms, bpt, 512), H64Plan::SplitKv);
-        assert_eq!(h64_dispatch_plan(234, sms, bpt, 512), H64Plan::SplitKv);
+        assert_eq!(
+            h64_dispatch_plan(192, sms, bpt, 512),
+            H64Plan::TailCluster {
+                full: 148,
+                tail_parts: 2
+            }
+        );
+        assert_eq!(
+            h64_dispatch_plan(234, sms, bpt, 512),
+            H64Plan::Single { parts: 1 }
+        );
+        assert_eq!(h64_dispatch_plan(234, sms, 16, 512), H64Plan::SplitKv);
         assert_eq!(
             h64_dispatch_plan(288, sms, bpt, 512),
             H64Plan::Single { parts: 1 }
