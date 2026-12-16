@@ -9691,3 +9691,137 @@ fn admission_recovers_across_multiple_consecutive_eviction_misses() {
     );
     assert!(!sched.control.is_stopped());
 }
+
+/// `publish_stats_now` reports real host-tier page capacity (from `layout_classes[c].host` and
+/// `opened.limits`), real used pages (from `serving.contexts().tier_blocks()`), and reclaimable
+/// pages (excluding host blocks with an active in-flight load) rather than always reporting 0.
+#[test]
+fn host_tier_stats_report_authoritative_capacity_used_and_reclaimable_pages() {
+    use std::time::Duration;
+
+    let (mut sched, mut pool, out_rx) = make_dual_host_tier_scheduler(16);
+
+    let take_stats = |sched: &mut Scheduler,
+                      out_rx: &crossbeam_channel::Receiver<crate::scheduler::Output>,
+                      now: Instant|
+     -> proto::report::Pages {
+        while out_rx.try_recv().is_ok() {}
+        sched.publish_stats_now(now);
+        let mut found = None;
+        while let Ok(out) = out_rx.try_recv() {
+            if let crate::scheduler::Output::Stats(report) = out {
+                found = Some(report.host_pages);
+            }
+        }
+        found.expect("publish_stats_now must emit Output::Stats")
+    };
+
+    let t0 = Instant::now();
+    // 1. Before any host blocks are stored, capacity reflects the permanent host region (`32`
+    //    units), while used and reclaimable start at `0`.
+    let initial = take_stats(&mut sched, &out_rx, t0);
+    assert_eq!(initial.capacity, 32);
+    assert_eq!(initial.used, 0);
+    assert_eq!(initial.reclaimable, 0);
+
+    // 2. Seed 3 host-only blocks in the catalogue (2 matching `prompt` + 1 unrelated `extra`).
+    let prompt: Vec<u32> = (900..936).collect();
+    let computation = sched.serving.contexts().computation();
+    let decls = sched.serving.contexts().decls().to_vec();
+    let chained = hlse_core::contexts::Chained::new(
+        Vec::new(),
+        prompt.clone(),
+        Vec::new(),
+        16,
+        computation,
+        &decls,
+    )
+    .expect("chained digests");
+    let block_keys: Vec<Key> = chained.block_digests()[0]
+        .iter()
+        .map(|d| Key(d.0))
+        .collect();
+    let extra_key = Key([0xEE; 32]);
+    finish_listing(
+        &mut sched,
+        &mut pool,
+        vec![
+            (block_keys[0], 0u8, 16u16, 0u8, 0u64, 1u64),
+            (block_keys[1], 0u8, 16u16, 0u8, 0u64, 1u64),
+            (extra_key, 0u8, 16u16, 0u8, 0u64, 1u64),
+        ],
+    );
+
+    let populated = take_stats(&mut sched, &out_rx, t0 + Duration::from_secs(1));
+    assert_eq!(populated.capacity, 32);
+    assert_eq!(populated.used, 3);
+    assert_eq!(populated.reclaimable, 3);
+
+    // 3. Submit a request hitting `block_keys[0..2]` on host tier: while their `Request::Load`s
+    //    are in flight, those 2 blocks are pinned (`reclaimable == 1`, `used == 3`).
+    sched.apply(Message::AddRequest(
+        gen_request(1, prompt),
+        NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    let mut load_ids = Vec::new();
+    for _ in 0..4 {
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Attach { .. } => {
+                    push_completion(&mut pool, id, Completion::Attached { slot: 0 });
+                }
+                PoolRequest::Load { class: 0, .. } => {
+                    load_ids.push(id);
+                }
+                _ => {}
+            }
+        }
+        if load_ids.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(
+        load_ids.len(),
+        2,
+        "host-hitting request must start 2 Request::Loads"
+    );
+
+    let loading = take_stats(&mut sched, &out_rx, t0 + Duration::from_secs(2));
+    assert_eq!(loading.capacity, 32);
+    assert_eq!(loading.used, 3);
+    assert_eq!(loading.reclaimable, 1);
+
+    // 4. End the request and evict 2 host-tier blocks via `Message::EvictHost`:
+    //    `used` and `reclaimable` drop to 1 while `capacity` stays 32.
+    for id in load_ids {
+        push_completion(&mut pool, id, Completion::Failed);
+    }
+    sched.apply(Message::Cancel(
+        ProtoRequestId(1),
+        proto::request::FinishReason::Cancelled,
+    ));
+    sched.step();
+    let _ = drain_requests(&mut pool);
+    let (freed_tx, freed_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::EvictHost(0, 2, freed_tx));
+    sched.step();
+    let evictions = host_evictions(&drain_requests(&mut pool));
+    assert_eq!(evictions.len(), 1, "EvictHost must emit one pool eviction");
+    assert_eq!(evictions[0].1.len(), 2);
+    push_completion(
+        &mut pool,
+        evictions[0].0,
+        Completion::Evicted {
+            keys: evictions[0].1.clone(),
+        },
+    );
+    sched.step();
+    assert_eq!(freed_rx.try_recv(), Ok(2));
+
+    let after_evict = take_stats(&mut sched, &out_rx, t0 + Duration::from_secs(3));
+    assert_eq!(after_evict.capacity, 32);
+    assert_eq!(after_evict.used, 1);
+    assert_eq!(after_evict.reclaimable, 1);
+}

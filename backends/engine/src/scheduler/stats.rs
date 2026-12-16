@@ -526,13 +526,20 @@ impl Scheduler {
             }
         }
         report.device_pages.positions = max_positions;
-        report.host_pages = match self.pages(&host) {
+        let mut host_pages = match self.pages(&host) {
             Ok(pages) => pages,
             Err(error) => {
                 self.fail(error);
                 return;
             }
         };
+        let tier_pages = self.host_tier_pages(&host);
+        host_pages.capacity = host_pages.capacity.saturating_add(tier_pages.capacity);
+        host_pages.used = host_pages.used.saturating_add(tier_pages.used);
+        host_pages.reclaimable = host_pages
+            .reclaimable
+            .saturating_add(tier_pages.reclaimable);
+        report.host_pages = host_pages;
         report.prefix_cache_usage = usage(report.device_pages);
         report.queued_tokens = self.queued_tokens();
         report.avg_queue_wait_us = report
@@ -639,6 +646,101 @@ impl Scheduler {
             }
         }
         Ok(pages)
+    }
+
+    /// Capacity, used units, and reclaimable units of the scheduler's host KV tier.
+    ///
+    /// Host KV regions live on `layout_classes[c].host` (managed by the Storage Server's
+    /// `BufferPool`, never placed in `group.layout.regions` or the local device `Allocator`), so
+    /// capacity comes from each distinct declared `Medium::Host` region's authoritative unit span
+    /// (`numbered_bytes / part_bytes`), occupancy comes directly from the verified
+    /// `hlse_core::contexts::Contexts::tier_blocks()` catalogue (O(1) when every class takes one
+    /// unit per block), and reclaimable units exclude host blocks with an active in-flight load or
+    /// prefetch.
+    fn host_tier_pages(&self, counted_arenas: &[u32]) -> Pages {
+        let mut seen_arenas: Vec<u32> = Vec::new();
+        let mut capacity = 0u64;
+        for class in &self.arenas.layout_classes {
+            let Some((region, _)) = class.host else {
+                continue;
+            };
+            if self.arenas.layout_regions.get(usize::from(region)) != Some(&runtime::Medium::Host) {
+                continue;
+            }
+            let arena = self.arena(region);
+            if counted_arenas.contains(&arena) || seen_arenas.contains(&arena) {
+                continue;
+            }
+            seen_arenas.push(arena);
+            let Some(part) = self
+                .arenas
+                .part_bytes
+                .get(&arena)
+                .copied()
+                .filter(|&bytes| bytes > 0)
+            else {
+                continue;
+            };
+            let bytes = self.arenas.numbered_bytes.get(&arena).copied().unwrap_or(0);
+            capacity = capacity.saturating_add(bytes / part);
+        }
+
+        let units_of_class = |class: u8| -> u64 {
+            self.arenas
+                .layout_classes
+                .get(usize::from(class))
+                .and_then(|decl| decl.host)
+                .map_or(1, |(_, units)| u64::from(units.max(1)))
+        };
+
+        let contexts = self.serving.contexts();
+        let all_unit_sized = self
+            .arenas
+            .layout_classes
+            .iter()
+            .all(|decl| decl.host.is_none_or(|(_, units)| units <= 1));
+        let used: u64 = if all_unit_sized {
+            contexts.tier_blocks().len() as u64
+        } else {
+            contexts
+                .tier_blocks()
+                .map(|(_, shared)| {
+                    self.arenas
+                        .contexts
+                        .get(shared.ctx)
+                        .copied()
+                        .map_or(1, units_of_class)
+                })
+                .fold(0u64, u64::saturating_add)
+        };
+
+        let pinned: u64 =
+            if used == 0 || (self.tier.loading.is_empty() && self.tier.prefetching.is_empty()) {
+                0
+            } else {
+                let mut in_flight: std::collections::HashSet<(u8, storage::Key)> =
+                    std::collections::HashSet::new();
+                for (class, key) in self.tier.active_load_blocks() {
+                    if contexts.has_tier_block(&hlse_core::key::Key(key.0)) {
+                        in_flight.insert((class, key));
+                    }
+                }
+                in_flight
+                    .into_iter()
+                    .map(|(class, _)| units_of_class(class))
+                    .fold(0u64, u64::saturating_add)
+            };
+
+        // Temporary switch-time host regions (`host_tier = false`, `Message::AttachHost`) are not
+        // in `layout_classes`, so keep `capacity >= used` when temporary host blocks are resident.
+        let capacity = capacity.max(used);
+        let reclaimable = used.saturating_sub(pinned);
+        Pages {
+            used,
+            capacity,
+            reclaimable,
+            positions: 0,
+        }
     }
 }
 

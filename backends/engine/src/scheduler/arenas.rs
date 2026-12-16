@@ -189,7 +189,18 @@ impl ArenaState {
             .iter()
             .enumerate()
             .map(|(index, region)| {
-                let units = region.limit.saturating_sub(region.reserved);
+                let limit = if region.tier == runtime::Medium::Host {
+                    opened
+                        .limits
+                        .get(index)
+                        .copied()
+                        .filter(|&l| l > 0)
+                        .unwrap_or(region.limit)
+                        .max(region.limit)
+                } else {
+                    region.limit
+                };
+                let units = limit.saturating_sub(region.reserved);
                 (
                     number(index as u8),
                     u64::from(units).saturating_mul(region.part_bytes),

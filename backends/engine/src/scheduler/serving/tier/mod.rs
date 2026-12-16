@@ -509,6 +509,25 @@ impl TierState {
         }
     }
 
+    /// Yields `(class, key)` for every host-tier block currently being loaded or prefetched
+    /// (`done.is_none()`), so scheduler statistics can exclude active loads from reclaimable host
+    /// pages without exposing `Loading`/`Prefetching` internals.
+    pub(in crate::scheduler) fn active_load_blocks(&self) -> impl Iterator<Item = (u8, Key)> + '_ {
+        let loads = self.loading.iter().flat_map(|loading| {
+            loading
+                .blocks
+                .iter()
+                .filter_map(|&(class, _, key, done)| done.is_none().then_some((class, key)))
+        });
+        let prefetches = self.prefetching.iter().flat_map(|prefetching| {
+            prefetching
+                .blocks
+                .iter()
+                .filter_map(|&(class, _, key, done)| done.is_none().then_some((class, key)))
+        });
+        loads.chain(prefetches)
+    }
+
     /// Records a measured `advance_pending_stored` slice so `demote_wave_limit` derives the
     /// scheduler's CPU digestion capacity per half-step directly from measured throughput.
     pub(in crate::scheduler) fn record_stored_cpu(&mut self, keys: usize, elapsed: Duration) {
