@@ -560,15 +560,6 @@ extern "C" __global__ void __launch_bounds__(256, 2) hc_mix_tcgen05_sm100(
       const int r = it * 32 + xr_base;
       *reinterpret_cast<uint4*>(s_x[stage][x_sub] + hc_sw128_off(r, x_c8_lo)) = rx[it].lo;
       *reinterpret_cast<uint4*>(s_x[stage][x_sub] + hc_sw128_off(r, x_c8_hi)) = rx[it].hi;
-      const __nv_bfloat162* b_lo = reinterpret_cast<const __nv_bfloat162*>(&rx[it].lo);
-      const __nv_bfloat162* b_hi = reinterpret_cast<const __nv_bfloat162*>(&rx[it].hi);
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        const float2 f0 = __bfloat1622float2(b_lo[j]);
-        const float2 f1 = __bfloat1622float2(b_hi[j]);
-        sq_acc[it] = fmaf(f0.x, f0.x, fmaf(f0.y, f0.y, sq_acc[it]));
-        sq_acc[it] = fmaf(f1.x, f1.x, fmaf(f1.y, f1.y, sq_acc[it]));
-      }
     }
 
 #pragma unroll
@@ -598,6 +589,19 @@ extern "C" __global__ void __launch_bounds__(256, 2) hc_mix_tcgen05_sm100(
         hc_tcgen05_mma_bf16(tmem, da + 6, db + 6, IDESC, 1);
       }
       hc_tcgen05_commit(empty_bar[stage]);
+    }
+    // Overlap `sq_acc` FP32 norm accumulation with the asynchronous `tcgen05.mma` above.
+#pragma unroll
+    for (int it = 0; it < X_ITERS; ++it) {
+      const __nv_bfloat162* b_lo = reinterpret_cast<const __nv_bfloat162*>(&rx[it].lo);
+      const __nv_bfloat162* b_hi = reinterpret_cast<const __nv_bfloat162*>(&rx[it].hi);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float2 f0 = __bfloat1622float2(b_lo[j]);
+        const float2 f1 = __bfloat1622float2(b_hi[j]);
+        sq_acc[it] = fmaf(f0.x, f0.x, fmaf(f0.y, f0.y, sq_acc[it]));
+        sq_acc[it] = fmaf(f1.x, f1.x, fmaf(f1.y, f1.y, sq_acc[it]));
+      }
     }
     if (++stage == STAGES) {
       stage = 0;

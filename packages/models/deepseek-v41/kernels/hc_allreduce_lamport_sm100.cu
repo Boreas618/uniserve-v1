@@ -141,9 +141,11 @@ using lamport_rings::kTwoShotLocalOffset;
 using lamport_rings::kTwoShotOffset;
 using lamport_rings::kTwoShotRegionBytes;
 
-// Max CTAs for fused two-shot (clamped by `sms`, e.g. all 148 SMs on GB200, bounded by
-// `kArrivalStride = 256` for 1-wave barrier/ring arrivals).
+// Max CTAs and arrival-counter stride for fused two-shot (`256`). Kept invariant across live
+// `generation` hot-updates because `state[2]` (`local_arrive`) persists in the symmetric
+// `lamport_two_shot` buffer; `256 <= 2 * sms` stays single-wave resident at 2 CTAs/SM.
 constexpr int kTwoShotMaxCtas = 256;
+constexpr int32_t kTwoShotArrivalStride = 256;
 
 // Optional upper-bit flags packed into `call->op` (low byte stays `0..5`).
 constexpr int64_t kOpMask = 0xFFLL;
@@ -307,6 +309,48 @@ __device__ __forceinline__ u4x2_t ld_global_v4u64_cs(const void* p) {
 #else
   const uint4* q = reinterpret_cast<const uint4*>(p);
   return u4x2_t{ld_global_cs_u4(q), ld_global_cs_u4(q + 1)};
+#endif
+}
+
+__device__ __forceinline__ u4x2_t ld_global_v4u64(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+  uint64_t q0, q1, q2, q3;
+  asm volatile("ld.global.v4.u64 {%0,%1,%2,%3}, [%4];"
+               : "=l"(q0), "=l"(q1), "=l"(q2), "=l"(q3)
+               : "l"(p)
+               : "memory");
+  u4x2_t r;
+  r.lo = make_uint4(
+      static_cast<uint32_t>(q0),
+      static_cast<uint32_t>(q0 >> 32),
+      static_cast<uint32_t>(q1),
+      static_cast<uint32_t>(q1 >> 32));
+  r.hi = make_uint4(
+      static_cast<uint32_t>(q2),
+      static_cast<uint32_t>(q2 >> 32),
+      static_cast<uint32_t>(q3),
+      static_cast<uint32_t>(q3 >> 32));
+  return r;
+#else
+  const uint4* q = reinterpret_cast<const uint4*>(p);
+  return u4x2_t{ld_global_u4(q), ld_global_u4(q + 1)};
+#endif
+}
+
+__device__ __forceinline__ void st_global_v4u64_cs(void* p, uint4 lo, uint4 hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+  const uint64_t q0 = static_cast<uint64_t>(lo.x) | (static_cast<uint64_t>(lo.y) << 32);
+  const uint64_t q1 = static_cast<uint64_t>(lo.z) | (static_cast<uint64_t>(lo.w) << 32);
+  const uint64_t q2 = static_cast<uint64_t>(hi.x) | (static_cast<uint64_t>(hi.y) << 32);
+  const uint64_t q3 = static_cast<uint64_t>(hi.z) | (static_cast<uint64_t>(hi.w) << 32);
+  asm volatile("st.global.cs.v4.u64 [%0], {%1,%2,%3,%4};"
+               :
+               : "l"(p), "l"(q0), "l"(q1), "l"(q2), "l"(q3)
+               : "memory");
+#else
+  uint4* q = reinterpret_cast<uint4*>(p);
+  st_global_cs_u4(q, lo);
+  st_global_cs_u4(q + 1, hi);
 #endif
 }
 
@@ -2984,6 +3028,30 @@ dsv41_lamport_mhc_consumer_nonorm(
 //   - Streaming `ld.global.cs` on dead `f`/`residual`, `st.global.cs` on bulk `h_out`;
 //     L2-cached stores on immediately consumed `x_out`/`codes`/`scales`.
 // ============================================================================
+// Cached `cudaOccupancyMaxActiveBlocksPerMultiprocessor` per `(device, Fn)` so grid-barrier
+// kernels never launch more CTAs than can reside simultaneously across the GPU's SMs.
+template <auto Fn, int Threads>
+int max_active_ctas_per_sm(int device) {
+  static std::atomic<int> cache[hlse_device::kMaxDevices]{};
+  if (!hlse_device::valid_device(device)) {
+    return 1;
+  }
+  const int cached = cache[device].load(std::memory_order_acquire);
+  if (cached > 0) {
+    return cached;
+  }
+  hlse_device::RelaxedCaptureMode relaxed;
+  int blocks = 0;
+  if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+          &blocks, reinterpret_cast<const void*>(Fn), Threads, 0) != cudaSuccess ||
+      blocks <= 0) {
+    (void)cudaGetLastError();
+    return 1;
+  }
+  cache[device].store(blocks, std::memory_order_release);
+  return blocks;
+}
+
 template <int NRanks, bool WriteHOut, bool DoNorm, bool DoQuant, bool HasRoutes = false>
 __global__ void __launch_bounds__(640, 1) dsv41_ar_hc_twoshot(
     const void* __restrict__ f_ptr,
@@ -3060,16 +3128,57 @@ __global__ void __launch_bounds__(640, 1) dsv41_ar_hc_twoshot(
       u4[tok * kRowU4 + tid] = ld_f32x8_as_bf16_u4_rc<false, 1>(f32, nullptr, 0, tok, tid);
     }
   } else {
-    int64_t v = static_cast<int64_t>(bid) * kThreads + tid;
-    const uint4* f_u4 = reinterpret_cast<const uint4*>(f_ptr);
-    for (; v + stride < n_u4; v += 2 * stride) {
-      const uint4 x0 = ld_global_cs_u4(f_u4 + v);
-      const uint4 x1 = ld_global_cs_u4(f_u4 + v + stride);
-      u4[v] = x0;
-      u4[v + stride] = x1;
-    }
-    if (v < n_u4) {
-      u4[v] = ld_global_cs_u4(f_u4 + v);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    const int64_t n_u8 = n_u4 >> 1;
+    if (((reinterpret_cast<uintptr_t>(f_ptr) | reinterpret_cast<uintptr_t>(uc_buf)) & 31u) == 0u &&
+        (n_u4 & 1LL) == 0LL) {
+      int64_t v = static_cast<int64_t>(bid) * kThreads + tid;
+      const uint8_t* f_b = reinterpret_cast<const uint8_t*>(f_ptr);
+      uint8_t* u_b = reinterpret_cast<uint8_t*>(uc_buf);
+      for (; v + stride < n_u8; v += 2 * stride) {
+        uint64_t a0, a1, a2, a3, b0, b1, b2, b3;
+        asm volatile("ld.global.cs.v4.u64 {%0,%1,%2,%3}, [%4];"
+                     : "=l"(a0), "=l"(a1), "=l"(a2), "=l"(a3)
+                     : "l"(f_b + v * 32)
+                     : "memory");
+        asm volatile("ld.global.cs.v4.u64 {%0,%1,%2,%3}, [%4];"
+                     : "=l"(b0), "=l"(b1), "=l"(b2), "=l"(b3)
+                     : "l"(f_b + (v + stride) * 32)
+                     : "memory");
+        asm volatile("st.global.v4.u64 [%0], {%1,%2,%3,%4};"
+                     :
+                     : "l"(u_b + v * 32), "l"(a0), "l"(a1), "l"(a2), "l"(a3)
+                     : "memory");
+        asm volatile("st.global.v4.u64 [%0], {%1,%2,%3,%4};"
+                     :
+                     : "l"(u_b + (v + stride) * 32), "l"(b0), "l"(b1), "l"(b2), "l"(b3)
+                     : "memory");
+      }
+      if (v < n_u8) {
+        uint64_t a0, a1, a2, a3;
+        asm volatile("ld.global.cs.v4.u64 {%0,%1,%2,%3}, [%4];"
+                     : "=l"(a0), "=l"(a1), "=l"(a2), "=l"(a3)
+                     : "l"(f_b + v * 32)
+                     : "memory");
+        asm volatile("st.global.v4.u64 [%0], {%1,%2,%3,%4};"
+                     :
+                     : "l"(u_b + v * 32), "l"(a0), "l"(a1), "l"(a2), "l"(a3)
+                     : "memory");
+      }
+    } else
+#endif
+    {
+      int64_t v = static_cast<int64_t>(bid) * kThreads + tid;
+      const uint4* f_u4 = reinterpret_cast<const uint4*>(f_ptr);
+      for (; v + stride < n_u4; v += 2 * stride) {
+        const uint4 x0 = ld_global_cs_u4(f_u4 + v);
+        const uint4 x1 = ld_global_cs_u4(f_u4 + v + stride);
+        u4[v] = x0;
+        u4[v + stride] = x1;
+      }
+      if (v < n_u4) {
+        u4[v] = ld_global_cs_u4(f_u4 + v);
+      }
     }
   }
 
@@ -3087,8 +3196,8 @@ __global__ void __launch_bounds__(640, 1) dsv41_ar_hc_twoshot(
       (seq * 2ULL - 1ULL) * static_cast<uint64_t>(NRanks));
 
   // Phase 3: Reduce-scatter + broadcast on this rank's disjoint 1/NRanks slice (`1.25x` NVLink),
-  // partitioned in warp-aligned contiguous slices across all `gridDim.x` CTAs so all SMs issue
-  // NVSwitch packets even when `r_len < gridDim.x * kThreads` (e.g. `rows = 256`).
+  // partitioned in warp-aligned contiguous slices across all `gridDim.x` CTAs with 4-way unrolled
+  // NVSwitch `multimem.ld_reduce` + `multimem.st` (~6.2 MB in flight across 152 SMs).
   const int64_t r_base = (rank * n_u4) / NRanks;
   const int64_t r_end = ((rank + 1) * n_u4) / NRanks;
   const int64_t r_len = r_end - r_base;
@@ -3101,16 +3210,24 @@ __global__ void __launch_bounds__(640, 1) dsv41_ar_hc_twoshot(
     const int64_t c_end = (c_begin + cta_u4 < r_end) ? (c_begin + cta_u4) : r_end;
     uint32_t* m = reinterpret_cast<uint32_t*>(mc_buf);
     int64_t v = c_begin + tid;
-    for (; v + kThreads < c_end; v += 2 * kThreads) {
+    for (; v + 3 * kThreads < c_end; v += 4 * kThreads) {
       uint32_t* p0 = m + v * 4;
       uint32_t* p1 = m + (v + kThreads) * 4;
-      uint32_t a0, b0, c0, d0, a1, b1, c1, d1;
+      uint32_t* p2 = m + (v + 2 * kThreads) * 4;
+      uint32_t* p3 = m + (v + 3 * kThreads) * 4;
+      uint32_t a0, b0, c0, d0, a1, b1, c1, d1, a2, b2, c2, d2, a3, b3, c3, d3;
       asm volatile("multimem.ld_reduce.relaxed.sys.global.add.v4.bf16x2 {%0,%1,%2,%3}, [%4];"
                    : "=r"(a0), "=r"(b0), "=r"(c0), "=r"(d0)
                    : "l"(p0));
       asm volatile("multimem.ld_reduce.relaxed.sys.global.add.v4.bf16x2 {%0,%1,%2,%3}, [%4];"
                    : "=r"(a1), "=r"(b1), "=r"(c1), "=r"(d1)
                    : "l"(p1));
+      asm volatile("multimem.ld_reduce.relaxed.sys.global.add.v4.bf16x2 {%0,%1,%2,%3}, [%4];"
+                   : "=r"(a2), "=r"(b2), "=r"(c2), "=r"(d2)
+                   : "l"(p2));
+      asm volatile("multimem.ld_reduce.relaxed.sys.global.add.v4.bf16x2 {%0,%1,%2,%3}, [%4];"
+                   : "=r"(a3), "=r"(b3), "=r"(c3), "=r"(d3)
+                   : "l"(p3));
       asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
                    :
                    : "l"(p0), "r"(a0), "r"(b0), "r"(c0), "r"(d0)
@@ -3119,8 +3236,16 @@ __global__ void __launch_bounds__(640, 1) dsv41_ar_hc_twoshot(
                    :
                    : "l"(p1), "r"(a1), "r"(b1), "r"(c1), "r"(d1)
                    : "memory");
+      asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
+                   :
+                   : "l"(p2), "r"(a2), "r"(b2), "r"(c2), "r"(d2)
+                   : "memory");
+      asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
+                   :
+                   : "l"(p3), "r"(a3), "r"(b3), "r"(c3), "r"(d3)
+                   : "memory");
     }
-    if (v < c_end) {
+    for (; v < c_end; v += kThreads) {
       uint32_t* p0 = m + v * 4;
       uint32_t a0, b0, c0, d0;
       asm volatile("multimem.ld_reduce.relaxed.sys.global.add.v4.bf16x2 {%0,%1,%2,%3}, [%4];"
@@ -3167,8 +3292,7 @@ __global__ void __launch_bounds__(640, 1) dsv41_ar_hc_twoshot(
       bid == 0, state + 1, uc_flag, (seq * 2ULL) * static_cast<uint64_t>(NRanks));
 
   // Phase 5: Persistent fused `hc_post + hc_reduce + rms_norm + MXFP8 quant` directly from `uc_buf`
-  // (1 `uint4` = 8 BF16 channels per thread, 20 warps/CTA, zero register pressure). Double-buffered
-  // `s_w[2][24]` + `s_sq[2][20]` remove both per-row weight-reload `__syncthreads()` barriers.
+  // (1 `uint4` = 8 BF16 channels per thread, 20 warps/CTA, 0 spills, streaming `h_out` stores).
   int buf = 0;
   for (int64_t tok = bid; tok < rows; tok += gridDim.x) {
     const uint4 rf = ld_global_u4(u4 + tok * kRowU4 + tid);
@@ -3180,15 +3304,27 @@ __global__ void __launch_bounds__(640, 1) dsv41_ar_hc_twoshot(
       }
     }
 
-    uint4 x_acc_u4 = make_uint4(0u, 0u, 0u, 0u);
-    float sq = 0.0f;
-    dsv41_hc_post_reduce_u4<WriteHOut, DoNorm>(rf, rh, s_w[buf], h_out_ptr, tok, c8, x_acc_u4, sq);
-
     const int next_buf = buf ^ 1;
     const int64_t next_tok = tok + gridDim.x;
-    if (next_tok < rows && warp == 1 && lane < 24) {
-      s_w[next_buf][lane] = ld_global_f32(weights_ptr + next_tok * 24 + lane);
+    if (next_tok < rows) {
+      if ((tid & 7) == 0) {
+        asm volatile("prefetch.global.L2 [%0];" : : "l"(u4 + next_tok * kRowU4 + tid));
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+          asm volatile("prefetch.global.L2 [%0];"
+                       :
+                       : "l"(residual_ptr + (next_tok * 4 + s) * 5120 + c8));
+        }
+      }
+      if (warp == 1 && lane < 24) {
+        s_w[next_buf][lane] = ld_global_f32(weights_ptr + next_tok * 24 + lane);
+      }
     }
+
+    uint4 x_acc_u4 = make_uint4(0u, 0u, 0u, 0u);
+    float sq = 0.0f;
+    dsv41_hc_post_reduce_u4<WriteHOut, DoNorm>(
+        rf, rh, s_w[buf], h_out_ptr, tok, c8, x_acc_u4, sq);
 
     if constexpr (DoNorm) {
 #pragma unroll
@@ -4104,10 +4240,13 @@ cudaError_t dispatch_hc_mode(
   // back to unfused NCCL `all_reduce` + standalone `hc_post_reduce_norm_quant`.
   void* uc_ts = static_cast<char*>(call->two_shot_unicast) + kTwoShotOffset;
   void* mc_ts = static_cast<char*>(call->two_shot_multicast) + kTwoShotOffset;
-  const int max_ts_grid = std::min<int>(kTwoShotMaxCtas, sms);
 
   constexpr auto fn_ts = &dsv41_ar_hc_twoshot<NRanks, WriteHOut, DoNorm, DoQuant, HasRoutes>;
   ensure_kernel_attrs<fn_ts>(false);
+  int dev = 0;
+  (void)hlse_device::current_device(&dev);
+  const int active_per_sm = max_active_ctas_per_sm<fn_ts, 640>(dev);
+  const int max_ts_grid = std::min<int>(kTwoShotMaxCtas, active_per_sm * sms);
   if (U == Use::kPlan) return cudaSuccess;
   auto* mc_flag = reinterpret_cast<uint64_t*>(
       static_cast<char*>(call->two_shot_multicast) + kTwoShotFlagOffset);
@@ -4158,7 +4297,7 @@ cudaError_t dispatch_hc_mode(
         stream,
         f_chunk, routes_chunk, top, res_chunk, w_chunk, g, ho_chunk, xo_chunk, co_chunk, so_chunk,
         uc_ts, mc_ts, mc_flag, uc_flag, state,
-        call->rank, cur_rows, call->eps, kArrivalStride, flags);
+        call->rank, cur_rows, call->eps, kTwoShotArrivalStride, flags);
     if (st != cudaSuccess) return st;
   }
   return cudaSuccess;

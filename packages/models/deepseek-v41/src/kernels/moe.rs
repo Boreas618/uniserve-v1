@@ -157,9 +157,10 @@ impl Kernel<Route> for RouteKernel {
     }
 }
 
-/// Small and large grouped-GEMM M-tile heights: 16 slots when average routes per held expert do
-/// not exceed 16 (avoiding >50% tile padding on decode/verify), and 32 slots once average load
-/// exceeds 16 routes per expert (large prefills).
+/// Grouped-GEMM M-tile heights derived from average routes per held expert: `16` up to `16`
+/// routes/expert (decode/verify), `32` below `32` routes/expert, and `64` once average
+/// routes/expert reaches a full 32-row tile (2K/4K+ prefills, matching the 2-CTA/SM `N_TILE=64`
+/// `BM=64` `tcgen05` kernel's double-buffered TMEM and L2-shared `g_codes` footprint).
 const SMALL_TILE: usize = 16;
 const LARGE_TILE: usize = 32;
 const XLARGE_TILE: usize = 64;
@@ -197,7 +198,7 @@ impl Grouping {
     pub fn new(routes: usize, held: usize) -> Self {
         let tile = if routes <= held.saturating_mul(SMALL_TILE) {
             SMALL_TILE
-        } else if routes <= held.saturating_mul(LARGE_TILE) {
+        } else if routes < held.saturating_mul(LARGE_TILE) {
             LARGE_TILE
         } else {
             XLARGE_TILE
@@ -213,7 +214,7 @@ impl Grouping {
         let expected_local = routes.div_ceil(shards.max(1));
         let tile = if expected_local <= held.saturating_mul(SMALL_TILE) {
             SMALL_TILE
-        } else if expected_local <= held.saturating_mul(LARGE_TILE) {
+        } else if expected_local < held.saturating_mul(LARGE_TILE) {
             LARGE_TILE
         } else {
             XLARGE_TILE
@@ -224,13 +225,11 @@ impl Grouping {
     /// Reconstructs the `Grouping` matching an already-allocated `aligned` tensor length
     /// (`Grouping::elements`) so `Align`, `ExpertUp`, and `ExpertDown` always agree on `tile`.
     pub fn from_aligned(aligned_len: usize, routes: usize, held: usize) -> Self {
-        let small = Self::with_tile(routes, held, SMALL_TILE);
-        if aligned_len == small.elements() {
-            return small;
-        }
-        let large = Self::with_tile(routes, held, LARGE_TILE);
-        if aligned_len == large.elements() {
-            return large;
+        for tile in [SMALL_TILE, LARGE_TILE, XLARGE_TILE] {
+            let candidate = Self::with_tile(routes, held, tile);
+            if aligned_len == candidate.elements() {
+                return candidate;
+            }
         }
         Self::with_tile(routes, held, XLARGE_TILE)
     }
@@ -458,7 +457,9 @@ fn launch_sm100_expert_up(a: ExpertUpArgs<'_>, grouping: Grouping, top: usize) -
     };
     let wide_tiles = width.div_ceil(128);
     let sms = device_sms()?;
-    let max_ctas = if grouping.tile >= LARGE_TILE {
+    let max_ctas = if grouping.tile == XLARGE_TILE && packed {
+        2 * sms
+    } else if grouping.tile >= LARGE_TILE {
         sms
     } else if tokens > SHARED_OVERLAP_TCGEN05_BM && tokens <= 4 * SHARED_OVERLAP_TCGEN05_BM {
         // Reserve `SHARED_OVERLAP_TCGEN05_CTA_BUDGET` Wave-1 CTA slots for concurrent `tcgen05`
@@ -551,7 +552,12 @@ fn launch_sm100_expert_up(a: ExpertUpArgs<'_>, grouping: Grouping, top: usize) -
         return compute::launch(&module, Grid::linear(1), &mut args);
     }
 
-    let grid_blocks = (grouping.tiles * wide_tiles).clamp(1, max_ctas);
+    let mode2_tiles = if packed && grouping.tile == XLARGE_TILE {
+        width / 64
+    } else {
+        wide_tiles
+    };
+    let grid_blocks = (grouping.tiles * mode2_tiles).clamp(1, max_ctas);
     let mut g_codes = Tensor::temporary(&[grouping.capacity, depth], DType::Fp8);
     let mut g_scales = Tensor::temporary(&[grouping.capacity, depth / 32], DType::E8m0);
     let mut args = [
@@ -1615,7 +1621,14 @@ mod tests {
     #[test]
     fn grouping_selects_small_large_and_xlarge_tiles_and_round_trips_aligned_len() {
         let held = 384usize;
-        for (tokens, expected_tile) in [(64, 16), (512, 16), (2048, 32), (4096, 64), (8192, 64)] {
+        for (tokens, expected_tile) in [
+            (64, 16),
+            (512, 16),
+            (1536, 32),
+            (2048, 64),
+            (4096, 64),
+            (8192, 64),
+        ] {
             let routes = tokens * 6;
             let g = Grouping::new(routes, held);
             assert_eq!(g.tile, expected_tile, "tokens={tokens}");
