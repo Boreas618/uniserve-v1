@@ -42,6 +42,15 @@ pub trait BackendDevice: Debug + Send + Sync + 'static {
     /// A storage of `shape.elem_count()` elements of `dtype`, all zero.
     fn zeros(&self, shape: &Shape, dtype: DType) -> Result<Box<dyn BackendStorage>>;
 
+    /// A 1D storage of `len` elements of `dtype` holding `0 .. len`, computed directly on the
+    /// device without a host-to-device copy, or `Ok(None)` when this backend has no device
+    /// `arange` for `(len, dtype)` (in which case [`Tensor::arange`](crate::Tensor::arange) falls
+    /// back to host construction).
+    fn arange(&self, len: usize, dtype: DType) -> Result<Option<Box<dyn BackendStorage>>> {
+        let _ = (len, dtype);
+        Ok(None)
+    }
+
     /// A storage of `shape.elem_count()` elements of `dtype` whose content is unspecified
     /// (zero-initialized by safe backends).
     fn alloc_uninit(&self, shape: &Shape, dtype: DType) -> Result<Box<dyn BackendStorage>>;

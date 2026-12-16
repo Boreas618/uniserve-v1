@@ -1489,6 +1489,70 @@ pub(crate) mod output {
             let too_wide = make(2, 4, false);
             assert!(super::super::validate_proposal(Some(&too_wide), 2, 4, false, 32).is_err());
         }
+
+        /// Verifies `commit::successors` both numerically on CPU and structurally on `ops::meta()`,
+        /// asserting zero `InputCopy` records so `verify_sampled` graphs never trigger a per-step
+        /// `meta_forward` inside `Graphs::bind_prepared_slot`.
+        #[test]
+        fn successors_computes_chain_and_tree_and_records_zero_input_copies_on_meta_device() {
+            use std::sync::{Arc, Mutex};
+
+            // 1. CPU numerical check: row 0 is a chain `[10, 11, 12, 13]` with parents
+            // `[-1, 0, 1, 2]`; row 1 branches at token 2 whose parent is 0 (not 1), so position 1
+            // has no immediate child at position 2 (`NO_SLOT`).
+            let cpu = tensor::Device::Cpu;
+            let inputs =
+                tensor::Tensor::from_slice(&[10_u32, 11, 12, 13, 20, 21, 22, 23], (2, 4), &cpu)
+                    .unwrap();
+            let parents =
+                tensor::Tensor::from_slice(&[-1_i32, 0, 1, 2, -1, 0, 0, 2], (2, 4), &cpu).unwrap();
+            let got = super::super::successors(&inputs, &parents)
+                .unwrap()
+                .to_vec1::<u32>()
+                .unwrap();
+            assert_eq!(
+                got,
+                vec![11, 12, 13, ops::NO_SLOT, 21, ops::NO_SLOT, 23, ops::NO_SLOT]
+            );
+
+            // 2. Meta-device regression check: `commit::successors` must record zero InputCopy
+            // entries under a graph-capturing/meta `ops::Context`.
+            struct RecordingPackages(Arc<Mutex<Vec<String>>>);
+
+            impl ops::Packages for RecordingPackages {
+                fn launch(
+                    &self,
+                    key: &str,
+                    _: &[ops::Argument<'_>],
+                    _: Option<&dyn ops::Extents>,
+                ) -> ops::Result<String> {
+                    self.0.lock().unwrap().push(key.to_owned());
+                    Ok(key.to_owned())
+                }
+            }
+
+            let launched = Arc::new(Mutex::new(Vec::new()));
+            let context = ops::Context::meta(None);
+            context.set_kernels(Arc::new(ops::Generation::new(0)));
+            let _guard = context.enter();
+            let _packages =
+                ops::packages::enter(Arc::new(RecordingPackages(Arc::clone(&launched))));
+
+            let meta_inputs = ops::meta_tensor((16, 4), DType::U32).unwrap();
+            let meta_parents = ops::meta_tensor((16, 4), DType::I32).unwrap();
+            let meta_out = super::super::successors(&meta_inputs, &meta_parents).unwrap();
+            assert_eq!(meta_out.dims(), &[64]);
+            assert_eq!(meta_out.dtype(), DType::U32);
+            assert!(
+                context.take_input_copies().is_empty(),
+                "commit::successors must record zero InputCopy entries (otherwise every \
+                 verify_sampled graph replay runs meta_forward on CPU)"
+            );
+            assert!(
+                launched.lock().unwrap().iter().any(|op| op == "arange"),
+                "commit::successors must compute position indices via the device `arange` op"
+            );
+        }
     }
 }
 

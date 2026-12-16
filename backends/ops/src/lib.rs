@@ -52,7 +52,7 @@ pub mod profiler {
     pub use crate::dispatch::{Range, enter};
 }
 
-pub use element::{cast, difference, fill, reduce};
+pub use element::{arange, cast, difference, fill, reduce};
 pub use linear::gemm;
 pub use media::conv;
 pub use sequence::{copy_strided, index, progress, rows, sampler, values};

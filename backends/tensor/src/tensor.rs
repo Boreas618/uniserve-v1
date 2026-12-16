@@ -551,7 +551,29 @@ impl Tensor {
     }
 
     /// Creates a new 1D tensor with values from the interval `[start, end)` with step `1`.
+    ///
+    /// On a backend device that implements [`BackendDevice::arange`], integer ranges are
+    /// generated directly on the device (offset by `start` on the device when `start != 0`) so
+    /// captured graphs record no host-to-device input copy.
     pub fn arange<D: WithDType>(start: D, end: D, device: &Device) -> Result<Self> {
+        if let Device::Backend(backend) = device {
+            let mut len = 0usize;
+            let mut current = start;
+            let step = D::one();
+            while current < end {
+                len += 1;
+                current += step;
+            }
+            if let Some(storage) = backend.arange(len, D::DTYPE)? {
+                let base = Tensor::of_storage(Storage::Backend(storage), len);
+                return if len == 0 || start == D::zero() {
+                    Ok(base)
+                } else {
+                    base.add(&Self::full(start, len, device)?)
+                };
+            }
+        }
+
         let mut data = Vec::new();
         let mut current = start;
         let step = D::one();

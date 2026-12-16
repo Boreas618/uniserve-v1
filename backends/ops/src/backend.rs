@@ -12,6 +12,7 @@ use tensor::op::{BinaryOp, CmpOp, ReduceOp, UnaryOp};
 use tensor::scalar::Scalar;
 use tensor::{CpuStorage, DType, Device, DeviceLocation, Layout, Shape, Storage, Tensor};
 
+use crate::arange::Arange;
 use crate::base::{ALIGNMENT, Allocation};
 use crate::cast::Cast;
 use crate::context::{self, CudaRecording, MetaRecording};
@@ -113,6 +114,32 @@ impl BackendDevice for OpsDevice {
         let storage = CudaStorage::of_elements(shape.elem_count(), dtype, self.gpu)?;
         storage.fill(&Layout::contiguous(shape.clone()), 0)?;
         Ok(Box::new(storage))
+    }
+
+    fn arange(&self, len: usize, dtype: DType) -> tensor::Result<Option<Box<dyn BackendStorage>>> {
+        if len == 0 {
+            let storage = CudaStorage::of_elements(0, dtype, self.gpu)?;
+            return Ok(Some(Box::new(storage)));
+        }
+
+        // Matches the integer element types supported by `hlse::primitives::Arange` (`POSITIONS`),
+        // ensuring every value in `0 .. len` is representable without wrap-around.
+        let last = len - 1;
+        let supported = match dtype {
+            DType::U8 => u8::try_from(last).is_ok(),
+            DType::I16 => i16::try_from(last).is_ok(),
+            DType::U32 => u32::try_from(last).is_ok(),
+            DType::I32 => i32::try_from(last).is_ok(),
+            DType::I64 => i64::try_from(last).is_ok(),
+            _ => false,
+        };
+        if !supported {
+            return Ok(None);
+        }
+
+        let storage = CudaStorage::of_elements(len, dtype, self.gpu)?;
+        storage.arange(&Layout::contiguous(Shape::from(len)))?;
+        Ok(Some(Box::new(storage)))
     }
 
     fn alloc_uninit(&self, shape: &Shape, dtype: DType) -> tensor::Result<Box<dyn BackendStorage>> {
@@ -884,6 +911,18 @@ impl CudaStorage {
 
         let args = crate::fill::Args { destination, bits };
         call::<Fill>(args)
+    }
+
+    /// Stores each element's zero-based row-major position at every position `layout` views in
+    /// `self` via the device `arange` primitive.
+    pub(crate) fn arange(&self, layout: &Layout) -> Result<()> {
+        let destination = self.operand(layout)?;
+        if destination.numel() == 0 {
+            return Ok(());
+        }
+
+        let args = crate::arange::Args { destination };
+        call::<Arange>(args)
     }
 }
 
@@ -1784,5 +1823,70 @@ mod device_tests {
         let op = crate::operand(&viewed).unwrap();
         assert_eq!(op.dtype, tensor::DType::F32);
         assert_eq!(op.address(), crate::operand(&base).unwrap().address());
+    }
+
+    /// Integer `Tensor::arange` on `OpsDevice` must dispatch the device `"arange"` primitive
+    /// (plus device `"fill"` + `"elementwise_binary"` when `start != 0`) and record zero
+    /// host-to-device `InputCopy` entries so captured graphs never trigger per-step `meta_forward`
+    /// in `Graphs::bind_prepared_slot`.
+    #[test]
+    fn integer_arange_on_meta_device_dispatches_arange_with_zero_input_copies() {
+        use std::sync::{Arc, Mutex};
+        use tensor::Tensor;
+
+        struct RecordingPackages(Arc<Mutex<Vec<String>>>);
+
+        impl crate::Packages for RecordingPackages {
+            fn launch(
+                &self,
+                key: &str,
+                _: &[crate::Argument<'_>],
+                _: Option<&dyn crate::Extents>,
+            ) -> crate::Result<String> {
+                self.0.lock().unwrap().push(key.to_owned());
+                Ok(key.to_owned())
+            }
+        }
+
+        let launched = Arc::new(Mutex::new(Vec::new()));
+        let context = crate::Context::meta(None);
+        context.set_kernels(Arc::new(crate::Generation::new(0)));
+        let _guard = context.enter();
+        let _packages = crate::packages::enter(Arc::new(RecordingPackages(Arc::clone(&launched))));
+
+        let dev = meta();
+        // Zero-based integer ranges across all `hlse::primitives::Arange` integer dtypes.
+        let a_u8 = Tensor::arange(0_u8, 6_u8, &dev).unwrap();
+        let a_i16 = Tensor::arange(0_i16, 4_i16, &dev).unwrap();
+        let a_u32 = Tensor::arange(0_u32, 4_u32, &dev).unwrap();
+        let a_i32 = Tensor::arange(0_i32, 4_i32, &dev).unwrap();
+        let a_i64 = Tensor::arange(0_i64, 8_i64, &dev).unwrap();
+        // Empty range and non-zero start offset (e.g., `settle_rows(first, count)`).
+        let empty = Tensor::arange(4_i32, 4_i32, &dev).unwrap();
+        let shifted = Tensor::arange(3_i64, 7_i64, &dev).unwrap();
+
+        assert_eq!(a_u8.dims(), &[6]);
+        assert_eq!(a_i16.dims(), &[4]);
+        assert_eq!(a_u32.dims(), &[4]);
+        assert_eq!(a_i32.dims(), &[4]);
+        assert_eq!(a_i64.dims(), &[8]);
+        assert_eq!(empty.dims(), &[0]);
+        assert_eq!(shifted.dims(), &[4]);
+
+        assert!(
+            context.take_input_copies().is_empty(),
+            "integer Tensor::arange must record zero host-to-device InputCopy entries"
+        );
+        let ops = launched.lock().unwrap().clone();
+        assert_eq!(
+            ops.iter().filter(|op| op.as_str() == "arange").count(),
+            6,
+            "every non-empty integer arange must dispatch the device `arange` op: {ops:?}"
+        );
+
+        // Floating-point arange still falls back cleanly to host staging.
+        let floats = Tensor::arange(0.0_f32, 4.0_f32, &dev).unwrap();
+        assert_eq!(floats.dims(), &[4]);
+        assert_eq!(context.take_input_copies().len(), 1);
     }
 }
