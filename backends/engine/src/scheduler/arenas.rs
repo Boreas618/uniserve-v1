@@ -241,6 +241,97 @@ impl InFlightPublishes {
     }
 }
 
+/// Deduplicated set of dual-arena publish pages (`kv_rw -> kv_ro`) whose `Allocate(kv_ro)`
+/// upcall returned `None` (parked in `BufferPool::paging.unpublished` while still occupying
+/// `kv_rw`).
+///
+/// Keyed by each parked source page's unique physical identity `(src_arena, src_offset)` so:
+/// - overlapping `Commit` upcalls accumulate their exact union instead of cancelling each other
+///   against `blocks.reserve.returning`,
+/// - repeated `retry_unpublished` failures on the same source page are idempotent (never
+///   double-counted), and
+/// - placement in `kv_ro`, `Completion::Move`/`Repoint`, or `Completion::Freed` of the source
+///   page removes or re-keys it in O(1).
+#[derive(Default)]
+pub(super) struct ParkedPublishes {
+    /// `(src_arena, src_offset) -> (dst_ro_arena, page_bytes, align)`
+    by_src: HashMap<(u32, u64), (u32, u64, u64)>,
+}
+
+impl ParkedPublishes {
+    pub(super) fn is_empty(&self) -> bool {
+        self.by_src.is_empty()
+    }
+
+    pub(super) fn record_unplaced(
+        &mut self,
+        src_arena: u32,
+        src_offset: u64,
+        dst_ro: u32,
+        bytes: u64,
+        align: u64,
+    ) {
+        if bytes > 0 {
+            self.by_src
+                .insert((src_arena, src_offset), (dst_ro, bytes, align.max(1)));
+        }
+    }
+
+    pub(super) fn remove_src(&mut self, src_arena: u32, src_offset: u64) {
+        self.by_src.remove(&(src_arena, src_offset));
+    }
+
+    /// Re-keys a parked source page after an intra-arena compaction move inside `kv_rw`.
+    pub(super) fn rekey_src(
+        &mut self,
+        old_arena: u32,
+        old_offset: u64,
+        new_arena: u32,
+        new_offset: u64,
+    ) {
+        if let Some(entry) = self.by_src.remove(&(old_arena, old_offset)) {
+            self.by_src.insert((new_arena, new_offset), entry);
+        }
+    }
+
+    pub(super) fn has_for_ro(&self, ro: u32) -> bool {
+        self.by_src.values().any(|&(dst_ro, _, _)| dst_ro == ro)
+    }
+
+    pub(super) fn has_from_rw(&self, rw: u32, ro: u32) -> bool {
+        self.by_src
+            .iter()
+            .any(|(&(src_arena, _), &(dst_ro, _, _))| src_arena == rw && dst_ro == ro)
+    }
+
+    pub(super) fn places_for_ro(&self, ro: u32) -> super::serving::Places {
+        let mut places = super::serving::Places::default();
+        for &(dst_ro, bytes, align) in self.by_src.values() {
+            if dst_ro == ro {
+                places.add((ro, bytes, align), 1);
+            }
+        }
+        places
+    }
+
+    /// Prunes parked entries whose source page in an arena matching `arena_filter` is absent from
+    /// an authoritative `Completion::Upcall { held: Some(held), .. }` snapshot.
+    pub(super) fn prune_absent_held(
+        &mut self,
+        arena_filter: impl Fn(u32) -> bool,
+        held: &[runtime::Page],
+    ) {
+        if self.by_src.is_empty() {
+            return;
+        }
+        let present: HashSet<(u32, u64)> =
+            held.iter().map(|page| (page.arena, page.offset)).collect();
+        self.by_src.retain(|&(src_arena, src_offset), _| {
+            !arena_filter(src_arena) || present.contains(&(src_arena, src_offset))
+        });
+    }
+}
+
 /// Owns the session's context/region layout metadata, mapped-segment ceilings, dual-arena
 /// expansion state machine, in-flight resizes, and active shrink bounds.
 pub(super) struct ArenaState {
@@ -295,6 +386,9 @@ pub(super) struct ArenaState {
     /// Live cross-arena `Publish` (`kv_rw -> kv_ro`) moves tracked from `Completion::Move` until
     /// their destination page unfixes or frees in `BufferPool`.
     pub(super) in_flight_publishes: InFlightPublishes,
+    /// Cross-arena `Publish` (`kv_rw -> kv_ro`) source pages whose `Allocate(kv_ro)` upcall
+    /// returned `None` and are parked in `BufferPool::paging.unpublished` inside `kv_rw`.
+    pub(super) parked_publishes: ParkedPublishes,
     /// Bounds the scheduler waits for its regions to reach (`Message::Bound`), one per arena.
     pub(super) bounds: Vec<Bound>,
     /// Byte intervals `[start, end)` per arena where a release plan of the leaving epoch keeps its
@@ -519,6 +613,7 @@ impl ArenaState {
             resizing: Vec::new(),
             next_target_seq: 1,
             in_flight_publishes: InFlightPublishes::default(),
+            parked_publishes: ParkedPublishes::default(),
             bounds: Vec::new(),
             fences: HashMap::new(),
             fenced_keys: HashMap::new(),
@@ -766,6 +861,15 @@ impl Scheduler {
         })?;
         if was_expanding && !self.arenas.is_expanding(arena) {
             self.wake_after_expand_settled(arena);
+            // If a cancelled `RwToRo` flight left unpublished publish pages parked in `kv_rw`
+            // (deferred by `relieve_immutable_publish` while `grow_immutable` returned
+            // `Expanding`), drain them now through `relieve_immutable_publish` so cold `kv_ro`
+            // blocks recycle in place instead of stranding those pages in `kv_rw`.
+            if self.dual_pair(arena).is_some_and(|(_, ro)| ro == arena)
+                && self.arenas.parked_publishes.has_for_ro(arena)
+            {
+                self.drain_parked_publishes(arena);
+            }
         }
         Ok(())
     }
@@ -1555,6 +1659,15 @@ impl Scheduler {
         }
         if was_expanding && !self.arenas.is_expanding(arena) {
             self.wake_after_expand_settled(arena);
+            // If a cancelled `RwToRo` flight left unpublished publish pages parked in `kv_rw`
+            // (deferred by `relieve_immutable_publish` while `grow_immutable` returned
+            // `Expanding`), drain them now through `relieve_immutable_publish` so cold `kv_ro`
+            // blocks recycle in place instead of stranding those pages in `kv_rw`.
+            if self.dual_pair(arena).is_some_and(|(_, ro)| ro == arena)
+                && self.arenas.parked_publishes.has_for_ro(arena)
+            {
+                self.drain_parked_publishes(arena);
+            }
         }
         if !still_resizing && self.serving.shortage_waiting() > 0 {
             self.take(hlse_core::serving::Input::WakeShortage { group: None });
@@ -1681,6 +1794,15 @@ impl Scheduler {
         }
         if was_expanding && !self.arenas.is_expanding(arena) {
             self.wake_after_expand_settled(arena);
+            // If a cancelled `RwToRo` flight left unpublished publish pages parked in `kv_rw`
+            // (deferred by `relieve_immutable_publish` while `grow_immutable` returned
+            // `Expanding`), drain them now through `relieve_immutable_publish` so cold `kv_ro`
+            // blocks recycle in place instead of stranding those pages in `kv_rw`.
+            if self.dual_pair(arena).is_some_and(|(_, ro)| ro == arena)
+                && self.arenas.parked_publishes.has_for_ro(arena)
+            {
+                self.drain_parked_publishes(arena);
+            }
         } else if bytes > given {
             self.wake_short_imports();
         }

@@ -14275,3 +14275,320 @@ fn rw_donor_pinned_ignores_below_tail_and_floor_frees_then_wakes_on_tail_clear_a
         "low-offset free on empty-tail pinned kv_rw must not emit a spurious RwToRo ExpandArena"
     );
 }
+
+/// Regression for `#2442` (`node0` dual-arena `kv_rw` parked-publish stranding):
+/// 1. Overlapping failed publish `Completion::Upcall`s (`kv_rw -> kv_ro`) while an earlier
+///    `kv_ro` eviction is still returning (`blocks.reserve.returning`) must accumulate their
+///    exact deduplicated union in `parked_publishes` and emit evictions for the second batch
+///    instead of cancelling via `wanted.beyond(&returning)`.
+/// 2. Repeated retry `Upcall`s for the same source page must be idempotent (zero double-counting
+///    and zero duplicate eviction).
+/// 3. A cancelled `RwToRo` expansion (`CancelExpand { target: ro, donor_pinned: true }`) that
+///    had deferred eviction while `grow_immutable` returned `Expanding` must immediately drain
+///    `parked_publishes` via `kv_ro` LRU eviction.
+/// 4. Freeing or placing a parked source page clears it from `parked_publishes`.
+#[test]
+fn parked_dual_publishes_accumulate_across_overlapping_upcalls_deduplicate_retries_and_drain_after_cancel_expand()
+ {
+    // Part 1 & 2: 2-segment dual pool (`rw = 1` unit, `ro = 1` unit, `free = 0`), `kv_ro` full of
+    // unheld published blocks so `RwToRo` is refused (`InsufficientRwHeadroom`) and
+    // `relieve_immutable_publish` recycles cold `kv_ro` blocks directly.
+    let (mut sched, mut pool, _outputs) = make_dual_scheduler(1, 1);
+    let cold_1 = Key([0xa1; 32]);
+    let cold_2 = Key([0xa2; 32]);
+    let cold_3 = Key([0xa3; 32]);
+    finish_initial_listing(
+        &mut sched,
+        &mut pool,
+        vec![
+            (cold_1, 0, 16, 1, 1, 0),
+            (cold_2, 0, 16, 1, 1, 0),
+            (cold_3, 0, 16, 1, 1, 0),
+        ],
+    );
+    let _ = drain_requests(&mut pool);
+
+    // Fill `kv_ro` (`arena = 1`, 1 unit = `PAGE`) completely so publish `Allocate(1)` fails.
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Upcall {
+            question: 1,
+            migrate: false,
+            arena: Some(1),
+            demands: Vec::new(),
+            held: Some(vec![Page {
+                arena: 1,
+                offset: 0,
+                bytes: PAGE,
+            }]),
+        },
+    );
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
+    sched.step();
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
+    let _ = drain_requests(&mut pool);
+
+    let make_publish_demand = |src_offset: u64| runtime::Demand {
+        owner: OwnerId(90),
+        context: 0,
+        position: 0,
+        arena: 1,
+        bytes: PAGE,
+        align: 64,
+        optional: false,
+        copy_of: Some(runtime::Location::Page(Page {
+            arena: 0,
+            offset: src_offset,
+            bytes: PAGE,
+        })),
+    };
+    let count_evicts = |reqs: &[(RequestId, Request)]| -> usize {
+        reqs.iter()
+            .filter_map(|(_, req)| match req {
+                Request::Evict { keys } => Some(keys.len()),
+                _ => None,
+            })
+            .sum()
+    };
+
+    // Batch 1 fails `Allocate(ro)` for source page `(0, 0)` -> emits 1 `Request::Evict` (now in
+    // `blocks.reserve.returning == 1`).
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Upcall {
+            question: 2,
+            migrate: false,
+            arena: Some(1),
+            demands: vec![make_publish_demand(0)],
+            held: None,
+        },
+    );
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
+    sched.step();
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
+    let reqs1 = drain_requests(&mut pool);
+    assert_eq!(
+        count_evicts(&reqs1),
+        1,
+        "first failed publish upcall must evict 1 cold block from kv_ro: {reqs1:?}"
+    );
+    assert_eq!(
+        sched.arenas.parked_publishes.places_for_ro(1).total_pages(),
+        1
+    );
+
+    // Overlapping Batch 2 fails `Allocate(ro)` for DISTINCT source page `(0, PAGE)` while Batch 1's
+    // eviction is STILL returning (`returning == 1`): cumulative parked backlog is now 2, so
+    // `2.beyond(1) == 1` must emit a second `Request::Evict` immediately rather than stranding
+    // Batch 2 in `kv_rw`.
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Upcall {
+            question: 3,
+            migrate: false,
+            arena: Some(1),
+            demands: vec![make_publish_demand(PAGE)],
+            held: None,
+        },
+    );
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
+    sched.step();
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
+    let reqs2 = drain_requests(&mut pool);
+    assert_eq!(
+        count_evicts(&reqs2),
+        1,
+        "overlapping second publish upcall must emit its own eviction while batch 1 is returning: {reqs2:?}"
+    );
+    assert_eq!(
+        sched.arenas.parked_publishes.places_for_ro(1).total_pages(),
+        2
+    );
+
+    // Retrying the SAME source page `(0, 0)` must be idempotent (still 2 parked, 0 extra evicts).
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Upcall {
+            question: 4,
+            migrate: false,
+            arena: Some(1),
+            demands: vec![make_publish_demand(0)],
+            held: None,
+        },
+    );
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
+    sched.step();
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
+    let reqs3 = drain_requests(&mut pool);
+    assert_eq!(
+        count_evicts(&reqs3),
+        0,
+        "duplicate retry upcall for the same parked source page must not double-evict: {reqs3:?}"
+    );
+
+    // Freeing source page `(0, 0)` clears it from `parked_publishes` (`2 -> 1`).
+    sched.handle_freed(&[Page {
+        arena: 0,
+        offset: 0,
+        bytes: PAGE,
+    }]);
+    assert_eq!(
+        sched.arenas.parked_publishes.places_for_ro(1).total_pages(),
+        1
+    );
+
+    // Part 3: When `rw` has surplus (`rw = 6, ro = 1`), the first failed publish upcall launches
+    // `ExpandArena(target: 1, donor: 0)` (`ImmutableGrowth::Expanding`, 0 evictions). When that
+    // `RwToRo` flight cancels (`CancelExpand { target: 1, donor_pinned: true }`), `cancel_expand`
+    // must immediately drain `parked_publishes(1)` via `Request::Evict` on `kv_ro`.
+    let (mut sched2, mut pool2, outputs2) = make_dual_scheduler(6, 1);
+    finish_initial_listing(
+        &mut sched2,
+        &mut pool2,
+        vec![(Key([0xb1; 32]), 0, 16, 1, 1, 0)],
+    );
+    let _ = drain_requests(&mut pool2);
+    while outputs2.try_recv().is_ok() {}
+
+    push_completion(
+        &mut pool2,
+        RequestId(0),
+        Completion::Upcall {
+            question: 10,
+            migrate: false,
+            arena: Some(1),
+            demands: Vec::new(),
+            held: Some(vec![Page {
+                arena: 1,
+                offset: 0,
+                bytes: PAGE,
+            }]),
+        },
+    );
+    sched2.control.take(hlse_core::serving::ControlInput::Pause);
+    sched2.step();
+    sched2
+        .control
+        .take(hlse_core::serving::ControlInput::Resume);
+    let _ = drain_requests(&mut pool2);
+
+    push_completion(
+        &mut pool2,
+        RequestId(0),
+        Completion::Upcall {
+            question: 11,
+            migrate: false,
+            arena: Some(1),
+            demands: vec![make_publish_demand(0)],
+            held: None,
+        },
+    );
+    sched2.control.take(hlse_core::serving::ControlInput::Pause);
+    sched2.step();
+    sched2
+        .control
+        .take(hlse_core::serving::ControlInput::Resume);
+    let reqs_pre = drain_requests(&mut pool2);
+    assert_eq!(
+        count_evicts(&reqs_pre),
+        0,
+        "in-flight RwToRo expansion defers kv_ro eviction while expanding"
+    );
+    let flight_id = outputs2
+        .try_iter()
+        .find_map(|out| match out {
+            Output::ExpandArena {
+                target: 1,
+                donor: 0,
+                flight_id,
+                ..
+            } => Some(flight_id),
+            _ => None,
+        })
+        .expect("surplus kv_rw must launch RwToRo ExpandArena");
+
+    sched2.apply(Message::CancelExpand {
+        target: 1,
+        flight_id,
+        free_units: None,
+        donor_pinned: true,
+    });
+    sched2.control.take(hlse_core::serving::ControlInput::Pause);
+    sched2.step();
+    sched2
+        .control
+        .take(hlse_core::serving::ControlInput::Resume);
+    let reqs_post = drain_requests(&mut pool2);
+    assert_eq!(
+        count_evicts(&reqs_post),
+        1,
+        "cancelling RwToRo with parked publishes must immediately evict cold kv_ro block: {reqs_post:?}"
+    );
+}
+
+/// Regression for `#2442`: in a multi-size-class dual-arena pair where `ro_size % cell_size`
+/// leaves an unusable tail remainder `>= min_block_bytes` (so `ro_size - ro_held >= min_block_bytes`
+/// even when `kv_ro` has 0 placeable slots for a block class), `dual_mutable_holds_unheld_cache`
+/// must detect slot-level fullness via `room_readonly_places` instead of returning `false`.
+#[test]
+fn dual_mutable_holds_unheld_cache_detects_slot_full_ro_with_slab_remainder() {
+    let HybridDualFixture {
+        mut sched,
+        mut pool,
+        kv_page,
+        state_page,
+        ..
+    } = make_hybrid_dual_scheduler(1, 1);
+
+    // Seed one unheld named block on class 0 (`kv_page`) in `kv_ro` (`arena = 1`).
+    finish_initial_listing(
+        &mut sched,
+        &mut pool,
+        vec![(Key([0xc1; 32]), 0, 16, 1, 1, 0)],
+    );
+    let _ = drain_requests(&mut pool);
+
+    // Fill every usable cell of the 1-segment (`256 MiB`) `kv_ro` arena with 4 `state_page`
+    // (`64,389,120 B`) pages: `4 * 64,389,120 = 257,556,480 B`, leaving `10,878,976 B` (~10.4 MiB)
+    // of unusable byte remainder (`>> kv_page = 1,310,720 B`), while `room_readonly_places`
+    // reports 0 placeable slots for `kv_page`.
+    let held_ro: Vec<Page> = (0..4u64)
+        .map(|i| Page {
+            arena: 1,
+            offset: i * state_page,
+            bytes: state_page,
+        })
+        .collect();
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Upcall {
+            question: 1,
+            migrate: false,
+            arena: Some(1),
+            demands: Vec::new(),
+            held: Some(held_ro),
+        },
+    );
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
+    sched.step();
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
+    let _ = drain_requests(&mut pool);
+
+    let (ro_held, ro_size) = sched.allocator.usage(1);
+    assert!(
+        ro_size.saturating_sub(ro_held) >= kv_page,
+        "precondition: unusable slab remainder ({}) must exceed kv_page ({kv_page})",
+        ro_size.saturating_sub(ro_held)
+    );
+    assert!(
+        sched
+            .dual_mutable_holds_unheld_cache(0, 0, 1)
+            .expect("dual_mutable_holds_unheld_cache query"),
+        "slot-full kv_ro with unusable slab remainder must report true when ro sits at 1-segment floor"
+    );
+}

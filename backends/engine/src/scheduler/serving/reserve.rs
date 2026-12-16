@@ -73,6 +73,16 @@ impl Places {
         }
     }
 
+    /// Raises each size's count in `self` to at least the count in `other`.
+    pub(in crate::scheduler) fn max_with(&mut self, other: &Places) {
+        for (&size, &pages) in &other.0 {
+            if pages > 0 {
+                let entry = self.0.entry(size).or_default();
+                *entry = (*entry).max(pages);
+            }
+        }
+    }
+
     /// These places' pages, `times` over.
     pub(in crate::scheduler) fn times(&self, times: u64) -> Places {
         let mut scaled = Places::default();
@@ -874,6 +884,21 @@ impl Scheduler {
         for class in &ro_classes {
             ro_need.add_all(&class.places, class.demand);
         }
+        // Include any cross-arena dual-arena publish pages (`kv_rw -> kv_ro`) still parked in
+        // `BufferPool::paging.unpublished` so residual backlog from concurrent upcalls, skipped
+        // `has_pending_migrate` frees, or deferred `SharedSession` windows drains continuously.
+        let mut parked_ros = Vec::new();
+        for class in &ro_classes {
+            for &(ro, _, _) in class.places.iter().map(|(size, _)| size) {
+                if !parked_ros.contains(&ro) {
+                    parked_ros.push(ro);
+                    let parked = self.arenas.parked_publishes.places_for_ro(ro);
+                    if !parked.is_empty() {
+                        ro_need.add_all(&parked, 1);
+                    }
+                }
+            }
+        }
         let active_bounds = self.active_bounds();
         self.add_bound_tail_need(&mut ro_need, &ro_classes);
         if ro_need.is_empty() {
@@ -1000,7 +1025,7 @@ impl Scheduler {
     /// single block to relocate out of `rw`. In either case reclaiming unheld cache relieves `rw`
     /// directly (or unblocks `retry_unpublished` out of `rw`) instead of livelocking while `ro`
     /// cannot donate.
-    pub(super) fn dual_mutable_holds_unheld_cache(
+    pub(in crate::scheduler) fn dual_mutable_holds_unheld_cache(
         &self,
         index: usize,
         rw: u32,
@@ -1019,6 +1044,7 @@ impl Scheduler {
         };
         let mut unheld_bytes: u64 = 0;
         let mut min_block_bytes: u64 = u64::MAX;
+        let mut ro_lacks_block_room = false;
         for (ctx, &class) in self.arenas.contexts.iter().enumerate() {
             let Some(&reg) = group.regions(class).first() else {
                 continue;
@@ -1035,11 +1061,24 @@ impl Scheduler {
                 min_block_bytes = min_block_bytes.min(bytes);
                 unheld_bytes = unheld_bytes.saturating_add(count.saturating_mul(bytes));
             }
+            // Under the native slab allocator, `ro_size - ro_held` includes unusable remainder
+            // bytes past the last whole slab cell and vacant slots of smaller page sizes. Check
+            // exact slot-level placeability for one block of this class in `ro`.
+            if !ro_lacks_block_room
+                && let Some(one_block) = self.class_places_in(class, ro)
+                && let Some(room_now) = self.room_readonly_places(&one_block)
+                && !room_now.covers(&one_block)
+            {
+                ro_lacks_block_room = true;
+            }
         }
         if unheld_bytes == 0 {
             return Ok(false);
         }
-        Ok(unheld_bytes > ro_held || ro_size.saturating_sub(ro_held) < min_block_bytes)
+        Ok(self.arenas.parked_publishes.has_from_rw(rw, ro)
+            || unheld_bytes > ro_held
+            || ro_lacks_block_room
+            || ro_size.saturating_sub(ro_held) < min_block_bytes)
     }
 
     /// Whether immutable arena `ro` on group `index` holds at least one whole free segment or an
@@ -1161,11 +1200,22 @@ impl Scheduler {
             || (self.arenas.growth.contains_key(&ro) && self.region_sessions(ro) <= 1)
     }
 
+    /// Flushes any cross-arena dual-arena publish pages (`kv_rw -> kv_ro`) still parked in
+    /// `self.arenas.parked_publishes` targeting `ro` through [`Self::relieve_immutable_publish`].
+    pub(in crate::scheduler) fn drain_parked_publishes(&mut self, ro: u32) {
+        let parked = self.arenas.parked_publishes.places_for_ro(ro);
+        if !parked.is_empty() {
+            self.relieve_immutable_publish(ro, &parked);
+            self.flush_evicts();
+        }
+    }
+
     /// Reactively relieves a failed publish `Allocate` in immutable arena `ro`, taking space in
     /// the order of unified memory: the pair's unmapped free pool, then the writable half's
     /// surplus beyond its held units, its step reserve and a one-quantum hysteresis band (a
     /// cross-frontier shift the verified `DualExpandPolicy` admits), and only when the policy
-    /// refuses both, cold unheld cached blocks of `ro` whose page sizes match `unplaced`
+    /// refuses both, cold unheld cached blocks of `ro` whose page sizes match the cumulative
+    /// parked publish backlog (`parked_publishes ∪ unplaced`) beyond in-flight returning evictions
     /// (preserving per-size isolation in hybrid models so one unplaced large state page never
     /// evicts thousands of small-context prefix blocks).
     pub(super) fn relieve_immutable_publish(&mut self, ro: u32, unplaced: &Places) {
@@ -1175,7 +1225,9 @@ impl Scheduler {
         if ro != ro_arena {
             return;
         }
-        let missing_bytes = unplaced.bytes().get(&ro).copied().unwrap_or(0);
+        let mut cumulative = self.arenas.parked_publishes.places_for_ro(ro);
+        cumulative.max_with(unplaced);
+        let missing_bytes = cumulative.bytes().get(&ro).copied().unwrap_or(0);
         if missing_bytes == 0 {
             return;
         }
@@ -1209,7 +1261,7 @@ impl Scheduler {
             if ro_classes.is_empty() {
                 continue;
             }
-            let wanted = publish_wanted(ro, unplaced, &ro_classes);
+            let wanted = publish_wanted(ro, &cumulative, &ro_classes);
             let returning = self.blocks.reserve.returning(index);
             let wanted = wanted.beyond(&returning);
             if !wanted.is_empty() {

@@ -631,6 +631,19 @@ impl Scheduler {
             self.fail(error);
             return;
         }
+        // Flush any parked cross-arena publish backlog (`kv_rw -> kv_ro`) occupying `rw` so
+        // `BufferPool::retry_unpublished(ro)` can vacate `rw` even if `ro` is full or pinned.
+        let mut drained_ro = Vec::new();
+        for (arena, _) in target.bytes() {
+            if let Some((rw, ro)) = self.dual_pair(arena)
+                && arena == rw
+                && !drained_ro.contains(&ro)
+                && self.arenas.parked_publishes.has_from_rw(rw, ro)
+            {
+                drained_ro.push(ro);
+                self.drain_parked_publishes(ro);
+            }
+        }
 
         // While this epoch takes requests over from a leaving epoch, the bytes a growing step
         // lacks are held by the leaving epoch: the step asks for exactly what its arenas lack

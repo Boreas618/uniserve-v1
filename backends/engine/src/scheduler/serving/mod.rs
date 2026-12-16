@@ -2653,18 +2653,26 @@ impl Scheduler {
                     .then(|| self.allocator.upcall_instance(arena, &demands, &held))
                     .flatten();
                 if let Some(ref held_pages) = held
-                    && !self.arenas.in_flight_publishes.is_empty()
+                    && (!self.arenas.in_flight_publishes.is_empty()
+                        || !self.arenas.parked_publishes.is_empty())
                 {
                     if let Some(target_arena) = arena {
                         self.arenas
                             .in_flight_publishes
                             .prune_absent_held(|dst_arena| dst_arena == target_arena, held_pages);
+                        self.arenas
+                            .parked_publishes
+                            .prune_absent_held(|src_arena| src_arena == target_arena, held_pages);
                     } else if let Some(inst) =
                         self.allocator.upcall_instance(arena, &demands, &held)
                     {
                         let allocator = &self.allocator;
                         self.arenas.in_flight_publishes.prune_absent_held(
                             |dst_arena| allocator.arena_in_instance(dst_arena, inst),
+                            held_pages,
+                        );
+                        self.arenas.parked_publishes.prune_absent_held(
+                            |src_arena| allocator.arena_in_instance(src_arena, inst),
                             held_pages,
                         );
                     }
@@ -2721,6 +2729,34 @@ impl Scheduler {
                     && migrate_instance.is_some()
                 {
                     self.note_compact_migrate_answer(migrate_instance, reqs);
+                }
+                // Maintain the exact deduplicated set of parked cross-arena dual-arena publish
+                // source pages (`kv_rw -> kv_ro`): record every source page whose `Allocate(ro)`
+                // returned `None`, and clear every source page that just placed in `ro`.
+                if !migrate
+                    && let Ok(ref reqs) = answers
+                    && let Some(runtime::Request::Reply { offsets, .. }) = reqs.first()
+                {
+                    for (demand, offset) in demands.iter().zip(offsets.iter()) {
+                        if let Some(runtime::Location::Page(src)) = demand.copy_of
+                            && src.arena != demand.arena
+                            && self.dual_pair(demand.arena) == Some((src.arena, demand.arena))
+                        {
+                            if offset.is_some() {
+                                self.arenas
+                                    .parked_publishes
+                                    .remove_src(src.arena, src.offset);
+                            } else {
+                                self.arenas.parked_publishes.record_unplaced(
+                                    src.arena,
+                                    src.offset,
+                                    demand.arena,
+                                    demand.bytes,
+                                    demand.align.max(1),
+                                );
+                            }
+                        }
+                    }
                 }
                 // When an `allocate` answer leaves demands unplaced in either half of a dual-arena
                 // pair (`[rw, ro]`), trigger free-pool expansion, same-side LRU eviction in `ro`,
@@ -2782,6 +2818,21 @@ impl Scheduler {
                 return;
             }
             Completion::Move { id, page, to, .. } => self.allocator.moving(&page, &to).map(|()| {
+                match to {
+                    runtime::Location::Page(dst) if dst.arena == page.arena => {
+                        self.arenas.parked_publishes.rekey_src(
+                            page.arena,
+                            page.offset,
+                            dst.arena,
+                            dst.offset,
+                        );
+                    }
+                    _ => {
+                        self.arenas
+                            .parked_publishes
+                            .remove_src(page.arena, page.offset);
+                    }
+                }
                 self.note_compact_move(id, &page, &to, true);
                 Vec::new()
             }),
@@ -2790,6 +2841,18 @@ impl Scheduler {
             // repoints for active bounds just like `Completion::Move`, while the accompanying
             // `Completion::Fixed` fixes `page` until `Completion::Freed` returns it.
             Completion::Repoint { id, page, to, .. } => {
+                if to.arena == page.arena {
+                    self.arenas.parked_publishes.rekey_src(
+                        page.arena,
+                        page.offset,
+                        to.arena,
+                        to.offset,
+                    );
+                } else {
+                    self.arenas
+                        .parked_publishes
+                        .remove_src(page.arena, page.offset);
+                }
                 self.note_compact_move(id, &page, &runtime::Location::Page(to), false);
                 Ok(Vec::new())
             }
@@ -2943,6 +3006,9 @@ impl Scheduler {
             self.arenas
                 .in_flight_publishes
                 .remove_by_dst(page.arena, page.offset);
+            self.arenas
+                .parked_publishes
+                .remove_src(page.arena, page.offset);
         }
         let answers = self.allocator.freed(pages);
         // The freed places count in the allocator's room from now on, so the page reserve's
