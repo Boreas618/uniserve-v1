@@ -16,9 +16,10 @@ use crate::kernels::{
     BlockLinear, BlockLinearArgs, BlockLinearPublish, BlockLinearPublishArgs, BlockLinearQuant,
     BlockLinearQuantArgs, DEEPGEMM_MIN_FEATURES, DeepGemmBatchedQuant, DeepGemmBatchedQuantArgs,
     DeepGemmLinear, DeepGemmLinearArgs, DeepGemmPackWeightScales, DeepGemmPackWeightScalesArgs,
-    DsparkReduceArgmax, DsparkReduceArgmaxArgs, LocalArgmax, LocalArgmaxArgs, Quantize,
-    QuantizeArgs, capability_at_least, deepgemm_linear_eligible, device_sms, lamport_publish_fits,
-    supports_tcgen05_sm10x,
+    DsparkReduceArgmax, DsparkReduceArgmaxArgs, H64_BLK, H64_DIM, H64_GROUPS, H64_HEADS,
+    H64_WO_A_GROUP_K, LocalArgmax, LocalArgmaxArgs, PermuteH64WoA, PermuteH64WoAArgs,
+    PermuteH64WqB, PermuteH64WqBArgs, Quantize, QuantizeArgs, capability_at_least,
+    deepgemm_linear_eligible, device_sms, lamport_publish_fits, supports_tcgen05_sm10x,
 };
 
 /// Quantizes `x` `[rows, width]` BF16 to E4M3 codes `[rows, width]` and E8M0 exponent scales
@@ -78,6 +79,10 @@ pub struct BlockScaled {
     dg_scale: Option<Box<Tensor>>,
     /// Whether the output is this rank's partial sum, which the group adds.
     reduces: bool,
+    /// Whether this linear's FP8 weight and scales were offline-permuted at `Model::open` into the
+    /// H64 32-dim interleaved attention layout (`[16_blk32, 64_h, 32_d]` for `wq_b` rows or
+    /// `[8_g, rank, 16_blk32, 8_h, 32_d]` for `wo_a` columns).
+    interleaved_h64: bool,
 }
 
 impl BlockScaled {
@@ -150,6 +155,106 @@ impl BlockScaled {
             product_scale,
             dg_scale,
             reduces: matches!(parallel, Parallel::Row(split) if split.parts > 1),
+            interleaved_h64: false,
+        })
+    }
+
+    /// Loads an unsharded 64-head `wq_b` (`output == 64 * 512`) with 0-ULP load-time row
+    /// permutation `[64_h, 16_blk32, 32_d, K] -> [16_blk32, 64_h, 32_d, K]` on Blackwell
+    /// `sm_100a` FP8 checkpoints, falling back to [`Self::new`] when preconditions do not hold.
+    pub fn new_interleaved_h64_q(
+        weights: Weights<'_>,
+        input: usize,
+        output: usize,
+        parallel: Parallel,
+    ) -> Result<Self> {
+        let unsharded = matches!(parallel, Parallel::None)
+            || matches!(parallel, Parallel::Column(split) if split.parts == 1);
+        if !unsharded
+            || output != H64_HEADS * H64_DIM
+            || !input.is_multiple_of(H64_BLK)
+            || !supports_tcgen05_sm10x().unwrap_or(false)
+        {
+            return Self::new(weights, input, output, parallel);
+        }
+        let raw_weight = weights.at("weight").tensor(&[output, input], parallel)?;
+        if raw_weight.dtype() != DType::Fp8 {
+            return Self::from_parts(raw_weight, None);
+        }
+        let raw_scale = weights
+            .with_dtype(DType::E8m0)
+            .at("scale")
+            .tensor(&[output / H64_BLK, input / H64_BLK], parallel)?;
+        let mut weight = Tensor::new(&raw_weight.shape(), DType::Fp8);
+        let mut scale = Tensor::new(&raw_scale.shape(), DType::E8m0);
+        call::<PermuteH64WqB>(PermuteH64WqBArgs {
+            raw_weight: &raw_weight,
+            raw_scale: &raw_scale,
+            weight: &mut weight,
+            scale: &mut scale,
+        })?;
+        drop((raw_weight, raw_scale));
+        let mut linear = Self::from_parts(weight, Some(scale))?;
+        linear.interleaved_h64 = true;
+        Ok(linear)
+    }
+
+    /// Loads an unsharded 8-group `wo_a` (`groups == 8, input == 4096`) with 0-ULP load-time
+    /// column permutation `[8_g, rank, 8_h, 16_blk32, 32_d] -> [8_g, rank, 16_blk32, 8_h, 32_d]`
+    /// on Blackwell `sm_100a` FP8 checkpoints, falling back to [`Self::new_grouped`] when
+    /// preconditions do not hold.
+    pub fn new_interleaved_h64_wo_a(
+        weights: Weights<'_>,
+        input: usize,
+        output: usize,
+        groups: usize,
+        parallel: Parallel,
+    ) -> Result<Self> {
+        let unsharded = matches!(parallel, Parallel::None)
+            || matches!(parallel, Parallel::Column(split) if split.parts == 1);
+        if !unsharded
+            || groups != H64_GROUPS
+            || input != H64_WO_A_GROUP_K
+            || !output.is_multiple_of(H64_GROUPS * H64_BLK)
+            || !supports_tcgen05_sm10x().unwrap_or(false)
+        {
+            return Self::new_grouped(weights, input, output, groups, parallel);
+        }
+        let raw_weight = weights.at("weight").tensor(&[output, input], parallel)?;
+        if raw_weight.dtype() != DType::Fp8 {
+            return Self::from_parts(raw_weight, None);
+        }
+        let raw_scale = weights
+            .with_dtype(DType::E8m0)
+            .at("scale")
+            .tensor(&[output / H64_BLK, input / H64_BLK], parallel)?;
+        let mut weight = Tensor::new(&raw_weight.shape(), DType::Fp8);
+        let mut scale = Tensor::new(&raw_scale.shape(), DType::E8m0);
+        call::<PermuteH64WoA>(PermuteH64WoAArgs {
+            raw_weight: &raw_weight,
+            raw_scale: &raw_scale,
+            weight: &mut weight,
+            scale: &mut scale,
+        })?;
+        drop((raw_weight, raw_scale));
+        let n_g = output / H64_GROUPS;
+        let dg_scale = if n_g.is_multiple_of(256) && input.is_multiple_of(128) {
+            let mut packed = Tensor::new(&[H64_GROUPS * (input / 128), n_g], DType::U32);
+            call::<DeepGemmPackWeightScales>(DeepGemmPackWeightScalesArgs {
+                scale: &scale,
+                out: &mut packed,
+            })?;
+            Some(Box::new(packed))
+        } else {
+            None
+        };
+        Ok(Self {
+            weight,
+            scale: Some(scale),
+            product_scale: None,
+            dg_scale,
+            reduces: false,
+            interleaved_h64: true,
         })
     }
 
@@ -190,7 +295,14 @@ impl BlockScaled {
             product_scale,
             dg_scale,
             reduces: false,
+            interleaved_h64: false,
         })
+    }
+
+    /// Whether this linear's FP8 weights and scales are stored in the H64 32-dim interleaved
+    /// attention layout (`new_interleaved_h64_q` / `new_interleaved_h64_wo_a`).
+    pub fn is_interleaved_h64(&self) -> bool {
+        self.interleaved_h64
     }
 
     /// The output features on this rank.

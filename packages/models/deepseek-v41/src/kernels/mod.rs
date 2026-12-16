@@ -77,6 +77,7 @@ pub mod attn_overlap;
 pub mod deepgemm_linear;
 pub mod dspark;
 pub mod engram;
+pub mod h64_permute;
 pub mod hyper;
 pub mod indexer;
 pub mod kv;
@@ -93,6 +94,7 @@ pub use attn_overlap::*;
 pub use deepgemm_linear::*;
 pub use dspark::*;
 pub use engram::*;
+pub use h64_permute::*;
 pub use hyper::*;
 pub use indexer::*;
 pub use kv::*;
@@ -248,6 +250,19 @@ pub(super) const MEGA_MHC_SM100: Source = Source::Cuda {
         hlse::kernel_file!("device_state.cuh", "device_state.cuh"),
     ],
     module: "mega_mhc_sm100_build",
+};
+
+/// Load-time `sm_100a` 0-ULP weight/scale permutations for unsharded 64-head attention
+/// (`wq_b` rows and `wo_a` columns).
+pub(super) const H64_WEIGHT_PERMUTE_SM100: Source = Source::Cuda {
+    files: &[
+        hlse::kernel_file!(
+            "h64_weight_permute_sm100_build.py",
+            "h64_weight_permute_sm100_build.py"
+        ),
+        hlse::kernel_file!("h64_weight_permute_sm100.cu", "h64_weight_permute_sm100.cu"),
+    ],
+    module: "h64_weight_permute_sm100_build",
 };
 
 /// Zero-barrier 3-ring NVSwitch Multimem Lamport collectives (`AllReduce + hc_post + hc_reduce +
@@ -482,6 +497,7 @@ pub(super) fn request_lanes(offsets: &Tensor) -> Constant {
 pub fn register() {
     linear::register();
     deepgemm_linear::register();
+    h64_permute::register();
     moe::register();
     mega_mhc::register();
     mega_moe::register();
