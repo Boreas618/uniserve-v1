@@ -12,7 +12,16 @@
 #include <cstdio>
 #include <mutex>
 
+// PDL coherent load: `args.end_ptr` (`vis_lens`) and `args.page_table` (`candidates`) are
+// step-written buffers and must not be read through non-coherent `ld.global.nc` (`__ldg`).
+template <typename T>
+__device__ __forceinline__ T hlse_coherent_ldg(const T* ptr) {
+  return *ptr;
+}
+#define __ldg(ptr) hlse_coherent_ldg(ptr)
+
 #include <cuda_kernels/v3/topk_select.cuh>
+#undef __ldg
 
 #include "hlse_device.h"
 

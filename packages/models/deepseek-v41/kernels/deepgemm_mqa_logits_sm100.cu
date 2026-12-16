@@ -205,6 +205,41 @@ __device__ __forceinline__ uint32_t ld_g_u32(const uint32_t* p) {
   return v;
 }
 
+__device__ __forceinline__ uint2 ld_g_u2(const uint2* p) {
+  uint2 v;
+  asm volatile("ld.global.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
+  return v;
+}
+
+__device__ __forceinline__ uint4 ld_g_u4(const void* p) {
+  uint4 v;
+  asm volatile("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(p));
+  return v;
+}
+
+__device__ __forceinline__ __nv_bfloat16 ld_g_bf16(const __nv_bfloat16* p) {
+  uint16_t raw;
+  asm volatile("ld.global.u16 %0, [%1];" : "=h"(raw) : "l"(p));
+  return __ushort_as_bfloat16(raw);
+}
+
+__device__ __forceinline__ ReqChunk ld_g_chunk(const ReqChunk* p) {
+  const uint4 a = ld_g_u4(p);
+  const uint4 b = ld_g_u4(reinterpret_cast<const uint8_t*>(p) + 16u);
+  ReqChunk rc{};
+  rc.q_start = a.x;
+  rc.q_len = a.y;
+  rc.req_id = a.z;
+  rc.num_kv_splits = a.w;
+  rc.num_kv_pages = b.x;
+  rc._pad0 = b.y;
+  rc._pad1 = b.z;
+  rc._pad2 = b.w;
+  return rc;
+}
+
 // ---------------------------------------------------------------------------
 // Op 0: Balanced persistent SM100 schedule metadata kernel (1 CTA, 1024 thr)
 // ---------------------------------------------------------------------------
@@ -385,11 +420,11 @@ struct HLSEPagedScheduler {
       : chunks(reinterpret_cast<const ReqChunk*>(meta_ptr + kChunksOffset)),
         tables(tables_ptr),
         pitch(pitch_),
-        num_chunks(reinterpret_cast<const MetaHeader*>(meta_ptr)->num_chunks),
+        num_chunks(ld_g_u32(&reinterpret_cast<const MetaHeader*>(meta_ptr)->num_chunks)),
         total_pages(total_pages_) {
     const auto* sched = reinterpret_cast<const uint2*>(meta_ptr + kScheduleOffset);
-    const uint2 start = sched[sm_idx];
-    const uint2 end = sched[sm_idx + 1u];
+    const uint2 start = ld_g_u2(sched + sm_idx);
+    const uint2 end = ld_g_u2(sched + sm_idx + 1u);
     cur_chunk_idx = start.x;
     cur_kv_split_base = start.y;
     cur_q_block_in_chunk = 0u;
@@ -398,7 +433,7 @@ struct HLSEPagedScheduler {
     done = (cur_chunk_idx >= num_chunks) ||
            (cur_chunk_idx == end_chunk_idx && cur_kv_split_base >= end_kv_split_idx);
     if (!done) {
-      cur = chunks[cur_chunk_idx];
+      cur = ld_g_chunk(chunks + cur_chunk_idx);
       cur_num_q_blocks = (cur.q_len + kBlockQ - 1u) / kBlockQ;
     }
     cur_q_token_base = 0u;
@@ -440,7 +475,7 @@ struct HLSEPagedScheduler {
               (cur_chunk_idx == end_chunk_idx && end_kv_split_idx == 0u)) {
             done = true;
           } else {
-            cur = chunks[cur_chunk_idx];
+            cur = ld_g_chunk(chunks + cur_chunk_idx);
             cur_num_q_blocks = (cur.q_len + kBlockQ - 1u) / kBlockQ;
           }
         }
@@ -549,13 +584,14 @@ __global__ __launch_bounds__(kNumTotalThreads, 1) void hlse_sm100_paged_mqa_logi
   asm volatile("griddepcontrol.wait;" : : : "memory");
 
   const auto* hdr = reinterpret_cast<const MetaHeader*>(meta_ptr);
+  const uint32_t hdr_is_short = ld_g_u32(&hdr->is_short);
   if constexpr (kCheckShort) {
-    if (hdr->is_short == 0u) {
+    if (hdr_is_short == 0u) {
       asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
       return;
     }
   }
-  if (hdr->num_chunks == 0u) {
+  if (ld_g_u32(&hdr->num_chunks) == 0u) {
     asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
     return;
   }
@@ -810,7 +846,7 @@ __global__ __launch_bounds__(kNumTotalThreads, 1) void hlse_sm100_paged_mqa_logi
     tmem_pipeline.advance(math_wg_idx);
 
     const nv_bfloat162 scale2 = __float2bfloat162_rn(scale);
-    const bool emit_blk_active = kEmitBlkMax && (hdr->is_short == 0u);
+    const bool emit_blk_active = kEmitBlkMax && (hdr_is_short == 0u);
 
     nv_bfloat162 weights[kBlockQ][kNumHeads / 2u];
     uint32_t q_vis[kBlockQ];
@@ -975,7 +1011,7 @@ __global__ __launch_bounds__(256, 2) void hlse_sm100_cand_mqa_logits_kernel(
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
   asm volatile("griddepcontrol.wait;" : : : "memory");
   const auto* hdr = reinterpret_cast<const MetaHeader*>(meta_ptr);
-  if (hdr->is_short != 0u) {
+  if (ld_g_u32(&hdr->is_short) != 0u) {
     asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
     return;
   }
@@ -1035,8 +1071,8 @@ __global__ __launch_bounds__(256, 2) void hlse_sm100_cand_mqa_logits_kernel(
         const uint32_t row = tid >> 2;
         const uint32_t c16 = tid & 3u;
         const uint32_t sw_c16 = c16 ^ ((row >> 1) & 3u);
-        const uint4 v = *reinterpret_cast<const uint4*>(
-            q_codes_ptr + (static_cast<size_t>(q) * 32u + row) * 64u + c16 * 16u);
+        const uint4 v =
+            ld_g_u4(q_codes_ptr + (static_cast<size_t>(q) * 32u + row) * 64u + c16 * 16u);
         *reinterpret_cast<uint4*>(
             reinterpret_cast<uint8_t*>(smem.smem_q) + row * 64u + sw_c16 * 16u) = v;
       }
@@ -1045,7 +1081,7 @@ __global__ __launch_bounds__(256, 2) void hlse_sm100_cand_mqa_logits_kernel(
                                           : 0x7F7F7F7Fu;
       }
       if (tid < 32u) {
-        smem.smem_weights[tid] = weights_ptr[static_cast<size_t>(q) * 32u + tid];
+        smem.smem_weights[tid] = ld_g_bf16(weights_ptr + static_cast<size_t>(q) * 32u + tid);
       }
       __syncthreads();
 
