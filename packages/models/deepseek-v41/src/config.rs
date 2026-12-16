@@ -267,9 +267,16 @@ impl Config {
                 self.num_hidden_layers
             )));
         }
+        if eng.engram_layer_ids.len() > crate::kernels::ENGRAM_MAX_LAYERS {
+            return Err(Error::new(format!(
+                "config.json: engram_layer_ids len {} exceeds ENGRAM_MAX_LAYERS {}",
+                eng.engram_layer_ids.len(),
+                crate::kernels::ENGRAM_MAX_LAYERS
+            )));
+        }
         if !eng.engram_layer_ids.is_empty()
             && (eng.engram_num_embeddings.contains(&0)
-                || eng.engram_max_ngram_size == 0
+                || eng.engram_max_ngram_size < 2
                 || eng.engram_n_heads == 0
                 || eng.engram_head_dim == 0
                 || eng.engram_vocab_size == 0
@@ -656,5 +663,15 @@ mod tests {
         let mut bad_scheme = published();
         bad_scheme["quantization_config"]["activation_scheme"] = serde_json::json!("static");
         assert!(parse(&bad_scheme).is_err());
+
+        let mut bad_ngram = published();
+        bad_ngram["text_config"]["engram_max_ngram_size"] = serde_json::json!(1);
+        assert!(parse(&bad_ngram).is_err());
+
+        let mut too_many_engram = published();
+        too_many_engram["text_config"]["engram_layer_ids"] = serde_json::json!([1, 2, 3, 4, 5]);
+        too_many_engram["text_config"]["engram_num_embeddings"] =
+            serde_json::json!([1000, 1000, 1000, 1000, 1000]);
+        assert!(parse(&too_many_engram).is_err());
     }
 }
