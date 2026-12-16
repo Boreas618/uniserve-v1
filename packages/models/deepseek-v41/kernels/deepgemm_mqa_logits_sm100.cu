@@ -384,6 +384,7 @@ __global__ void __launch_bounds__(kMetaThreads, 1) hlse_paged_mqa_metadata_kerne
     }
     schedule[sm_idx] = entry;
   }
+  __syncthreads();
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
 }
 
@@ -938,6 +939,7 @@ __global__ __launch_bounds__(kNumTotalThreads, 1) void hlse_sm100_paged_mqa_logi
       cute::TMEM::Allocator1Sm().free(0, kNumTmemCols);
     }
   }
+  __syncthreads();
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
 #else
   (void)meta_ptr;

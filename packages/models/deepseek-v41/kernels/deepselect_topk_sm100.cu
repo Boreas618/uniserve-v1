@@ -68,6 +68,7 @@ __global__ void hlse_deepselect_topk_bf16_kernel(
     __grid_constant__ const typename Kernel::TmaParams tma_params) {
   asm volatile("griddepcontrol.wait;" : : : "memory");
   Kernel::topk_select_kernel_devfunc(args, tma_params);
+  __syncthreads();
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
 }
 
