@@ -8,7 +8,9 @@ use layers::ops::TensorExt;
 
 use super::kv::{KvPlacement, SourceRows, shared_stride};
 use super::rope::{RopeHeadsInvQuantArgs, RopeHeadsInvQuantKernel, Rotation};
-use super::{ATTEND_SM100, Param, device_sms, launch, supports_tcgen05_sm10x, warps};
+use super::{
+    ATTEND_SM100, FLASHMLA_V41_H64_SM100, Param, device_sms, launch, supports_tcgen05_sm10x, warps,
+};
 
 /// The arguments of [`SparseAttention`].
 pub struct SparseAttentionArgs<'a> {
@@ -875,8 +877,72 @@ fn launch_attend_inv_quant(
         let (factor, low, high) = a.rotation.yarn.unwrap_or((1.0, 0.0, 1.0));
         let has_yarn = a.rotation.yarn.is_some();
 
+        // Direct 1:1 FlashMLA SM100 `v41fp4_h64_decode_nonorm` / `v41_h64_decode_nonorm` path
+        // (dual-rail `tcgen05.mma.ws` + CLC persistent + adaptive MMA issue + direct
+        // `O_SCALE_MN_U32` output eliminating all 40x Target `wo_a` `repack_sfa`).
+        let page_stride = shared_stride(&[a.win_plane, a.src_plane])?;
+        if use_h64
+            && a.interleaved_h64
+            && rope_q
+            && a.positions == 128
+            && page_size == 64
+            && q_row_stride.is_multiple_of(16)
+            && (width * 2).is_multiple_of(16)
+            && (page_stride * 2).is_multiple_of(16)
+            && (a.window * 2).is_multiple_of(16)
+            && (entry * 2).is_multiple_of(16)
+        {
+            let o_scale_mn_u32 = a.scales.dtype() == DType::U32;
+            if o_scale_mn_u32 {
+                let expected = [heads * dim / 128, tokens.next_multiple_of(128)];
+                if a.scales.shape() != expected {
+                    return Err(hlse::Error::new(format!(
+                        "flashmla_v41_h64: MN-major U32 scales shape {:?}, expected {expected:?}",
+                        a.scales.shape()
+                    )));
+                }
+            }
+            let module = compute::module(
+                FLASHMLA_V41_H64_SM100,
+                &[
+                    ("WINDOW", Value::from(a.positions)),
+                    ("TOPK", Value::from(topk)),
+                    ("RATIO", Value::from(ratio)),
+                    ("PAGE", Value::from(page_size)),
+                    ("YARN", Value::Bool(has_yarn)),
+                ],
+            )?;
+            let mut args = vec![
+                Arg::Read(a.query),
+                Arg::Read(list_arg),
+                Arg::Read(a.win_plane),
+                Arg::Read(a.src_plane),
+                Arg::Read(a.place.tables),
+                Arg::Read(a.place.slots),
+                Arg::Read(a.sink),
+                Arg::Read(a.place.positions),
+                Arg::Read(a.place.offsets),
+                Arg::Read(a.rotation.freq),
+                Arg::Write(a.codes),
+                Arg::Write(a.scales),
+                Arg::from(requests),
+                Arg::from(tokens),
+                Arg::from(q_row_stride),
+                Arg::from(width),
+                Arg::from(pitch),
+                Arg::from(page_stride),
+                Arg::from(a.window),
+                Arg::from(entry),
+                Arg::from(a.scale),
+                Arg::from(factor),
+                Arg::from(low),
+                Arg::from(high),
+                Arg::from(usize::from(o_scale_mn_u32)),
+            ];
+            return compute::launch(&module, Grid::linear(1), &mut args);
+        }
+
         if let Some(plan) = h64_plan {
-            let page_stride = shared_stride(&[a.win_plane, a.src_plane])?;
             let mut launch_h64_slice = |slice_tokens: usize,
                                         slice_offset: usize,
                                         slice_parts: usize,

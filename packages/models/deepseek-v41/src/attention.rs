@@ -938,8 +938,37 @@ impl Attention {
                 inverse: false,
             })?;
         }
+        let interleaved_h64 = self.wq_b.is_interleaved_h64() && self.wo_a.is_interleaved_h64();
+        let mn_major_wo = if self.wo_b.is_fp8() && !self.wo_a.reduces() {
+            if publish {
+                self.wo_b.uses_deepgemm_publish(Axis::Tensor, tokens)?
+            } else {
+                self.wo_b.uses_deepgemm(tokens)?
+            }
+        } else {
+            false
+        };
+        let use_flashmla_h64 = interleaved_h64
+            && fuse_rope_q
+            && heads == 64
+            && dim == 512
+            && self.window == 128
+            && source.is_none_or(|_| list.width() == 512);
+        let mn_major_att_scales = use_flashmla_h64
+            && self.wo_b.is_fp8()
+            && !self.wo_a.reduces()
+            && self
+                .wo_a
+                .uses_deepgemm_batched_quant(tokens, self.groups, mn_major_wo)?;
         let mut att_codes = Tensor::temporary(&[tokens, heads * dim], DType::Fp8);
-        let mut att_scales = Tensor::temporary(&[tokens, heads * dim / 32], DType::E8m0);
+        let mut att_scales = if mn_major_att_scales {
+            Tensor::temporary(
+                &[heads * dim / 128, tokens.next_multiple_of(128)],
+                DType::U32,
+            )
+        } else {
+            Tensor::temporary(&[tokens, heads * dim / 32], DType::E8m0)
+        };
         {
             let planes = batch.planes.borrow();
             let win_plane = &planes[self.rows.win_plane];
@@ -961,7 +990,7 @@ impl Attention {
                 scale: 1.0 / (dim as f32).sqrt(),
                 codes: &mut att_codes,
                 scales: &mut att_scales,
-                interleaved_h64: self.wq_b.is_interleaved_h64() && self.wo_a.is_interleaved_h64(),
+                interleaved_h64,
             };
             // Unsharded 64-head MQA (`TP=1`/`DEP`) uses 1-token x 64-head `attend_h64_k64_cuda`
             // directly over each token's own 512 selection, skipping 4-token `SelectionUnion`.
@@ -993,11 +1022,6 @@ impl Attention {
         }
         drop(query);
         if self.wo_b.is_fp8() && !self.wo_a.reduces() {
-            let mn_major_wo = if publish {
-                self.wo_b.uses_deepgemm_publish(Axis::Tensor, tokens)?
-            } else {
-                self.wo_b.uses_deepgemm(tokens)?
-            };
             let (grp_codes, grp_scales) = self.wo_a.forward_quantized_to_mxfp8(
                 &att_codes,
                 &att_scales,

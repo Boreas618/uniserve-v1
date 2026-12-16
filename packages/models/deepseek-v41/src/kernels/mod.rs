@@ -200,6 +200,93 @@ pub(super) const ATTEND_SM100: Source = Source::Cuda {
     module: "attend_sm100_build",
 };
 
+/// Direct 1:1 FlashMLA SM100 `v41fp4_h64_decode_nonorm` / `v41_h64_decode_nonorm` native CUDA
+/// module (dual-rail `tcgen05.mma.ws` + CLC persistent + adaptive MMA issue + HLSE 16-plane
+/// `cp.async` KV gather + `O_SCALE_MN_U32` direct scale output).
+pub(super) const FLASHMLA_V41_H64_SM100: Source = Source::Cuda {
+    files: &[
+        hlse::kernel_file!(
+            "flashmla_v41_h64_sm100_build.py",
+            "flashmla_v41_h64_sm100_build.py"
+        ),
+        hlse::kernel_file!("flashmla_v41_h64_sm100.cu", "flashmla_v41_h64_sm100.cu"),
+        hlse::kernel_file!("flashmla/params.h", "flashmla/params.h"),
+        hlse::kernel_file!(
+            "flashmla/cuda_kernels/defines.h",
+            "flashmla/cuda_kernels/defines.h"
+        ),
+        hlse::kernel_file!(
+            "flashmla/cuda_kernels/kv_cache_format.h",
+            "flashmla/cuda_kernels/kv_cache_format.h"
+        ),
+        hlse::kernel_file!(
+            "flashmla/cuda_kernels/utils.h",
+            "flashmla/cuda_kernels/utils.h"
+        ),
+        hlse::kernel_file!(
+            "flashmla/cuda_kernels/sm100/common_subroutine.h",
+            "flashmla/cuda_kernels/sm100/common_subroutine.h"
+        ),
+        hlse::kernel_file!(
+            "flashmla/cuda_kernels/sm100/helpers.h",
+            "flashmla/cuda_kernels/sm100/helpers.h"
+        ),
+        hlse::kernel_file!(
+            "flashmla/kerutils/kerutils.cuh",
+            "flashmla/kerutils/kerutils.cuh"
+        ),
+        hlse::kernel_file!(
+            "flashmla/kerutils/common/common.h",
+            "flashmla/kerutils/common/common.h"
+        ),
+        hlse::kernel_file!(
+            "flashmla/kerutils/host/host.h",
+            "flashmla/kerutils/host/host.h"
+        ),
+        hlse::kernel_file!(
+            "flashmla/kerutils/device/device.cuh",
+            "flashmla/kerutils/device/device.cuh"
+        ),
+        hlse::kernel_file!(
+            "flashmla/kerutils/device/cuda/common.h",
+            "flashmla/kerutils/device/cuda/common.h"
+        ),
+        hlse::kernel_file!(
+            "flashmla/kerutils/device/cuda/sm80/helpers.cuh",
+            "flashmla/kerutils/device/cuda/sm80/helpers.cuh"
+        ),
+        hlse::kernel_file!(
+            "flashmla/kerutils/device/cuda/sm80/intrinsics.cuh",
+            "flashmla/kerutils/device/cuda/sm80/intrinsics.cuh"
+        ),
+        hlse::kernel_file!(
+            "flashmla/kerutils/device/cuda/sm90/helpers.cuh",
+            "flashmla/kerutils/device/cuda/sm90/helpers.cuh"
+        ),
+        hlse::kernel_file!(
+            "flashmla/kerutils/device/cuda/sm90/intrinsics.cuh",
+            "flashmla/kerutils/device/cuda/sm90/intrinsics.cuh"
+        ),
+        hlse::kernel_file!(
+            "flashmla/kerutils/device/cuda/sm100/gemm.cuh",
+            "flashmla/kerutils/device/cuda/sm100/gemm.cuh"
+        ),
+        hlse::kernel_file!(
+            "flashmla/kerutils/device/cuda/sm100/helpers.cuh",
+            "flashmla/kerutils/device/cuda/sm100/helpers.cuh"
+        ),
+        hlse::kernel_file!(
+            "flashmla/kerutils/device/cuda/sm100/intrinsics.cuh",
+            "flashmla/kerutils/device/cuda/sm100/intrinsics.cuh"
+        ),
+        hlse::kernel_file!(
+            "flashmla/kerutils/device/cuda/sm100/tma_cta_group2_nosplit.cuh",
+            "flashmla/kerutils/device/cuda/sm100/tma_cta_group2_nosplit.cuh"
+        ),
+    ],
+    module: "flashmla_v41_h64_sm100_build",
+};
+
 /// Self-authored Blackwell `sm_100a` CUDA C++ / `tcgen05` HC, RoPE, and quant cubins.
 pub(super) const HC_ROPE_QUANT_SM100: Source = Source::Cuda {
     files: &[
