@@ -502,6 +502,9 @@ pub struct EngineConfig {
     pub builtins: std::sync::Arc<Package>,
 }
 
+/// Contiguous worker groups placed on a single host for an intra-node expert union.
+pub type HostGroups<'a> = (&'a str, &'a [WorkerGroupConfig]);
+
 impl EngineConfig {
     /// Whether `moe_config.expert_parallel` shards the routed experts over an expert union,
     /// whose ranks exchange tokens at every expert layer and so run in one engine: the
@@ -541,9 +544,7 @@ impl EngineConfig {
     /// Returns an error when a multi-host scheduler expert union interleaves hosts across
     /// non-contiguous groups, assigns unequal rank counts across hosts, or places fewer than 2
     /// ranks on a host.
-    pub fn expert_union_host_partitions(
-        &self,
-    ) -> anyhow::Result<Option<Vec<(&str, &[WorkerGroupConfig])>>> {
+    pub fn expert_union_host_partitions(&self) -> anyhow::Result<Option<Vec<HostGroups<'_>>>> {
         let groups = &self.parallel.worker_groups;
         let dedicated = groups
             .iter()
