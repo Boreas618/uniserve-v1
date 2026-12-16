@@ -7728,6 +7728,190 @@ fn cancel_expand_clears_stale_donor_pinned_after_post_held_release_and_wakes_on_
     );
 }
 
+/// Regression for the `Bounded::Reached -> withdraw_for_migration(Ok(None)) -> CancelExpand`
+/// `donor_pinned` deadlock: when `BoundMode::Compact` on `kv_ro` answers `Bounded::Reached` and
+/// the operations thread subsequently observes a transient server-side hold in
+/// `withdraw_for_migration` and sends `CancelExpand { donor_pinned: true }`, preserving
+/// `compact_held[ro]` across `Bounded::Reached` until flight settlement ensures:
+/// 1. an intervening `Completion::Returned` (T0..T2 race) prevents stale `donor_pinned(ro)`
+///    latching;
+/// 2. if `donor_pinned(ro)` genuinely latches, a later past-bound `Completion::Freed` clears it
+///    while below-bound LRU frees do not;
+/// 3. a successful `RoToRw` `Completion::Resized` clears `compact_held[ro]`.
+#[test]
+fn compact_reached_preserves_donor_watermark_across_withdraw_failure_and_t0_t2_race() {
+    use storage::runtime::OwnerId;
+
+    const SEG_UNITS: u32 = 4;
+    let part = u64::from(SEG_UNITS) * PAGE;
+    let (mut sched, mut pool, out_rx, _submitted) =
+        make_dual_host_tier_scheduler_capturing(SEG_UNITS);
+    finish_listing(&mut sched, &mut pool, Vec::new());
+    let _ = drain_requests(&mut pool);
+    let _ = out_rx.try_iter().count();
+
+    let drive_compact_reached = |sched: &mut crate::scheduler::Scheduler, pool: &mut _| {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(
+            1,
+            SEG_UNITS,
+            None,
+            crate::scheduler::BoundMode::Compact,
+            tx,
+        ));
+        sched.step();
+        for (id, req) in drain_requests(pool) {
+            match req {
+                PoolRequest::Lease { .. } => push_completion(pool, id, Completion::Done),
+                PoolRequest::SetTarget { arena: 1, .. } => {
+                    push_completion(pool, id, Completion::Resized { bytes: part });
+                }
+                PoolRequest::List => {
+                    push_completion(pool, id, Completion::Listing { keys: Vec::new() });
+                }
+                _ => {}
+            }
+        }
+        sched.step();
+        let _ = drain_requests(pool);
+        assert_eq!(
+            rx.try_recv(),
+            Ok(crate::scheduler::Bounded::Reached(SEG_UNITS)),
+            "expected Compact bound to answer Reached(SEG_UNITS)"
+        );
+    };
+
+    // --- Case 1: T0..T2 race after `Bounded::Reached` ---
+    assert!(sched.expand_arena(0, PAGE));
+    let flight1 = out_rx
+        .try_iter()
+        .find_map(|out| match out {
+            crate::scheduler::Output::ExpandArena {
+                target: 0,
+                donor: 1,
+                flight_id,
+                ..
+            } => Some(flight_id),
+            _ => None,
+        })
+        .expect("flight 1 emitted");
+    drive_compact_reached(&mut sched, &mut pool);
+    assert!(
+        sched.arenas.compact_held.contains_key(&1),
+        "Bounded::Reached on Compact bound must preserve compact_held[ro] until flight settles"
+    );
+
+    // T1: P/D standing lend returns while operations thread is restoring `kv_ro` after a failed
+    // `withdraw_for_migration`.
+    push_completion(
+        &mut pool,
+        PoolRequestId(0),
+        Completion::Returned { owner: OwnerId(99) },
+    );
+    sched.step();
+    let _ = drain_requests(&mut pool);
+
+    // T2: stale `CancelExpand { donor_pinned: true }` arrives — must NOT latch `donor_pinned(1)`.
+    sched.apply(Message::CancelExpand {
+        target: 0,
+        flight_id: flight1,
+        free_units: None,
+        donor_pinned: true,
+    });
+    sched.step();
+    assert!(
+        !sched.arenas.expand.donor_pinned(1),
+        "Completion::Returned between Bounded::Reached and CancelExpand must prevent donor_pinned"
+    );
+    assert!(!sched.arenas.compact_held.contains_key(&1));
+
+    // --- Case 2: genuine `donor_pinned(1)` after `Bounded::Reached` wakes on past-bound free ---
+    // Restore `kv_ro` to `2 * part` (as `dual_arena.rs` does before `CancelExpand`) and retry.
+    let (restore_tx, restore_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Resize(1, 2 * SEG_UNITS, restore_tx));
+    sched.step();
+    for (id, req) in drain_requests(&mut pool) {
+        match req {
+            PoolRequest::Lease { .. } => push_completion(&mut pool, id, Completion::Done),
+            PoolRequest::SetTarget { arena: 1, .. } => {
+                push_completion(&mut pool, id, Completion::Resized { bytes: 2 * part });
+            }
+            _ => {}
+        }
+    }
+    sched.step();
+    assert_eq!(restore_rx.try_recv(), Ok(2 * SEG_UNITS));
+
+    assert!(sched.expand_arena(0, PAGE));
+    let flight2 = out_rx
+        .try_iter()
+        .find_map(|out| match out {
+            crate::scheduler::Output::ExpandArena {
+                target: 0,
+                donor: 1,
+                flight_id,
+                ..
+            } => Some(flight_id),
+            _ => None,
+        })
+        .expect("flight 2 emitted");
+    drive_compact_reached(&mut sched, &mut pool);
+    sched.apply(Message::CancelExpand {
+        target: 0,
+        flight_id: flight2,
+        free_units: None,
+        donor_pinned: true,
+    });
+    sched.step();
+    assert!(
+        sched.arenas.expand.donor_pinned(1),
+        "without intervening DonorFreed, CancelExpand after Bounded::Reached must latch donor_pinned(1)"
+    );
+
+    // Below-bound free on `kv_ro` must NOT clear `donor_pinned(1)`.
+    sched.handle_freed(&[Page {
+        arena: 1,
+        offset: 0,
+        bytes: PAGE,
+    }]);
+    assert!(sched.arenas.expand.donor_pinned(1));
+
+    // Past-bound free on `kv_ro` MUST clear `donor_pinned(1)` using the preserved watermark.
+    sched.handle_freed(&[Page {
+        arena: 1,
+        offset: part,
+        bytes: PAGE,
+    }]);
+    assert!(
+        !sched.arenas.expand.donor_pinned(1),
+        "past-bound tail free must clear donor_pinned latched after Bounded::Reached"
+    );
+
+    // --- Case 3: successful `RoToRw` `Completion::Resized` clears `compact_held[ro]` ---
+    assert!(sched.expand_arena(0, PAGE));
+    let _ = out_rx.try_iter().count();
+    drive_compact_reached(&mut sched, &mut pool);
+    assert!(sched.arenas.compact_held.contains_key(&1));
+    let (grow_tx, grow_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::ExpandResize(0, 2 * SEG_UNITS, grow_tx));
+    sched.step();
+    for (id, req) in drain_requests(&mut pool) {
+        match req {
+            PoolRequest::Lease { .. } => push_completion(&mut pool, id, Completion::Done),
+            PoolRequest::SetTarget { arena: 0, .. } => {
+                push_completion(&mut pool, id, Completion::Resized { bytes: 2 * part });
+            }
+            _ => {}
+        }
+    }
+    sched.step();
+    assert_eq!(grow_rx.try_recv(), Ok(Some(2 * SEG_UNITS)));
+    assert!(
+        !sched.arenas.compact_held.contains_key(&1),
+        "settling RoToRw flight via Completion::Resized must clear compact_held[ro]"
+    );
+}
+
 /// Regression for `#947`/`#949`: when `kv_rw` is full and `kv_ro` is temporarily `DonorPinned`
 /// while an in-flight `Request::Store` copy is actively reading `kv_ro` (unshared and above its
 /// 1-segment floor), an `alone` request hitting `Shortage` on `kv_rw` whose context fits in the

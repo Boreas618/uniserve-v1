@@ -14592,3 +14592,131 @@ fn dual_mutable_holds_unheld_cache_detects_slot_full_ro_with_slab_remainder() {
         "slot-full kv_ro with unusable slab remainder must report true when ro sits at 1-segment floor"
     );
 }
+
+/// Regression for `#2512`/`#2519`: repeated shrinking `SetTarget` completions while one
+/// `Request::List` is already in flight on `Lane::Cold` must coalesce into at most one held
+/// trailing `Listing::Shrunk` in `held(OrderLane::Cold)` instead of queuing an unbounded backlog
+/// of full-catalogue scans, while never coalescing into a non-`Shrunk` trailing `Listing::Catalogue`.
+#[test]
+fn relist_shrunk_coalesces_unposted_cold_lists_while_one_is_in_flight() {
+    use storage::queue::Lane;
+
+    let drain_requests_on = |pool: &mut QueuePair, lane: Lane| -> Vec<(RequestId, Request)> {
+        let mut out = Vec::new();
+        let mut record = Vec::new();
+        while pool.next_request_on(lane, &mut record).unwrap() {
+            out.push(Request::decode(&record).unwrap());
+        }
+        out
+    };
+    let push_completion_on = |pool: &mut QueuePair, lane: Lane, id: RequestId, comp: Completion| {
+        let mut record = Vec::new();
+        comp.encode(id, &mut record);
+        assert!(pool.complete_on(lane, &record).unwrap());
+    };
+
+    let HybridDualFixture {
+        mut sched,
+        mut pool,
+        ..
+    } = make_hybrid_dual_scheduler(1, 2);
+
+    // Seed one published cached block so `has_cached_evictables()` is true and a shrinking listing
+    // has observable reconciliation work to perform.
+    let key = Key([0xd1; 32]);
+    finish_initial_listing(&mut sched, &mut pool, vec![(key, 0, 16, 1, 1, 0)]);
+    let _ = drain_requests_on(&mut pool, Lane::Hot);
+    let _ = drain_requests_on(&mut pool, Lane::Cold);
+    assert!(sched.has_cached_evictables());
+
+    // 1. First `relist_shrunk()` posts onto `Lane::Cold` and claims the entire cold ring (`owed ==
+    //    ring`), leaving it in flight on `ColdSub`.
+    sched.relist_shrunk();
+    sched.step();
+    let cold1 = drain_requests_on(&mut pool, Lane::Cold);
+    assert_eq!(
+        cold1.len(),
+        1,
+        "first relist_shrunk must post one Request::List on Lane::Cold: {cold1:?}"
+    );
+    let (list1_id, list1_req) = &cold1[0];
+    assert!(matches!(list1_req, Request::List));
+    assert!(!sched.pair.has_held_cold_list());
+
+    // 2. Ten subsequent `relist_shrunk()` calls while `list1` is still in flight must enqueue only
+    //    ONE additional held `Listing::Shrunk` (total 2 entries: 1 in-flight + 1 held).
+    for _ in 0..10 {
+        sched.relist_shrunk();
+    }
+    sched.step();
+    assert!(
+        drain_requests_on(&mut pool, Lane::Cold).is_empty(),
+        "second Request::List must stay buffered in held(OrderLane::Cold) while first is in flight"
+    );
+    assert!(sched.pair.has_held_cold_list());
+    assert_eq!(
+        sched.tier.listing.len(),
+        2,
+        "coalesced relist_shrunk must bound queue to 1 in-flight + 1 held"
+    );
+
+    // 3. Completing `list1` posts the single coalesced `list2`; completing `list2` with an empty
+    //    catalogue forgets `key` and leaves zero further cold listings.
+    push_completion_on(
+        &mut pool,
+        Lane::Cold,
+        *list1_id,
+        Completion::Listing {
+            keys: vec![(key, 0, 16, 1, 1, 0)],
+        },
+    );
+    sched.step();
+    let cold2 = drain_requests_on(&mut pool, Lane::Cold);
+    assert_eq!(
+        cold2.len(),
+        1,
+        "completing in-flight List must post exactly one coalesced List: {cold2:?}"
+    );
+    let (list2_id, list2_req) = &cold2[0];
+    assert!(matches!(list2_req, Request::List));
+    assert!(!sched.pair.has_held_cold_list());
+    assert!(sched.has_cached_evictables());
+
+    // 4. An intervening `list_catalogue(false)` (non-forgetting cold listing) must NOT swallow a
+    //    subsequent `relist_shrunk()`, because `Listing::Catalogue { forget: false }` does not
+    //    forget unlisted shrunk blocks.
+    sched.list_catalogue(false);
+    sched.relist_shrunk();
+    sched.relist_shrunk();
+    assert_eq!(
+        sched.tier.listing.len(),
+        3,
+        "in-flight Shrunk + held Catalogue(forget=false) + 1 coalesced held Shrunk"
+    );
+
+    // Drain all remaining cold listings and confirm `key` is forgotten cleanly.
+    push_completion_on(
+        &mut pool,
+        Lane::Cold,
+        *list2_id,
+        Completion::Listing { keys: Vec::new() },
+    );
+    sched.step();
+    assert!(
+        !sched.has_cached_evictables(),
+        "coalesced Listing::Shrunk must forget unlisted shrunk blocks"
+    );
+    for _ in 0..2 {
+        let cold_next = drain_requests_on(&mut pool, Lane::Cold);
+        assert_eq!(cold_next.len(), 1);
+        push_completion_on(
+            &mut pool,
+            Lane::Cold,
+            cold_next[0].0,
+            Completion::Listing { keys: Vec::new() },
+        );
+        sched.step();
+    }
+    assert!(drain_requests_on(&mut pool, Lane::Cold).is_empty());
+    assert!(sched.tier.listing.is_empty());
+}

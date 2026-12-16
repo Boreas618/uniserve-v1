@@ -1781,7 +1781,21 @@ impl Scheduler {
     /// has it forget them ([`Listing::Shrunk`]), so no reclaim asks the pool to evict a key it
     /// no longer holds. No online request waits on this post-shrink reconciliation, so it travels
     /// on [`Lane::Cold`] via [`Pair::submit_cold`].
+    ///
+    /// Coalesces into an already-queued trailing [`Listing::Shrunk`] whose `Request::List` is
+    /// still buffered in `held(OrderLane::Cold)`: both `Lane::Cold` and `tier.listing` are
+    /// strictly FIFO, so any unposted trailing `Listing::Shrunk` is guaranteed to execute on the
+    /// Storage Server strictly after the `SetTarget` whose `Completion::Resized` just triggered
+    /// this call. This bounds pending post-shrink listings to at most one in-flight plus one held
+    /// instead of accumulating an unbounded backlog of full-catalogue scans.
     pub(in crate::scheduler) fn relist_shrunk(&mut self) {
+        if matches!(
+            self.tier.listing.iter().rev().find(|entry| entry.is_cold()),
+            Some(Listing::Shrunk)
+        ) && self.pair.has_held_cold_list()
+        {
+            return;
+        }
         self.pair.submit_cold(runtime::Request::List);
         self.tier.listing.push_back(Listing::Shrunk);
     }

@@ -920,6 +920,16 @@ impl Pair {
         self.submit_ordered(request, OrderLane::Cold, true, false);
     }
 
+    /// Whether at least one `Request::List` is still buffered locally in `held(OrderLane::Cold)`
+    /// and has not yet been written to `ColdSub`.
+    pub(super) fn has_held_cold_list(&self) -> bool {
+        self.order
+            .held(OrderLane::Cold)
+            .iter()
+            .rev()
+            .any(|entry| matches!(self.payloads.get(entry), Some(runtime::Request::List)))
+    }
+
     /// Submits the eviction of the host copies of `keys` (`Request::EvictHost`) on
     /// [`Lane::Cold`], in as few requests as that lane's ring allows (each response at most a
     /// quarter of the ring, as for [`Self::submit_evicts`]). No request waits for the answer.

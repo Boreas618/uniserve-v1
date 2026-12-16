@@ -1032,6 +1032,7 @@ pub(crate) fn expand_arena_with_fence(
         }
         outcome
     };
+    let ended_by_interrupt = matches!(bounded, TailBound::Ended { .. });
     let (keep_donor_segs, new_donor_units, donor_resized) = match bounded {
         TailBound::Reached { kept_segs, units } => (
             kept_segs.max(MIN_DONOR_SEGS),
@@ -1404,13 +1405,15 @@ pub(crate) fn expand_arena_with_fence(
             );
         }
     } else {
-        // Donor pages pinned: restore any partial shrink on `donor` and mark `donor_pinned` until
-        // `DonorFreed`. Drop `held` before awaiting scheduler `Resize` reply.
+        // Donor pages pinned (unless the bound was interrupted by a concurrent resize or drain,
+        // in which case `end_bounds` cleared `compact_held` and the donor is not pinned): restore
+        // any partial shrink on `donor` and settle the flight. Drop `held` before awaiting the
+        // scheduler `Resize` reply.
         drop(held);
         if donor_resized && new_donor_units != cur_donor {
             let _ = send_expand_resize(donor, cur_donor.saturating_sub(donor_reserved))?;
         }
-        cancel_local(Some((free_units, init_pool_version)), true);
+        cancel_local(Some((free_units, init_pool_version)), !ended_by_interrupt);
         tracing::debug!(
             target,
             donor,

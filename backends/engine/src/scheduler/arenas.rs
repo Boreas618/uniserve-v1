@@ -853,6 +853,8 @@ impl Scheduler {
         }
         if effective_donor_pinned {
             self.record_pinned_donor(arena);
+        } else if let Some(donor) = donor_arena {
+            self.arenas.compact_held.remove(&donor);
         }
         let _ = self.arenas.expand_take_dual(ExpandInput::CancelInFlight {
             arena,
@@ -1658,6 +1660,10 @@ impl Scheduler {
             return;
         }
         if was_expanding && !self.arenas.is_expanding(arena) {
+            if let Some((rw, ro)) = self.dual_pair(arena) {
+                let partner = if arena == ro { rw } else { ro };
+                self.arenas.compact_held.remove(&partner);
+            }
             self.wake_after_expand_settled(arena);
             // If a cancelled `RwToRo` flight left unpublished publish pages parked in `kv_rw`
             // (deferred by `relieve_immutable_publish` while `grow_immutable` returned
@@ -1793,6 +1799,10 @@ impl Scheduler {
             return;
         }
         if was_expanding && !self.arenas.is_expanding(arena) {
+            if let Some((rw, ro)) = self.dual_pair(arena) {
+                let partner = if arena == ro { rw } else { ro };
+                self.arenas.compact_held.remove(&partner);
+            }
             self.wake_after_expand_settled(arena);
             // If a cancelled `RwToRo` flight left unpublished publish pages parked in `kv_rw`
             // (deferred by `relieve_immutable_publish` while `grow_immutable` returned

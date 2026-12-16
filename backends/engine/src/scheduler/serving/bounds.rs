@@ -684,6 +684,10 @@ impl Scheduler {
         // lowers while the pool's region still spans the units past it.
         let holds = self.allocator.bytes(arena);
         if holds <= bytes && !self.resizing(arena) {
+            if matches!(mode, BoundMode::Compact) {
+                let seq = self.arenas.donor_free_seq_of(arena);
+                self.arenas.compact_held.insert(arena, (bytes, seq));
+            }
             let _ = reply.send(Bounded::Reached(self.units_of(arena, holds)));
             return;
         }
@@ -1944,7 +1948,17 @@ impl Scheduler {
             return;
         }
         let bound = self.arenas.bounds.remove(position);
-        self.finish_removed_bound(arena, bound.yielding, true);
+        let is_compact = bound.compact.is_some();
+        if is_compact {
+            // Preserve the `(bound.bytes, donor_free_seq)` watermark across `Bounded::Reached`
+            // until the surrounding expansion flight settles: `withdraw_for_migration` can still
+            // observe a transient server-side hold (such as a returning P/D `StandingLend` or
+            // retiring tail page) and emit `CancelExpand { donor_pinned: true }` after restoring
+            // the donor's target.
+            let seq = self.arenas.donor_free_seq_of(arena);
+            self.arenas.compact_held.insert(arena, (bound.bytes, seq));
+        }
+        self.finish_removed_bound(arena, bound.yielding, !is_compact);
         if let Some(reply) = bound.reply {
             let _ = reply.send(Bounded::Reached(self.units_of(arena, bytes)));
         }
