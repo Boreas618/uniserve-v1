@@ -16,15 +16,23 @@ struct Published {
 
 /// How the checkpoint encodes its weights (`quantization_config`): E4M3 projections scaled per
 /// `weight_block_size` block, FP4 routed experts scaled per 32 inputs, every scale an E8M0
-/// exponent. The kernels read exactly this encoding, so another value is refused when
-/// `config.json` is read.
+/// exponent, with dynamic activation quantization. The kernels read exactly this encoding, so
+/// another value is refused when `config.json` is read.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Quantization {
     pub quant_method: QuantMethod,
+    pub activation_scheme: ActivationScheme,
     pub scale_fmt: ScaleFormat,
     /// The `[output, input]` extents of the block one projection scale covers.
     pub weight_block_size: [usize; 2],
     pub expert_dtype: ExpertDtype,
+}
+
+/// The activation quantization scheme: dynamic per-block MXFP8.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ActivationScheme {
+    Dynamic,
 }
 
 /// The projections' element type: E4M3.
@@ -109,7 +117,28 @@ impl Config {
             ));
         }
 
+        if self.hidden_act != "silu" {
+            return Err(Error::new(format!(
+                "config.json: hidden_act={:?} unsupported (expected \"silu\")",
+                self.hidden_act
+            )));
+        }
+        if self.tie_word_embeddings {
+            return Err(Error::new(
+                "config.json: tie_word_embeddings=true unsupported (DeepSeek-V4.1 uses separate lm_head)",
+            ));
+        }
+
         let attn = &self.attention;
+        if attn.num_key_value_heads != 1 {
+            return Err(Error::new(format!(
+                "config.json: num_key_value_heads={} unsupported (DeepSeek-V4.1 requires 1 MQA KV head)",
+                attn.num_key_value_heads
+            )));
+        }
+        if attn.attention_bias {
+            return Err(Error::new("config.json: attention_bias=true unsupported"));
+        }
         if attn.num_attention_heads == 0
             || attn.o_groups == 0
             || !attn.num_attention_heads.is_multiple_of(attn.o_groups)
@@ -120,6 +149,7 @@ impl Config {
             )));
         }
         if attn.head_dim == 0
+            || attn.qk_rope_head_dim == 0
             || attn.qk_rope_head_dim > attn.head_dim
             || !attn.qk_rope_head_dim.is_multiple_of(2)
         {
@@ -178,23 +208,32 @@ impl Config {
         }
 
         let rope = &self.rope;
-        if !rope.rope_theta.is_finite()
+        if rope.rope_scaling.rope_type != "yarn"
+            || !rope.rope_theta.is_finite()
             || rope.rope_theta <= 0.0
             || !rope.compress_rope_theta.is_finite()
-            || rope.compress_rope_theta <= 0.0
+            || rope.compress_rope_theta <= 1.0
             || !rope.rope_scaling.factor.is_finite()
             || rope.rope_scaling.factor <= 0.0
             || rope.rope_scaling.original_max_position_embeddings == 0
+            || !rope.rope_scaling.beta_fast.is_finite()
+            || !rope.rope_scaling.beta_slow.is_finite()
+            || rope.rope_scaling.beta_slow <= 0.0
+            || rope.rope_scaling.beta_fast <= rope.rope_scaling.beta_slow
         {
             return Err(Error::new("config.json: invalid RoPE / YaRN parameters"));
         }
 
         let moe = &self.moe;
-        if moe.routed.num_experts == 0
+        if moe.scoring_func != "sqrtsoftplus"
+            || moe.topk_method != "noaux_tc"
+            || !moe.norm_topk_prob
+            || moe.routed.num_experts == 0
             || moe.routed.num_experts_per_tok == 0
             || moe.routed.num_experts_per_tok > moe.routed.num_experts
             || moe.routed.moe_intermediate_size == 0
             || !moe.routed_scaling_factor.is_finite()
+            || moe.routed_scaling_factor <= 0.0
             || !moe.swiglu_limit.is_finite()
             || moe.swiglu_limit <= 0.0
         {
@@ -291,6 +330,8 @@ pub struct Config {
     pub hidden_size: usize,
     pub num_hidden_layers: usize,
     pub rms_norm_eps: f32,
+    pub hidden_act: String,
+    pub tie_word_embeddings: bool,
     /// Maximum sequence context supported by the checkpoint.
     pub max_position_embeddings: usize,
     #[serde(flatten)]
@@ -315,6 +356,8 @@ pub struct AttentionConfig {
     /// Query heads, each of `head_dim` channels; one key head serves them all, its rows the
     /// keys and the values alike.
     pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub attention_bias: bool,
     pub head_dim: usize,
     /// The trailing channels of a head the rotary embedding turns.
     pub qk_rope_head_dim: usize,
@@ -397,6 +440,7 @@ impl RopeConfig {
 /// YaRN's frequency interpolation (`rope_scaling`), applied in the layers with entries.
 #[derive(Clone, Debug, Deserialize)]
 pub struct RopeScaling {
+    pub rope_type: String,
     pub factor: f32,
     pub original_max_position_embeddings: usize,
     pub beta_fast: f32,
@@ -409,6 +453,9 @@ pub struct MoeConfig {
     #[serde(flatten)]
     pub routed: layers::nn::MoeConfig,
     pub n_shared_experts: usize,
+    pub scoring_func: String,
+    pub topk_method: String,
+    pub norm_topk_prob: bool,
     pub routed_scaling_factor: f32,
     /// The bound of the experts' gated activation.
     pub swiglu_limit: f32,
@@ -577,5 +624,37 @@ mod tests {
         let mut bad_hidden = published();
         bad_hidden["text_config"]["hidden_size"] = serde_json::json!(5121);
         assert!(parse(&bad_hidden).is_err());
+
+        let mut bad_kv = published();
+        bad_kv["text_config"]["num_key_value_heads"] = serde_json::json!(2);
+        assert!(parse(&bad_kv).is_err());
+
+        let mut bad_act = published();
+        bad_act["text_config"]["hidden_act"] = serde_json::json!("gelu");
+        assert!(parse(&bad_act).is_err());
+
+        let mut bad_bias = published();
+        bad_bias["text_config"]["attention_bias"] = serde_json::json!(true);
+        assert!(parse(&bad_bias).is_err());
+
+        let mut bad_tie = published();
+        bad_tie["text_config"]["tie_word_embeddings"] = serde_json::json!(true);
+        assert!(parse(&bad_tie).is_err());
+
+        let mut bad_rope_base = published();
+        bad_rope_base["text_config"]["compress_rope_theta"] = serde_json::json!(1.0);
+        assert!(parse(&bad_rope_base).is_err());
+
+        let mut bad_beta = published();
+        bad_beta["text_config"]["rope_scaling"]["beta_fast"] = serde_json::json!(1.0);
+        assert!(parse(&bad_beta).is_err());
+
+        let mut bad_score = published();
+        bad_score["text_config"]["scoring_func"] = serde_json::json!("softmax");
+        assert!(parse(&bad_score).is_err());
+
+        let mut bad_scheme = published();
+        bad_scheme["quantization_config"]["activation_scheme"] = serde_json::json!("static");
+        assert!(parse(&bad_scheme).is_err());
     }
 }
