@@ -244,4 +244,39 @@ mod tests {
         );
         assert_eq!(mega_mhc_scratch_bytes(192, 40), 3 * 40 * 6656);
     }
+
+    #[test]
+    fn build_metadata_uses_valid_hlse_abi_types() {
+        let src = include_str!("../../kernels/mega_mhc_sm100_build.py");
+        let sig_start = src
+            .find("\"signature\": {")
+            .expect("mega_mhc_sm100_build.py must define metadata signature");
+        let sig_body = &src[sig_start..];
+        let sig_end = sig_body
+            .find("\n        },")
+            .expect("signature block must terminate");
+        let fields: Vec<(&str, &str)> = sig_body[..sig_end]
+            .lines()
+            .skip(1)
+            .filter_map(|line| {
+                let mut parts = line.split('"');
+                let _pre = parts.next()?;
+                let name = parts.next()?;
+                let _colon = parts.next()?;
+                let ty = parts.next()?;
+                Some((name, ty))
+            })
+            .collect();
+        assert_eq!(
+            fields.len(),
+            37,
+            "signature field count must match launch args"
+        );
+        for (name, ty) in fields {
+            assert!(
+                matches!(ty, "*bf16" | "*fp32" | "*u8" | "i64" | "fp32"),
+                "field {name:?} has unsupported HLSE metadata type {ty:?}"
+            );
+        }
+    }
 }
