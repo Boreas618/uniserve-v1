@@ -47,6 +47,45 @@ fn require_same_length(to: u64, from: u64) -> Result<()> {
     Ok(())
 }
 
+/// Records one read end (when `trace_source` is true) and one write end of a copy on `stream` in
+/// the memory trace / live ledger.
+///
+/// Direct-memory copies pass `trace_source = true` so `DeviceModel` validates both `from` and `to`
+/// in `Range::Address` space. Page-tracked KV transfers (whose source contents and cross-stream
+/// ordering are already validated in `Range::Page` space, and whose source `Lease` is still held
+/// by the copy's `Event` for `Rule::Owner`/`Guard`/`Leased`) pass `trace_source = false` so `to`
+/// still enforces `Rule::ReadOnly`/`Guard`/`Lease`/`Order`/`Completion` without double-checking
+/// the source as an unwritten direct address.
+pub(super) fn trace_copy_entry(
+    stream_raw: usize,
+    to_addr: u64,
+    to_trace: u64,
+    from: &Lease,
+    fill: bool,
+    trace_source: bool,
+) -> Result<()> {
+    if !crate::trace::wants("issue") {
+        return Ok(());
+    }
+    if trace_source {
+        crate::trace::try_issue(
+            stream_raw,
+            crate::trace::Range::Address(from.address()),
+            (false, false),
+            false,
+            from.trace_id(),
+        )?;
+    }
+    crate::trace::try_issue(
+        stream_raw,
+        crate::trace::Range::Address(to_addr),
+        (true, fill),
+        false,
+        to_trace,
+    )?;
+    Ok(())
+}
+
 /// Records one read end and one write end of a copy on `stream` in the memory trace / live ledger.
 pub(super) fn trace_copy_raw(
     stream: &Stream,
@@ -55,24 +94,7 @@ pub(super) fn trace_copy_raw(
     from: &Lease,
     fill: bool,
 ) -> Result<()> {
-    if !crate::trace::wants("issue") {
-        return Ok(());
-    }
-    crate::trace::try_issue(
-        stream.raw(),
-        crate::trace::Range::Address(from.address()),
-        (false, false),
-        false,
-        from.trace_id(),
-    )?;
-    crate::trace::try_issue(
-        stream.raw(),
-        crate::trace::Range::Address(to_addr),
-        (true, fill),
-        false,
-        to_trace,
-    )?;
-    Ok(())
+    trace_copy_entry(stream.raw(), to_addr, to_trace, from, fill, true)
 }
 
 /// Records one read end and one write end of a copy on `stream` in the memory trace / live ledger.
@@ -699,7 +721,18 @@ impl CopyBatch {
     /// [`Error::Capturing`] on a capturing stream, [`Error::InvalidArgument`] on the legacy NULL
     /// stream; the driver's refusal, after which the copies submitted before it stay held.
     pub fn submit(&self, stream: &Stream) -> Result<Event<Recording>> {
-        self.submit_with(stream, 0, None)
+        self.submit_impl(stream, 0, None, true)
+    }
+
+    /// Like [`Self::submit`], for page-tracked KV transfers whose source contents and cross-stream
+    /// ordering are already recorded in `Range::Page` space.
+    ///
+    /// Every source and destination [`Lease`] is still held until completion (`Rule::Owner`,
+    /// `Rule::Guard`, `Rule::Leased`), and every destination write is still traced in
+    /// `Range::Address` space (`Rule::ReadOnly`, `Rule::Guard`, `Rule::Lease`, `Rule::Order`,
+    /// `Rule::Completion`).
+    pub fn submit_paged(&self, stream: &Stream) -> Result<Event<Recording>> {
+        self.submit_impl(stream, 0, None, false)
     }
 
     /// Submits every copy on `stream` with explicit `CUmemcpyAttributes::flags` and optional
@@ -710,6 +743,16 @@ impl CopyBatch {
         flags: u32,
         background: Option<&Background>,
     ) -> Result<Event<Recording>> {
+        self.submit_impl(stream, flags, background, true)
+    }
+
+    fn submit_impl(
+        &self,
+        stream: &Stream,
+        flags: u32,
+        background: Option<&Background>,
+        trace_source: bool,
+    ) -> Result<Event<Recording>> {
         let mut recording = Event::recording(stream);
         if self.is_empty() {
             return Ok(recording);
@@ -719,7 +762,14 @@ impl CopyBatch {
 
         let host = coalesce_copy_pairs(&self.host);
         for (to, from) in host {
-            trace_copy_raw(stream, to.address(), to.trace_id(), &from, true)?;
+            trace_copy_entry(
+                stream.raw(),
+                to.address(),
+                to.trace_id(),
+                &from,
+                true,
+                trace_source,
+            )?;
             let dst_addr = to.address();
             let src_addr = from.address();
             let bytes = to.bytes() as usize;
@@ -737,7 +787,14 @@ impl CopyBatch {
             let sources: Vec<u64> = chunk.iter().map(|(_, from)| from.address()).collect();
             let sizes: Vec<usize> = chunk.iter().map(|(to, _)| to.bytes() as usize).collect();
             for (to, from) in chunk {
-                trace_copy_raw(stream, to.address(), to.trace_id(), from, true)?;
+                trace_copy_entry(
+                    stream.raw(),
+                    to.address(),
+                    to.trace_id(),
+                    from,
+                    true,
+                    trace_source,
+                )?;
                 recording.hold_erased(to.clone().into_held());
                 recording.hold(from.clone());
             }
@@ -917,5 +974,211 @@ mod tests {
         assert_eq!(coalesced[0].1.bytes(), 0x2000);
         assert_eq!(coalesced[1].0.address(), 0x5000);
         assert_eq!(coalesced[1].0.bytes(), 0x1000);
+    }
+
+    /// Child helper invoked under `HLSE_DEVICE_LEDGER=1` (`Mode::Enforce`) by
+    /// [`paged_copy_tracing_under_live_device_ledger`]:
+    /// 1. A page-tracked move whose source was written in `Range::Page` space (e.g. a forward
+    ///    write to `MutableArena`) passes `Range::Page` read/write + `trace_copy_entry(..., false)`
+    ///    on a `ReadWrite` destination with 0 refusals, while keeping `Rule::Leased` active on the
+    ///    source lease.
+    /// 2. `trace_copy_entry(..., false)` on a `ReadOnly` destination still refuses `Rule::ReadOnly`.
+    /// 3. Direct `trace_copy_entry(..., true)` on an unwritten `ReadWrite` source still refuses
+    ///    `Rule::Unwritten`, and reading an unwritten `Range::Page` still refuses `Rule::Unwritten`.
+    #[test]
+    #[ignore = "[hw:helper] child helper invoked by paged_copy_tracing_under_live_device_ledger"]
+    fn paged_copy_tracing_live_device_ledger_child() {
+        if std::env::var("HLSE_TEST_PAGED_COPY_LEDGER_CHILD").as_deref() != Ok("1") {
+            return;
+        }
+        use crate::ledger::{DeviceRuleError, Rule};
+        use crate::regions::RegionAccess;
+        use crate::trace::{self, Range};
+
+        let stream_raw = 0x8888_0001usize;
+        let owner = Arc::new(());
+
+        let rw_base = 0x0610_0000_0000_u64;
+        let ro_base = 0x0620_0000_0000_u64;
+        let rw_alias_base = 0x0630_0000_0000_u64;
+        let seg_bytes = 0x100_0000_u64;
+
+        trace::map_range(Range::Address(rw_base), seg_bytes, RegionAccess::ReadWrite);
+        trace::map_range(Range::Address(ro_base), seg_bytes, RegionAccess::ReadOnly);
+        trace::map_range(
+            Range::Address(rw_alias_base),
+            seg_bytes,
+            RegionAccess::ReadWrite,
+        );
+
+        let page_off = 0x38_0000_u64;
+        let page_bytes = 0x18_0000_usize;
+        let src_page = Range::Page {
+            base: rw_base,
+            arena: 0,
+            offset: page_off,
+        };
+        let dst_page = Range::Page {
+            base: rw_base,
+            arena: 1,
+            offset: 0,
+        };
+        let unwritten_page = Range::Page {
+            base: rw_base,
+            arena: 0,
+            offset: page_off + page_bytes as u64,
+        };
+
+        // 1. Place & initialize `src_page` in `Range::Page` space (as `sync_entries` + forward do),
+        //    leaving `Range::Address(rw_base + page_off)` unwritten in direct address space.
+        trace::try_place_batch(&[src_page]).expect("place src_page");
+        trace::try_issue(stream_raw, src_page, (true, true), false, 0).expect("fill src_page");
+
+        // SAFETY: synthetic pure-CPU mapped range; never dereferenced.
+        let src_lease = unsafe {
+            Lease::new(
+                Arc::clone(&owner),
+                DeviceRange::new(DevicePtr::from_address(rw_base + page_off), page_bytes),
+            )
+        };
+        // SAFETY: synthetic pure-CPU mapped writable alias; never dereferenced.
+        let dst_rw_lease = unsafe {
+            Lease::new_read_write(
+                Arc::clone(&owner),
+                DeviceRange::new(DevicePtr::from_address(rw_alias_base), page_bytes),
+            )
+        };
+        // SAFETY: synthetic pure-CPU mapped read-only range; never dereferenced.
+        let dst_ro_lease = unsafe {
+            Lease::new(
+                Arc::clone(&owner),
+                DeviceRange::new(DevicePtr::from_address(ro_base), page_bytes),
+            )
+        };
+
+        // Page-tracked move: `Range::Page` checks `src_page` written + `dst_page` fill;
+        // `trace_copy_entry(..., false)` validates `dst_rw_lease` without double-checking `src`
+        // as an unwritten direct address.
+        trace::try_issue(stream_raw, src_page, (false, false), true, 0).expect("read src_page");
+        trace::try_issue(stream_raw, dst_page, (true, true), true, 0).expect("fill dst_page");
+        trace_copy_entry(
+            stream_raw,
+            dst_rw_lease.raw_address(),
+            dst_rw_lease.trace_id(),
+            &src_lease,
+            true,
+            false,
+        )
+        .expect("page-tracked copy into rw alias must pass");
+
+        let pt = trace::try_record(stream_raw).expect("record point");
+        trace::try_observe(pt).expect("observe point");
+        let conformance = trace::conformance();
+        let dm = conformance
+            .iter()
+            .find(|c| c.checker == "device_model")
+            .expect("device_model active");
+        assert_eq!(
+            dm.refusals, 0,
+            "valid page-tracked copy must incur 0 refusals: {:?}",
+            dm.refused
+        );
+
+        // 2. Writing to a `ReadOnly` destination through `trace_copy_entry(..., false)` must still
+        //    refuse `Rule::ReadOnly`.
+        let ro_err = trace_copy_entry(
+            stream_raw,
+            dst_ro_lease.raw_address(),
+            dst_ro_lease.trace_id(),
+            &src_lease,
+            true,
+            false,
+        )
+        .expect_err("page-tracked copy into ReadOnly VA must refuse ReadOnly");
+        assert!(
+            matches!(
+                ro_err,
+                Error::Ledger(DeviceRuleError {
+                    op: "issue",
+                    rule: Rule::ReadOnly
+                })
+            ),
+            "expected Rule::ReadOnly, got {ro_err:?}"
+        );
+
+        // 3. Direct copy (`trace_source = true`) on the exact same unwritten direct source must
+        //    still refuse `Rule::Unwritten`, and reading an unwritten `Range::Page` must still
+        //    refuse `Rule::Unwritten`.
+        let direct_err = trace_copy_entry(
+            stream_raw,
+            dst_rw_lease.raw_address(),
+            dst_rw_lease.trace_id(),
+            &src_lease,
+            true,
+            true,
+        )
+        .expect_err("direct copy from unwritten ReadWrite source must refuse Unwritten");
+        assert!(
+            matches!(
+                direct_err,
+                Error::Ledger(DeviceRuleError {
+                    op: "issue",
+                    rule: Rule::Unwritten
+                })
+            ),
+            "expected Rule::Unwritten, got {direct_err:?}"
+        );
+        let page_err = trace::try_issue(stream_raw, unwritten_page, (false, false), true, 0)
+            .expect_err("reading unwritten Range::Page must refuse Unwritten");
+        assert!(
+            matches!(
+                page_err,
+                Error::Ledger(DeviceRuleError {
+                    op: "issue",
+                    rule: Rule::Unwritten
+                })
+            ),
+            "expected page Rule::Unwritten, got {page_err:?}"
+        );
+
+        // 4. Unmapping `rw_base` while `src_lease` is held must still refuse `Rule::Leased`.
+        trace::release(Range::Address(rw_base));
+        trace::unmap(Range::Address(rw_base));
+        let leased_err = trace::try_record(stream_raw)
+            .expect_err("unmapping source segment while src_lease lives must refuse Leased");
+        assert!(
+            matches!(
+                leased_err,
+                Error::Ledger(DeviceRuleError {
+                    op: "unmap",
+                    rule: Rule::Leased
+                })
+            ),
+            "expected Rule::Leased, got {leased_err:?}"
+        );
+
+        drop(src_lease);
+        drop(dst_rw_lease);
+        drop(dst_ro_lease);
+    }
+
+    #[test]
+    fn paged_copy_tracing_under_live_device_ledger() {
+        let exe = std::env::current_exe().expect("current test binary");
+        let status = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "memory::copy::tests::paged_copy_tracing_live_device_ledger_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(crate::ledger::ENV, "1")
+            .env("HLSE_TEST_PAGED_COPY_LEDGER_CHILD", "1")
+            .status()
+            .expect("spawn paged copy live ledger child");
+        assert!(
+            status.success(),
+            "paged_copy_tracing_live_device_ledger_child failed: {status}"
+        );
     }
 }

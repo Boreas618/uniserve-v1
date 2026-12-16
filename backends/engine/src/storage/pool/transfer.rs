@@ -46,20 +46,8 @@ impl KvStorage {
         };
         self.reclaim_work()?;
 
-        // The memory trace states each move (including zero-copy alias repoints) as a read of its
-        // source and a filling write of its target on the batch's stream so `DeviceModel` enforces
-        // ordering on `from` and tracks `to` as initialized.
-        for (from, to) in moves {
-            platform::trace::try_issue(
-                stream.raw(),
-                self.traced_arena(from),
-                (false, false),
-                true,
-                0,
-            )?;
-            platform::trace::try_issue(stream.raw(), self.traced_arena(to), (true, true), true, 0)?;
-        }
-
+        // Build and validate all copy leases before emitting `Range::Page` trace issues so a
+        // lease/bounds error never leaves unobserved uses on `stream`.
         if self.publisher.copier_mut().is_some() {
             let mut batch = SmCopyBatch::new();
             for &(from_off, to_off, bytes, dst_is_ro, alias) in &translated {
@@ -81,11 +69,31 @@ impl KvStorage {
                     },
                 )?;
             }
+            // The memory trace states each move (including zero-copy alias repoints) as a read of
+            // its source and a filling write of its target on the batch's stream so `DeviceModel`
+            // enforces `Rule::Unwritten` and cross-stream `Rule::Order` on `from` and marks `to`
+            // written in `Range::Page` space.
+            for (from, to) in moves {
+                platform::trace::try_issue(
+                    stream.raw(),
+                    self.traced_arena(from),
+                    (false, false),
+                    true,
+                    0,
+                )?;
+                platform::trace::try_issue(
+                    stream.raw(),
+                    self.traced_arena(to),
+                    (true, true),
+                    true,
+                    0,
+                )?;
+            }
             if batch.is_empty() {
                 return Ok(None);
             }
             if let Some(copier) = self.publisher.copier_mut() {
-                return Ok(Some(copier.submit(&batch, stream)?.record()?));
+                return Ok(Some(copier.submit_paged(&batch, stream)?.record()?));
             }
         }
 
@@ -109,10 +117,20 @@ impl KvStorage {
                 },
             )?;
         }
+        for (from, to) in moves {
+            platform::trace::try_issue(
+                stream.raw(),
+                self.traced_arena(from),
+                (false, false),
+                true,
+                0,
+            )?;
+            platform::trace::try_issue(stream.raw(), self.traced_arena(to), (true, true), true, 0)?;
+        }
         if batch.is_empty() {
             return Ok(None);
         }
-        Ok(Some(batch.submit(stream)?.record()?))
+        Ok(Some(batch.submit_paged(stream)?.record()?))
     }
 
     /// Issues `restores`, a batch's state restores, each the pages of a checkpoint (which may live
@@ -155,6 +173,50 @@ impl KvStorage {
             return Ok(());
         };
 
+        if self.publisher.copier_mut().is_some() {
+            let mut batch = SmCopyBatch::new();
+            for &(source, _, src_off, dst_off, dst_is_ro) in &pairs {
+                let src = self.arena.range(src_off, source.bytes)?;
+                if dst_is_ro {
+                    batch.push(self.arena.write_lease_at(dst_off, source.bytes)?, src)?;
+                } else {
+                    batch.push(self.arena.range(dst_off, source.bytes)?, src)?;
+                }
+            }
+            for (source, target, _, _, _) in &pairs {
+                platform::trace::try_issue(
+                    stream.raw(),
+                    self.traced_arena(source),
+                    (false, false),
+                    false,
+                    0,
+                )?;
+                platform::trace::try_issue(
+                    stream.raw(),
+                    self.traced_arena(target),
+                    (true, true),
+                    false,
+                    0,
+                )?;
+            }
+            if let Some(copier) = self.publisher.copier_mut() {
+                let issued = copier.submit_paged(&batch, stream)?;
+                self.retain_work(issued)?;
+                return Ok(());
+            }
+            return Err(Error::State(
+                "publisher SmCopier missing during copy_states",
+            ));
+        }
+        let mut batch = CopyBatch::new();
+        for &(source, _, src_off, dst_off, dst_is_ro) in &pairs {
+            let src = self.arena.range(src_off, source.bytes)?;
+            if dst_is_ro {
+                batch.push(self.arena.write_lease_at(dst_off, source.bytes)?, src)?;
+            } else {
+                batch.push(self.arena.range(dst_off, source.bytes)?, src)?;
+            }
+        }
         for (source, target, _, _, _) in &pairs {
             platform::trace::try_issue(
                 stream.raw(),
@@ -171,35 +233,7 @@ impl KvStorage {
                 0,
             )?;
         }
-        if self.publisher.copier_mut().is_some() {
-            let mut batch = SmCopyBatch::new();
-            for (source, _, src_off, dst_off, dst_is_ro) in pairs {
-                let src = self.arena.range(src_off, source.bytes)?;
-                if dst_is_ro {
-                    batch.push(self.arena.write_lease_at(dst_off, source.bytes)?, src)?;
-                } else {
-                    batch.push(self.arena.range(dst_off, source.bytes)?, src)?;
-                }
-            }
-            if let Some(copier) = self.publisher.copier_mut() {
-                let issued = copier.submit(&batch, stream)?;
-                self.retain_work(issued)?;
-                return Ok(());
-            }
-            return Err(Error::State(
-                "publisher SmCopier missing during copy_states",
-            ));
-        }
-        let mut batch = CopyBatch::new();
-        for (source, _, src_off, dst_off, dst_is_ro) in pairs {
-            let src = self.arena.range(src_off, source.bytes)?;
-            if dst_is_ro {
-                batch.push(self.arena.write_lease_at(dst_off, source.bytes)?, src)?;
-            } else {
-                batch.push(self.arena.range(dst_off, source.bytes)?, src)?;
-            }
-        }
-        let issued = batch.submit(stream)?;
+        let issued = batch.submit_paged(stream)?;
         self.retain_work(issued)?;
         Ok(())
     }
@@ -331,24 +365,6 @@ impl KvStorage {
         //    copying KV data bytes together with per-page `written` flags and E4M3 `scales`.
         if !device_copies.is_empty() {
             self.reclaim_work()?;
-            if platform::trace::wants("issue") {
-                for &(from, to, ..) in &device_copies {
-                    platform::trace::try_issue(
-                        stream.raw(),
-                        self.traced_page(&from),
-                        (false, false),
-                        false,
-                        0,
-                    )?;
-                    platform::trace::try_issue(
-                        stream.raw(),
-                        self.traced_page(&to),
-                        (true, true),
-                        false,
-                        0,
-                    )?;
-                }
-            }
             let copied = if self.publisher.copier_mut().is_some() {
                 let mut batch = SmCopyBatch::new();
                 for &(from, _, from_off, to_off, dst_is_ro, class) in &device_copies {
@@ -368,9 +384,27 @@ impl KvStorage {
                         },
                     )?;
                 }
+                if platform::trace::wants("issue") {
+                    for &(from, to, ..) in &device_copies {
+                        platform::trace::try_issue(
+                            stream.raw(),
+                            self.traced_page(&from),
+                            (false, false),
+                            false,
+                            0,
+                        )?;
+                        platform::trace::try_issue(
+                            stream.raw(),
+                            self.traced_page(&to),
+                            (true, true),
+                            false,
+                            0,
+                        )?;
+                    }
+                }
                 if !batch.is_empty() {
                     if let Some(copier) = self.publisher.copier_mut() {
-                        Some(copier.submit(&batch, stream)?.record()?)
+                        Some(copier.submit_paged(&batch, stream)?.record()?)
                     } else {
                         None
                     }
@@ -396,8 +430,26 @@ impl KvStorage {
                         },
                     )?;
                 }
+                if platform::trace::wants("issue") {
+                    for &(from, to, ..) in &device_copies {
+                        platform::trace::try_issue(
+                            stream.raw(),
+                            self.traced_page(&from),
+                            (false, false),
+                            false,
+                            0,
+                        )?;
+                        platform::trace::try_issue(
+                            stream.raw(),
+                            self.traced_page(&to),
+                            (true, true),
+                            false,
+                            0,
+                        )?;
+                    }
+                }
                 if !batch.is_empty() {
-                    Some(batch.submit(stream)?.record()?)
+                    Some(batch.submit_paged(stream)?.record()?)
                 } else {
                     None
                 }
@@ -450,9 +502,9 @@ impl KvStorage {
                     None => None,
                 };
                 // The destinations are written by these copies alone until they are reported.
-                let mut submitted = host_batch.submit(copy_stream)?;
+                let mut submitted = host_batch.submit_paged(copy_stream)?;
                 if !host_scales.is_empty() {
-                    submitted.join(host_scales.submit(copy_stream)?)?;
+                    submitted.join(host_scales.submit_paged(copy_stream)?)?;
                 }
                 for flags in &host_written_raises {
                     submitted.join(platform::fill_u8(flags, 1, copy_stream)?)?;
@@ -887,9 +939,9 @@ impl PreparedHostCopy {
             platform::trace::try_issue(self.stream.raw(), to, (true, true), false, 0)?;
         }
         let started = timing.start(&self.stream)?;
-        let mut submitted = self.batch.submit(&self.stream)?;
+        let mut submitted = self.batch.submit_paged(&self.stream)?;
         if !self.scales.is_empty() {
-            submitted.join(self.scales.submit(&self.stream)?)?;
+            submitted.join(self.scales.submit_paged(&self.stream)?)?;
         }
         for flags in &self.written_raises {
             submitted.join(platform::fill_u8(flags, 1, &self.stream)?)?;

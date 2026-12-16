@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};
 
 use super::pitched::Pitched;
-use super::{require_batch_stream, require_same_length, trace_copy_ends, trace_copy_raw};
+use super::{require_batch_stream, require_same_length, trace_copy_ends, trace_copy_entry};
 use crate::memory::lease::{Access, CopyDst, Event, Lease, Memory, Pending, Recording};
 use crate::{
     CudaEvent, Device, DeviceId, Error, Function, LaunchConfig, Library, PinnedBuffer, Result,
@@ -473,6 +473,27 @@ impl SmCopier {
         ready: Option<&CudaEvent>,
         published: Option<&CudaEvent>,
     ) -> Result<Event<Recording>> {
+        self.submit_ordered_impl(batch, stream, ready, published, true)
+    }
+
+    /// Like [`Self::submit`], for page-tracked KV transfers whose source contents and cross-stream
+    /// ordering are already recorded in `Range::Page` space.
+    pub fn submit_paged(
+        &mut self,
+        batch: &SmCopyBatch,
+        stream: &Stream,
+    ) -> Result<Event<Recording>> {
+        self.submit_ordered_impl(batch, stream, None, None, false)
+    }
+
+    fn submit_ordered_impl(
+        &mut self,
+        batch: &SmCopyBatch,
+        stream: &Stream,
+        ready: Option<&CudaEvent>,
+        published: Option<&CudaEvent>,
+        trace_source: bool,
+    ) -> Result<Event<Recording>> {
         if stream.device() != self.device {
             return Err(Error::invalid(format!(
                 "SM copier belongs to {} but stream belongs to {}",
@@ -499,7 +520,14 @@ impl SmCopier {
         let slice_bytes = slice_bytes_for_batch(batch.total_bytes(), self.target_ctas);
         let mut total_descs = 0usize;
         for (to, from) in &batch.entries {
-            trace_copy_raw(stream, to.address(), to.trace_id(), from, true)?;
+            trace_copy_entry(
+                stream.raw(),
+                to.address(),
+                to.trace_id(),
+                from,
+                true,
+                trace_source,
+            )?;
             issued.hold_erased(to.clone().into_held());
             issued.hold(from.clone());
             total_descs = total_descs.saturating_add(

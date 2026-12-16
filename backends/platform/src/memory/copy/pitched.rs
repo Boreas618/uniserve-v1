@@ -2,7 +2,7 @@
 //! as one `cuMemcpy3DBatchAsync` call between device memory and as one
 //! `cuMemcpy2DAsync` per layer with a page-locked end.
 
-use super::{COPY_BATCH_CAPACITY, require_batch_stream, trace_copy_ends};
+use super::{COPY_BATCH_CAPACITY, require_batch_stream, trace_copy_entry};
 use crate::Background;
 use crate::driver::{Handle, driver};
 use crate::memory::lease::{Access, Event, Lease, Memory, ReadOnly, Recording};
@@ -275,7 +275,13 @@ impl<A: Access> PitchedBatch<A> {
     /// [`Error::Capturing`] on a capturing stream, [`Error::InvalidArgument`] on the legacy
     /// NULL stream; the driver's refusal, after which the copies submitted before it stay held.
     pub fn submit(&self, stream: &Stream) -> Result<Event<Recording>> {
-        self.submit_with(stream, 0, None)
+        self.submit_impl(stream, 0, None, true)
+    }
+
+    /// Like [`Self::submit`], for page-tracked KV scale transfers whose source contents and
+    /// cross-stream ordering are already recorded in `Range::Page` space.
+    pub fn submit_paged(&self, stream: &Stream) -> Result<Event<Recording>> {
+        self.submit_impl(stream, 0, None, false)
     }
 
     /// Submits every copy on `stream` with explicit `CUDA_MEMCPY3D_BATCH_OP::flags` and optional
@@ -285,6 +291,16 @@ impl<A: Access> PitchedBatch<A> {
         stream: &Stream,
         flags: u32,
         background: Option<&Background>,
+    ) -> Result<Event<Recording>> {
+        self.submit_impl(stream, flags, background, true)
+    }
+
+    fn submit_impl(
+        &self,
+        stream: &Stream,
+        flags: u32,
+        background: Option<&Background>,
+        trace_source: bool,
     ) -> Result<Event<Recording>> {
         let mut issued = Event::recording(stream);
         if self.is_empty() {
@@ -296,7 +312,14 @@ impl<A: Access> PitchedBatch<A> {
         let (devices, hosts): (Vec<&Pitched<A>>, Vec<&Pitched<A>>) =
             self.copies.iter().partition(|copy| copy.between_devices());
         for copy in hosts {
-            trace_copy_ends(stream, &copy.destination, &copy.source, false)?;
+            trace_copy_entry(
+                stream.raw(),
+                copy.destination.raw_address(),
+                copy.destination.trace_id(),
+                &copy.source,
+                false,
+                trace_source,
+            )?;
             issued.hold(copy.destination.clone());
             issued.hold(copy.source.clone());
             let _gate =
@@ -306,7 +329,14 @@ impl<A: Access> PitchedBatch<A> {
         }
         for chunk in devices.chunks(COPY_BATCH_CAPACITY) {
             for copy in chunk {
-                trace_copy_ends(stream, &copy.destination, &copy.source, false)?;
+                trace_copy_entry(
+                    stream.raw(),
+                    copy.destination.raw_address(),
+                    copy.destination.trace_id(),
+                    &copy.source,
+                    false,
+                    trace_source,
+                )?;
                 issued.hold(copy.destination.clone());
                 issued.hold(copy.source.clone());
             }
