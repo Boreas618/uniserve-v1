@@ -40,6 +40,7 @@ pub(crate) struct TextConfig {
     mrope_section: Vec<usize>,
     max_position_embeddings: usize,
     vocab_size: usize,
+    num_hidden_layers: usize,
 }
 
 /// The fields of the text encoder's configuration, `text_encoder/config.json`: Hugging Face's
@@ -59,6 +60,7 @@ struct TextFile {
     rope_parameters: Option<RopeFile>,
     max_position_embeddings: usize,
     vocab_size: usize,
+    num_hidden_layers: usize,
 }
 
 /// The rotary parameters of [`TextFile`].
@@ -86,7 +88,7 @@ impl TextConfig {
             .or(rope.rope_theta)
             .ok_or_else(|| Error::new(format!("{file} states no rope_theta")))?;
 
-        Ok(Self {
+        let config = Self {
             hidden_size: text.hidden_size,
             intermediate_size: text.intermediate_size,
             heads: text.num_attention_heads,
@@ -97,7 +99,60 @@ impl TextConfig {
             mrope_section: rope.mrope_section,
             max_position_embeddings: text.max_position_embeddings,
             vocab_size: text.vocab_size,
-        })
+            num_hidden_layers: text.num_hidden_layers,
+        };
+        config.validate(file)?;
+        Ok(config)
+    }
+
+    fn validate(&self, file: &str) -> Result<()> {
+        for (name, value) in [
+            ("hidden_size", self.hidden_size),
+            ("intermediate_size", self.intermediate_size),
+            ("num_attention_heads", self.heads),
+            ("num_key_value_heads", self.kv_heads),
+            ("head_dim", self.head_dim),
+            ("max_position_embeddings", self.max_position_embeddings),
+            ("vocab_size", self.vocab_size),
+        ] {
+            if value == 0 {
+                return Err(Error::new(format!("{file}: {name} must be positive")));
+            }
+        }
+        if !self.heads.is_multiple_of(self.kv_heads) {
+            return Err(Error::new(format!(
+                "{file}: num_attention_heads ({}) must be a multiple of num_key_value_heads ({})",
+                self.heads, self.kv_heads
+            )));
+        }
+        if self.num_hidden_layers < RETAINED_LAYERS {
+            return Err(Error::new(format!(
+                "{file} states {} layers, fewer than the {RETAINED_LAYERS} layers MiniMax-H3's \
+                 denoiser conditions on",
+                self.num_hidden_layers
+            )));
+        }
+        if !self.eps.is_finite() || self.eps <= 0.0 {
+            return Err(Error::new(format!(
+                "{file}: rms_norm_eps ({}) must be finite and positive",
+                self.eps
+            )));
+        }
+        if !self.rope_theta.is_finite() || self.rope_theta <= 0.0 {
+            return Err(Error::new(format!(
+                "{file}: rope_theta ({}) must be finite and positive",
+                self.rope_theta
+            )));
+        }
+        let mrope_total: usize = self.mrope_section.iter().sum();
+        if self.mrope_section.is_empty() || 2 * mrope_total != self.head_dim {
+            return Err(Error::new(format!(
+                "{file}: 2 * sum(mrope_section) ({}) must equal head_dim ({})",
+                2 * mrope_total,
+                self.head_dim
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -168,6 +223,13 @@ impl TextEncoder {
         let hidden = config.hidden_size;
         let query_width = config.heads * config.head_dim;
         let kv_width = config.kv_heads * config.head_dim;
+        if config.num_hidden_layers < RETAINED_LAYERS {
+            return Err(Error::new(format!(
+                "text_encoder/config.json states {} layers, fewer than the {RETAINED_LAYERS} \
+                 layers MiniMax-H3's denoiser conditions on",
+                config.num_hidden_layers
+            )));
+        }
         let layers = (0..RETAINED_LAYERS)
             .map(|index| {
                 let layer = model.at("layers").at(index);
@@ -418,5 +480,48 @@ impl TextEncoder {
         let residual = residual.ok_or_else(|| Error::new("a decoder stack of no layers"))?;
         let encoded = hidden.broadcast_add(&residual)?;
         out.slice_set(&encoded.narrow(0, 0, tokens)?, 0, 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_text_config() -> TextConfig {
+        TextConfig {
+            hidden_size: 5120,
+            intermediate_size: 25600,
+            heads: 64,
+            kv_heads: 8,
+            head_dim: 128,
+            eps: 1e-6,
+            rope_theta: 5_000_000.0,
+            mrope_section: vec![24, 20, 20],
+            max_position_embeddings: 262_144,
+            vocab_size: 151_936,
+            num_hidden_layers: 64,
+        }
+    }
+
+    #[test]
+    fn text_config_validates_bounds_and_retained_layers() {
+        let base = valid_text_config();
+        assert!(base.validate("text_encoder/config.json").is_ok());
+
+        let mut too_few = base.clone();
+        too_few.num_hidden_layers = RETAINED_LAYERS - 1;
+        assert!(too_few.validate("text_encoder/config.json").is_err());
+
+        let mut bad_mrope = base.clone();
+        bad_mrope.mrope_section = vec![24, 20, 10];
+        assert!(bad_mrope.validate("text_encoder/config.json").is_err());
+
+        let mut bad_gqa = base.clone();
+        bad_gqa.kv_heads = 7;
+        assert!(bad_gqa.validate("text_encoder/config.json").is_err());
+
+        let mut bad_eps = base.clone();
+        bad_eps.eps = 0.0;
+        assert!(bad_eps.validate("text_encoder/config.json").is_err());
     }
 }

@@ -19,7 +19,7 @@ use layers::prelude::*;
 use serde::Deserialize;
 
 use crate::config::sidecar;
-use crate::request::AUDIO_CHANNELS;
+use crate::request::{AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
 
 /// The anti-aliased activations' upsampling ratio.
 const ACTIVATION_RATIO: usize = 2;
@@ -46,11 +46,108 @@ pub(crate) struct AudioVaeConfig {
     resblock_dilations: Vec<Vec<u32>>,
     pub(crate) latents_mean: Vec<f32>,
     pub(crate) latents_std: Vec<f32>,
+    /// Output waveform channel count stated in `audio_vae/config.json` (defaults to stereo
+    /// [`AUDIO_CHANNELS`] when omitted).
+    #[serde(default)]
+    pub(crate) output_channel: Option<u32>,
+    /// Waveform sample rate in Hz stated in `audio_vae/config.json` (accepting either
+    /// `sample_rate` or `sampling_rate`; defaults to [`AUDIO_SAMPLE_RATE`] when omitted).
+    #[serde(default, alias = "sampling_rate")]
+    pub(crate) sample_rate: Option<u32>,
 }
 
 impl AudioVaeConfig {
     pub(crate) fn read(checkpoint: &Checkpoint) -> Result<Self> {
-        sidecar(checkpoint, "audio_vae/config.json")
+        let config: Self = sidecar(checkpoint, "audio_vae/config.json")?;
+        config.validate_media_contract()?;
+        Ok(config)
+    }
+
+    /// Validated waveform channel count from `audio_vae/config.json`.
+    pub(crate) fn channels(&self) -> usize {
+        self.output_channel.unwrap_or(AUDIO_CHANNELS) as usize
+    }
+
+    /// Validates all architectural bounds, latent statistics, and MiniMax-H3's stereo 32 kHz
+    /// media container contract on `audio_vae/config.json`.
+    pub(crate) fn validate_media_contract(&self) -> Result<()> {
+        for (name, value) in [
+            ("encoder_dim", self.encoder_dim),
+            ("latent_dim", self.latent_dim),
+            ("num_attention_heads", self.num_attention_heads),
+            ("latent_channels", self.latent_channels),
+        ] {
+            if value == 0 {
+                return Err(Error::new(format!(
+                    "audio_vae/config.json: {name} must be positive"
+                )));
+            }
+        }
+        if !self.latent_dim.is_multiple_of(self.num_attention_heads) {
+            return Err(Error::new(format!(
+                "audio_vae/config.json: latent_dim ({}) must be a multiple of num_attention_heads ({})",
+                self.latent_dim, self.num_attention_heads
+            )));
+        }
+        if self.encoder_rates.is_empty() || self.encoder_rates.contains(&0) {
+            return Err(Error::new(
+                "audio_vae/config.json: encoder_rates must be non-empty and positive",
+            ));
+        }
+        if self.rates.is_empty()
+            || self.rates.len() != self.kernels.len()
+            || self.rates.contains(&0)
+            || self.kernels.contains(&0)
+        {
+            return Err(Error::new(
+                "audio_vae/config.json: decoder_rates and decoder_kernel_sizes must be non-empty, equal-length, and positive",
+            ));
+        }
+        if self.resblock_kernels.is_empty()
+            || self.resblock_kernels.len() != self.resblock_dilations.len()
+            || self.resblock_kernels.contains(&0)
+            || self
+                .resblock_dilations
+                .iter()
+                .any(|d| d.is_empty() || d.contains(&0))
+        {
+            return Err(Error::new(
+                "audio_vae/config.json: resblock_kernel_sizes and resblock_dilation_sizes must be non-empty, equal-length, and positive",
+            ));
+        }
+        let channels = self.latent_channels as usize;
+        if self.latents_mean.len() != channels || self.latents_std.len() != channels {
+            return Err(Error::new(format!(
+                "audio_vae/config.json: latents_mean ({}) / latents_std ({}) must match latent_channels ({channels})",
+                self.latents_mean.len(),
+                self.latents_std.len()
+            )));
+        }
+        if self.latents_mean.iter().any(|v| !v.is_finite()) {
+            return Err(Error::new(
+                "audio_vae/config.json: latents_mean contains non-finite value",
+            ));
+        }
+        if self.latents_std.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+            return Err(Error::new(
+                "audio_vae/config.json: latents_std values must be finite and positive",
+            ));
+        }
+        if let Some(ch) = self.output_channel
+            && ch != AUDIO_CHANNELS
+        {
+            return Err(Error::new(format!(
+                "audio_vae/config.json states output_channel={ch}, expected stereo {AUDIO_CHANNELS}"
+            )));
+        }
+        if let Some(sr) = self.sample_rate
+            && sr != AUDIO_SAMPLE_RATE
+        {
+            return Err(Error::new(format!(
+                "audio_vae/config.json states sample_rate={sr}, expected {AUDIO_SAMPLE_RATE} Hz"
+            )));
+        }
+        Ok(())
     }
 
     /// The samples a track of `frames` latent frames decodes to: each decoder stage upsamples
@@ -291,7 +388,7 @@ impl AudioDecoder {
     /// Decodes a track of `frames` latent frames from `latents` (its denoiser rows, channel-major:
     /// the first stereo channel's frames before the second's) into `audio`, `[2, samples]` FP32.
     pub(crate) fn decode(&self, frames: usize, latents: &Tensor, audio: &mut Tensor) -> Result<()> {
-        let stereo = AUDIO_CHANNELS as usize;
+        let stereo = self.config.channels();
         let samples = self.samples(frames);
 
         let track = latents
@@ -335,5 +432,55 @@ impl AudioDecoder {
             .conv_post
             .forward(&self.activation_post.forward(&current)?)?;
         audio.slice_set(&waveform.reshape(&[stereo, samples])?, 0, 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_audio_vae_json() -> serde_json::Value {
+        serde_json::json!({
+            "encoder_dim": 64,
+            "encoder_rates": [2, 4, 4, 5, 5],
+            "latent_dim": 2048,
+            "num_attention_heads": 8,
+            "latent_channels": 32,
+            "decoder_rates": [5, 5, 2, 2, 2, 2, 2],
+            "decoder_kernel_sizes": [9, 9, 4, 4, 4, 4, 4],
+            "resblock_kernel_sizes": [3, 7, 11],
+            "resblock_dilation_sizes": [[1, 3, 5], [1, 3, 5], [1, 3, 5]],
+            "sampling_rate": 32000,
+            "latents_mean": vec![0.0_f32; 32],
+            "latents_std": vec![1.0_f32; 32]
+        })
+    }
+
+    #[test]
+    fn audio_vae_config_accepts_sampling_rate_alias_and_rejects_bad_bounds() {
+        let cfg: AudioVaeConfig =
+            serde_json::from_value(valid_audio_vae_json()).expect("valid audio vae json");
+        assert_eq!(cfg.sample_rate, Some(32_000));
+        assert_eq!(cfg.channels(), 2);
+        assert_eq!(cfg.samples(1), 800);
+        assert!(cfg.validate_media_contract().is_ok());
+
+        for (field, bad) in [
+            ("sampling_rate", serde_json::json!(44100)),
+            ("output_channel", serde_json::json!(1)),
+            ("encoder_dim", serde_json::json!(0)),
+            ("num_attention_heads", serde_json::json!(7)),
+            ("decoder_rates", serde_json::json!([5, 0])),
+            ("resblock_dilation_sizes", serde_json::json!([[1, 3, 5]])),
+            ("latents_std", serde_json::json!(vec![0.0_f32; 32])),
+        ] {
+            let mut mutated = valid_audio_vae_json();
+            mutated[field] = bad;
+            let parsed: AudioVaeConfig = serde_json::from_value(mutated).expect("json");
+            assert!(
+                parsed.validate_media_contract().is_err(),
+                "expected AudioVaeConfig to reject {field}"
+            );
+        }
     }
 }

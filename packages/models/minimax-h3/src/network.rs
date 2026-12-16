@@ -909,7 +909,7 @@ impl Transformer {
             norm_out: AdaLnOut::new(
                 weights.at("norm_out").at("norm"),
                 hidden,
-                transformer.norm_eps,
+                transformer.final_norm_eps,
             )?,
             proj_out: head(
                 "proj_out",

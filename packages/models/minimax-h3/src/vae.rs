@@ -28,6 +28,7 @@ use layers::quantization::Quantization;
 use serde::Deserialize;
 
 use crate::config::sidecar;
+use crate::request::FRAMES;
 
 /// The decoder's projections compute in FP16, its stream in FP32.
 const ACTIVATION: DType = DType::F16;
@@ -101,37 +102,151 @@ struct VideoVaeFile {
     latents_mean: Vec<f32>,
     #[serde(default)]
     latents_std: Vec<f32>,
+    #[serde(default)]
+    clip_length: Option<u32>,
+    #[serde(default)]
+    token_drop: Option<u32>,
 }
 
-impl From<VideoVaeFile> for VideoVaeConfig {
-    fn from(file: VideoVaeFile) -> Self {
-        let product =
-            |factors: Option<Vec<u32>>| factors.map_or(1, |factors| factors.iter().product());
+impl TryFrom<VideoVaeFile> for VideoVaeConfig {
+    type Error = Error;
 
-        Self {
+    fn try_from(file: VideoVaeFile) -> Result<Self> {
+        let product = |name: &str, factors: Option<Vec<u32>>| -> Result<u32> {
+            let Some(factors) = factors else {
+                return Ok(1);
+            };
+            if factors.contains(&0) {
+                return Err(Error::new(format!(
+                    "vae/config.json: {name} contains a zero factor"
+                )));
+            }
+            factors
+                .into_iter()
+                .try_fold(1u32, |acc, f| acc.checked_mul(f))
+                .ok_or_else(|| Error::new(format!("vae/config.json: {name} product overflows u32")))
+        };
+        let spatial = product(
+            "spatial_downsample_factors",
+            file.spatial_downsample_factors,
+        )?;
+        let temporal = product(
+            "temporal_downsample_factors",
+            file.temporal_downsample_factors,
+        )?;
+
+        for (name, value) in [
+            ("out_channels", file.out_channels),
+            ("latent_channels", file.latent_channels),
+            ("decoder_num_layers", file.decoder_num_layers),
+            (
+                "decoder_num_attention_heads",
+                file.decoder_num_attention_heads,
+            ),
+            (
+                "decoder_attention_head_dim",
+                file.decoder_attention_head_dim,
+            ),
+            ("decoder_ffn_mult", file.decoder_ffn_mult),
+        ] {
+            if value == 0 {
+                return Err(Error::new(format!(
+                    "vae/config.json: {name} must be positive"
+                )));
+            }
+        }
+        if !file.decoder_rope_theta.is_finite() || file.decoder_rope_theta <= 0.0 {
+            return Err(Error::new(format!(
+                "vae/config.json: decoder_rope_theta ({}) must be finite and positive",
+                file.decoder_rope_theta
+            )));
+        }
+        if !file.decoder_norm_eps.is_finite() || file.decoder_norm_eps <= 0.0 {
+            return Err(Error::new(format!(
+                "vae/config.json: decoder_norm_eps ({}) must be finite and positive",
+                file.decoder_norm_eps
+            )));
+        }
+        if !file.decoder_rope_dim_ratio.is_finite()
+            || !(0.0..=1.0).contains(&file.decoder_rope_dim_ratio)
+            || file.decoder_rope_dim_ratio == 0.0
+        {
+            return Err(Error::new(format!(
+                "vae/config.json: decoder_rope_dim_ratio ({}) must be in (0, 1]",
+                file.decoder_rope_dim_ratio
+            )));
+        }
+        let rotated = (f64::from(file.decoder_attention_head_dim)
+            * f64::from(file.decoder_rope_dim_ratio))
+        .round() as u32;
+        if rotated == 0 || rotated > file.decoder_attention_head_dim || !rotated.is_multiple_of(2) {
+            return Err(Error::new(format!(
+                "vae/config.json: rotated head channels ({rotated}) must be a positive even integer <= decoder_attention_head_dim ({})",
+                file.decoder_attention_head_dim
+            )));
+        }
+        if let Some(clip) = file.clip_length
+            && clip != FRAMES.clip_frames
+        {
+            return Err(Error::new(format!(
+                "vae/config.json states clip_length={clip}, expected {}",
+                FRAMES.clip_frames
+            )));
+        }
+        if let Some(drop) = file.token_drop
+            && drop != FRAMES.token_drop()
+        {
+            return Err(Error::new(format!(
+                "vae/config.json states token_drop={drop}, expected {}",
+                FRAMES.token_drop()
+            )));
+        }
+        let channels = file.latent_channels as usize;
+        if !file.latents_mean.is_empty() && file.latents_mean.len() != channels {
+            return Err(Error::new(format!(
+                "vae/config.json: latents_mean length ({}) != latent_channels ({channels})",
+                file.latents_mean.len()
+            )));
+        }
+        if !file.latents_std.is_empty() && file.latents_std.len() != channels {
+            return Err(Error::new(format!(
+                "vae/config.json: latents_std length ({}) != latent_channels ({channels})",
+                file.latents_std.len()
+            )));
+        }
+        if file.latents_mean.iter().any(|v| !v.is_finite()) {
+            return Err(Error::new(
+                "vae/config.json: latents_mean contains non-finite value",
+            ));
+        }
+        if file.latents_std.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+            return Err(Error::new(
+                "vae/config.json: latents_std values must be finite and positive",
+            ));
+        }
+
+        Ok(Self {
             out_channels: file.out_channels,
             latent_channels: file.latent_channels,
-            spatial: product(file.spatial_downsample_factors),
-            temporal: product(file.temporal_downsample_factors),
+            spatial,
+            temporal,
             layers: file.decoder_num_layers,
             heads: file.decoder_num_attention_heads,
             head_dim: file.decoder_attention_head_dim,
             ffn_mult: file.decoder_ffn_mult,
             registers: file.decoder_num_register_tokens,
             rope_theta: file.decoder_rope_theta,
-            rotated: (f64::from(file.decoder_attention_head_dim)
-                * f64::from(file.decoder_rope_dim_ratio))
-            .round() as u32,
+            rotated,
             eps: file.decoder_norm_eps,
             latents_mean: file.latents_mean,
             latents_std: file.latents_std,
-        }
+        })
     }
 }
 
 impl VideoVaeConfig {
     pub(crate) fn read(checkpoint: &Checkpoint) -> Result<Self> {
-        sidecar::<VideoVaeFile>(checkpoint, "vae/config.json").map(Self::from)
+        sidecar::<VideoVaeFile>(checkpoint, "vae/config.json")?.try_into()
     }
 }
 
@@ -734,5 +849,60 @@ impl VideoDecoder {
             })
         })?;
         video.slice_set(&stitched.contiguous()?, 0, 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_vae_json() -> serde_json::Value {
+        serde_json::json!({
+            "out_channels": 3,
+            "latent_channels": 24,
+            "spatial_downsample_factors": [2, 2, 2, 2, 1, 1],
+            "temporal_downsample_factors": [1, 2, 2, 1, 1, 1],
+            "decoder_num_layers": 36,
+            "decoder_num_attention_heads": 32,
+            "decoder_attention_head_dim": 64,
+            "decoder_ffn_mult": 4,
+            "decoder_num_register_tokens": 4,
+            "decoder_rope_theta": 100.0,
+            "decoder_rope_dim_ratio": 0.75,
+            "decoder_norm_eps": 1e-5,
+            "clip_length": 17,
+            "token_drop": 3,
+            "latents_mean": vec![0.0_f32; 24],
+            "latents_std": vec![1.0_f32; 24]
+        })
+    }
+
+    #[test]
+    fn video_vae_config_validates_bounds_and_clip_contract() {
+        let file: VideoVaeFile = serde_json::from_value(valid_vae_json()).expect("valid vae json");
+        let cfg = VideoVaeConfig::try_from(file).expect("valid vae config");
+        assert_eq!(cfg.spatial, 16);
+        assert_eq!(cfg.temporal, 4);
+        assert_eq!(cfg.rotated, 48);
+
+        for (field, bad) in [
+            ("out_channels", serde_json::json!(0)),
+            ("latent_channels", serde_json::json!(0)),
+            ("spatial_downsample_factors", serde_json::json!([2, 0, 2])),
+            ("decoder_rope_dim_ratio", serde_json::json!(0.0)),
+            ("decoder_rope_dim_ratio", serde_json::json!(1.2)),
+            ("decoder_norm_eps", serde_json::json!(0.0)),
+            ("clip_length", serde_json::json!(16)),
+            ("token_drop", serde_json::json!(2)),
+            ("latents_std", serde_json::json!(vec![0.0_f32; 24])),
+        ] {
+            let mut mutated = valid_vae_json();
+            mutated[field] = bad;
+            let parsed: VideoVaeFile = serde_json::from_value(mutated).expect("json");
+            assert!(
+                VideoVaeConfig::try_from(parsed).is_err(),
+                "expected VideoVaeConfig to reject {field}"
+            );
+        }
     }
 }

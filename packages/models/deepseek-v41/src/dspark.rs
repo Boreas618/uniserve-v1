@@ -30,7 +30,7 @@ use layers::ops::{DraftBlock as DraftBlockOp, DraftBlockArgs, KvWrite, KvWriteAr
 use layers::prelude::*;
 use layers::step::greedy;
 
-use crate::attention::{MARK, PLANE_FIELDS, PLANE_WIDTH, Rope, WIN_STRIDE_BF16};
+use crate::attention::{MARK, PLANE_FIELDS, Rope, win_stride_bf16};
 use crate::config::{AttentionConfig, Config, MAX_DSPARK_BLOCK_SIZE};
 use crate::hyper::{Connection, HcMixes, NormQuant, Partial, Streams, lamport_reduce_argmax};
 use crate::kernels::{
@@ -143,7 +143,7 @@ impl DraftAttention {
                 .with_dtype(DType::F32)
                 .at("attn_sink")
                 .tensor(&[total_heads], column)?,
-            stage_off: stage * WIN_STRIDE_BF16,
+            stage_off: stage * win_stride_bf16(dim),
             window: attn.sliding_window,
             heads: total_heads / parts,
             groups: total_groups / parts,
@@ -653,6 +653,8 @@ pub struct Dspark {
     keeps: bool,
     /// The drafts a verification checks: the deployment's, at most `config.dspark.dspark_block_size`.
     drafts: usize,
+    /// Packed MXFP8 window key stride in BF16 elements per drafter stage (`win_stride_bf16(head_dim)`).
+    stage_stride: usize,
 }
 
 /// Target step inputs forwarded to [`Dspark::propose`] for drafting and optional stochastic
@@ -675,6 +677,7 @@ impl Dspark {
         config: &Config,
         weights: &Weights<'_>,
         mesh: &DeviceMesh,
+        plane_width: usize,
         drafts: usize,
         acceptance: &Acceptance,
     ) -> Result<Self> {
@@ -690,10 +693,11 @@ impl Dspark {
                 "DSpark drafter requires num_nextn_predict_layers >= 1",
             ));
         }
-        if n_layers * WIN_STRIDE_BF16 > PLANE_WIDTH {
+        let stage_stride = win_stride_bf16(config.attention.head_dim);
+        if n_layers * stage_stride > plane_width {
             return Err(Error::new(format!(
-                "DSpark drafter has {n_layers} stages needing {} BF16 cols, exceeding single-plane width {PLANE_WIDTH}",
-                n_layers * WIN_STRIDE_BF16
+                "DSpark drafter has {n_layers} stages needing {} BF16 cols, exceeding single-plane width {plane_width}",
+                n_layers * stage_stride
             )));
         }
         let max_drafts = dspark.dspark_block_size;
@@ -753,6 +757,7 @@ impl Dspark {
             reads,
             keeps,
             drafts,
+            stage_stride,
         })
     }
 
@@ -993,7 +998,7 @@ impl Dspark {
                 freq: rope.plain_freq(),
                 slots: &draft_slots,
                 plane: &mut draft_plane,
-                stage_stride: WIN_STRIDE_BF16,
+                stage_stride: self.stage_stride,
                 eps: self.eps,
             })?;
             drop((kv0, kv1, kv2));
@@ -1011,7 +1016,7 @@ impl Dspark {
                     freq: rope.plain_freq(),
                     slots: &draft_slots,
                     plane: &mut draft_plane,
-                    stage_off: stage * WIN_STRIDE_BF16,
+                    stage_off: stage * self.stage_stride,
                     eps: self.eps,
                 })?;
             }

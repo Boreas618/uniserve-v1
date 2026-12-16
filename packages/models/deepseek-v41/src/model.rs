@@ -9,7 +9,7 @@ use layers::ops::{Accept, AcceptArgs, KEYS, KvWrite, KvWriteArgs, VALUES};
 use layers::prelude::*;
 use layers::step::{VERIFY, greedy, next_step};
 
-use crate::attention::{Attention, AttentionMetadata, MARK, PLANE_FIELDS, PLANES, PlaneMap, Rope};
+use crate::attention::{Attention, AttentionMetadata, MARK, PLANE_FIELDS, PlaneMap, Rope};
 use crate::config::Config;
 use crate::dspark::{Captures, Dspark, ProposeStep};
 use crate::engram::{Engram, EngramPlan, Hashing, exchange_engram_lookups};
@@ -401,6 +401,7 @@ impl Model for DeepseekV41 {
         };
         let layout = PlaneMap::new(
             &config.attention,
+            config.indexer.index_head_dim,
             config.num_hidden_layers,
             config.positions(),
         )?;
@@ -475,6 +476,7 @@ impl Model for DeepseekV41 {
                 &config,
                 &weights,
                 mesh,
+                layout.plane_width,
                 checkpoint.drafts(),
                 &checkpoint.acceptance(),
             )?),
@@ -954,10 +956,10 @@ impl DeepseekV41 {
         })?;
 
         let (_, present) = rows.split();
-        let mut planes = Vec::with_capacity(PLANES);
+        let mut planes = Vec::with_capacity(self.layout.planes);
         let mut tables = Tensor::unbound();
         let mut slots = Tensor::unbound();
-        for (plane, name) in PLANE_FIELDS.iter().enumerate() {
+        for (plane, name) in PLANE_FIELDS[..self.layout.planes].iter().enumerate() {
             let lent = hlse::context::pages(present, 0, name)?;
             if plane == 0 {
                 tables = lent.tables;
@@ -1162,8 +1164,16 @@ mod tests {
 
     #[test]
     fn replicated_planes_context_declares_whole_axis_shards_for_cross_tp_handoff() {
-        let rows = replicated_planes_context(PLANES, 1216);
-        let drafter = replicated_planes_context(1, 1216).draft();
+        let cfg = test_config();
+        let layout = PlaneMap::new(
+            &cfg.attention,
+            cfg.indexer.index_head_dim,
+            cfg.num_hidden_layers,
+            cfg.positions(),
+        )
+        .expect("layout");
+        let rows = replicated_planes_context(layout.planes, layout.plane_width);
+        let drafter = replicated_planes_context(1, layout.plane_width).draft();
         // Verify exact byte layout is unchanged while every field is explicitly sharded as
         // `AxisRange::whole` (no panics on bounds/extent checks).
         assert_eq!(rows.layers(), 1);

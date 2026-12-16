@@ -36,7 +36,6 @@ use layers::prelude::*;
 use layers::quantization::Quantization;
 
 use crate::audio::{AudioVaeConfig, Convolution};
-use crate::request::AUDIO_CHANNELS;
 use layers::ops::made;
 
 /// The residual units' dilations, in the order the checkpoint names the units.
@@ -256,6 +255,7 @@ pub(crate) struct AudioEncoder {
     /// The samples one latent frame covers: the product of the stages' strides.
     hop: usize,
     latent_channels: usize,
+    channels: usize,
 }
 
 impl AudioEncoder {
@@ -330,6 +330,7 @@ impl AudioEncoder {
                 .map(|rate| *rate as usize)
                 .product(),
             latent_channels: channels,
+            channels: config.channels(),
         })
     }
 
@@ -344,7 +345,7 @@ impl AudioEncoder {
     /// projection reads. The stereo pair is the batch: each channel is encoded and attended
     /// alone.
     pub(crate) fn encode(&self, samples: &Tensor) -> Result<Tensor> {
-        let stereo = AUDIO_CHANNELS as usize;
+        let stereo = self.channels;
         let frames = match samples.shape().as_slice() {
             &[batch, 1, length] if batch == stereo && length > 0 && length % self.hop == 0 => {
                 length / self.hop

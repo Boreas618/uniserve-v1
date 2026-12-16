@@ -6,8 +6,9 @@ use hlse::prelude::*;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-/// The training schedule a distilled student's rungs count in.
-const NUM_TRAIN_TIMESTEPS: f64 = 1000.0;
+/// Default training-schedule denominator when `scheduler_config.json` states no
+/// `num_train_timesteps` (the released MiniMax-H3 scheduler config states `shift` only).
+const DEFAULT_NUM_TRAIN_TIMESTEPS: f64 = 1000.0;
 
 /// The sigma points of the released schedule.
 const UNIFORM_GRID_POINTS: usize = 50;
@@ -45,6 +46,9 @@ pub(crate) struct TransformerConfig {
     pub(crate) rope_theta: f32,
     pub(crate) norm_eps: f32,
     pub(crate) qk_norm_eps: f32,
+    /// Variance floor of the transformer's final output norm (`final_norm_eps`, defaulting to
+    /// `norm_eps` when omitted).
+    pub(crate) final_norm_eps: f32,
     /// The output heads each modality stacks: a parallel-decoding student's one per interval of
     /// its fine grid (`pdd_steps`), one for every other network.
     pub(crate) output_heads: u32,
@@ -71,6 +75,7 @@ struct TransformerFile {
     rope_theta: f32,
     norm_eps: f32,
     qk_norm_eps: f32,
+    final_norm_eps: Option<f32>,
     /// A parallel-decoding student's fine-grid intervals, one stacked head each.
     pdd_steps: Option<u32>,
 }
@@ -96,6 +101,47 @@ impl TryFrom<TransformerFile> for TransformerConfig {
             }
         };
 
+        let time_hidden_dim = file.time_embed_hidden_dim.unwrap_or(file.time_embed_dim);
+        let final_norm_eps = file.final_norm_eps.unwrap_or(file.norm_eps);
+
+        for (name, value) in [
+            ("hidden_size", file.hidden_size),
+            ("num_attention_heads", file.num_attention_heads),
+            ("attention_head_dim", file.attention_head_dim),
+            ("num_layers", file.num_layers),
+            ("ffn_dim", file.ffn_dim),
+            ("in_channels", file.in_channels),
+            ("audio_in_channels", file.audio_in_channels),
+            ("text_dim", file.text_dim),
+            ("freq_dim", file.freq_dim),
+            ("time_embed_dim", file.time_embed_dim),
+            ("time_embed_hidden_dim", time_hidden_dim),
+            ("rope_freq_dim", file.rope_freq_dim),
+        ] {
+            if value == 0 {
+                return Err(Error::new(format!("{name} must be positive")));
+            }
+        }
+        if 6 * file.rope_freq_dim > file.attention_head_dim {
+            return Err(Error::new(format!(
+                "6 * rope_freq_dim ({}) exceeds attention_head_dim ({})",
+                6 * file.rope_freq_dim,
+                file.attention_head_dim
+            )));
+        }
+        for (name, value) in [
+            ("rope_theta", file.rope_theta),
+            ("norm_eps", file.norm_eps),
+            ("qk_norm_eps", file.qk_norm_eps),
+            ("final_norm_eps", final_norm_eps),
+        ] {
+            if !value.is_finite() || value <= 0.0 {
+                return Err(Error::new(format!(
+                    "{name} ({value}) must be finite and positive"
+                )));
+            }
+        }
+
         Ok(Self {
             hidden_size: file.hidden_size,
             num_attention_heads: file.num_attention_heads,
@@ -107,12 +153,13 @@ impl TryFrom<TransformerFile> for TransformerConfig {
             audio_channels: file.audio_in_channels,
             text_dim: file.text_dim,
             frequency_dim: file.freq_dim,
-            time_hidden_dim: file.time_embed_hidden_dim.unwrap_or(file.time_embed_dim),
+            time_hidden_dim,
             time_dim: file.time_embed_dim,
             rope_frequency_dim: file.rope_freq_dim,
             rope_theta: file.rope_theta,
             norm_eps: file.norm_eps,
             qk_norm_eps: file.qk_norm_eps,
+            final_norm_eps,
             output_heads,
         })
     }
@@ -150,6 +197,18 @@ impl VsaConfig {
         if tile_rows == 0 {
             return Err(Error::new(format!(
                 "{CONTRACT} states a vsa_tile_size of 0"
+            )));
+        }
+        if !sparsity.is_finite() || !(0.0..1.0).contains(&sparsity) {
+            return Err(Error::new(format!(
+                "{CONTRACT} states vsa_sparsity={sparsity}, expected finite value in [0, 1)"
+            )));
+        }
+        if let Some(keep) = reference_keep
+            && (!keep.is_finite() || !(0.0..=1.0).contains(&keep))
+        {
+            return Err(Error::new(format!(
+                "{CONTRACT} states vsa_ref_keep_rate={keep}, expected finite value in [0, 1]"
             )));
         }
         let tile_shape = TILE_SHAPES
@@ -237,13 +296,11 @@ impl ScheduleConfig {
 
     /// A distilled student's ladder: each rung of the training schedule shifted in FP64 and
     /// rounded once, then the clean endpoint.
-    fn ladder(rungs: &[u32], video_shift: f32, audio_shift: f32) -> Self {
+    fn ladder(rungs: &[u32], video_shift: f32, audio_shift: f32, train_timesteps: f64) -> Self {
         let sigmas = |shift: f32| -> Vec<f32> {
             let mut levels: Vec<f32> = rungs
                 .iter()
-                .map(|rung| {
-                    time_shift(f64::from(*rung) / NUM_TRAIN_TIMESTEPS, f64::from(shift)) as f32
-                })
+                .map(|rung| time_shift(f64::from(*rung) / train_timesteps, f64::from(shift)) as f32)
                 .collect();
             levels.push(0.0);
             levels
@@ -415,11 +472,18 @@ impl DenoiserConfig {
     /// reference-conditioned one, and the checkpoint a rank opens presents the one the rank
     /// denoises with.
     pub(crate) fn read(checkpoint: &Checkpoint) -> Result<Self> {
-        let shift = |name: &str| -> Result<f32> {
+        let read_scheduler = |name: &str| -> Result<SchedulerFile> {
             let file = format!("{name}/scheduler_config.json");
-            Ok(sidecar::<SchedulerFile>(checkpoint, &file)?.shift)
+            let sched: SchedulerFile = sidecar(checkpoint, &file)?;
+            sched.validate(&file)?;
+            Ok(sched)
         };
-        let shifts = (shift("scheduler")?, shift("audio_scheduler")?);
+        let video_sched = read_scheduler("scheduler")?;
+        let audio_sched = read_scheduler("audio_scheduler")?;
+        let shifts = (video_sched.shift, audio_sched.shift);
+        let train_timesteps = video_sched
+            .num_train_timesteps
+            .unwrap_or(DEFAULT_NUM_TRAIN_TIMESTEPS);
 
         let stated = contract(checkpoint)?;
         let networks = presented(checkpoint, stated.as_ref())?;
@@ -432,7 +496,7 @@ impl DenoiserConfig {
                 ScheduleConfig::uniform(UNIFORM_GRID_POINTS, shifts.0, shifts.1),
                 None,
             ),
-            Some(contract) => student(contract, &transformer, shifts)?,
+            Some(contract) => student(contract, &transformer, shifts, train_timesteps)?,
         };
 
         // Only a parallel-decoding schedule has more than one head, one for each interval.
@@ -492,6 +556,27 @@ fn presented(checkpoint: &Checkpoint, stated: Option<&Contract>) -> Result<Vec<&
 struct SchedulerFile {
     /// The flow-matching shift of the scheduler's levels.
     shift: f32,
+    /// Optional training-schedule step count when stated in `scheduler_config.json`.
+    num_train_timesteps: Option<f64>,
+}
+
+impl SchedulerFile {
+    fn validate(&self, file: &str) -> Result<()> {
+        if !self.shift.is_finite() || self.shift <= 0.0 {
+            return Err(Error::new(format!(
+                "{file} states shift={}, expected finite positive value",
+                self.shift
+            )));
+        }
+        if let Some(timesteps) = self.num_train_timesteps
+            && (!timesteps.is_finite() || timesteps <= 0.0)
+        {
+            return Err(Error::new(format!(
+                "{file} states num_train_timesteps={timesteps}, expected finite positive value"
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// The attention a student's network computes (`attention_backend`).
@@ -577,6 +662,7 @@ fn student(
     contract: &Contract,
     transformer: &TransformerConfig,
     shifts: (f32, f32),
+    train_timesteps: f64,
 ) -> Result<(ScheduleConfig, Option<VsaConfig>)> {
     for (key, stated, shift) in [
         (
@@ -601,7 +687,7 @@ fn student(
 
     let schedule = match (&contract.dmd_denoising_steps, &contract.pdd_step_indices) {
         (Some(rungs), None) if !rungs.is_empty() => {
-            ScheduleConfig::ladder(rungs, shifts.0, shifts.1)
+            ScheduleConfig::ladder(rungs, shifts.0, shifts.1, train_timesteps)
         }
         (None, Some(nodes)) => ScheduleConfig::blocks(
             transformer.output_heads,
@@ -631,4 +717,106 @@ fn student(
     };
 
     Ok((schedule, vsa))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_transformer_json() -> serde_json::Value {
+        serde_json::json!({
+            "patch_size": [1, 2, 2],
+            "num_attention_heads": 56,
+            "attention_head_dim": 128,
+            "hidden_size": 5376,
+            "num_layers": 50,
+            "num_refiner_layers": 2,
+            "ffn_dim": 14336,
+            "in_channels": 24,
+            "audio_in_channels": 32,
+            "text_dim": 5120,
+            "freq_dim": 256,
+            "time_embed_hidden_dim": 5376,
+            "time_embed_dim": 2688,
+            "rope_freq_dim": 16,
+            "rope_theta": 10000.0,
+            "norm_eps": 1e-5,
+            "qk_norm_eps": 1e-5,
+            "final_norm_eps": 2e-5
+        })
+    }
+
+    #[test]
+    fn transformer_config_parses_final_norm_eps_and_validates_bounds() {
+        let cfg: TransformerConfig =
+            serde_json::from_value(valid_transformer_json()).expect("valid transformer config");
+        assert_eq!(cfg.final_norm_eps, 2e-5);
+        assert_eq!(cfg.rotated(), 96);
+        assert_eq!(cfg.patch_width(), 96);
+
+        // Omitting final_norm_eps falls back to norm_eps.
+        let mut omitted = valid_transformer_json();
+        omitted.as_object_mut().unwrap().remove("final_norm_eps");
+        let cfg_omitted: TransformerConfig =
+            serde_json::from_value(omitted).expect("valid omitted final_norm_eps");
+        assert_eq!(cfg_omitted.final_norm_eps, 1e-5);
+
+        // Boundary rejections.
+        for (field, bad_val) in [
+            ("hidden_size", serde_json::json!(0)),
+            ("num_attention_heads", serde_json::json!(0)),
+            ("attention_head_dim", serde_json::json!(0)),
+            ("num_layers", serde_json::json!(0)),
+            ("ffn_dim", serde_json::json!(0)),
+            ("rope_freq_dim", serde_json::json!(0)),
+            ("rope_freq_dim", serde_json::json!(22)), // 6 * 22 = 132 > 128
+            ("rope_theta", serde_json::json!(0.0)),
+            ("norm_eps", serde_json::json!(-1e-5)),
+            ("qk_norm_eps", serde_json::json!(0.0)),
+            ("final_norm_eps", serde_json::json!(0.0)),
+        ] {
+            let mut mutated = valid_transformer_json();
+            mutated[field] = bad_val;
+            assert!(
+                serde_json::from_value::<TransformerConfig>(mutated).is_err(),
+                "expected TransformerConfig to reject {field}"
+            );
+        }
+    }
+
+    #[test]
+    fn scheduler_and_vsa_reject_invalid_bounds() {
+        let ok = SchedulerFile {
+            shift: 12.0,
+            num_train_timesteps: Some(1000.0),
+        };
+        assert!(ok.validate("scheduler/scheduler_config.json").is_ok());
+
+        for bad in [
+            SchedulerFile {
+                shift: 0.0,
+                num_train_timesteps: None,
+            },
+            SchedulerFile {
+                shift: f32::NAN,
+                num_train_timesteps: None,
+            },
+            SchedulerFile {
+                shift: 12.0,
+                num_train_timesteps: Some(0.0),
+            },
+            SchedulerFile {
+                shift: 12.0,
+                num_train_timesteps: Some(-100.0),
+            },
+        ] {
+            assert!(bad.validate("scheduler/scheduler_config.json").is_err());
+        }
+
+        assert!(VsaConfig::new(64, 0.85, Some(0.5)).is_ok());
+        assert!(VsaConfig::new(0, 0.85, None).is_err());
+        assert!(VsaConfig::new(64, 1.0, None).is_err());
+        assert!(VsaConfig::new(64, -0.1, None).is_err());
+        assert!(VsaConfig::new(64, 0.5, Some(1.1)).is_err());
+    }
 }

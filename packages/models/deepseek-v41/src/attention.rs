@@ -47,9 +47,8 @@ use crate::kernels::{
 };
 use crate::linear::BlockScaled;
 
-/// The planes of the target appended context: fields of its one layer, so a page of the device
-/// arena holds every plane of a block ([`PLANE_FIELDS`]).
-pub const PLANES: usize = 16;
+/// Maximum number of planes supported by the static context field names ([`PLANE_FIELDS`]).
+pub const MAX_PLANES: usize = 32;
 
 /// The channels of a position's key and value head of a context (`MARK = 16` BF16).
 pub(crate) const MARK: usize = 16;
@@ -57,22 +56,33 @@ pub(crate) const MARK: usize = 16;
 /// The names of a context's planes, in order: plane `p` is the field `PLANE_FIELDS[p]` of the
 /// context's one layer, so every plane of a block lies in the block's one page and one table
 /// names the pages of them all.
-pub(crate) const PLANE_FIELDS: [&str; PLANES] = [
+pub(crate) const PLANE_FIELDS: [&str; MAX_PLANES] = [
     "plane0", "plane1", "plane2", "plane3", "plane4", "plane5", "plane6", "plane7", "plane8",
-    "plane9", "plane10", "plane11", "plane12", "plane13", "plane14", "plane15",
+    "plane9", "plane10", "plane11", "plane12", "plane13", "plane14", "plane15", "plane16",
+    "plane17", "plane18", "plane19", "plane20", "plane21", "plane22", "plane23", "plane24",
+    "plane25", "plane26", "plane27", "plane28", "plane29", "plane30", "plane31",
 ];
 
-/// Width of each plane in BF16 elements (`1216 * 2 = 2432 B`).
-pub const PLANE_WIDTH: usize = 1216;
+/// Packed MXFP8 window key stride in BF16 elements for a given `head_dim`:
+/// `head_dim` E4M3 codes + `head_dim / 32` UE8M0 scales, padded to a 32-byte boundary
+/// (`544 B = 272 BF16` for `head_dim = 512`).
+pub const fn win_stride_bf16(head_dim: usize) -> usize {
+    (head_dim + head_dim.div_ceil(32)).next_multiple_of(32) / 2
+}
 
-/// Packed MXFP8 window key stride in BF16 elements (`512 E4M3 + 16 UE8M0 + 16 pad = 544 B`).
-pub const WIN_STRIDE_BF16: usize = 272;
+/// Packed NVFP4 compressed KV entry width in BF16 elements for a given `head_dim`:
+/// `head_dim / 2` FP4 code bytes + `head_dim / 16` FP8 scale bytes, padded to 32 bytes
+/// (`288 B = 144 BF16` for `head_dim = 512`).
+pub const fn entry_bf16(head_dim: usize) -> usize {
+    (head_dim / 2 + head_dim.div_ceil(16)).next_multiple_of(32) / 2
+}
 
-/// Offset in BF16 elements of the packed NVFP4 compressed entry (`288 B = 144 BF16`).
-const ENTRY_OFF_BF16: usize = 1024;
-
-/// Offset in BF16 elements of the packed MXFP4 index key (`96 B = 48 BF16`).
-const KEY_OFF_BF16: usize = 1168;
+/// Packed MXFP4 compressed index key width in BF16 elements for a given `index_head_dim`:
+/// `index_head_dim / 2` FP4 code bytes + `index_head_dim / 16` FP8 scale bytes, padded to 32 bytes
+/// (`96 B = 48 BF16` for `index_head_dim = 128`).
+pub const fn key_bf16(index_head_dim: usize) -> usize {
+    (index_head_dim / 2 + index_head_dim.div_ceil(16)).next_multiple_of(32) / 2
+}
 
 /// Byte budget for the full-context Level-1 indexer `scores` scratch buffer per chunk.
 /// Computes dynamic query chunk rows (`budget / (capacity * sizeof(u32))`) following vLLM's
@@ -93,37 +103,84 @@ pub struct LayerRows {
     pub source: Option<usize>,
 }
 
-/// The 16-plane compact context layout for all 40 backbone layers and 4 KV sources.
+/// Compact multi-plane KV/index context layout derived from `AttentionConfig`,
+/// `index_head_dim`, and `num_hidden_layers`.
 #[derive(Clone, Debug)]
 pub struct PlaneMap {
     pub layers: Vec<LayerRows>,
     pub sources: Vec<SourceRows>,
     pub window: usize,
+    /// Number of leading planes (`0..win_planes`) storing packed MXFP8 sliding-window keys
+    /// (up to 4 layers per plane).
+    pub win_planes: usize,
     pub planes: usize,
     pub plane_width: usize,
 }
 
 impl PlaneMap {
-    /// Builds the 16-plane compact layout for `attention` across `num_hidden_layers` layers and
-    /// `positions` maximum sequence positions.
+    /// Derives the compact multi-plane layout from `attention`, `index_head_dim`,
+    /// `num_hidden_layers`, and `positions` maximum sequence positions.
     pub fn new(
         attention: &AttentionConfig,
+        index_head_dim: usize,
         num_hidden_layers: usize,
         positions: usize,
     ) -> Result<Self> {
-        if num_hidden_layers > 40 {
+        let kv_dim = attention.head_dim;
+        if kv_dim == 0 || !kv_dim.is_multiple_of(32) {
             return Err(Error::new(format!(
-                "compact 16-plane layout supports at most 40 layers, got {num_hidden_layers}"
+                "attention.head_dim ({kv_dim}) must be a positive multiple of 32 for MXFP8/NVFP4 KV packing"
             )));
         }
+        if index_head_dim == 0 || !index_head_dim.is_multiple_of(16) {
+            return Err(Error::new(format!(
+                "index_head_dim ({index_head_dim}) must be a positive multiple of 16 for MXFP4 index packing"
+            )));
+        }
+        if num_hidden_layers == 0 {
+            return Err(Error::new("num_hidden_layers must be positive"));
+        }
+        if positions == 0 {
+            return Err(Error::new("positions must be positive"));
+        }
+        if attention.sliding_window == 0 {
+            return Err(Error::new("attention.sliding_window must be positive"));
+        }
+        let win_stride = win_stride_bf16(kv_dim);
+        // Pooling planes hold two `kv_dim` BF16 slots (`0..2 * kv_dim`), followed by the packed
+        // compressed KV entry and index key.
+        let entry_off = 2 * kv_dim;
+        let key_off = entry_off + entry_bf16(kv_dim);
+        let plane_width = (key_off + key_bf16(index_head_dim)).max(4 * win_stride);
+
+        let win_planes = num_hidden_layers.div_ceil(4);
+
+        // First pass: count unique ratio > 1 pooling sources so every source's `src_plane` can be
+        // assigned disjoint from its own `(pool_kv_plane, pool_sc_plane)` without aliasing.
+        let mut pooling_sources = 0usize;
+        for layer in 0..num_hidden_layers {
+            let ratio = attention.ratio(layer);
+            if ratio > 1 && attention.kv_source(layer) == Some(layer) {
+                pooling_sources += 1;
+            }
+        }
+        // Each ratio > 1 source owns 2 pooling planes `(kv, sc)`; a single pooling source needs
+        // one extra plane so `src_plane` stays disjoint from its own pair.
+        let mut planes = win_planes
+            + match pooling_sources {
+                0 => 0,
+                1 => 3,
+                n => 2 * n,
+            };
 
         let mut sources = Vec::new();
         let mut layers = Vec::new();
         let mut pool_pair = 0usize;
+        let mut ratio1_sources = 0usize;
 
         for layer in 0..num_hidden_layers {
             let win_plane = layer / 4;
-            let win_off = (layer % 4) * WIN_STRIDE_BF16;
+            let win_off = (layer % 4) * win_stride;
             let ratio = attention.ratio(layer);
             let source = match ratio {
                 0 => None,
@@ -139,41 +196,31 @@ impl PlaneMap {
                         )));
                     }
                     if owner == layer {
-                        let s_idx = sources.len();
-                        // Assign `src_plane` disjoint from each source's own `(pool_kv, pool_sc)`
-                        // planes so `Compress` borrows all three planes mutably/immutably without
-                        // aliasing:
-                        //   s=0 (L2,  r=2): pool=(10,11), src=12
-                        //   s=1 (L8,  r=2): pool=(12,13), src=14
-                        //   s=2 (L14, r=2): pool=(14,15), src=10
-                        //   s=3 (L20, r=1): pool=(0,1),   src=11
-                        const SRC_PLANES: [usize; 4] = [12, 14, 10, 11];
-                        if s_idx >= SRC_PLANES.len() {
-                            return Err(Error::new(format!(
-                                "too many KV sources ({}) for 16-plane layout",
-                                s_idx + 1
-                            )));
-                        }
-                        let src_plane = SRC_PLANES[s_idx];
-                        let (pool_kv_plane, pool_sc_plane) = match ratio {
-                            1 => (0, 1),
-                            _ => {
-                                let kv_p = 10 + 2 * pool_pair;
-                                let sc_p = kv_p + 1;
-                                pool_pair += 1;
-                                if sc_p >= PLANES {
-                                    return Err(Error::new(
-                                        "too many ratio>1 pooling sources for 16-plane layout",
-                                    ));
-                                }
-                                (kv_p, sc_p)
-                            }
+                        let (src_plane, pool_kv_plane, pool_sc_plane) = if ratio == 1 {
+                            let sp = if pooling_sources > 0 {
+                                win_planes + 2 * ratio1_sources + 1
+                            } else {
+                                win_planes + ratio1_sources
+                            };
+                            ratio1_sources += 1;
+                            planes = planes.max(sp + 1);
+                            (sp, 0, 1)
+                        } else {
+                            let kv_p = win_planes + 2 * pool_pair;
+                            let sc_p = kv_p + 1;
+                            let sp = if pooling_sources == 1 {
+                                win_planes + 2
+                            } else {
+                                win_planes + 2 * ((pool_pair + 1) % pooling_sources)
+                            };
+                            pool_pair += 1;
+                            (sp, kv_p, sc_p)
                         };
                         sources.push(SourceRows {
                             ratio,
                             src_plane,
-                            entry_off: ENTRY_OFF_BF16,
-                            key_off: KEY_OFF_BF16,
+                            entry_off,
+                            key_off,
                             pool_kv_plane,
                             pool_sc_plane,
                             capacity: positions / ratio,
@@ -190,12 +237,20 @@ impl PlaneMap {
             });
         }
 
+        if planes > PLANE_FIELDS.len() {
+            return Err(Error::new(format!(
+                "compact plane layout needs {planes} planes, exceeding PLANE_FIELDS capacity {}",
+                PLANE_FIELDS.len()
+            )));
+        }
+
         Ok(Self {
             layers,
             sources,
             window: attention.sliding_window,
-            planes: PLANES,
-            plane_width: PLANE_WIDTH,
+            win_planes,
+            planes,
+            plane_width,
         })
     }
 }
@@ -281,6 +336,7 @@ pub struct Attention {
     indexer: Option<Indexer>,
     rows: LayerRows,
     source: Option<SourceRows>,
+    win_planes: usize,
     window: usize,
     heads: usize,
     groups: usize,
@@ -454,6 +510,7 @@ impl Attention {
             indexer,
             rows,
             source,
+            win_planes: layout.win_planes,
             window: layout.window,
             heads: total_heads / parts,
             groups: total_groups / parts,
@@ -585,20 +642,24 @@ impl Attention {
         let fused_query = {
             let mut planes = batch.planes.borrow_mut();
             let win_idx = self.rows.win_plane;
-            // Disjoint plane borrows: win_plane is always in 0..10, while pool planes are in 10..16.
-            let (win_part, pool_part) = planes.split_at_mut(10);
+            // Disjoint plane borrows: win_plane is always in `0..self.win_planes`, while pool
+            // planes start at `self.win_planes`.
+            let (win_part, pool_part) = planes.split_at_mut(self.win_planes);
             let win_plane = &mut win_part[win_idx];
+            let mut unbound_pool_kv = Tensor::unbound();
+            let mut unbound_pool_sc = Tensor::unbound();
             let (pool_kv_plane, pool_sc_plane) = match pools {
                 Some(r) if r.ratio > 1 => {
-                    let kv_i = r.pool_kv_plane - 10;
-                    let sc_i = r.pool_sc_plane - 10;
+                    let kv_i = r.pool_kv_plane - self.win_planes;
+                    let sc_i = r.pool_sc_plane - self.win_planes;
                     let (lo, hi) = pool_part.split_at_mut(sc_i);
                     (&mut lo[kv_i], &mut hi[0])
                 }
-                _ => {
+                _ if pool_part.len() >= 2 => {
                     let (lo, hi) = pool_part.split_at_mut(1);
                     (&mut lo[0], &mut hi[0])
                 }
+                _ => (&mut unbound_pool_kv, &mut unbound_pool_sc),
             };
             let split = SplitQKvNormCommitArgs {
                 q_kv: &q_kv,
@@ -1642,5 +1703,71 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn plane_map_derives_layout_from_attention_and_indexer_config() {
+        let cfg = crate::config::Config::parse(include_bytes!("../tests/fixtures/config.json"))
+            .expect("fixture config");
+        let map = super::PlaneMap::new(
+            &cfg.attention,
+            cfg.indexer.index_head_dim,
+            cfg.num_hidden_layers,
+            cfg.positions(),
+        )
+        .expect("default v41 plane map");
+        assert_eq!(map.win_planes, 10);
+        assert_eq!(map.planes, 16);
+        assert_eq!(map.plane_width, 1216);
+        assert_eq!(map.layers.len(), 40);
+        assert_eq!(
+            (0..4).map(|i| map.layers[i].win_off).collect::<Vec<_>>(),
+            vec![0, 272, 544, 816]
+        );
+        let src_planes: Vec<usize> = map.sources.iter().map(|s| s.src_plane).collect();
+        assert_eq!(src_planes, vec![12, 14, 10, 11]);
+        for s in &map.sources {
+            assert_eq!(s.entry_off, 1024);
+            assert_eq!(s.key_off, 1168);
+            if s.ratio > 1 {
+                assert_ne!(s.src_plane, s.pool_kv_plane);
+                assert_ne!(s.src_plane, s.pool_sc_plane);
+            }
+        }
+
+        // Verify derivation scales cleanly to a different (head_dim, index_head_dim, layers).
+        let mut custom = cfg.attention.clone();
+        custom.head_dim = 256;
+        let scaled = super::PlaneMap::new(&custom, 64, 64, 131_072).expect("scaled plane map");
+        assert_eq!(scaled.win_planes, 16);
+        assert_eq!(scaled.planes, 22);
+        assert_eq!(scaled.layers[1].win_off, super::win_stride_bf16(256));
+        assert_eq!(scaled.sources[0].entry_off, 512);
+        assert_eq!(scaled.sources[0].key_off, 512 + super::entry_bf16(256));
+    }
+
+    #[test]
+    fn plane_map_rejects_zero_or_misaligned_bounds() {
+        let cfg = crate::config::Config::parse(include_bytes!("../tests/fixtures/config.json"))
+            .expect("fixture config");
+        let base_attn = cfg.attention.clone();
+        let idx_dim = cfg.indexer.index_head_dim;
+        let layers = cfg.num_hidden_layers;
+        let pos = cfg.positions();
+
+        let mut bad_hd = base_attn.clone();
+        bad_hd.head_dim = 0;
+        assert!(super::PlaneMap::new(&bad_hd, idx_dim, layers, pos).is_err());
+        bad_hd.head_dim = 48;
+        assert!(super::PlaneMap::new(&bad_hd, idx_dim, layers, pos).is_err());
+
+        assert!(super::PlaneMap::new(&base_attn, 0, layers, pos).is_err());
+        assert!(super::PlaneMap::new(&base_attn, 24, layers, pos).is_err());
+        assert!(super::PlaneMap::new(&base_attn, idx_dim, 0, pos).is_err());
+        assert!(super::PlaneMap::new(&base_attn, idx_dim, layers, 0).is_err());
+
+        let mut bad_win = base_attn.clone();
+        bad_win.sliding_window = 0;
+        assert!(super::PlaneMap::new(&bad_win, idx_dim, layers, pos).is_err());
     }
 }

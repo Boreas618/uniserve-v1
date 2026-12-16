@@ -67,11 +67,60 @@ struct DownStage {
 
 impl EncoderConfig {
     pub(crate) fn read(checkpoint: &Checkpoint) -> Result<Self> {
-        sidecar(checkpoint, "vae/config.json")
+        let config: Self = sidecar(checkpoint, "vae/config.json")?;
+        config.validate()?;
+        Ok(config)
     }
 
-    /// The encoder's downsampling stages, validating that the parallel stage arrays are non-empty
-    /// and agree in length.
+    /// Validates all scalar bounds, stage divisibility, and latent statistic vectors.
+    fn validate(&self) -> Result<()> {
+        if self.groups == 0 {
+            return Err(Error::new(
+                "vae/config.json: norm_num_groups must be positive",
+            ));
+        }
+        if !self.eps.is_finite() || self.eps <= 0.0 {
+            return Err(Error::new(format!(
+                "vae/config.json: norm_eps ({}) must be finite and positive",
+                self.eps
+            )));
+        }
+        if self.latent_channels == 0 {
+            return Err(Error::new(
+                "vae/config.json: latent_channels must be positive",
+            ));
+        }
+        if self.layers_per_block == 0 {
+            return Err(Error::new(
+                "vae/config.json: layers_per_block must be positive",
+            ));
+        }
+        let _ = self.stages()?;
+        if self.latents_mean.len() != self.latent_channels
+            || self.latents_std.len() != self.latent_channels
+        {
+            return Err(Error::new(format!(
+                "vae/config.json: latents_mean ({}) / latents_std ({}) must match latent_channels ({})",
+                self.latents_mean.len(),
+                self.latents_std.len(),
+                self.latent_channels
+            )));
+        }
+        if self.latents_mean.iter().any(|v| !v.is_finite()) {
+            return Err(Error::new(
+                "vae/config.json: latents_mean contains non-finite value",
+            ));
+        }
+        if self.latents_std.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+            return Err(Error::new(
+                "vae/config.json: latents_std values must be finite and positive",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The encoder's downsampling stages, validating that the parallel stage arrays are non-empty,
+    /// agree in length, and carry positive channels/factors divisible by `norm_num_groups`.
     fn stages(&self) -> Result<Vec<DownStage>> {
         let count = self.block_out_channels.len();
         if count == 0 {
@@ -90,11 +139,24 @@ impl EncoderConfig {
         let mut stages = Vec::with_capacity(count);
         for index in 0..count {
             let out_channels = self.block_out_channels[index];
+            let spatial_factor = self.spatial_factors[index];
+            let temporal_factor = self.temporal_factors[index];
+            if out_channels == 0 || (self.groups > 0 && !out_channels.is_multiple_of(self.groups)) {
+                return Err(Error::new(format!(
+                    "encoder stage {index}: block_out_channels ({out_channels}) must be a positive multiple of norm_num_groups ({})",
+                    self.groups
+                )));
+            }
+            if spatial_factor == 0 || temporal_factor == 0 {
+                return Err(Error::new(format!(
+                    "encoder stage {index}: spatial ({spatial_factor}) and temporal ({temporal_factor}) factors must be positive"
+                )));
+            }
             stages.push(DownStage {
                 in_channels: width,
                 out_channels,
-                spatial_factor: self.spatial_factors[index],
-                temporal_factor: self.temporal_factors[index],
+                spatial_factor,
+                temporal_factor,
             });
             width = out_channels;
         }
@@ -483,5 +545,30 @@ mod tests {
 
         let mismatched_temporal = sample_config(vec![128, 256], vec![2, 2], vec![1]);
         assert!(mismatched_temporal.stages().is_err());
+
+        let zero_factor = sample_config(vec![128, 256], vec![2, 0], vec![1, 2]);
+        assert!(zero_factor.stages().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_invalid_scalar_and_stat_bounds() {
+        let base = sample_config(vec![128, 256], vec![2, 2], vec![1, 2]);
+        assert!(base.validate().is_ok());
+
+        let mut bad_groups = base.clone();
+        bad_groups.groups = 0;
+        assert!(bad_groups.validate().is_err());
+
+        let mut bad_eps = base.clone();
+        bad_eps.eps = 0.0;
+        assert!(bad_eps.validate().is_err());
+
+        let mut bad_div = base.clone();
+        bad_div.block_out_channels = vec![100, 256];
+        assert!(bad_div.validate().is_err());
+
+        let mut bad_std = base.clone();
+        bad_std.latents_std[0] = 0.0;
+        assert!(bad_std.validate().is_err());
     }
 }
