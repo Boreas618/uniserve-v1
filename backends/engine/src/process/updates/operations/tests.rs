@@ -4635,3 +4635,109 @@ fn describe_release_serializes_writable_of_behind_restructuring_during_concurren
     drop(head);
     drop(server);
 }
+
+/// Regression for 2-wave EPLB `StartExperts -> shrink_for_limits` dual-arena starvation:
+/// `kv_ro` (immutable) must be planned and compacted (`BoundMode::Compact`) strictly before
+/// writable `kv_rw`. When `kv_ro` alone covers the requested staging headroom (e.g. 20-layer EPLB
+/// wave needing 36.58 GB on a GPU with 68 GB `kv_ro` and 1.8 GB `kv_rw`), `kv_rw` is untouched
+/// (`plan_region_shrink_first == None`) and never receives a starving `Message::Bound`.
+#[test]
+fn shrink_for_limits_orders_kv_ro_before_kv_rw_and_compacts_kv_ro() {
+    let open = two_region_dual_open(1);
+    let dual_mutable = super::super::epoch::dual_mutable_regions(&open);
+    let dual_immutable = super::super::epoch::dual_immutable_regions(&open);
+    assert!(dual_mutable.contains(&0));
+    assert!(!dual_mutable.contains(&1));
+    assert!(!dual_immutable.contains(&0));
+    assert!(dual_immutable.contains(&1));
+
+    let ordered =
+        super::order_shrink_regions(super::super::epoch::kv_regions(&open), &dual_mutable);
+    assert_eq!(
+        ordered,
+        vec![1, 0],
+        "immutable kv_ro (1) must be planned ahead of writable kv_rw (0)"
+    );
+
+    // Bound mode selection: dual-arena `kv_ro` uses `BoundMode::Compact` when `!demote`, while
+    // `kv_rw` / single-arena keeps `BoundMode::Wait` and `demote = true` always uses `Yield`.
+    assert!(matches!(
+        super::shrink_bound_mode(false, true),
+        crate::scheduler::BoundMode::Compact
+    ));
+    assert!(matches!(
+        super::shrink_bound_mode(false, false),
+        crate::scheduler::BoundMode::Wait
+    ));
+    assert!(matches!(
+        super::shrink_bound_mode(true, true),
+        crate::scheduler::BoundMode::Yield
+    ));
+    assert!(matches!(
+        super::shrink_bound_mode(true, false),
+        crate::scheduler::BoundMode::Yield
+    ));
+
+    // Mirror the live 2-wave EPLB segment layout on a single GPU:
+    // - `kv_rw`: 7 segments (~1.8 GiB)
+    // - `kv_ro`: 253 segments (~67.9 GiB)
+    // - Wave 2 needs 137 segments (~36.8 GiB) with 0 free quota headroom.
+    let seg_bytes = 256_u64 * 1024 * 1024;
+    let make_table = |segs: u32| -> storage::runtime::Segments {
+        (0..segs)
+            .map(|ordinal| (storage::Segment { epoch: 1, ordinal }, ordinal, 1))
+            .collect()
+    };
+    let rw_table = make_table(7);
+    let ro_table = make_table(253);
+    let gpu = [0x42_u8; 16];
+    let room = crate::storage::capacity::Room {
+        quota: 0,
+        quota_deficit: 0,
+        free: 300 * seg_bytes,
+        elsewhere: 0,
+    };
+    let rooms = vec![(gpu, room, seg_bytes)];
+
+    // Case 1: Wave 2 (137 segments needed) fits inside `kv_ro` alone -> `kv_ro` releases 137 tail
+    // segments (`first = 116`) and `kv_rw` plans `None` (completely untouched).
+    let wave2_need = 137 * seg_bytes;
+    let mut freed_by_gpu = BTreeMap::new();
+    let mut planned = Vec::new();
+    for index in &ordered {
+        let table = if *index == 1 { &ro_table } else { &rw_table };
+        if let Some(first) =
+            super::plan_region_shrink_first(table, &rooms, &freed_by_gpu, &|_| wave2_need)
+        {
+            let released: u64 = table[first..].iter().map(|&(_, _, u)| u64::from(u)).sum();
+            *freed_by_gpu.entry(gpu).or_insert(0) += released * seg_bytes;
+            planned.push((*index, first));
+        }
+    }
+    assert_eq!(
+        planned,
+        vec![(1, 116)],
+        "kv_ro alone must satisfy wave 2 while leaving writable kv_rw completely untouched"
+    );
+
+    // Case 2: Larger demand (254 segments needed > 252 releasable in `kv_ro`, <= 258 across both)
+    // takes `kv_ro` down to segment 0 first and only takes the remaining 2 segments from `kv_rw`.
+    let big_need = 254 * seg_bytes;
+    let mut freed_big = BTreeMap::new();
+    let mut planned_big = Vec::new();
+    for index in &ordered {
+        let table = if *index == 1 { &ro_table } else { &rw_table };
+        if let Some(first) =
+            super::plan_region_shrink_first(table, &rooms, &freed_big, &|_| big_need)
+        {
+            let released: u64 = table[first..].iter().map(|&(_, _, u)| u64::from(u)).sum();
+            *freed_big.entry(gpu).or_insert(0) += released * seg_bytes;
+            planned_big.push((*index, first));
+        }
+    }
+    assert_eq!(
+        planned_big,
+        vec![(1, 1), (0, 5)],
+        "kv_ro must exhaust its releasable tail before touching only the exact deficit on kv_rw"
+    );
+}

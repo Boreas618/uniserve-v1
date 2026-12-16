@@ -294,6 +294,28 @@ pub(crate) fn dual_mutable_regions(open: &Open) -> BTreeSet<usize> {
         .collect()
 }
 
+/// Indices of dual-arena immutable published KV regions (`kv_ro`, index 1 of a `[kv_rw, kv_ro]`
+/// context class). Every page in `kv_ro` is an immutable published block that can be actively
+/// relocated below a shrink bound via `BoundMode::Compact` without preempting running requests.
+pub(crate) fn dual_immutable_regions(open: &Open) -> BTreeSet<usize> {
+    open.groups
+        .iter()
+        .flat_map(|group| group.regions.iter().zip(&open.classes))
+        .filter(|(_, class)| class.context.is_some() || class.units > 0)
+        .filter_map(|(regions, _)| {
+            if regions.len() >= 2 && regions[0] != regions[1] {
+                let ro = usize::from(regions[1]);
+                open.regions
+                    .get(ro)
+                    .is_some_and(|r| r.tier == Medium::Device)
+                    .then_some(ro)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 /// Authoritative mapped segment table `(segment, first_unit, units)` for device KV region `index`.
 /// Shared segmented regions (`kv` in `Off` mode and `kv_ro` in `Always` mode) read
 /// `opened.segments[index]`; epoch-private unsegmented `kv_rw` reads its live mapped segments

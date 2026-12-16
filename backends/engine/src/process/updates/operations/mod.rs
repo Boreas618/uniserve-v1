@@ -205,17 +205,70 @@ fn room_on(head: &StorageClient, binding: &WeightBinding, gpu: [u8; 16]) -> Resu
     Ok(None)
 }
 
-/// Gives the KV cache's tail segments back until every device `devices` names (by GPU UUID)
-/// has the room its quota must hold beside everything it reserves (used by in-place
-/// `mem_fraction_static` lowering and in-place expert redistribution). The requests that hold
-/// the tail run on, and the release takes it once they let it go (`Message::Bound`), within
-/// `wait`; [`epoch::grow`] takes it back. With `demote`, each region's scheduler first stores to
-/// the host tier the cached blocks its shrink evicts that have no host copy (`Message::Demote`),
-/// and requests holding the tail give way to host memory.
+/// Orders KV regions for [`shrink_for_limits`]: immutable/segmented regions (`kv_ro` and
+/// single-arena caches) strictly precede epoch-private writable dual-arena halves (`kv_rw`),
+/// preserving `NoReclaimRwBeforeRoReleasable` and `NoStarveWriteArena` so writable decode arenas
+/// are never bounded while `kv_ro` alone can cover the requested device headroom.
+pub(super) fn order_shrink_regions(
+    mut regions: Vec<usize>,
+    dual_mutable: &std::collections::BTreeSet<usize>,
+) -> Vec<usize> {
+    regions.sort_by_key(|index| (dual_mutable.contains(index), *index));
+    regions
+}
+
+/// Selects the `Message::Bound` mode for one region in [`shrink_for_limits`].
 ///
-/// For each region of the KV planes, the segments released are the fewest from the tail whose
-/// release leaves every device of the region's ranks the room; segment 0 is kept. Every region
-/// is decided before any changes.
+/// Immutable dual-arena `kv_ro` holds only published blocks that [`BoundMode::Compact`] actively
+/// relocates below `kept` without preempting running requests, avoiding multi-minute passive
+/// [`BoundMode::Wait`] stalls while settling `Bounded::Held` immediately when the active working
+/// set exceeds `kept` (so wave-splitting callers such as EPLB can halve the wave right away).
+pub(super) const fn shrink_bound_mode(demote: bool, dual_immutable: bool) -> BoundMode {
+    if demote {
+        BoundMode::Yield
+    } else if dual_immutable {
+        BoundMode::Compact
+    } else {
+        BoundMode::Wait
+    }
+}
+
+/// Computes the lowest tail segment index `first` (`1..=table.len()`) to release from one KV
+/// region so every device in `rooms` satisfies `room.holds(needed(gpu), already + released)`
+/// when possible, or `1` when even releasing every segment past segment 0 leaves a deficit (so
+/// its freed bytes still accumulate toward multi-region feasibility across the same GPU).
+pub(super) fn plan_region_shrink_first(
+    table: &storage::runtime::Segments,
+    rooms: &[([u8; 16], Room, u64)],
+    freed_by_gpu: &BTreeMap<[u8; 16], u64>,
+    needed: &impl Fn(&[u8; 16]) -> u64,
+) -> Option<usize> {
+    let leaves_room = |first: usize| {
+        let units: u64 = table
+            .iter()
+            .skip(first)
+            .map(|&(_, _, units)| u64::from(units))
+            .sum();
+        rooms.iter().all(|(gpu, room, unit_bytes)| {
+            let already = freed_by_gpu.get(gpu).copied().unwrap_or(0);
+            let total_freed = already.saturating_add(units.saturating_mul(*unit_bytes));
+            room.holds(needed(gpu), total_freed)
+        })
+    };
+    let held = table.len();
+    let first = (1..=held.max(1))
+        .rev()
+        .find(|first| leaves_room(*first))
+        .unwrap_or(1);
+    (first < held).then_some(first)
+}
+
+/// Gives back tail segments of every KV plane whose device needs room for `devices` — each GPU's
+/// additional bytes above what it holds now, or bytes its new limit removes — so the cache fits
+/// within its quota alongside them. The requests holding the tail run on (`demote` false), or give
+/// way at once with their KV kept in the host tier (`demote` true), within `wait` per region;
+/// immutable dual-arena `kv_ro` regions are always planned and compacted before writable `kv_rw`
+/// regions.
 ///
 /// # Errors
 ///
@@ -243,22 +296,41 @@ pub(crate) fn shrink_for_limits(
         // Per region of the KV planes whose release makes room: its index, its number, the
         // scheduler that resizes it, the first segment released and the units the region keeps,
         // those below that segment's. Multiple KV regions on the same GPU (such as main KV cache
-        // plus a smaller speculative drafter cache) share the device's memory pool, so bytes freed
-        // by earlier regions count toward later regions' GPU targets and feasibility is checked
-        // across all regions together.
-        let mut releases = Vec::new();
+        // plus a smaller speculative drafter cache, or dual-arena `kv_ro` + `kv_rw`) share the
+        // device's memory pool, so bytes freed by earlier regions count toward later regions' GPU
+        // targets and feasibility is checked across all regions together.
+        struct PlannedShrinkRelease {
+            index: usize,
+            name: String,
+            part_bytes: u64,
+            number: u8,
+            scheduler: usize,
+            first: usize,
+            kept: u32,
+            reserved: u32,
+            min_segments: usize,
+            table: storage::runtime::Segments,
+            groups: Vec<storage::runtime::GroupId>,
+            unsegmented: bool,
+            dual_immutable: bool,
+        }
+
+        let mut releases: Vec<PlannedShrinkRelease> = Vec::new();
         let mut freed_by_gpu: BTreeMap<[u8; 16], u64> = BTreeMap::new();
         let mut gpu_rooms = BTreeMap::new();
         {
             let (open, opened) = epoch::session(head)?;
             let dual_mutable = epoch::dual_mutable_regions(&open);
-            for index in epoch::kv_regions(&open) {
+            let dual_immutable = epoch::dual_immutable_regions(&open);
+            let ordered_regions = order_shrink_regions(epoch::kv_regions(&open), &dual_mutable);
+            for index in ordered_regions {
                 let (Some(stated), Some(&(number, _))) =
                     (open.regions.get(index), opened.regions.get(index))
                 else {
                     continue;
                 };
                 let unsegmented = dual_mutable.contains(&index);
+                let is_dual_immutable = dual_immutable.contains(&index);
                 let groups = epoch::groups_of(&open, index);
                 let table =
                     epoch::region_segment_table(&open, &opened, binding, index, number, &groups)?;
@@ -267,28 +339,13 @@ pub(crate) fn shrink_for_limits(
                     gpu_rooms.entry(*gpu).or_insert(*room);
                 }
 
-                // The release from `first` on gives each device the bytes of the segments there,
-                // on top of bytes already planned for release from earlier KV regions on that GPU.
-                let leaves_room = |first: usize| {
-                    let units: u64 = table
-                        .iter()
-                        .skip(first)
-                        .map(|&(_, _, units)| u64::from(units))
-                        .sum();
-                    rooms.iter().all(|(gpu, room, unit_bytes)| {
-                        let already = freed_by_gpu.get(gpu).copied().unwrap_or(0);
-                        let total_freed = already.saturating_add(units.saturating_mul(*unit_bytes));
-                        room.holds(needed(gpu), total_freed)
-                    })
-                };
                 // Segment 0 holds the unit a pooled table names where a row holds no page: it stays.
                 // If this region alone cannot satisfy every device yet, plan releasing all segments
                 // past segment 0 so its freed bytes contribute toward the shared GPU target.
-                let held = table.len();
-                let first = (1..=held.max(1))
-                    .rev()
-                    .find(|first| leaves_room(*first))
-                    .unwrap_or(1);
+                let Some(first) = plan_region_shrink_first(&table, &rooms, &freed_by_gpu, &needed)
+                else {
+                    continue;
+                };
                 let Some(&(_, start, _)) = table.get(first) else {
                     continue;
                 };
@@ -306,20 +363,21 @@ pub(crate) fn shrink_for_limits(
                 let scheduler = epoch::scheduler_of(&open, &opened, number)?;
                 let min_segments = epoch::min_live_segments(&open, index);
                 let kept = start.saturating_sub(stated.reserved);
-                releases.push((
+                releases.push(PlannedShrinkRelease {
                     index,
-                    stated.name.clone(),
-                    stated.part_bytes,
+                    name: stated.name.clone(),
+                    part_bytes: stated.part_bytes,
                     number,
                     scheduler,
                     first,
                     kept,
-                    stated.reserved,
+                    reserved: stated.reserved,
                     min_segments,
                     table,
                     groups,
                     unsegmented,
-                ));
+                    dual_immutable: is_dual_immutable,
+                });
             }
         }
 
@@ -333,7 +391,7 @@ pub(crate) fn shrink_for_limits(
             }
         }
 
-        for (
+        for PlannedShrinkRelease {
             index,
             name,
             part_bytes,
@@ -346,7 +404,8 @@ pub(crate) fn shrink_for_limits(
             table,
             groups,
             unsegmented,
-        ) in releases
+            dual_immutable,
+        } in releases
         {
             // The region gives back its units from the segment's first on; the requests that hold
             // some of them run on, and the scheduler responds once the region reached the units it
@@ -475,11 +534,7 @@ pub(crate) fn shrink_for_limits(
                             number,
                             kept,
                             Some(deadline),
-                            if demote {
-                                BoundMode::Yield
-                            } else {
-                                BoundMode::Wait
-                            },
+                            shrink_bound_mode(demote, dual_immutable),
                             reply,
                         )
                     })
