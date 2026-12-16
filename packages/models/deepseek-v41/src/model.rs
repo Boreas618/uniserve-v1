@@ -1073,6 +1073,7 @@ impl DeepseekV41 {
             selection: None,
             candidates: None,
             dedup: None,
+            mqa_meta: [None, None],
         };
         Ok((streams, lent))
     }

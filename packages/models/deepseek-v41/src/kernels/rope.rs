@@ -303,10 +303,12 @@ struct RopeHeadsIndexKernel;
 impl Kernel<RopeHeadsIndex> for RopeHeadsIndexKernel {
     fn launch(&self, a: RopeHeadsIndexArgs<'_>) -> Result<()> {
         let shape = a.x.shape();
+        let pack_fp4 = a.q_codes.dtype() == DType::U8;
         let (tokens, heads, dim, x_stride, x_offset) = match shape.as_slice() {
             [tokens, x_stride] => {
                 let q_shape = a.q_codes.shape();
-                let (heads, dim) = (q_shape[1], q_shape[2]);
+                let heads = q_shape[1];
+                let dim = if pack_fp4 { q_shape[2] * 2 } else { q_shape[2] };
                 let width = heads * dim;
                 if *x_stride < width {
                     return Err(hlse::Error::new(format!(
@@ -332,7 +334,7 @@ impl Kernel<RopeHeadsIndex> for RopeHeadsIndexKernel {
             && x_offset.is_multiple_of(8)
             && a.rotation.freq.len() == 32
             && a.x.dtype() == DType::Bf16
-            && a.q_codes.dtype() == DType::Fp8
+            && (a.q_codes.dtype() == DType::Fp8 || (pack_fp4 && a.q_codes.shape()[2] == 64))
             && a.q_scales.dtype() == DType::E8m0
         {
             let (factor, low, high) = a.rotation.yarn.unwrap_or((1.0, 0.0, 1.0));
@@ -343,6 +345,9 @@ impl Kernel<RopeHeadsIndex> for RopeHeadsIndexKernel {
             if x_offset != 0 {
                 fields.push(("x_stride", Value::from(x_stride)));
                 fields.push(("x_offset", Value::from(x_offset)));
+            }
+            if pack_fp4 {
+                fields.push(("pack_fp4", Value::Bool(true)));
             }
             let module = compute::module(HC_ROPE_QUANT_SM100, &fields)?;
             let mut args = vec![

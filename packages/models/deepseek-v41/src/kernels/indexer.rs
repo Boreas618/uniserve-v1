@@ -2,6 +2,7 @@
 
 mod blkmax;
 mod candidates;
+mod deepgemm;
 mod reindex;
 mod sources;
 
@@ -12,6 +13,7 @@ use hlse::{Result, register};
 
 pub use blkmax::*;
 pub use candidates::*;
+pub use deepgemm::*;
 pub use reindex::*;
 use sources::{INDEX_SCORE_SM100, RADIX_TOPK_CUDA};
 

@@ -19,3 +19,20 @@ pub(super) const INDEX_SCORE_SM100: Source = Source::Cuda {
     ],
     module: "index_score_sm100_build",
 };
+
+/// Blackwell `sm_100a` DeepGEMM SM100 Paged/Candidate MQA Logits (`kind::mxf4`) + DeepSelect BF16
+/// TopK native library (`Source::Cuda`).
+pub(super) const DEEPGEMM_INDEXER_SM100: Source = Source::Cuda {
+    files: &[
+        hlse::kernel_file!(
+            "deepgemm_indexer_sm100_build.py",
+            "deepgemm_indexer_sm100_build.py"
+        ),
+        hlse::kernel_file!(
+            "deepgemm_mqa_logits_sm100.cu",
+            "deepgemm_mqa_logits_sm100.cu"
+        ),
+        hlse::kernel_file!("deepselect_topk_sm100.cu", "deepselect_topk_sm100.cu"),
+    ],
+    module: "deepgemm_indexer_sm100_build",
+};

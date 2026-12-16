@@ -2520,6 +2520,15 @@ extern "C" __global__ void __launch_bounds__(256) rope_heads_index_sm100(
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2, 4));
     const uint8_t ec = dsv41_e8m0_pow2_ceil(amax * (1.0f / 6.0f));
     const float inv = __uint_as_float(static_cast<uint32_t>(254u - ec) << 23);
+#if defined(HLSE_PACK_FP4) && (HLSE_PACK_FP4 != 0)
+    uint32_t packed = 0u;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint32_t nib = dsv41_e2m1_nibble(fminf(fmaxf(v[j] * inv, -6.0f), 6.0f));
+        packed |= nib << (j * 4);
+    }
+    reinterpret_cast<uint32_t*>(codes_ptr)[idx] = packed;
+#else
     uint16_t pk[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -2527,6 +2536,7 @@ extern "C" __global__ void __launch_bounds__(256) rope_heads_index_sm100(
             dsv41_fp4_round(v[2 * j] * inv), dsv41_fp4_round(v[2 * j + 1] * inv));
     }
     reinterpret_cast<uint2*>(codes_ptr)[idx] = *reinterpret_cast<const uint2*>(pk);
+#endif
     if ((threadIdx.x & 3) == 0) {
         scales_ptr[idx >> 2] = ec;
     }

@@ -507,6 +507,7 @@ def compile(request):
         yarn = 1 if bool(request.field("yarn")) else 0
         x_stride = int(request.fields.get("x_stride", 4096))
         x_offset = int(request.fields.get("x_offset", 0))
+        pack_fp4 = 1 if bool(request.fields.get("pack_fp4", False)) else 0
         unit = cuda.Unit(
             source=source,
             standard="c++20",
@@ -515,13 +516,14 @@ def compile(request):
                 "HLSE_YARN": yarn,
                 "HLSE_X_STRIDE": x_stride,
                 "HLSE_X_OFFSET": x_offset,
+                "HLSE_PACK_FP4": pack_fp4,
             },
         )
         signature = {
             "x_ptr": "*bf16",
             "positions_ptr": "*i32",
             "freq_ptr": "*fp32",
-            "codes_ptr": "*fp8e4nv",
+            "codes_ptr": "*u8" if pack_fp4 else "*fp8e4nv",
             "scales_ptr": "*u8",
             "tokens": "i64",
             "factor": "fp32",

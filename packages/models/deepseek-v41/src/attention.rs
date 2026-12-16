@@ -22,12 +22,15 @@ use layers::prelude::*;
 use crate::config::{AttentionConfig, Config, RopeConfig};
 use crate::hyper::{NormQuant, Partial};
 use crate::kernels::indexer::{
+    DeepGemmCandMqaScoreArgs, DeepGemmPagedMqaScoreArgs, DeepSelectTopkBf16Args,
     IndexScoreCandidatesSharded, IndexScoreCandidatesShardedArgs, IndexScoreFullBlockMaxSharded,
-    IndexScoreFullBlockMaxShardedArgs, ReindexSelectArgs, SelectCandidateBlocksBlockMaxSharded,
-    SelectCandidateBlocksBlockMaxShardedArgs, SelectTopkCandidatesSharded,
-    SelectTopkCandidatesShardedArgs, SelectTopkFullBlockMaxSharded,
+    IndexScoreFullBlockMaxShardedArgs, PlanDeepGemmMqaMetaArgs, ReindexSelectArgs,
+    SelectCandidateBlocksBlockMaxSharded, SelectCandidateBlocksBlockMaxShardedArgs,
+    SelectTopkCandidatesSharded, SelectTopkCandidatesShardedArgs, SelectTopkFullBlockMaxSharded,
     SelectTopkFullBlockMaxShardedArgs, SliceSwizzledScales, SliceSwizzledScalesArgs,
-    start_reindex_select,
+    deepgemm_mqa_meta_bytes, deepgemm_score_stride, launch_deepgemm_cand_mqa_score,
+    launch_deepgemm_paged_mqa_score, launch_deepselect_topk_bf16, plan_deepgemm_mqa_meta,
+    start_deepselect_topk_bf16, start_reindex_select,
 };
 use crate::kernels::{
     AttendRopeInvQuant, AttendRopeInvQuantDedup, AttendRopeInvQuantDedupArgs, AttentionQuant,
@@ -86,11 +89,10 @@ pub const fn key_bf16(index_head_dim: usize) -> usize {
 
 /// Byte budget for the full-context Level-1 indexer `scores` scratch buffer per chunk.
 /// Computes dynamic query chunk rows (`budget / (capacity * sizeof(u32))`) so context scales to
-/// 1M+ without hardcoded context caps, while keeping decode/verify batches up to 256 tokens/rank
-/// unchunked at 1M (`capacity = 1,048,576` -> 256 rows = 1 GiB, `524,288` -> 512 rows = 1 GiB,
-/// restoring single-chunk `Window #2` overlap on layer 20 for `c=64/128` verify and cutting
-/// `prefill/4096` full-context indexer launches 4x inside the existing MoE scratch peak).
-const INDEX_SCORES_BUDGET_BYTES: usize = 1024 * 1024 * 1024;
+/// 1M+ without hardcoded context caps, while keeping decode/verify batches up to 512 tokens/rank
+/// unchunked at 1M (`capacity = 1,048,576` -> 512 rows = 2 GiB, `524,288` -> 1024 rows = 2 GiB;
+/// `c=192` `M=288` allocates only 1.15 GiB and stays on the single-chunk fast path on layer 20).
+const INDEX_SCORES_BUDGET_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
 /// Where one layer's window key and optional compressed source lie in the 16-plane layout.
 #[derive(Clone, Copy, Debug)]
@@ -1138,6 +1140,23 @@ impl Indexer {
             && (source.key_off * 2).is_multiple_of(16)
             && (plane_width * 2).is_multiple_of(16);
 
+        let can_deepgemm_mqa = sm100
+            && self.heads == 32
+            && self.dim == 128
+            && self.topk == 512
+            && self.candidate_block_size == 8
+            && self.candidate_topk_blocks == 2048
+            && page_size == 64
+            && matches!(source.ratio, 1 | 2)
+            && source.capacity.is_multiple_of(8)
+            && (source.key_off * 2).is_multiple_of(16)
+            && (plane_width * 2).is_multiple_of(16);
+        let max_table_entries = (place.tables.width() * page_size / source.ratio)
+            .min(source.capacity)
+            .max(1);
+        let cand_cap = self.candidate_topk_blocks * self.candidate_block_size;
+        let need_cand_long = max_table_entries > cand_cap;
+
         // Row-shard replicated indexer work across TP ranks on both high-batch Decode/Verify and
         // Prefill batches (`tokens >= 8 * ranks`, preserving 4-token query-group alignment while
         // avoiding 8x all-gather overhead on small batches where `tokens < 8 * ranks`). Each rank
@@ -1149,16 +1168,26 @@ impl Indexer {
                 sm100
                     && self.heads == 32
                     && self.dim == 128
-                    && batch
-                        .candidates
-                        .as_ref()
-                        .is_some_and(|c| self.ranks > 0 && c.len() == tokens / self.ranks)
+                    && ((can_deepgemm_mqa && !need_cand_long)
+                        || batch
+                            .candidates
+                            .as_ref()
+                            .is_some_and(|c| self.ranks > 0 && c.len() == tokens / self.ranks))
             }
             false => use_blkmax,
         };
         let sharded = should_shard_indexer(can_shard_path, self.ranks, tokens);
         let shard_len = if sharded { tokens / self.ranks } else { tokens };
         let shard_off = if sharded { self.rank * shard_len } else { 0 };
+
+        let dg_score_stride = deepgemm_score_stride(max_table_entries);
+        let dg_scores_bytes = shard_len
+            .saturating_mul(dg_score_stride)
+            .saturating_mul(std::mem::size_of::<u16>());
+        let use_deepgemm_mqa = can_deepgemm_mqa
+            && shard_len > 0
+            && dg_scores_bytes <= INDEX_SCORES_BUDGET_BYTES
+            && (!self.uses_candidates || !need_cand_long || batch.candidates.is_some());
 
         let qr_codes_owned = sharded
             .then(|| qr_codes.narrow(0, shard_off, shard_len))
@@ -1269,7 +1298,11 @@ impl Indexer {
 
         let mut make_query = Some(make_query);
         let mut precomputed_query: Option<Tensor> = None;
-        let mut q_codes = Tensor::temporary(&[shard_len, self.heads, self.dim], DType::Fp8);
+        let mut q_codes = if use_deepgemm_mqa {
+            Tensor::temporary(&[shard_len, self.heads, self.dim / 2], DType::U8)
+        } else {
+            Tensor::temporary(&[shard_len, self.heads, self.dim], DType::Fp8)
+        };
         let mut q_scales = Tensor::temporary(&[shard_len, self.heads, self.dim / 32], DType::E8m0);
         if let Some(idx_wq_b) = &self.wq_b {
             let idx_query = idx_wq_b
@@ -1328,6 +1361,159 @@ impl Indexer {
 
         let scale = 1.0 / ((self.dim * self.heads) as f32).sqrt();
         let mut list_local = Tensor::temporary(&[shard_len, self.topk], DType::I32);
+
+        // Blackwell sm_100a DeepGEMM SM100 Paged/Candidate MQA Logits (`kind::mxf4`,
+        // `SPLIT_KV=256`, `kNumKVStages=10`, host `CUtensorMap`, BF16 reduction & L2-resident
+        // BF16 logits) + DeepSelect BF16 TopK (`TopkSelectKernelBF16Normal`).
+        if use_deepgemm_mqa {
+            let ratio_slot = usize::from(source.ratio == 2);
+            let need_plan = !matches!(
+                batch.mqa_meta[ratio_slot].as_ref(),
+                Some((off, len, _, _)) if *off == shard_off && *len == shard_len
+            );
+            if need_plan {
+                let sms = crate::kernels::device_sms()?;
+                let meta_bytes = deepgemm_mqa_meta_bytes(sms, batch.offsets.len() - 1, shard_len);
+                let mut meta = Tensor::temporary(&[meta_bytes], DType::U8);
+                let mut vis_lens = Tensor::temporary(&[2 * shard_len], DType::I32);
+                plan_deepgemm_mqa_meta(PlanDeepGemmMqaMetaArgs {
+                    place: batch.place(),
+                    source,
+                    q_offset: shard_off,
+                    q_count: shard_len,
+                    topk: self.topk,
+                    max_cand_blocks: self.candidate_topk_blocks,
+                    meta: &mut meta,
+                    vis_lens: &mut vis_lens,
+                })?;
+                batch.mqa_meta[ratio_slot] = Some((shard_off, shard_len, meta, vis_lens));
+            }
+            let place = batch.place();
+            let Some((_, _, meta, vis_lens)) = batch.mqa_meta[ratio_slot].as_ref() else {
+                return Err(Error::new("indexer: mqa_meta missing after plan"));
+            };
+
+            let max_blocks = source.capacity.div_ceil(self.candidate_block_size.max(1));
+            let emit_blkmax = self.is_candidate_source && need_cand_long;
+            let mut scores = Tensor::temporary(&[shard_len, dg_score_stride], DType::Bf16);
+            let mut blk_max =
+                emit_blkmax.then(|| Tensor::temporary(&[shard_len, max_blocks], DType::U32));
+            let use_cand_dispatch = self.uses_candidates && need_cand_long;
+            {
+                let planes = batch.planes.borrow();
+                let src_plane = &planes[source.src_plane];
+                launch_deepgemm_paged_mqa_score(DeepGemmPagedMqaScoreArgs {
+                    q_codes: &q_codes,
+                    q_scales: &q_scales,
+                    weights,
+                    src_plane,
+                    place,
+                    source,
+                    meta,
+                    vis_lens,
+                    scores: &mut scores,
+                    blk_max: blk_max.as_mut(),
+                    q_count: shard_len,
+                    topk: self.topk,
+                    scale,
+                    check_short: use_cand_dispatch,
+                })?;
+                if use_cand_dispatch && let Some(cand) = batch.candidates.as_ref() {
+                    launch_deepgemm_cand_mqa_score(DeepGemmCandMqaScoreArgs {
+                        q_codes: &q_codes,
+                        q_scales: &q_scales,
+                        weights,
+                        src_plane,
+                        place,
+                        source,
+                        candidates: cand,
+                        meta,
+                        vis_lens,
+                        scores: &mut scores,
+                        q_offset: shard_off,
+                        q_count: shard_len,
+                        topk: self.topk,
+                        scale,
+                    })?;
+                }
+            }
+            drop((q_codes, q_scales, weights));
+
+            let cand_for_topk = use_cand_dispatch
+                .then_some(batch.candidates.as_ref())
+                .flatten();
+            let topk_args = DeepSelectTopkBf16Args {
+                scores: &scores,
+                vis_lens,
+                candidates: cand_for_topk,
+                out: &mut list_local,
+                q_count: shard_len,
+                vocab_size: if use_cand_dispatch {
+                    cand_cap
+                } else {
+                    max_table_entries
+                },
+                topk: self.topk,
+            };
+            let query = if let Some(query) = precomputed_query.take() {
+                launch_deepselect_topk_bf16(topk_args)?;
+                query
+            } else {
+                let started = start_deepselect_topk_bf16(topk_args)?;
+                let query = take_query(&mut precomputed_query, &mut make_query)?;
+                started.map(Started::wait).transpose()?;
+                query
+            };
+            drop(scores);
+
+            let mut cand_out = emit_blkmax
+                .then(|| Tensor::temporary(&[shard_len, self.candidate_topk_blocks], DType::I32));
+            let cand_started = match (cand_out.as_mut(), blk_max.as_ref()) {
+                (Some(cand), Some(bm)) if sharded => start_select_candidate_blocks_blkmax(
+                    AttnOverlapSelectCandidateBlocksBlockMaxArgs {
+                        blk_max: bm,
+                        slots: place.slots,
+                        positions: place.positions,
+                        out: cand,
+                        q_count: shard_len,
+                        q_offset: shard_off,
+                        out_offset: 0,
+                        capacity: source.capacity,
+                        max_blocks,
+                        ratio: source.ratio,
+                        cblock: self.candidate_block_size,
+                        topk_blocks: self.candidate_topk_blocks,
+                    },
+                )?,
+                (Some(cand), Some(bm)) => {
+                    call::<SelectCandidateBlocksBlockMax>(SelectCandidateBlocksBlockMaxArgs {
+                        blk_max: bm,
+                        place,
+                        source,
+                        q_offset: shard_off,
+                        q_count: shard_len,
+                        block_size: self.candidate_block_size,
+                        out: cand,
+                    })?;
+                    None
+                }
+                _ => None,
+            };
+
+            let out_list = if sharded {
+                let mut list = Tensor::temporary(&[tokens, self.topk], DType::I32);
+                crate::hyper::lamport_all_gather_i32(&list_local, &mut list)?;
+                list
+            } else {
+                list_local
+            };
+
+            cand_started.map(Started::wait).transpose()?;
+            if let Some(cand) = cand_out {
+                batch.candidates = Some(cand);
+            }
+            return Ok((out_list, query));
+        }
 
         // Level-2 candidate-filtered indexing (layers 24, 28, 32, 36): score ONLY the
         // `candidate_topk_blocks * candidate_block_size = 16,384` entries selected by layer 20.
@@ -1681,16 +1867,33 @@ impl Indexer {
                         scores: &mut scores,
                         blk_max,
                     })?;
-                    call::<SelectTopkFullBlockMaxSharded>(SelectTopkFullBlockMaxShardedArgs {
-                        scores: &scores,
-                        blk_max,
-                        place,
-                        source,
-                        q_offset,
-                        out_offset: local_off,
-                        q_count,
-                        out: &mut list_local,
-                    })?;
+                    if self.topk == 512 && matches!(source.ratio, 1 | 2) {
+                        launch_select_topk_full_blkmax(AttnOverlapSelectTopkFullBlockMaxArgs {
+                            scores: &scores,
+                            blk_max,
+                            slots: place.slots,
+                            positions: place.positions,
+                            out: &mut list_local,
+                            q_count,
+                            q_offset,
+                            out_offset: local_off,
+                            capacity: source.capacity,
+                            max_blocks,
+                            ratio: source.ratio,
+                            topk: self.topk,
+                        })?;
+                    } else {
+                        call::<SelectTopkFullBlockMaxSharded>(SelectTopkFullBlockMaxShardedArgs {
+                            scores: &scores,
+                            blk_max,
+                            place,
+                            source,
+                            q_offset,
+                            out_offset: local_off,
+                            q_count,
+                            out: &mut list_local,
+                        })?;
+                    }
                     if let Some(cand) = cand_out.as_mut() {
                         call::<SelectCandidateBlocksBlockMaxSharded>(
                             SelectCandidateBlocksBlockMaxShardedArgs {
@@ -1721,15 +1924,32 @@ impl Indexer {
                         scores: &mut scores,
                         blk_max,
                     })?;
-                    call::<SelectTopkFullBlockMax>(SelectTopkFullBlockMaxArgs {
-                        scores: &scores,
-                        blk_max,
-                        place,
-                        source,
-                        q_offset,
-                        q_count,
-                        out: &mut list_local,
-                    })?;
+                    if self.topk == 512 && matches!(source.ratio, 1 | 2) {
+                        launch_select_topk_full_blkmax(AttnOverlapSelectTopkFullBlockMaxArgs {
+                            scores: &scores,
+                            blk_max,
+                            slots: place.slots,
+                            positions: place.positions,
+                            out: &mut list_local,
+                            q_count,
+                            q_offset,
+                            out_offset: local_off,
+                            capacity: source.capacity,
+                            max_blocks,
+                            ratio: source.ratio,
+                            topk: self.topk,
+                        })?;
+                    } else {
+                        call::<SelectTopkFullBlockMax>(SelectTopkFullBlockMaxArgs {
+                            scores: &scores,
+                            blk_max,
+                            place,
+                            source,
+                            q_offset,
+                            q_count,
+                            out: &mut list_local,
+                        })?;
+                    }
                     if let Some(cand) = cand_out.as_mut() {
                         call::<SelectCandidateBlocksBlockMax>(SelectCandidateBlocksBlockMaxArgs {
                             blk_max,
@@ -1829,6 +2049,9 @@ pub struct AttentionMetadata<'a> {
     pub selection: Option<Tensor>,
     pub candidates: Option<Tensor>,
     pub dedup: Option<(usize, usize, Tensor, Tensor)>,
+    /// Cached DeepGEMM SM100 paged MQA logits schedule metadata `(shard_off, shard_len, meta,
+    /// vis_lens)` indexed by `usize::from(ratio == 2)` (computed once per ratio per step).
+    pub mqa_meta: [Option<(usize, usize, Tensor, Tensor)>; 2],
 }
 
 impl AttentionMetadata<'_> {

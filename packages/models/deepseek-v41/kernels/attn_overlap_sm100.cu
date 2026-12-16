@@ -344,6 +344,158 @@ __global__ void __launch_bounds__(kProjThreads, 1) indexer_weights_proj_sm100(
   ATTN_OVL_PDL_RELEASE();
 }
 
+constexpr int kProjN16Stages = 3;
+constexpr size_t kProjN16SmemBytes = static_cast<size_t>(kProjN16Stages) * kProjSlotBytes;
+
+// Transposed N=16, M=8 warp-MMA `out[M, N] = bf16(x[M, K] @ w[N, K]^T)` (`cols % 16 == 0`):
+// computes `out^T[16, 8] = w[16, K] @ x[8, K]^T` via `m16n8k16.row.col` with 2x fewer `x` reads
+// and 36 KiB SMEM (vs 96 KiB -> 2+ CTAs/SM, eliminating SM contention with `deep_gemm` `wq_kv`).
+__global__ void __launch_bounds__(kProjThreads, 2) indexer_weights_proj_n16_sm100(
+    const __nv_bfloat16* __restrict__ x_ptr,
+    const __nv_bfloat16* __restrict__ w_ptr,
+    __nv_bfloat16* __restrict__ out_ptr,
+    int64_t rows,
+    int64_t cols,
+    int64_t depth) {
+  HLSE_PDL_CONSTANT(w_ptr);
+  HLSE_PDL_CONSTANT(depth);
+  constexpr int kWarps = kProjWarps;
+  extern __shared__ __align__(16) uint8_t proj_smem[];
+  const int tid = threadIdx.x;
+  const int k_warp = tid >> 5;
+  const int lane = tid & 31;
+  const int gid = lane >> 2;
+  const int tid4 = lane & 3;
+  const int n0 = static_cast<int>(blockIdx.x) * 16;
+  const int m0 = static_cast<int>(blockIdx.y) * 8;
+  const int k32_total = static_cast<int>(depth >> 5);
+  const int blocks = k_warp < k32_total ? (k32_total - k_warp + kWarps - 1) / kWarps : 0;
+
+  constexpr uint32_t kOperand = kProjThreads * 16;
+  const uint32_t ring =
+      static_cast<uint32_t>(__cvta_generic_to_shared(proj_smem)) + static_cast<uint32_t>(tid) * 16u;
+  auto slot = [&](int j) { return ring + static_cast<uint32_t>(j % kProjN16Stages) * kProjSlotBytes; };
+  auto column = [&](int j) {
+    return static_cast<size_t>(k_warp + j * kWarps) * 32u + static_cast<size_t>(tid4) * 8u;
+  };
+
+  const __nv_bfloat16* w_row0 = w_ptr + static_cast<size_t>(n0 + gid) * static_cast<size_t>(depth);
+  const __nv_bfloat16* w_row1 =
+      w_ptr + static_cast<size_t>(n0 + gid + 8) * static_cast<size_t>(depth);
+  auto issue_w = [&](int j) {
+    const size_t col = column(j);
+    ovl_cp_async_16(slot(j), w_row0 + col, 16u);
+    ovl_cp_async_16(slot(j) + kOperand, w_row1 + col, 16u);
+  };
+
+#pragma unroll
+  for (int j = 0; j < kProjN16Stages - 1; ++j) {
+    if (j < blocks) issue_w(j);
+  }
+  ovl_cp_async_commit();
+
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
+  ATTN_OVL_PDL_WAIT();
+  x_ptr = ovl_launder_after_wait(x_ptr);
+
+  const bool r_ok = (m0 + gid) < rows;
+  const __nv_bfloat16* x_row =
+      x_ptr + (r_ok ? static_cast<size_t>(m0 + gid) * static_cast<size_t>(depth) : 0u);
+  auto issue_x = [&](int j) {
+    const size_t col = column(j);
+    ovl_cp_async_16(slot(j) + 2u * kOperand, x_row + (r_ok ? col : 0u), r_ok ? 16u : 0u);
+  };
+#pragma unroll
+  for (int j = 0; j < kProjN16Stages - 1; ++j) {
+    if (j < blocks) issue_x(j);
+    ovl_cp_async_commit();
+  }
+
+  float d0 = 0.0f;
+  float d1 = 0.0f;
+  float d2 = 0.0f;
+  float d3 = 0.0f;
+
+  auto transpose4 = [&](uint4 v, uint32_t& o0, uint32_t& o1, uint32_t& o2, uint32_t& o3) {
+    const uint32_t a = v.x;
+    const uint32_t b = v.y;
+    const uint32_t c = v.z;
+    const uint32_t d = v.w;
+    const uint32_t r1_0 = __shfl_xor_sync(0xFFFFFFFFu, (tid4 & 1) ? a : b, 1);
+    const uint32_t r1_1 = __shfl_xor_sync(0xFFFFFFFFu, (tid4 & 1) ? c : d, 1);
+    const uint32_t p0 = (tid4 & 1) ? r1_0 : a;
+    const uint32_t p1 = (tid4 & 1) ? b : r1_0;
+    const uint32_t p2 = (tid4 & 1) ? r1_1 : c;
+    const uint32_t p3 = (tid4 & 1) ? d : r1_1;
+    const uint32_t r2_0 = __shfl_xor_sync(0xFFFFFFFFu, (tid4 & 2) ? p0 : p2, 2);
+    const uint32_t r2_1 = __shfl_xor_sync(0xFFFFFFFFu, (tid4 & 2) ? p1 : p3, 2);
+    o0 = (tid4 & 2) ? r2_0 : p0;
+    o1 = (tid4 & 2) ? r2_1 : p1;
+    o2 = (tid4 & 2) ? p2 : r2_0;
+    o3 = (tid4 & 2) ? p3 : r2_1;
+  };
+
+  for (int j = 0; j < blocks; ++j) {
+    if (j + kProjN16Stages - 1 < blocks) {
+      issue_w(j + kProjN16Stages - 1);
+      issue_x(j + kProjN16Stages - 1);
+    }
+    ovl_cp_async_commit();
+    ovl_cp_async_wait<kProjN16Stages - 1>();
+
+    const uint32_t s = slot(j);
+    const uint4 w0_raw = ovl_ld_shared_u4(s);
+    const uint4 w1_raw = ovl_ld_shared_u4(s + kOperand);
+    const uint4 x_raw = ovl_ld_shared_u4(s + 2u * kOperand);
+
+    uint32_t w0s0, w0s1, w0s2, w0s3;
+    uint32_t w1s0, w1s1, w1s2, w1s3;
+    uint32_t xs0, xs1, xs2, xs3;
+    transpose4(w0_raw, w0s0, w0s1, w0s2, w0s3);
+    transpose4(w1_raw, w1s0, w1s1, w1s2, w1s3);
+    transpose4(x_raw, xs0, xs1, xs2, xs3);
+
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(w0s0), "r"(w1s0), "r"(w0s1), "r"(w1s1), "r"(xs0), "r"(xs1));
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(w0s2), "r"(w1s2), "r"(w0s3), "r"(w1s3), "r"(xs2), "r"(xs3));
+  }
+  ovl_cp_async_wait<0>();
+
+  __shared__ float s_red[kWarps][8][17];
+  const int mr0 = tid4 * 2;
+  s_red[k_warp][mr0][gid] = d0;
+  s_red[k_warp][mr0 + 1][gid] = d1;
+  s_red[k_warp][mr0][gid + 8] = d2;
+  s_red[k_warp][mr0 + 1][gid + 8] = d3;
+  __syncthreads();
+
+  if (tid < 64) {
+    const int mr = tid >> 3;
+    const int c2 = (tid & 7) << 1;
+    if (m0 + mr < rows) {
+      float s0 = 0.0f;
+      float s1 = 0.0f;
+#pragma unroll
+      for (int kw = 0; kw < kWarps; ++kw) {
+        s0 += s_red[kw][mr][c2];
+        s1 += s_red[kw][mr][c2 + 1];
+      }
+      *reinterpret_cast<__nv_bfloat162*>(
+          out_ptr + static_cast<size_t>(m0 + mr) * static_cast<size_t>(cols) + n0 + c2) =
+          __floats2bfloat162_rn(s0, s1);
+    }
+  }
+  __syncthreads();
+  ATTN_OVL_PDL_RELEASE();
+}
+
 // ---------------------------------------------------------------------------
 // 2. Non-TMEM `compress_aux_sm100` (`op=1`, bit-exact with `compress_sm100`)
 // ---------------------------------------------------------------------------
@@ -2241,9 +2393,15 @@ __global__ void __launch_bounds__(kFtThreads, 1) select_topk_full_cluster_sm100(
 cudaError_t raise_projection_attributes() {
   static hlse_device::DeviceOnce once;
   return once.run_current([]() -> cudaError_t {
-    return cudaFuncSetAttribute(
+    cudaError_t status = cudaFuncSetAttribute(
         indexer_weights_proj_sm100, cudaFuncAttributeMaxDynamicSharedMemorySize,
         static_cast<int>(kProjSmemBytes));
+    if (status == cudaSuccess) {
+      status = cudaFuncSetAttribute(
+          indexer_weights_proj_n16_sm100, cudaFuncAttributeMaxDynamicSharedMemorySize,
+          static_cast<int>(kProjN16SmemBytes));
+    }
+    return status;
   });
 }
 
@@ -2324,11 +2482,23 @@ extern "C" int32_t hlse_launch(hlse_attn_overlap_call* call, void* raw_stream) {
                       static_cast<unsigned>((rows + 15) >> 4), 1);
       status = raise_projection_attributes();
       if (status == cudaSuccess) {
-        status = hlse_overlap::launch_pdl(
-            indexer_weights_proj_sm100, grid, kProjThreads, kProjSmemBytes, target_stream,
-            static_cast<const __nv_bfloat16*>(call->p0),
-            static_cast<const __nv_bfloat16*>(call->p1),
-            static_cast<__nv_bfloat16*>(call->out0), rows, cols, depth);
+        if ((cols & 15) == 0) {
+          const dim3 grid(static_cast<unsigned>(cols >> 4),
+                          static_cast<unsigned>((rows + 7) >> 3), 1);
+          status = hlse_overlap::launch_pdl(
+              indexer_weights_proj_n16_sm100, grid, kProjThreads, kProjN16SmemBytes, target_stream,
+              static_cast<const __nv_bfloat16*>(call->p0),
+              static_cast<const __nv_bfloat16*>(call->p1),
+              static_cast<__nv_bfloat16*>(call->out0), rows, cols, depth);
+        } else {
+          const dim3 grid(static_cast<unsigned>(cols >> 3),
+                          static_cast<unsigned>((rows + 15) >> 4), 1);
+          status = hlse_overlap::launch_pdl(
+              indexer_weights_proj_sm100, grid, kProjThreads, kProjSmemBytes, target_stream,
+              static_cast<const __nv_bfloat16*>(call->p0),
+              static_cast<const __nv_bfloat16*>(call->p1),
+              static_cast<__nv_bfloat16*>(call->out0), rows, cols, depth);
+        }
       }
     }
   } else if (call->op == 1) {
