@@ -15,12 +15,14 @@
 //! which the request's token budget bounds.
 
 mod control;
+mod dsml;
 mod json;
 mod xml;
 
 use crate::conversation::Tool;
 
 pub use control::ControlJsonToolParser;
+pub use dsml::DsmlToolParser;
 pub use json::JsonToolParser;
 pub use xml::XmlToolParser;
 
@@ -58,6 +60,7 @@ pub fn parser(format: ToolCallFormat, tools: &[Tool]) -> Result<Box<dyn ToolPars
     Ok(match format {
         ToolCallFormat::Json => Box::new(JsonToolParser::new()),
         ToolCallFormat::ControlJson => Box::new(ControlJsonToolParser::new()),
+        ToolCallFormat::Dsml => Box::new(DsmlToolParser::new()),
         ToolCallFormat::Xml => {
             Box::new(XmlToolParser::new(tools).map_err(|error| Error::Parser {
                 kind: "tool",

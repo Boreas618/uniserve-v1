@@ -20,13 +20,20 @@ use serde_json_fmt::{JsonFormat, JsonSyntaxError};
 use thiserror_ext::AsReport;
 
 /// Installs the Python compatibility of `env`: Python string and dict methods through
-/// `pycompat`, and the `json.dumps`-compatible `tojson` filter.
+/// `pycompat`, Hugging Face's `raise_exception` helper, and the `json.dumps`-compatible `tojson`
+/// filter.
 ///
 /// [`TemplateValue`]'s maps decline every method call, so `pycompat` responds dict methods such
 /// as `items` for them too.
 pub(super) fn install(env: &mut Environment<'_>) {
     env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+    env.add_function("raise_exception", raise_exception);
     env.add_filter("tojson", hf_tojson_filter);
+}
+
+/// Raises a template error with `message`, matching Hugging Face `transformers`' Jinja helper.
+fn raise_exception(message: String) -> std::result::Result<Value, MinijinjaError> {
+    Err(MinijinjaError::new(ErrorKind::InvalidOperation, message))
 }
 
 /// A wrapper around `Value` that can be constructed with `to_template_value` and used
@@ -348,6 +355,16 @@ mod tests {
         // Guards against enabling serde_json's `arbitrary_precision` feature:
         // with it, templates would print serde's private tagged number form.
         assert_eq!(rendered, r#"{"x": 2, "y": 1.0}"#);
+    }
+
+    #[test]
+    fn raise_exception_reports_template_error_message() {
+        let mut env = Environment::new();
+        super::install(&mut env);
+        let err = env
+            .render_str("{{ raise_exception('Invalid thinking_mode') }}", json!({}))
+            .unwrap_err();
+        assert!(err.to_string().contains("Invalid thinking_mode"), "{err}");
     }
 
     #[test]

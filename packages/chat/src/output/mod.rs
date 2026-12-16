@@ -255,6 +255,17 @@ pub enum ToolCallFormat {
     /// <ctrl3>{"name":NAME,"arguments":{ARG:VALUE}}<ctrl4>
     /// ```
     ControlJson,
+    /// DeepSeek DSML markup between `<｜DSML｜ calls>` and `</｜DSML｜ calls>`, where each
+    /// parameter carries an explicit `string="true|false"` type attribute:
+    ///
+    /// ```text
+    /// <｜DSML｜ calls>
+    /// <｜DSML｜ invoke name="NAME">
+    /// <｜DSML｜ parameter name="ARG" string="true|false">VALUE</｜DSML｜ parameter>
+    /// </｜DSML｜ invoke>
+    /// </｜DSML｜ calls>
+    /// ```
+    Dsml,
 }
 
 impl ToolCallFormat {
@@ -264,6 +275,7 @@ impl ToolCallFormat {
             Self::Json => "json",
             Self::Xml => "xml",
             Self::ControlJson => "control_json",
+            Self::Dsml => "dsml",
         }
     }
 
@@ -278,6 +290,7 @@ impl ToolCallFormat {
             Self::Json => ("<tool_call>\n", "\n</tool_call>"),
             Self::Xml => ("<tool_call>", "</tool_call>"),
             Self::ControlJson => ("<ctrl3>", "<ctrl4>"),
+            Self::Dsml => ("<｜DSML｜ calls>", "</｜DSML｜ calls>"),
         }
     }
 }
