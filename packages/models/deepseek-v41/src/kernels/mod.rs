@@ -648,7 +648,7 @@ mod tests {
             assert!(shared::SHARED_DOWN_OVERLAP_MAX_TOKENS == 320);
             assert!(shared::SHARED_DOWN_OVERLAP_MAX_TOKENS == 5 * SHARED_OVERLAP_TCGEN05_BM);
             assert!(moe::SHARED_UP_DSMEM_MAX_ROWS == 320);
-            assert!(BLOCK_LINEAR_MAX_ROWS == 320);
+            assert!(BLOCK_LINEAR_MAX_ROWS == 512);
         }
         let router_overlap = include_str!("../../kernels/router_overlap_sm100.cu");
         assert_eq!(
@@ -809,7 +809,23 @@ mod tests {
             assert_eq!(linear::select_sm100_c4_bm(rows, 1792, 5120, 148), None);
         }
         assert_eq!(linear::select_sm100_c4_bm(256, 1792, 5120, 148), Some(128));
-        assert_eq!(linear::select_sm100_c4_bm(321, 1152, 5120, 148), None);
+        assert_eq!(linear::select_sm100_c4_bm(513, 1152, 5120, 148), None);
+
+        // Grouped `wo_a` (`groups=8, columns=1024, depth=4096`) fills the 2-CTA/SM wave budget
+        // (`2 * sms = 296`) with `splits=2` across high-concurrency `K=5` decode (`rows=192..384`),
+        // and falls back to `splits=1` once `base_tiles >= 2 * sms`.
+        assert_eq!(
+            linear::select_block_linear_quant_schedule(8, 192, 1024, 4096, 148),
+            (128, 2, 2048, 256)
+        );
+        assert_eq!(
+            linear::select_block_linear_quant_schedule(8, 288, 1024, 4096, 148),
+            (128, 2, 2048, 296)
+        );
+        assert_eq!(
+            linear::select_block_linear_quant_schedule(8, 640, 1024, 4096, 148),
+            (128, 1, 4096, 296)
+        );
 
         // Triton and BF16 fallback schedules derive split-K dynamically from `sms`.
         let (_, _, _, _, _, triton_splits_small) =

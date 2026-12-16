@@ -188,7 +188,7 @@ __device__ __forceinline__ void store_swizzled_scale(
   const int k_sf_tiles = (k_sf + 3) >> 2;
   const int k_sf_pad = k_sf_tiles << 2;
   out_scales_ptr[bl_sf_swizzle_idx(r, c, k_sf_tiles)] = ec;
-  if (c == k_sf - 1) {
+  if (c == k_sf - 1 && k_sf < k_sf_pad) {
 #pragma unroll 1
     for (int pc = k_sf; pc < k_sf_pad; ++pc) {
       out_scales_ptr[bl_sf_swizzle_idx(r, pc, k_sf_tiles)] = 127u;
@@ -199,7 +199,7 @@ __device__ __forceinline__ void store_swizzled_scale(
 #pragma unroll 1
     for (int pr = rows + r; pr < m_pad; pr += rows) {
       out_scales_ptr[bl_sf_swizzle_idx(pr, c, k_sf_tiles)] = 127u;
-      if (c == k_sf - 1) {
+      if (c == k_sf - 1 && k_sf < k_sf_pad) {
 #pragma unroll 1
         for (int pc = k_sf; pc < k_sf_pad; ++pc) {
           out_scales_ptr[bl_sf_swizzle_idx(pr, pc, k_sf_tiles)] = 127u;
@@ -1107,6 +1107,33 @@ __device__ __forceinline__ void block_linear_tcgen05_body(
         store_mxfp8_chunk<16, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES, PUBLISH_MC>(
             v, m_lim, out_ptr, part_ptr, out_codes_ptr, out_scales_ptr, sp, rows, m0, out_pitch,
             n_global, lane, mc_lane_base);
+      } else if constexpr (QUANT_OUT) {
+        // Load 4 rows at a time (`x4.b32`) so `store_quant_row` is instantiated only 4x instead of
+        // 64x (avoiding 224 KiB SASS / L0+L1 I-cache thrashing on single-pass `wo_a` at `BM >= 32`
+        // while keeping `v[0..3]` in registers with zero local-memory spills).
+#pragma unroll 1
+        for (int mc = 0; mc < m_lim; mc += 4) {
+          float v[4];
+          asm volatile(
+              "tcgen05.ld.sync.aligned.32x32b.x4.b32 {%0,%1,%2,%3}, [%4];\n"
+              "tcgen05.wait::ld.sync.aligned;\n"
+              : "=f"(v[0]), "=f"(v[1]), "=f"(v[2]), "=f"(v[3])
+              : "r"(td + static_cast<uint32_t>(mc)));
+          store_quant_row<SWIZZLE_SCALES>(
+              v[0], out_codes_ptr, out_scales_ptr, rows, m0 + mc + 0, out_pitch, n_global, lane);
+          if (mc + 1 < m_lim) {
+            store_quant_row<SWIZZLE_SCALES>(
+                v[1], out_codes_ptr, out_scales_ptr, rows, m0 + mc + 1, out_pitch, n_global, lane);
+          }
+          if (mc + 2 < m_lim) {
+            store_quant_row<SWIZZLE_SCALES>(
+                v[2], out_codes_ptr, out_scales_ptr, rows, m0 + mc + 2, out_pitch, n_global, lane);
+          }
+          if (mc + 3 < m_lim) {
+            store_quant_row<SWIZZLE_SCALES>(
+                v[3], out_codes_ptr, out_scales_ptr, rows, m0 + mc + 3, out_pitch, n_global, lane);
+          }
+        }
       } else {
 #pragma unroll 1
         for (int mc = 0; mc < BM; mc += 32) {

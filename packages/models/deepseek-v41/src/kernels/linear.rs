@@ -206,10 +206,12 @@ fn validate_sm100_scale_pitch(
     Ok((a_scale_swizzled, s_pitch))
 }
 
-/// Maximum rows routed through native full-PDL `BlockLinear` (`op=0/4/7`) for shallow and
-/// wide-deep dense MXFP8 projections on Blackwell (`sm_100+`): covers 4-token speculative verify
-/// batches up to c80 (`320` tokens) without falling back to cuBLASLt `Mxfp8Gemm`.
-pub(crate) const BLOCK_LINEAR_MAX_ROWS: usize = 320;
+/// Maximum rows routed through native full-PDL `BlockLinear` (`op=0/4/7`) and `BlockLinearQuant`
+/// (`op=1/2`) for dense/grouped MXFP8 projections on Blackwell (`sm_100+`): covers `K=5` (6-token)
+/// speculative verify batches up to 80 requests/rank (`480` rows) and 512-token prefill buckets
+/// without falling back to non-PDL cuBLASLt `Mxfp8Gemm` (or 8-launch grouped `Mxfp8Gemm` + quantize
+/// on `wo_a`).
+pub(crate) const BLOCK_LINEAR_MAX_ROWS: usize = 512;
 
 /// Chooses the `cluster=(1,1,4)` DSMEM split-K=4 tile height (`op=7`), capped at `<= 28` clusters
 /// so 1-CTA/SM clusters never spill into a 2nd GPC wave or starve concurrent overlap work.
@@ -671,7 +673,7 @@ fn launch_block_linear_quant_sm100(
     compute::launch(&module, Grid::linear(1), &mut args)
 }
 
-fn select_block_linear_quant_schedule(
+pub(super) fn select_block_linear_quant_schedule(
     groups: usize,
     rows: usize,
     columns: usize,
@@ -690,19 +692,20 @@ fn select_block_linear_quant_schedule(
         128usize
     };
     let base_tiles = groups * (columns / 128) * rows.div_ceil(bm);
-    // Cap `max_sp` at 8: `splits=8` beats `splits=16` by `-2.02 us` at `rows=64` (`BS=16`) and
-    // halves FP32 partial traffic at `rows <= 64`. At `bm = 128` (`rows > 80`, BS=32/64 and
-    // prefill), target `1` wave (`sms` CTAs) while halving weight TMA and removing Wave 2.
+    // Cap `max_sp` at 8 (`splits=8` beats `splits=16` at small batch and halves FP32 partials).
+    // Target the kernel's 2-CTA/SM wave budget (`__launch_bounds__(224, (BM >= 64) ? 2 : 3)`) so
+    // grouped `wo_a` (`groups=8, K=4096, N=1024`) uses `splits=2` across high-concurrency `K=5`
+    // decode (`rows=192..384`) instead of stalling in a single-pass `splits=1` K=32 epilogue.
     let max_sp = (depth / 256).clamp(1, 8);
-    let target_ctas = if bm >= 128 { sms } else { 2 * sms };
+    let target_ctas = 2 * sms;
     let raw_sp = target_ctas / base_tiles.max(1);
-    let splits_req = if base_tiles >= sms {
+    let splits_req = if base_tiles >= 2 * sms {
         1usize
     } else if raw_sp >= 8 && max_sp >= 8 {
         8usize
     } else if raw_sp >= 4 && max_sp >= 4 {
         4usize
-    } else if raw_sp >= 2 && max_sp >= 2 {
+    } else if (raw_sp >= 2 || base_tiles > sms) && max_sp >= 2 {
         2usize
     } else {
         1usize
@@ -712,13 +715,7 @@ fn select_block_linear_quant_schedule(
         _ => depth.div_ceil(splits_req).div_ceil(128) * 128,
     };
     let splits = depth.div_ceil(chunk_k);
-    let max_ctas = if bm >= 128 {
-        sms
-    } else if bm >= 64 {
-        2 * sms
-    } else {
-        3 * sms
-    };
+    let max_ctas = if bm >= 64 { 2 * sms } else { 3 * sms };
     let grid_blocks = (base_tiles * splits).clamp(1, max_ctas);
     (bm, splits, chunk_k, grid_blocks)
 }
