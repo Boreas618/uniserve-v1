@@ -241,6 +241,40 @@ impl BlockScaled {
         self.uses_deepgemm(rows)
     }
 
+    /// Whether [`Self::forward_quantized_to_mxfp8`] for `(rows, groups, mn_major_u32)` dispatches
+    /// to 2SM `DeepGemmBatchedQuant` (`op=2`, emitting MN-major U32 `out_scales` consumed
+    /// zero-repack by downstream `DeepGemmLinear` `wo_b`).
+    pub fn uses_deepgemm_batched_quant(
+        &self,
+        rows: usize,
+        groups: usize,
+        mn_major_u32: bool,
+    ) -> Result<bool> {
+        // Smallest Blackwell 2SM `DeepGemmBatchedQuant` MMA M-tile (`BLOCK_M = 64`).
+        const DEEPGEMM_BATCHED_MIN_BM: usize = 64;
+        let Some(scale) = &self.scale else {
+            return Ok(false);
+        };
+        if self.reduces || groups != 8 || rows == 0 || !supports_tcgen05_sm10x().unwrap_or(false) {
+            return Ok(false);
+        }
+        let columns = self.features() / groups;
+        let depth = self.weight.width();
+        let shape_ok = columns.is_multiple_of(256)
+            && depth.is_multiple_of(128)
+            && scale.len() == groups * (columns / 32);
+        if !shape_ok {
+            return Ok(false);
+        }
+        // Above `BLOCK_LINEAR_MAX_ROWS`, always use 2SM `DeepGemmBatchedQuant` (prefill).
+        // Within decode/verify (`rows <= BLOCK_LINEAR_MAX_ROWS`), route to 2SM
+        // `DeepGemmBatchedQuant` once `rows > DEEPGEMM_BATCHED_MIN_BM` and downstream `wo_b`
+        // consumes MN-major U32 scales, avoiding 1SM `BlockLinearQuant`'s split-K FP32 partials
+        // and second launch.
+        Ok(rows > crate::kernels::BLOCK_LINEAR_MAX_ROWS
+            || (mn_major_u32 && rows > DEEPGEMM_BATCHED_MIN_BM))
+    }
+
     /// Local E4M3 `codes · weightᵀ` over `groups` groups fused with per-32 MXFP8 quantization
     /// of the BF16-rounded output (`wo_a -> wo_b`), eliminating the intermediate BF16 tensor
     /// and standalone `quantize` launch. When `mn_major_u32` is true, emits DeepGEMM MN-major
@@ -260,8 +294,37 @@ impl BlockScaled {
         let rows = codes.len();
         let depth = codes.width() / groups.max(1);
         let columns = self.features() / groups.max(1);
-        // Above `BLOCK_LINEAR_MAX_ROWS`, arithmetic intensity favors 2SM cuBLASLt `Mxfp8Gemm`
-        // followed by streaming `quantize_swizzled` over 1SM `BlockLinearQuant`.
+        // Prefer 2SM `DeepGemmBatchedQuant` (`wo_a`, zero FP32 split-K partials, emitting MN-major
+        // U32 `out_scales` consumed zero-repack by downstream `DeepGemmLinear` `wo_b`) whenever
+        // `uses_deepgemm_batched_quant` holds.
+        if self.uses_deepgemm_batched_quant(rows, groups, mn_major_u32)? {
+            let mut out_codes = Tensor::temporary(&[rows, self.features()], DType::Fp8);
+            let mut out_scales = Tensor::temporary(
+                &[self.features() / 128, rows.next_multiple_of(128)],
+                DType::U32,
+            );
+            let b_scale = match self.dg_scale.as_deref() {
+                Some(packed)
+                    if packed.dtype() == DType::U32
+                        && packed.len() == groups * (depth / 128)
+                        && packed.width() == columns =>
+                {
+                    packed
+                }
+                _ => scale,
+            };
+            call::<DeepGemmBatchedQuant>(DeepGemmBatchedQuantArgs {
+                codes,
+                a_scale,
+                weight: &self.weight,
+                scale: b_scale,
+                groups,
+                out_codes: &mut out_codes,
+                out_scales: &mut out_scales,
+            })?;
+            return Ok((out_codes, out_scales));
+        }
+        // Otherwise use 1SM `BlockLinearQuant` up to `BLOCK_LINEAR_MAX_ROWS`.
         let max_fused_rows = if supports_tcgen05_sm10x().unwrap_or(false) {
             crate::kernels::BLOCK_LINEAR_MAX_ROWS
         } else {
@@ -301,43 +364,6 @@ impl BlockScaled {
                 a_scale,
                 weight: &self.weight,
                 scale,
-                groups,
-                out_codes: &mut out_codes,
-                out_scales: &mut out_scales,
-            })?;
-            return Ok((out_codes, out_scales));
-        }
-        // Above `BLOCK_LINEAR_MAX_ROWS` (prefill), replace 8 separate cuBLASLt `Mxfp8Gemm` calls
-        // plus `quantize_swizzled` with one 2SM `DeepGemmBatchedQuant` (`wo_a`), emitting MN-major
-        // U32 `out_scales` consumed zero-repack by downstream `DeepGemmLinear` (`wo_b`).
-        if !self.reduces
-            && rows > max_fused_rows
-            && groups == 8
-            && columns.is_multiple_of(256)
-            && depth.is_multiple_of(128)
-            && scale.len() == groups * (columns / 32)
-            && supports_tcgen05_sm10x().unwrap_or(false)
-        {
-            let mut out_codes = Tensor::temporary(&[rows, self.features()], DType::Fp8);
-            let mut out_scales = Tensor::temporary(
-                &[self.features() / 128, rows.next_multiple_of(128)],
-                DType::U32,
-            );
-            let b_scale = match self.dg_scale.as_deref() {
-                Some(packed)
-                    if packed.dtype() == DType::U32
-                        && packed.len() == groups * (depth / 128)
-                        && packed.width() == columns =>
-                {
-                    packed
-                }
-                _ => scale,
-            };
-            call::<DeepGemmBatchedQuant>(DeepGemmBatchedQuantArgs {
-                codes,
-                a_scale,
-                weight: &self.weight,
-                scale: b_scale,
                 groups,
                 out_codes: &mut out_codes,
                 out_scales: &mut out_scales,
