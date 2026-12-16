@@ -71,6 +71,7 @@ macro_rules! operator {
 
 pub mod attention;
 pub mod attn_overlap;
+pub mod deepgemm_linear;
 pub mod dspark;
 pub mod engram;
 pub mod hyper;
@@ -85,6 +86,7 @@ pub mod shared;
 
 pub use attention::*;
 pub use attn_overlap::*;
+pub use deepgemm_linear::*;
 pub use dspark::*;
 pub use engram::*;
 pub use hyper::*;
@@ -464,6 +466,7 @@ pub(super) fn request_lanes(offsets: &Tensor) -> Constant {
 /// Registers each operator's kernel, which the model calls with the interface's `call`.
 pub fn register() {
     linear::register();
+    deepgemm_linear::register();
     moe::register();
     hyper::register();
     rope::register();

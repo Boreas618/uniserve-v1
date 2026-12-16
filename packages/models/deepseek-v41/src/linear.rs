@@ -14,8 +14,11 @@ use layers::prelude::*;
 
 use crate::kernels::{
     BlockLinear, BlockLinearArgs, BlockLinearPublish, BlockLinearPublishArgs, BlockLinearQuant,
-    BlockLinearQuantArgs, DsparkReduceArgmax, DsparkReduceArgmaxArgs, LocalArgmax, LocalArgmaxArgs,
-    Quantize, QuantizeArgs, capability_at_least, lamport_publish_fits, supports_tcgen05_sm10x,
+    BlockLinearQuantArgs, DEEPGEMM_MIN_FEATURES, DeepGemmBatchedQuant, DeepGemmBatchedQuantArgs,
+    DeepGemmLinear, DeepGemmLinearArgs, DeepGemmPackWeightScales, DeepGemmPackWeightScalesArgs,
+    DsparkReduceArgmax, DsparkReduceArgmaxArgs, LocalArgmax, LocalArgmaxArgs, Quantize,
+    QuantizeArgs, capability_at_least, deepgemm_linear_eligible, device_sms, lamport_publish_fits,
+    supports_tcgen05_sm10x,
 };
 
 /// Quantizes `x` `[rows, width]` BF16 to E4M3 codes `[rows, width]` and E8M0 exponent scales
@@ -70,6 +73,9 @@ pub struct BlockScaled {
     /// 32)]` E8M0), arranged once as the weight loads: the single-group products of more rows than
     /// `BlockLinear` serves read it. `None` for a map read by its caller (`from_parts`).
     product_scale: Option<Tensor>,
+    /// Pre-packed DeepGEMM MN-major `[in / 128, out]` U32 weight scales for 2SM `cta_group::2`
+    /// dense MXFP8 projections (`wq_b`, `wo_b`, `engram.wkv`, `dspark.main_proj`, `indexer.wq_b`).
+    dg_scale: Option<Box<Tensor>>,
     /// Whether the output is this rank's partial sum, which the group adds.
     reduces: bool,
 }
@@ -84,22 +90,41 @@ impl BlockScaled {
     ) -> Result<Self> {
         let weight = weights.at("weight").tensor(&[output, input], parallel)?;
         let scales = weights.with_dtype(DType::E8m0).at("scale");
-        let (scale, product_scale) = match weight.dtype() {
+        let (scale, product_scale, dg_scale) = match weight.dtype() {
             DType::Fp8 => {
                 let scale = scales.tensor(&[output / 32, input / 32], parallel)?;
                 let arranged = scales
                     .layout(Mxfp8Gemm::WEIGHT_SCALES)
                     .tensor(&[output / 32, input / 32], parallel)?;
                 let elements = arranged.shape().iter().product();
-                (Some(scale), Some(arranged.reshape(&[elements])?))
+                let shard_out = weight.len();
+                let shard_in = weight.width();
+                let dg_scale = if shard_out >= DEEPGEMM_MIN_FEATURES
+                    && shard_out.is_multiple_of(256)
+                    && shard_in.is_multiple_of(128)
+                    && scale.len() == shard_out / 32
+                    && scale.width() == shard_in / 32
+                    && supports_tcgen05_sm10x().unwrap_or(false)
+                {
+                    let mut packed = Tensor::new(&[shard_in / 128, shard_out], DType::U32);
+                    call::<DeepGemmPackWeightScales>(DeepGemmPackWeightScalesArgs {
+                        scale: &scale,
+                        out: &mut packed,
+                    })?;
+                    Some(Box::new(packed))
+                } else {
+                    None
+                };
+                (Some(scale), Some(arranged.reshape(&[elements])?), dg_scale)
             }
-            _ => (None, None),
+            _ => (None, None, None),
         };
 
         Ok(Self {
             weight,
             scale,
             product_scale,
+            dg_scale,
             reduces: matches!(parallel, Parallel::Row(split) if split.parts > 1),
         })
     }
@@ -116,10 +141,30 @@ impl BlockScaled {
         scale: Option<Tensor>,
         product_scale: Option<Tensor>,
     ) -> Result<Self> {
+        let dg_scale = if weight.dtype() == DType::Fp8
+            && let Some(ref sc) = scale
+            && weight.len() >= DEEPGEMM_MIN_FEATURES
+            && weight.len().is_multiple_of(256)
+            && weight.width().is_multiple_of(128)
+            && sc.dtype() == DType::E8m0
+            && sc.len() == weight.len() / 32
+            && sc.width() == weight.width() / 32
+            && supports_tcgen05_sm10x().unwrap_or(false)
+        {
+            let mut packed = Tensor::new(&[weight.width() / 128, weight.len()], DType::U32);
+            call::<DeepGemmPackWeightScales>(DeepGemmPackWeightScalesArgs {
+                scale: sc,
+                out: &mut packed,
+            })?;
+            Some(Box::new(packed))
+        } else {
+            None
+        };
         Ok(Self {
             weight,
             scale,
             product_scale,
+            dg_scale,
             reduces: false,
         })
     }
@@ -192,6 +237,33 @@ impl BlockScaled {
                 Tensor::temporary(&[rows, self.features() / 32], DType::E8m0)
             };
             call::<BlockLinearQuant>(BlockLinearQuantArgs {
+                codes,
+                a_scale,
+                weight: &self.weight,
+                scale,
+                groups,
+                out_codes: &mut out_codes,
+                out_scales: &mut out_scales,
+            })?;
+            return Ok((out_codes, out_scales));
+        }
+        // Above `BLOCK_LINEAR_MAX_ROWS` (prefill), replace 8 separate cuBLASLt `Mxfp8Gemm` calls
+        // plus `quantize_swizzled` with one 2SM `DeepGemmBatchedQuant` (`wo_a`), emitting MN-major
+        // U32 `out_scales` consumed zero-repack by downstream `DeepGemmLinear` (`wo_b`).
+        if !self.reduces
+            && rows > max_fused_rows
+            && groups == 8
+            && columns.is_multiple_of(256)
+            && depth.is_multiple_of(128)
+            && scale.len() == groups * (columns / 32)
+            && supports_tcgen05_sm10x().unwrap_or(false)
+        {
+            let mut out_codes = Tensor::temporary(&[rows, self.features()], DType::Fp8);
+            let mut out_scales = Tensor::temporary(
+                &[self.features() / 128, rows.next_multiple_of(128)],
+                DType::U32,
+            );
+            call::<DeepGemmBatchedQuant>(DeepGemmBatchedQuantArgs {
                 codes,
                 a_scale,
                 weight: &self.weight,
@@ -374,6 +446,28 @@ impl BlockScaled {
         let rows = codes.len();
         let mut out = Tensor::temporary(&[rows, self.features()], dtype);
         let depth = codes.width() / groups.max(1);
+        // On Blackwell sm_100a, route single-group BF16 dense MXFP8 projections whose natural
+        // 2SM (`cta_group::2`) tile grid saturates >=75% of SMs without Split-K (`wq_b`,
+        // `engram.wkv`, and `wo_b`/`main_proj` at `rows >= 129`) to DeepGEMM `1d1d`, cutting
+        // weight HBM re-reads 2-4x over 1SM `BlockLinear` and replacing non-PDL cuBLASLt
+        // `Mxfp8Gemm` at prefill/high-concurrency tiers.
+        if groups == 1
+            && dtype == DType::Bf16
+            && let Some(dg_scale) = &self.dg_scale
+            && codes.dtype() == DType::Fp8
+            && matches!(a_scale.dtype(), DType::E8m0 | DType::U32)
+            && supports_tcgen05_sm10x().unwrap_or(false)
+            && deepgemm_linear_eligible(rows, self.features(), depth, device_sms()?)
+        {
+            call::<DeepGemmLinear>(DeepGemmLinearArgs {
+                codes,
+                a_scale,
+                weight: &self.weight,
+                b_scale: dg_scale.as_ref(),
+                out: &mut out,
+            })?;
+            return Ok(out);
+        }
         // On Blackwell sm_100+, route dense 128-aligned BF16 MXFP8 projections through native
         // full-PDL `BlockLinear` (consuming 1D 128x4 pre-swizzled `a_scale` natively with zero
         // transpose) up to `rows <= BLOCK_LINEAR_MAX_ROWS` (`320`, covering BS=1..80 4-token
