@@ -509,13 +509,13 @@ impl MtpChain {
         );
 
         // A forward reads no commit flags, and argmax drafting reads no sampling parameters or
-        // draws: substitute bound dummy operands when the kernel's guard skips reading them.
+        // draws: substitute already-bound F32 inputs (`draws`, or `self.rates` when unbound) so
+        // every `Arg::Read` operand is backed by an initialized tensor.
         let is_verify = commit.is_some();
         let commit_arg = commit.unwrap_or(following);
         let param_cols = if sampled { sampling.width() } else { 0 };
-        let dummy_f32 = Tensor::temporary(&[1], DType::F32);
-        let parameters_arg = if param_cols > 0 { sampling } else { &dummy_f32 };
-        let draws_arg = if sampled { draws } else { &dummy_f32 };
+        let draws_arg = if draws.is_bound() { draws } else { &self.rates };
+        let parameters_arg = if param_cols > 0 { sampling } else { draws_arg };
         let prep_module = compute::module(
             MTP_STEP_CUDA,
             &[("KERNEL", Value::Text("hlse_mtp_prepare"))],
@@ -559,7 +559,7 @@ impl MtpChain {
                 Arg::from(usize::from(sampled)),
             ],
         )?;
-        drop((lengths, queries, tables, writable, dummy_f32));
+        drop((lengths, queries, tables, writable));
 
         // 2. The entry pass over every token of the step, at the target's rotation.
         let unbound = Tensor::unbound();
