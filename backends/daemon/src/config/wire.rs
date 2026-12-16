@@ -235,7 +235,7 @@ config_wire! {
     LoadConfig => "load_config": checkpoint.load,
     KvCacheConfig => "kv_cache_config": engine.kv_cache,
     SchedulerConfig => "scheduler_config": engine.scheduler,
-    SpeculativeConfig => "speculative_config": engine.speculative,
+    SpeculativeConfig => "speculative_config": engine.speculative [skip_if = Option::is_none],
     MigrationConfig => "migration_config": service.migration,
     UpdateConfig => "update_config": service.update,
     DeviceConfig => "device_config": placement.device,

@@ -100,7 +100,7 @@ pub(crate) struct Options {
     pub(crate) stated: proto::config::GraphOptions,
     pub(crate) runners: GraphOptions,
     /// Whether the options shape the runners otherwise than the serving ones: other buckets
-    /// (`cuda_graph`), candidates (`max_logprobs`), drafts (`num_draft_tokens`) or acceptance
+    /// (`cuda_graph`), candidates (`max_logprobs`), drafts (`num_speculative_tokens`) or acceptance
     /// rule (`rejection_sample_method`, `synthetic_acceptance_length`), which the model reads
     /// when it opens. Options that differ only in their modules keep every runner's shape while
     /// the generation's model computes in it ([`kernels`]).
@@ -1456,7 +1456,8 @@ fn regions(
     (shapes, models): (&Shapes, Vec<Option<crate::runner::model::Model>>),
 ) -> Result<Vec<Option<Arc<Reshape>>>> {
     let same_mods = same_modules(&options.stated, &options.serving).unwrap_or(false);
-    let speculative_changed = options.stated.num_draft_tokens != options.serving.num_draft_tokens
+    let speculative_changed = options.stated.num_speculative_tokens
+        != options.serving.num_speculative_tokens
         || options.stated.rejection_sample_method != options.serving.rejection_sample_method
         || options.stated.draft_sample_method != options.serving.draft_sample_method
         || options.stated.synthetic_acceptance_length

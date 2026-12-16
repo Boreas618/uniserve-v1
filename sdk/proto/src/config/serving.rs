@@ -484,15 +484,20 @@ pub const DEFAULT_BOUNDARY_INTERVAL: NonZeroU32 = nonzero(64);
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
 #[serde(default, deny_unknown_fields)]
 pub struct SpeculativeConfig {
-    /// The most draft tokens one verification carries per request; zero
-    /// does not speculate. A change is a kernel generation, whose graphs the
-    /// serving engines capture in the background: the verification buckets
-    /// hold the drafts, the generation loads or releases the drafter's
-    /// weights beside the serving ones, and a model that keeps a recurrent
-    /// state lays it out for the drafts beside the serving one. The draft
-    /// cache is laid out whatever the drafts.
+    /// The most draft tokens one verification carries per request (vLLM's
+    /// `speculative_config.num_speculative_tokens`); zero does not speculate.
+    ///
+    /// When omitted (`None`) inside an explicitly stated `[speculative_config]` table, the leader
+    /// resolves it from the checkpoint's native draft block size (`drafter/config.json`
+    /// `block_size` or `model/config.json` `dspark_block_size`). When `[speculative_config]` is
+    /// omitted altogether, no speculation runs (`0`). A change is a kernel generation, whose
+    /// graphs the serving engines capture in the background: the verification buckets hold the
+    /// drafts, the generation loads or releases the drafter's weights beside the serving ones,
+    /// and a model that keeps a recurrent state lays it out for the drafts beside the serving
+    /// one. The draft cache is laid out whatever the drafts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[reload(generation)]
-    pub num_draft_tokens: u32,
+    pub num_speculative_tokens: Option<u32>,
     /// How a verification decides which drafts stand (vLLM's
     /// `rejection_sample_method`). The model reads the rule when it opens
     /// (its acceptance rates, [`SpeculativeConfig::synthetic_conditional_rates`]),
@@ -508,7 +513,7 @@ pub struct SpeculativeConfig {
     #[reload(generation)]
     pub draft_sample_method: Drafting,
     /// The mean tokens a verification commits under synthetic rejection
-    /// sampling, in `[1, num_draft_tokens + 1]` (vLLM's
+    /// sampling, in `[1, num_speculative_tokens + 1]` (vLLM's
     /// `synthetic_acceptance_length`): resolved to vLLM's minimum-variance
     /// per-offset acceptance rates ([`SpeculativeConfig::synthetic_conditional_rates`]).
     /// Stated exactly when `rejection_sample_method` is `"synthetic"`. Read
@@ -539,10 +544,19 @@ pub struct SpeculativeConfig {
 pub use hlse::progress::Drafting;
 
 impl SpeculativeConfig {
+    /// Effective speculative draft token count (`0` when unset or disabled).
+    pub fn num_speculative_tokens(&self) -> u32 {
+        self.num_speculative_tokens.unwrap_or(0)
+    }
+
     /// Checks the options against each other: the drafter's checkpoint is stated once, as a
     /// repository or a directory; and, as vLLM 0.34.0's `SpeculativeConfig` checks the rejection
     /// sampling options against the drafts, the synthetic method states its acceptance length,
-    /// in `[1, num_draft_tokens + 1]`, and the standard method states none.
+    /// in `[1, num_speculative_tokens + 1]`, and the standard method states none.
+    ///
+    /// When `num_speculative_tokens` is still `None` (pending leader resolution from the
+    /// checkpoint's native block size), the lower bound `>= 1` and finiteness are enforced; the
+    /// leader calls `check()` again once `num_speculative_tokens` is resolved.
     ///
     /// # Errors
     ///
@@ -557,7 +571,6 @@ impl SpeculativeConfig {
             );
         }
 
-        let drafts = self.num_draft_tokens;
         match (
             self.rejection_sample_method,
             self.synthetic_acceptance_length,
@@ -567,18 +580,30 @@ impl SpeculativeConfig {
                  `speculative_config.synthetic_acceptance_length`"
                     .to_owned(),
             ),
-            (Rule::Synthetic, Some(length)) => {
-                // A NaN length fails both comparisons and is refused with the range.
-                let ceiling = f64::from(drafts) + 1.0;
-                if (1.0..=ceiling).contains(&f64::from(length)) {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "`speculative_config.synthetic_acceptance_length` must be in \
-                         [1, {ceiling}] (`num_draft_tokens + 1`), got {length}"
-                    ))
+            (Rule::Synthetic, Some(length)) => match self.num_speculative_tokens {
+                Some(drafts) => {
+                    // A NaN length fails both comparisons and is refused with the range.
+                    let ceiling = f64::from(drafts) + 1.0;
+                    if (1.0..=ceiling).contains(&f64::from(length)) {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "`speculative_config.synthetic_acceptance_length` must be in \
+                             [1, {ceiling}] (`num_speculative_tokens + 1`), got {length}"
+                        ))
+                    }
                 }
-            }
+                None => {
+                    if length.is_finite() && f64::from(length) >= 1.0 {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "`speculative_config.synthetic_acceptance_length` must be finite and \
+                             >= 1, got {length}"
+                        ))
+                    }
+                }
+            },
             (Rule::Standard | Rule::Block, Some(_)) => Err(
                 "`speculative_config.synthetic_acceptance_length` is only valid with \
                  `speculative_config.rejection_sample_method = \"synthetic\"`"
@@ -613,7 +638,7 @@ impl SpeculativeConfig {
         self.model_dir = Some(directory);
     }
 
-    /// The conditional acceptance rate of each draft offset, `num_draft_tokens` of them, under
+    /// The conditional acceptance rate of each draft offset, `num_speculative_tokens` of them, under
     /// synthetic rejection sampling; empty under the standard method.
     ///
     /// The length resolves to vLLM's minimum-variance unconditional rates
@@ -632,7 +657,7 @@ impl SpeculativeConfig {
         };
 
         // The unconditional rates, in f64 as vLLM's Python floats, of the drafts to stand.
-        let drafts = self.num_draft_tokens as usize;
+        let drafts = self.num_speculative_tokens() as usize;
         let standing = f64::from(length) - 1.0;
         let whole = standing.floor().max(0.0) as usize;
         let unconditional: Vec<f64> = (0..drafts)
@@ -922,7 +947,7 @@ mod tests {
     /// A speculating configuration of `drafts` drafts under `method`, stating `length`.
     fn speculative(drafts: u32, method: Rule, length: Option<f32>) -> SpeculativeConfig {
         SpeculativeConfig {
-            num_draft_tokens: drafts,
+            num_speculative_tokens: Some(drafts),
             rejection_sample_method: method,
             synthetic_acceptance_length: length,
             ..SpeculativeConfig::default()
@@ -989,12 +1014,14 @@ mod tests {
     fn sampled_drafts_under_block_verification_are_a_generation_s_options() {
         let speculative: SpeculativeConfig = toml::from_str(
             r#"
-            num_draft_tokens = 8
+            num_speculative_tokens = 8
             draft_sample_method = "probabilistic"
             rejection_sample_method = "block"
             "#,
         )
         .unwrap();
+        assert_eq!(speculative.num_speculative_tokens, Some(8));
+        assert_eq!(speculative.num_speculative_tokens(), 8);
         assert_eq!(speculative.draft_sample_method, Drafting::Sampled);
         assert_eq!(speculative.rejection_sample_method, Rule::Block);
         assert_eq!(speculative.check(), Ok(()));
@@ -1027,7 +1054,7 @@ mod tests {
     fn a_separate_drafter_is_stated_once_as_a_repository_or_a_directory() {
         let repository: SpeculativeConfig = toml::from_str(
             r#"
-            num_draft_tokens = 7
+            num_speculative_tokens = 7
             model = "Amazon-FMR/Ergo-dspark@dd6ea892"
             "#,
         )
@@ -1085,12 +1112,13 @@ mod tests {
     fn default_speculative_config_omits_optional_wire_fields() {
         let json = serde_json::to_value(SpeculativeConfig::default()).unwrap();
         let object = json.as_object().unwrap();
+        assert!(!object.contains_key("num_speculative_tokens"), "{json}");
         assert!(!object.contains_key("draft_sample_method"), "{json}");
         assert!(!object.contains_key("model"), "{json}");
         assert!(!object.contains_key("model_dir"), "{json}");
 
         let probabilistic = SpeculativeConfig {
-            num_draft_tokens: 8,
+            num_speculative_tokens: Some(8),
             draft_sample_method: Drafting::Sampled,
             ..SpeculativeConfig::default()
         };
@@ -1098,5 +1126,26 @@ mod tests {
         assert!(encoded.contains("\"draft_sample_method\":\"probabilistic\""));
         let decoded: SpeculativeConfig = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, probabilistic);
+
+        // Legacy `num_draft_tokens` is refused cleanly by `deny_unknown_fields` (no alias path).
+        let legacy = toml::from_str::<SpeculativeConfig>("num_draft_tokens = 3\n");
+        assert!(legacy.is_err(), "expected num_draft_tokens to be rejected");
+
+        // Unset `num_speculative_tokens` with synthetic length enforces finite >= 1.0 before
+        // leader resolution.
+        let deferred_ok = SpeculativeConfig {
+            num_speculative_tokens: None,
+            rejection_sample_method: Rule::Synthetic,
+            synthetic_acceptance_length: Some(2.5),
+            ..SpeculativeConfig::default()
+        };
+        assert_eq!(deferred_ok.check(), Ok(()));
+        for bad in [0.5, f32::NAN, f32::INFINITY] {
+            let deferred_bad = SpeculativeConfig {
+                synthetic_acceptance_length: Some(bad),
+                ..deferred_ok.clone()
+            };
+            assert!(deferred_bad.check().is_err(), "expected {bad} to fail");
+        }
     }
 }

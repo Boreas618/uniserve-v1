@@ -132,7 +132,7 @@ pub struct GraphOptions {
     /// The most likely tokens a scored row reports beside its own.
     pub candidates: u32,
     /// The tokens the deployment's model proposes after a row's next one
-    /// (`speculative_config.num_draft_tokens`), for which the process loads the model's proposer
+    /// (`speculative_config.num_speculative_tokens`), for which the process loads the model's proposer
     /// (`crate::process::binding`); the runner reads its buckets' strides alone.
     pub drafts: u32,
     /// The rule by which the deployment's model accepts its drafts

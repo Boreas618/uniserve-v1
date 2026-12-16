@@ -61,7 +61,7 @@
 //!
 //! | Fact | Declared by | What the base does with it |
 //! | --- | --- | --- |
-//! | Only the model's drafter writes it (the draft cache) | [`Context::draft`] | It keeps the context in pages whether or not the deployment speculates, so every count of drafts (`num_draft_tokens`) lays out one layout |
+//! | Only the model's drafter writes it (the draft cache) | [`Context::draft`] | It keeps the context in pages whether or not the deployment speculates, so every count of drafts (`num_speculative_tokens`) lays out one layout |
 //! | Its fields hold the model's own encoding in the element types it declares | [`Context::encoded`] | It stores them in those types, and refuses a deployment that states another cache element type (`kv_cache_config.dtype`) |
 //!
 //! ## A field split over the tensor-parallel group
@@ -331,7 +331,7 @@ impl Context {
     /// DeepSeek-V4.1's DSpark context). A model whose checkpoint carries a drafter declares it
     /// whether or not the deployment speculates, and the base keeps it in pages either way, so
     /// the layout an epoch without drafts lays out holds it for a kernel generation that starts
-    /// drafting (`num_draft_tokens`), whose verifications write it in place.
+    /// drafting (`num_speculative_tokens`), whose verifications write it in place.
     ///
     /// # Panics
     ///

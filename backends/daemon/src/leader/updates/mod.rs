@@ -912,10 +912,12 @@ impl Leader {
                 .apply_in_place(target, stated, checkpoints, revision)
                 .await;
         }
-        // The target as its engines open it: with the directory its drafter resolved to, which
-        // a generation's graph options name and the epoch's record keeps.
+        // The target as its engines open it: with its resolved drafter directory and speculative
+        // token count, which a generation's graph options name and the epoch's record keeps.
         let mut next = deployment(&target)?;
-        checkpoints.resolve_drafter(&mut next.engine);
+        checkpoints
+            .resolve_speculative(&mut next.engine, target.engine.speculative.is_some())
+            .map_err(|error| UpdateError::Refused(format!("{error:#}")))?;
         let Some((serving, record)) = self.epochs.serving() else {
             return self
                 .apply_in_place(target, stated, checkpoints, revision)

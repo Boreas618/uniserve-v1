@@ -178,6 +178,55 @@ pub fn context_length(config: &serde_json::Value) -> Option<u32> {
     })
 }
 
+/// JSON pointers carrying a model checkpoint's native embedded speculative draft block size.
+const EMBEDDED_SPECULATIVE_BLOCK_SIZE_POINTERS: &[&str] =
+    &["/dspark_block_size", "/text_config/dspark_block_size"];
+
+/// JSON pointers carrying a standalone drafter checkpoint's native speculative draft block size.
+const DRAFTER_SPECULATIVE_BLOCK_SIZE_POINTERS: &[&str] = &[
+    "/block_size",
+    "/dspark_block_size",
+    "/text_config/dspark_block_size",
+];
+
+fn positive_u32_from_pointers(config: &serde_json::Value, pointers: &[&str]) -> Option<u32> {
+    pointers.iter().find_map(|pointer| {
+        config
+            .pointer(pointer)
+            .and_then(serde_json::Value::as_u64)
+            .filter(|&n| n > 0)
+            .and_then(|n| u32::try_from(n).ok())
+    })
+}
+
+/// Native speculative draft block size declared by an embedded drafter inside a target model's
+/// `config.json` (`dspark_block_size`, root or under `text_config`).
+pub fn embedded_speculative_block_size(config: &serde_json::Value) -> Option<u32> {
+    positive_u32_from_pointers(config, EMBEDDED_SPECULATIVE_BLOCK_SIZE_POINTERS)
+}
+
+/// Native speculative draft block size declared by a standalone drafter checkpoint's `config.json`
+/// (`block_size` or `dspark_block_size`).
+pub fn drafter_speculative_block_size(config: &serde_json::Value) -> Option<u32> {
+    positive_u32_from_pointers(config, DRAFTER_SPECULATIVE_BLOCK_SIZE_POINTERS)
+}
+
+/// Resolves the checkpoint's native speculative draft block size when `speculative_config` omits
+/// `num_speculative_tokens`. Reads `drafter/config.json` when a standalone drafter checkpoint is
+/// stated, otherwise reads `model/config.json`.
+pub fn speculative_block_size(model_dir: Option<&Path>, drafter_dir: Option<&Path>) -> Option<u32> {
+    let read_json = |dir: &Path| -> Option<serde_json::Value> {
+        let bytes = service::read_bytes(dir.join("config.json")).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    };
+    if let Some(drafter) = drafter_dir {
+        return read_json(drafter).and_then(|val| drafter_speculative_block_size(&val));
+    }
+    model_dir
+        .and_then(read_json)
+        .and_then(|val| embedded_speculative_block_size(&val))
+}
+
 /// The source each checkpoint of a deployment resolved to, locked at the commit its resolution
 /// read, as a Nix flake's lock file records each input's `locked` reference beside the one its
 /// flake states: `hf://<owner>/<name>@<commit>[/<folder>]` for a Hugging Face checkpoint. A
@@ -334,5 +383,39 @@ mod tests {
             None
         );
         assert_eq!(context_length(&parse(r#"{}"#)), None);
+    }
+
+    #[test]
+    fn speculative_block_size_reads_embedded_and_standalone_drafter_configs() {
+        let embedded = holding(&[(
+            "config.json",
+            r#"{"text_config": {"dspark_block_size": 5}}"#,
+        )]);
+        assert_eq!(speculative_block_size(Some(embedded.path()), None), Some(5));
+
+        let root_embedded = holding(&[("config.json", r#"{"dspark_block_size": 4}"#)]);
+        assert_eq!(
+            speculative_block_size(Some(root_embedded.path()), None),
+            Some(4)
+        );
+
+        let drafter = holding(&[("config.json", r#"{"block_size": 8}"#)]);
+        assert_eq!(
+            speculative_block_size(Some(embedded.path()), Some(drafter.path())),
+            Some(8)
+        );
+
+        // Generic `block_size` on a target model checkpoint is not treated as a drafter block size.
+        let target_only_block_size = holding(&[("config.json", r#"{"block_size": 16}"#)]);
+        assert_eq!(
+            speculative_block_size(Some(target_only_block_size.path()), None),
+            None
+        );
+
+        let zero_block = holding(&[(
+            "config.json",
+            r#"{"text_config": {"dspark_block_size": 0}}"#,
+        )]);
+        assert_eq!(speculative_block_size(Some(zero_block.path()), None), None);
     }
 }

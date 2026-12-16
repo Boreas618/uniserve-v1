@@ -596,9 +596,11 @@ impl Leader {
             leader.replicas.push(replica);
         }
 
-        // The epoch's record names the drafter's directory, as its engines opened it.
+        // The epoch's record holds the resolved drafter directory and speculative token count, as
+        // its engines opened them.
         let mut deployment = crate::epoch::Epoch::of(config.clone())?;
-        checkpoints.resolve_drafter(&mut deployment.engine);
+        checkpoints
+            .resolve_speculative(&mut deployment.engine, config.engine.speculative.is_some())?;
         leader.updates.install(epoch, &deployment);
         if let Some((engine, interface)) = leader
             .replicas()

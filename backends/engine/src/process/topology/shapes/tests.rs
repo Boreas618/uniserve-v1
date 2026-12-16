@@ -89,7 +89,7 @@ fn a_generation_s_buckets_bound_the_groups_steps_and_requests() {
     // verifications of two drafts.
     let mut options = graph_buckets(&config, &[1, 4], &[64]);
     options.max_logprobs = 3;
-    options.num_draft_tokens = 2;
+    options.num_speculative_tokens = 2;
     let runners = runner_options(&config, &options).unwrap();
     let under = bounds.under(&config, &runners, options.max_logprobs);
 
@@ -157,7 +157,7 @@ fn drafts_from_or_to_none_change_the_token_phases_a_group_serves() {
     let bounds = serving(&config);
 
     let mut drafting = config.graph_options();
-    drafting.num_draft_tokens = 2;
+    drafting.num_speculative_tokens = 2;
     let runners = runner_options(&config, &drafting).unwrap();
     let under = bounds.under(&config, &runners, drafting.max_logprobs);
     let (_, capacity) = &under.capacities[0];

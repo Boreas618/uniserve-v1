@@ -464,9 +464,12 @@ pub struct EngineOptions {
     /// Scheduler batching and admission options (`scheduler_config`).
     #[reload(fields, rename = "scheduler_config")]
     pub scheduler: SchedulerConfig,
-    /// Speculative decoding options (`speculative_config`).
-    #[reload(fields, rename = "speculative_config")]
-    pub speculative: SpeculativeConfig,
+    /// Speculative decoding options (`speculative_config`). `None` when the table is omitted (no
+    /// speculation); `Some(...)` when `[speculative_config]` is stated (if `num_speculative_tokens`
+    /// is omitted inside the table, the leader resolves it from the checkpoint's native draft block
+    /// size).
+    #[reload(generation, rename = "speculative_config")]
+    pub speculative: Option<SpeculativeConfig>,
     /// Mixture-of-experts parallelism options (`moe_config`).
     #[reload(fields, rename = "moe_config")]
     pub moe: MoeConfig,
@@ -496,7 +499,7 @@ impl Default for EngineOptions {
             mem_fraction_static: None,
             kv_cache: KvCacheConfig::default(),
             scheduler: SchedulerConfig::default(),
-            speculative: SpeculativeConfig::default(),
+            speculative: None,
             moe: MoeConfig::default(),
             cuda_graph: CudaGraphConfig::default(),
             builder: proto::config::BuilderConfig::default(),
@@ -823,7 +826,7 @@ pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineCon
         builder: config.engine.builder.clone(),
         worker: config.engine.worker.clone(),
         sanitizer: config.diagnostics.sanitizer,
-        speculative: config.engine.speculative.clone(),
+        speculative: config.engine.speculative.clone().unwrap_or_default(),
         video: config.checkpoint.video.clone(),
         processor_options: config.checkpoint.mm_processor_kwargs.clone(),
         chat: chat(&config.checkpoint.chat)?,
@@ -1097,11 +1100,9 @@ fn validate_compute_and_graphs(config: &Config, stated: &ExplicitKeys) -> anyhow
             devices.len()
         );
     }
-    config
-        .engine
-        .speculative
-        .check()
-        .map_err(anyhow::Error::msg)?;
+    if let Some(speculative) = &config.engine.speculative {
+        speculative.check().map_err(anyhow::Error::msg)?;
+    }
     // Each rank grants itself this share of every device's total
     // storage, so every package states a finite value in (0, 1].
     let Some(fraction) = config.engine.mem_fraction_static else {

@@ -96,7 +96,7 @@ SPLIT_MAIN = (
 )
 
 # A deployment that speculates: three drafts a verification at most.
-SPECULATIVE = {"speculative_config": {"num_draft_tokens": 3}}
+SPECULATIVE = {"speculative_config": {"num_speculative_tokens": 3}}
 
 # The verifications that carried drafts, and the drafts they accepted.
 VERIFICATIONS = "hlse_spec_verify_rows_total"

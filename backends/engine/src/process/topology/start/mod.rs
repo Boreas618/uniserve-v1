@@ -956,7 +956,7 @@ pub(crate) fn start(
             launch.engine_config.package.as_deref(),
         );
         let drafter = super::ranks::drafter_identity(
-            launch.engine_config.speculative.num_draft_tokens,
+            launch.engine_config.speculative.num_speculative_tokens(),
             launch.engine_config.speculative.drafter(),
             &launch.engine_config.load.format,
         )?;

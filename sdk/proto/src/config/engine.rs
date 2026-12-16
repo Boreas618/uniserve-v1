@@ -138,7 +138,7 @@ pub struct SchedulerConfig {
     #[reload(epoch)]
     pub max_running_requests: usize,
     /// The most draft tokens a verification carries per request
-    /// (`speculative_config.num_draft_tokens`); zero when the deployment does not speculate.
+    /// (`speculative_config.num_speculative_tokens`); zero when the deployment does not speculate.
     #[serde(skip)]
     #[reload(generation)]
     pub draft_tokens: usize,
@@ -277,7 +277,7 @@ impl SchedulerConfig {
             max_batch: positive(max_batch),
             max_num_batched_tokens,
             max_running_requests: engine.max_running_requests.get(),
-            draft_tokens: engine.speculative.num_draft_tokens as usize,
+            draft_tokens: engine.speculative.num_speculative_tokens() as usize,
             block_tokens: engine.kv_cache.block_tokens(),
             ..engine.scheduler.clone()
         };
@@ -912,7 +912,7 @@ impl EngineConfig {
         GraphOptions {
             cuda_graph: self.cuda_graph.clone(),
             max_logprobs: self.max_logprobs,
-            num_draft_tokens: self.speculative.num_draft_tokens,
+            num_speculative_tokens: self.speculative.num_speculative_tokens(),
             rejection_sample_method: self.speculative.rejection_sample_method,
             draft_sample_method: self.speculative.draft_sample_method,
             synthetic_acceptance_length: self.speculative.synthetic_acceptance_length,
@@ -1717,7 +1717,7 @@ mod tests {
         let mut serving = sample_engine();
         let mut target = serving.clone();
         target.max_logprobs = 16;
-        target.speculative.num_draft_tokens = 3;
+        target.speculative.num_speculative_tokens = Some(3);
         target.speculative.rejection_sample_method = hlse::progress::Rule::Synthetic;
         target.speculative.synthetic_acceptance_length = Some(3.25);
         std::sync::Arc::make_mut(&mut target.builtins).directory = "/tmp/new-builtins".to_owned();

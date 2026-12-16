@@ -336,7 +336,7 @@ impl ModelRunner {
             .base
             .as_ref()
             .map(|base| base.to_string_lossy().into_owned());
-        config.speculative.num_draft_tokens = target.drafts;
+        config.speculative.num_speculative_tokens = Some(target.drafts);
         config.speculative.model = None;
         config.speculative.model_dir.clone_from(&target.drafter);
         (
@@ -628,7 +628,7 @@ impl ModelRunner {
         weights: &dyn weights::RetainedWeights,
         experts: &ExpertOrder,
     ) -> Result<Arc<crate::package::PackageModel>> {
-        let drafts = self.engine_config().speculative.num_draft_tokens;
+        let drafts = self.engine_config().speculative.num_speculative_tokens();
         self.load_drafting(background, weights, experts, drafts)
     }
 
@@ -671,7 +671,7 @@ impl ModelRunner {
         weights: &dyn weights::RetainedWeights,
         experts: &ExpertOrder,
     ) -> Result<crate::package::Opened> {
-        let drafts = self.engine_config().speculative.num_draft_tokens;
+        let drafts = self.engine_config().speculative.num_speculative_tokens();
         self.opening(
             weights,
             experts,
@@ -749,7 +749,7 @@ impl ModelRunner {
         // each depth of the drafts it loads for: the rule of the configuration this rank is
         // aimed at.
         let speculative = proto::config::SpeculativeConfig {
-            num_draft_tokens: drafts,
+            num_speculative_tokens: Some(drafts),
             ..self.engine_config().speculative.clone()
         };
         let acceptance = crate::package::acceptance(&speculative);
@@ -781,7 +781,7 @@ impl ModelRunner {
     /// A split whose rank lies outside its degree.
     pub(crate) fn text_split(&self) -> Result<Parallelism> {
         self.member
-            .text_split(self.engine_config().speculative.num_draft_tokens)
+            .text_split(self.engine_config().speculative.num_speculative_tokens())
     }
 }
 

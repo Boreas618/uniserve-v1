@@ -674,7 +674,7 @@ def test_speculation_grants_drafts_by_their_measured_acceptance(
     drafts = 4
     config = deployment(
         checkpoint="qwen3.6",
-        speculative_config={"num_draft_tokens": drafts},
+        speculative_config={"num_speculative_tokens": drafts},
     )
     rows = "hlse_spec_verify_rows_total"
     carried = "hlse_spec_verify_draft_tokens_total"

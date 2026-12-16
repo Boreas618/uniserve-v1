@@ -364,7 +364,7 @@ pub struct PeakMemory {
 /// The options a kernel generation captures the engines' CUDA graphs for: the buckets
 /// (`cuda_graph_config`), the candidates every sampling graph computes for a scored row
 /// (`max_logprobs`), the drafts a verification holds at most
-/// (`speculative_config.num_draft_tokens`), the rule by which it accepts them
+/// (`speculative_config.num_speculative_tokens`), the rule by which it accepts them
 /// (`rejection_sample_method`, `synthetic_acceptance_length`), which the model reads when it opens,
 /// the drafter released as a checkpoint of its own (`speculative_config.model`, `model_dir`), and
 /// the deployment's and built-in packages, whose model, kernels and probes the graphs launch
@@ -376,7 +376,7 @@ pub struct PeakMemory {
 pub struct GraphOptions {
     pub cuda_graph: CudaGraphConfig,
     pub max_logprobs: u32,
-    pub num_draft_tokens: u32,
+    pub num_speculative_tokens: u32,
     /// How a verification accepts its drafts (`speculative_config.rejection_sample_method`),
     /// which the model reads when it opens.
     #[serde(default)]
@@ -422,7 +422,7 @@ impl GraphOptions {
     pub fn reshapes(&self, serving: &Self) -> bool {
         self.cuda_graph != serving.cuda_graph
             || self.max_logprobs != serving.max_logprobs
-            || self.num_draft_tokens != serving.num_draft_tokens
+            || self.num_speculative_tokens != serving.num_speculative_tokens
             || self.rejection_sample_method != serving.rejection_sample_method
             || self.draft_sample_method != serving.draft_sample_method
             || self.synthetic_acceptance_length != serving.synthetic_acceptance_length
@@ -467,7 +467,7 @@ impl From<&GraphOptions> for crate::common::GraphOptions {
             prefill_token_sizes,
             prefill_stated,
             max_logprobs: options.max_logprobs,
-            num_draft_tokens: options.num_draft_tokens,
+            num_speculative_tokens: options.num_speculative_tokens,
             rejection_sample_method: options.rejection_sample_method.code() as u32,
             draft_sample_method: match options.draft_sample_method {
                 Drafting::Argmax => 0,
@@ -516,7 +516,7 @@ impl TryFrom<crate::common::GraphOptions> for GraphOptions {
                 )?,
             },
             max_logprobs: wire.max_logprobs,
-            num_draft_tokens: wire.num_draft_tokens,
+            num_speculative_tokens: wire.num_speculative_tokens,
             rejection_sample_method: Rule::of(wire.rejection_sample_method as usize)
                 .map_err(|error| error.to_string())?,
             draft_sample_method: match wire.draft_sample_method {

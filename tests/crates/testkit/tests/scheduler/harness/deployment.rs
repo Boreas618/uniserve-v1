@@ -956,7 +956,7 @@ impl Deployment {
     /// What a kernel generation of this deployment's graphs bounds a serving scheduler to
     /// (`Message::SetGraphs`): each group's captured shapes and functions, the scheduler
     /// configuration, and the model the scheduler asks (the media model's, the one it was
-    /// opened over), as a generation of another `num_draft_tokens` states them at its switch.
+    /// opened over), as a generation of another `num_speculative_tokens` states them at its switch.
     pub(crate) fn graphs(&self) -> GraphLimits {
         let ids = 0..self.groups.len();
         GraphLimits {

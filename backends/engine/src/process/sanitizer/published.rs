@@ -84,7 +84,7 @@ pub(crate) struct Identity {
 /// decode steps (how many drafts each verifies, how they are accepted, and who proposes them).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Speculation {
-    /// Drafts each verification step carries per slot (`num_draft_tokens`; zero does not
+    /// Drafts each verification step carries per slot (`num_speculative_tokens`; zero does not
     /// speculate).
     pub(crate) drafts: u32,
     /// How a verification accepts its drafts (`rejection_sample_method`).
@@ -107,7 +107,7 @@ impl Speculation {
     /// The speculative decoding `options` open the model under.
     pub(crate) fn of(options: &GraphOptions) -> Self {
         Self {
-            drafts: options.num_draft_tokens,
+            drafts: options.num_speculative_tokens,
             rejection: options.rejection_sample_method,
             drafting: options.draft_sample_method,
             acceptance_length: options.synthetic_acceptance_length,

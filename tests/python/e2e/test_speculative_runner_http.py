@@ -2,7 +2,7 @@
 
 Qwen3.6-35B-A3B serves on one GPU as the built-in model package
 ``packages/models/qwen36`` with its multi-token-prediction head (MTP)
-speculating three drafts (``speculative_config.num_draft_tokens``).
+speculating three drafts (``speculative_config.num_speculative_tokens``).
 Speculation is the model's, not the base's: a request with no prompt left
 runs the model's function ``verify`` over at most four positions, the token
 its last step chose and the three drafts the MTP head proposed, each
@@ -72,7 +72,7 @@ OPTIONS: dict[str, Any] = {
     "model": CHECKPOINTS["qwen3.6"].model,
     "served_model_name": SERVED_MODEL,
     "max_model_len": 4096,
-    "speculative_config": {"num_draft_tokens": DRAFTS},
+    "speculative_config": {"num_speculative_tokens": DRAFTS},
     "cuda_graph_config": {
         "prefill_token_sizes": [PROMPT_TOKENS],
         "decode_batch_sizes": [1, 2, 4, 8],

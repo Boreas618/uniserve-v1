@@ -162,7 +162,7 @@ impl ModelRunner {
                 (&owned.0, owned.1.as_ref())
             }
         };
-        let drafts = build.speculative.num_draft_tokens;
+        let drafts = build.speculative.num_speculative_tokens();
         let buckets = graph_buckets_with_modules(
             build,
             &build.cuda_graph,

@@ -893,7 +893,7 @@ pub(super) fn predecessor_replay_options(
     speculation: &Speculation,
 ) -> proto::config::GraphOptions {
     let mut replay = golden.clone();
-    replay.num_draft_tokens = speculation.drafts;
+    replay.num_speculative_tokens = speculation.drafts;
     replay.rejection_sample_method = speculation.rejection;
     replay.draft_sample_method = speculation.drafting;
     replay.synthetic_acceptance_length = speculation.acceptance_length;

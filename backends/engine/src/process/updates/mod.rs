@@ -317,7 +317,7 @@ impl EpochLoop {
         // options state, or the serving ones.
         let stated = stated_graphs.as_ref().unwrap_or(&self.generations.options);
         let (builtins, package) = (Arc::clone(&stated.builtins), stated.package.clone());
-        let (next_drafts, next_drafter) = (stated.num_draft_tokens, stated.drafter.clone());
+        let (next_drafts, next_drafter) = (stated.num_speculative_tokens, stated.drafter.clone());
         let serving_options = self.generations.options.clone();
         let serving_numerics = engine.schedulers.numerics;
         let engine_config = self.launch.engine_config.clone();

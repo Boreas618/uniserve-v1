@@ -37,7 +37,7 @@ with zeros to 192; each split's responses are held to the unsplit one's and
 the two-rank split's by the near-tie rule (``tensor-<ranks>`` in the case's
 ``responses.json``).
 
-With the drafter (``speculative_config.num_draft_tokens``, three drafts a
+With the drafter (``speculative_config.num_speculative_tokens``, three drafts a
 step, accepted where the model's own greedy choice equals them), a request
 with no prompt left verifies its token and the drafts in one step of four
 positions a row: the gated delta layers, the PLE window and every indexer's
@@ -91,7 +91,7 @@ Ranked = list[tuple[str, set[str]]]
 def options() -> dict[str, Any]:
     """The options of every deployment of the checkpoint the responses are
     compared across: one context length and the same captured graphs, and
-    no speculation (``num_draft_tokens`` unset).
+    no speculation (``num_speculative_tokens`` unset).
 
     The NVFP4 weights are large enough that the default 0.70 static share
     leaves insufficient room on single-rank deployments; raising the static
@@ -331,7 +331,10 @@ def test_the_qwen4_exp_drafter_leaves_the_greedy_responses_unchanged(
     deployments: Deployments, repository: Path
 ):
     served = {}
-    drafted = {**options(), "speculative_config": {"num_draft_tokens": DRAFTS}}
+    drafted = {
+        **options(),
+        "speculative_config": {"num_speculative_tokens": DRAFTS},
+    }
     for name, config in (("plain", options()), ("drafts", drafted)):
         with deployments.serve(
             config,

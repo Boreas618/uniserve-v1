@@ -23,7 +23,7 @@ message VersionRefusal {
 // The options a generation's CUDA graphs are captured for: the buckets
 // (`cuda_graph_config`), the candidates a scored row reports
 // (`max_logprobs`), the drafts a verification holds at most
-// (`speculative_config.num_draft_tokens`), and the deployment's package.
+// (`speculative_config.num_speculative_tokens`), and the deployment's package.
 message GraphOptions {
   reserved 7;
   reserved "graph_pc_sampling";
@@ -36,7 +36,7 @@ message GraphOptions {
   repeated uint32 prefill_token_sizes = 3;
   bool prefill_stated = 4;
   uint32 max_logprobs = 5;
-  uint32 num_draft_tokens = 6;
+  uint32 num_speculative_tokens = 6;
   // The directory of the deployment's root package, whose module's model the
   // engines compute with; none for the engine's own model families.
   optional string package = 8;

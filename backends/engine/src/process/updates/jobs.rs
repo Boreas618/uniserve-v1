@@ -286,14 +286,14 @@ pub(super) fn prepare_generation(
             &engine_config.load.format,
         )?;
         let drafter_unchanged = if (
-            serving_options.num_draft_tokens,
+            serving_options.num_speculative_tokens,
             serving_options.drafter.as_deref(),
         ) == (next_drafts, next_drafter.as_deref())
         {
             true
         } else {
             let serving_drafter = ranks::drafter_identity(
-                serving_options.num_draft_tokens,
+                serving_options.num_speculative_tokens,
                 serving_options.drafter.as_deref().map(std::path::Path::new),
                 &engine_config.load.format,
             )?;

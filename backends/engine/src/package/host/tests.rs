@@ -1184,7 +1184,7 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
         assert_eq!(meta_derived, *store.derived_keys.lock().unwrap());
 
         // Replay `Model::open` over `cloned_meta` under `enter_cached_reopen` (matching
-        // `PackageModel::clone_instance` during `generation::measure` when `num_draft_tokens` changes):
+        // `PackageModel::clone_instance` during `generation::measure` when `num_speculative_tokens` changes):
         // open-time kernel launches are no-ops, so every kept `open_tensor_{seq}` must hit the cached
         // meta tensor and stay readable after `end_lending`.
         {

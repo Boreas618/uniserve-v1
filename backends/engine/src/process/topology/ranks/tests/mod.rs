@@ -512,7 +512,7 @@ fn drafting(drafts: u32) -> EngineArgs {
         .snapshot()
         .to_string_lossy()
         .into_owned();
-    launch.engine_config.speculative.num_draft_tokens = drafts;
+    launch.engine_config.speculative.num_speculative_tokens = Some(drafts);
     launch
 }
 

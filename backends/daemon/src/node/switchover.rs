@@ -562,13 +562,35 @@ pub(super) fn adopted_epoch(
     if let Some(build) = build {
         build.clone_into(&mut deployment.engine.executable);
     }
-    // The record names the drafter's directory the engine opened, as the leader that launched it
-    // resolved it (`Checkpoints::resolve_drafter`), so the next change compares with it.
+    // The record carries the resolved drafter directory and speculative token count the engine
+    // opened (`Checkpoints::resolve_speculative`), so the next change compares against it.
     if let Some(drafter) = served.speculative.drafter() {
         deployment
             .engine
             .speculative
             .resolve_drafter(drafter.to_path_buf());
+    }
+    if deployment
+        .engine
+        .speculative
+        .num_speculative_tokens
+        .is_none()
+    {
+        deployment.engine.speculative.num_speculative_tokens =
+            served.speculative.num_speculative_tokens;
+    }
+    for (dest, src) in deployment
+        .engine
+        .parallel
+        .replicas
+        .iter_mut()
+        .zip(served.parallel.replicas.iter())
+    {
+        if let (Some(dest_spec), Some(src_spec)) = (&mut dest.speculative, &src.speculative)
+            && dest_spec.num_speculative_tokens.is_none()
+        {
+            dest_spec.num_speculative_tokens = src_spec.num_speculative_tokens;
+        }
     }
     let record = proto::admin::EpochStatus {
         epoch,

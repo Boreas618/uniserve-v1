@@ -44,12 +44,12 @@ pub(crate) fn runner_options(
         buckets: graph_buckets(
             config,
             &options.cuda_graph,
-            options.num_draft_tokens,
+            options.num_speculative_tokens,
             &options.builtins,
             options.package.as_deref(),
         )?,
         candidates: options.max_logprobs,
-        drafts: options.num_draft_tokens,
+        drafts: options.num_speculative_tokens,
         rejection_sampling: (
             options.rejection_sample_method,
             options.draft_sample_method,

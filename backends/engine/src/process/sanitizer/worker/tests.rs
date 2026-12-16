@@ -1488,7 +1488,7 @@ fn judge_in_predecessor_steps_builds_replays_releases_and_handles_errors() {
         (3_u32, 0_u32, Rule::Standard, None),
     ] {
         let mut golden = testkit::serving::launch().engine_config.graph_options();
-        golden.num_draft_tokens = own_drafts;
+        golden.num_speculative_tokens = own_drafts;
         golden.package = Some(Arc::new(target_pkg.clone()));
         golden.builtins = Arc::new(target_builtins.clone());
         let speculation = Speculation {
@@ -1500,7 +1500,7 @@ fn judge_in_predecessor_steps_builds_replays_releases_and_handles_errors() {
         };
 
         let derived = predecessor_replay_options(&golden, &speculation);
-        assert_eq!(derived.num_draft_tokens, pred_drafts);
+        assert_eq!(derived.num_speculative_tokens, pred_drafts);
         assert_eq!(derived.rejection_sample_method, Rule::Standard);
         assert_eq!(derived.synthetic_acceptance_length, None);
         assert_eq!(derived.drafter.as_deref(), Some("/tmp/pred-drafter"));
@@ -1549,7 +1549,7 @@ fn judge_in_predecessor_steps_builds_replays_releases_and_handles_errors() {
             &peers,
             |log, plan, options| {
                 log.push("build");
-                assert_eq!(options.num_draft_tokens, pred_drafts);
+                assert_eq!(options.num_speculative_tokens, pred_drafts);
                 assert_eq!(options.package.as_deref(), Some(&target_pkg));
                 assert_eq!(plan.steps.len(), pred_plan.full.steps.len());
                 for bucket in plan.buckets.iter().filter(|b| b.is_decode()) {

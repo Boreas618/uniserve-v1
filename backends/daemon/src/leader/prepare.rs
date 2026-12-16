@@ -190,17 +190,65 @@ impl Checkpoints {
         }
     }
 
-    /// States in `engine`, an engine configuration of the configuration these checkpoints were
-    /// resolved from, the directory its drafter resolved to in place of the stated reference
-    /// (`SpeculativeConfig::resolve_drafter`): what the engines open, and what a kernel
-    /// generation's graph options name. Every engine configuration the leader launches, records
-    /// as an epoch's or moves a generation to states it so, so two of one drafter compare equal.
-    pub(crate) fn resolve_drafter(&self, engine: &mut proto::config::EngineConfig) {
+    /// Resolves `engine`'s speculative decoding configuration against these checkpoints:
+    ///
+    /// - replaces any stated drafter locator with the resolved local directory
+    ///   (`SpeculativeConfig::resolve_drafter`);
+    /// - when `[speculative_config]` was explicitly stated (`speculative_stated`) with
+    ///   `num_speculative_tokens` omitted (`None`), resolves `num_speculative_tokens` from the
+    ///   checkpoint's native draft block size (`drafter/config.json` `block_size` or
+    ///   `model/config.json` `dspark_block_size`), refusing when none is declared;
+    /// - applies the same resolution to any per-replica `replicas[*].speculative_config` override;
+    /// - re-runs `SpeculativeConfig::check()` against the resolved token count.
+    ///
+    /// Every engine configuration the leader launches, records as an epoch's or moves a generation
+    /// to resolves through this single path so launch, epoch status, and generation diffs agree.
+    pub(crate) fn resolve_speculative(
+        &self,
+        engine: &mut proto::config::EngineConfig,
+        speculative_stated: bool,
+    ) -> anyhow::Result<()> {
+        let model_dir = self.model.as_ref().map(|m| m.directory.as_path());
         if let Some(drafter) = &self.drafter {
             engine
                 .speculative
                 .resolve_drafter(drafter.directory.clone());
         }
+        if speculative_stated && engine.speculative.num_speculative_tokens.is_none() {
+            let drafter_dir = engine.speculative.drafter();
+            let native = proto::checkpoint::speculative_block_size(model_dir, drafter_dir)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "`speculative_config` omits `num_speculative_tokens`, and the checkpoint \
+                         declares no native speculative draft block size (`dspark_block_size` / \
+                         drafter `block_size`): set `speculative_config.num_speculative_tokens` \
+                         explicitly"
+                    )
+                })?;
+            engine.speculative.num_speculative_tokens = Some(native);
+        }
+        engine.speculative.check().map_err(anyhow::Error::msg)?;
+
+        let top_drafter = engine.speculative.drafter().map(Path::to_path_buf);
+        for (index, replica) in engine.parallel.replicas.iter_mut().enumerate() {
+            if let Some(spec) = &mut replica.speculative {
+                if spec.num_speculative_tokens.is_none() {
+                    let drafter_dir = spec.drafter().or(top_drafter.as_deref());
+                    let native = proto::checkpoint::speculative_block_size(model_dir, drafter_dir)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "`replicas[{index}].speculative_config` omits \
+                                 `num_speculative_tokens`, and the checkpoint declares no native \
+                                 speculative draft block size: set `num_speculative_tokens` \
+                                 explicitly"
+                            )
+                        })?;
+                    spec.num_speculative_tokens = Some(native);
+                }
+                spec.check().map_err(anyhow::Error::msg)?;
+            }
+        }
+        Ok(())
     }
 
     /// The kind of model the checkpoint's format serves.
@@ -353,12 +401,15 @@ fn resolve_through(
 
     // A drafter released as a checkpoint of its own is a transformers checkpoint: the engines
     // open its shard set and `config.json` as the model's `drafter` component.
-    let speculative = &config.engine.speculative;
+    let (drafter_model, drafter_dir) = config
+        .engine
+        .speculative
+        .as_ref()
+        .map_or((None, None), |spec| {
+            (spec.model.as_deref(), spec.model_dir.as_deref())
+        });
     let drafter = resolve_one(
-        (
-            speculative.model.as_deref(),
-            speculative.model_dir.as_deref(),
-        ),
+        (drafter_model, drafter_dir),
         locks.drafter.as_deref(),
         &mut download,
         cancel,
@@ -511,7 +562,7 @@ pub(crate) fn prepare_engine(
         drafter: None,
         ..checkpoints.locks()
     };
-    checkpoints.resolve_drafter(&mut engine);
+    checkpoints.resolve_speculative(&mut engine, config.engine.speculative.is_some())?;
     if let Some(model) = &checkpoints.model {
         let dir = model.directory.as_path();
         engine.model.model = dir.to_string_lossy().into_owned();
@@ -1073,8 +1124,11 @@ mod tests {
         let target = holding(&[("config.json", r#"{"architectures": ["Qwen3ForCausalLM"]}"#)]);
         let pinned = publish(hub.path(), "Org/Drafter", (first, None), &drafter_files);
         let mut config = serving_directory(target.path());
-        config.engine.speculative.num_draft_tokens = 7;
-        config.engine.speculative.model = Some("Org/Drafter".to_owned());
+        config.engine.speculative = Some(proto::config::SpeculativeConfig {
+            num_speculative_tokens: Some(7),
+            model: Some("Org/Drafter".to_owned()),
+            ..proto::config::SpeculativeConfig::default()
+        });
 
         let resolved = resolve_through(
             &config,
@@ -1095,6 +1149,7 @@ mod tests {
             media_installed,
         )
         .unwrap();
+        assert_eq!(launch.speculative.num_speculative_tokens, Some(7));
         assert_eq!(launch.speculative.drafter(), Some(pinned.as_path()));
         assert_eq!(launch.speculative.model, None);
         assert_eq!(
@@ -1110,8 +1165,9 @@ mod tests {
         assert_eq!(restored, resolved);
 
         let local = holding(&drafter_files);
-        config.engine.speculative.model = None;
-        config.engine.speculative.model_dir = Some(local.path().to_path_buf());
+        let spec = config.engine.speculative.as_mut().unwrap();
+        spec.model = None;
+        spec.model_dir = Some(local.path().to_path_buf());
         let resolved = resolve_through(&config, &Locks::default(), None, None).unwrap();
         assert!(
             resolved.locks().is_empty(),
@@ -1127,9 +1183,120 @@ mod tests {
         assert_eq!(launch.speculative.drafter(), Some(local.path()));
 
         let weights_alone = holding(&[("model.safetensors", "")]);
-        config.engine.speculative.model_dir = Some(weights_alone.path().to_path_buf());
+        config.engine.speculative.as_mut().unwrap().model_dir =
+            Some(weights_alone.path().to_path_buf());
         let error = resolve_through(&config, &Locks::default(), None, None).unwrap_err();
         assert!(format!("{error:#}").contains("drafter"), "{error:#}");
+    }
+
+    #[test]
+    fn speculative_tokens_opt_in_resolves_native_checkpoint_block_size() {
+        let embedded = holding(&[(
+            "config.json",
+            r#"{"architectures": ["DeepseekV41ForCausalLM"], "text_config": {"dspark_block_size": 5}}"#,
+        )]);
+        let drafter = holding(&[(
+            "config.json",
+            r#"{"architectures": ["DSparkDraftModel"], "block_size": 8}"#,
+        )]);
+        let plain = holding(&[("config.json", r#"{"architectures": ["Qwen3ForCausalLM"]}"#)]);
+
+        // 1. Omitted `[speculative_config]` stays disabled (`0`) even when the model declares
+        //    `dspark_block_size`.
+        let omitted = serving_directory(embedded.path());
+        let resolved = resolve_through(&omitted, &Locks::default(), None, None).unwrap();
+        let launch = prepare_engine(
+            &omitted,
+            &ExplicitKeys::from_paths(Vec::new()),
+            &resolved,
+            media_installed,
+        )
+        .unwrap();
+        assert_eq!(launch.speculative.num_speculative_tokens, None);
+        assert_eq!(launch.graph_options().num_speculative_tokens, 0);
+
+        // 2. Opt-in `[speculative_config]` with omitted `num_speculative_tokens` resolves from
+        //    `text_config.dspark_block_size`.
+        let mut opt_in = serving_directory(embedded.path());
+        opt_in.engine.speculative = Some(proto::config::SpeculativeConfig::default());
+        let launch = prepare_engine(
+            &opt_in,
+            &ExplicitKeys::from_paths(Vec::new()),
+            &resolved,
+            media_installed,
+        )
+        .unwrap();
+        assert_eq!(launch.speculative.num_speculative_tokens, Some(5));
+        assert_eq!(launch.graph_options().num_speculative_tokens, 5);
+
+        // 3. Explicit `num_speculative_tokens = 0` disables speculation without overwriting from
+        //    checkpoint metadata.
+        let mut disabled = serving_directory(embedded.path());
+        disabled.engine.speculative = Some(proto::config::SpeculativeConfig {
+            num_speculative_tokens: Some(0),
+            ..proto::config::SpeculativeConfig::default()
+        });
+        let launch = prepare_engine(
+            &disabled,
+            &ExplicitKeys::from_paths(Vec::new()),
+            &resolved,
+            media_installed,
+        )
+        .unwrap();
+        assert_eq!(launch.speculative.num_speculative_tokens, Some(0));
+        assert_eq!(launch.graph_options().num_speculative_tokens, 0);
+
+        // 4. Standalone drafter checkpoint resolves from `drafter/config.json:block_size`.
+        let mut with_drafter = serving_directory(embedded.path());
+        with_drafter.engine.speculative = Some(proto::config::SpeculativeConfig {
+            model_dir: Some(drafter.path().to_path_buf()),
+            ..proto::config::SpeculativeConfig::default()
+        });
+        let drafter_resolved =
+            resolve_through(&with_drafter, &Locks::default(), None, None).unwrap();
+        let launch = prepare_engine(
+            &with_drafter,
+            &ExplicitKeys::from_paths(Vec::new()),
+            &drafter_resolved,
+            media_installed,
+        )
+        .unwrap();
+        assert_eq!(launch.speculative.num_speculative_tokens, Some(8));
+        assert_eq!(launch.graph_options().num_speculative_tokens, 8);
+
+        // 5. Synthetic acceptance length is re-validated against the resolved native block size.
+        let mut bad_synth = serving_directory(embedded.path());
+        bad_synth.engine.speculative = Some(proto::config::SpeculativeConfig {
+            rejection_sample_method: hlse::progress::Rule::Synthetic,
+            synthetic_acceptance_length: Some(7.0),
+            ..proto::config::SpeculativeConfig::default()
+        });
+        let err = prepare_engine(
+            &bad_synth,
+            &ExplicitKeys::from_paths(Vec::new()),
+            &resolved,
+            media_installed,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("[1, 6]"), "{err:#}");
+
+        // 6. Opt-in `[speculative_config]` without `num_speculative_tokens` on a checkpoint that
+        //    declares no native block size is refused cleanly.
+        let mut missing_native = serving_directory(plain.path());
+        missing_native.engine.speculative = Some(proto::config::SpeculativeConfig::default());
+        let plain_resolved =
+            resolve_through(&missing_native, &Locks::default(), None, None).unwrap();
+        let err = prepare_engine(
+            &missing_native,
+            &ExplicitKeys::from_paths(Vec::new()),
+            &plain_resolved,
+            media_installed,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("num_speculative_tokens"),
+            "{err:#}"
+        );
     }
 
     /// A stand-in for `hlse-download` that takes its channel and never answers, recording

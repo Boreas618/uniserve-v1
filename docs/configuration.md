@@ -432,12 +432,12 @@ Speculative decoding with the model's drafter: the multi-token-prediction layer 
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `num_draft_tokens` | `0` | The most draft tokens a verification carries per request; `0` does not speculate. The draft cache is laid out whatever the count, so a later generation can start or stop drafting |
+| `num_speculative_tokens` | Unset (`0` when `[speculative_config]` is omitted; checkpoint native `dspark_block_size` / drafter `block_size` when `[speculative_config]` is stated without it) | The most draft tokens a verification carries per request (vLLM's `speculative_config.num_speculative_tokens`); `0` explicitly disables speculation. The draft cache is laid out whatever the count, so a later generation can start or stop drafting |
 | `rejection_sample_method` | `"standard"` | How drafts are accepted (vLLM's names): `"standard"`, a draft stands when the model's own sample at its position equals it (speculative sampling over sampled drafts), keeping the model's distribution; `"block"`, block verification (Sun et al., 2024); `"synthetic"`, acceptance by `synthetic_acceptance_length` whatever the tokens, for measurement at a fixed acceptance |
 | `draft_sample_method` | `"greedy"` | How the drafter chooses each draft: `"greedy"`, its argmax; `"probabilistic"`, a draw from its distribution at the request's temperature, kept per request slot for the verification. A model whose verification reads only argmax drafts (Qwen3.6's MTP layer, DeepSeek-V4.1's DSpark) refuses it and `"block"` |
 | `model` | Unset | The drafter as a Hugging Face checkpoint, `<owner>/<name>[@<revision>][/<folder>]`, resolved as the top-level `model` is (vLLM's `speculative_config.model`); unset, the model drafts with the drafter its own checkpoint carries |
 | `model_dir` | Unset | The drafter as a local checkpoint directory instead of `model`; stating both is refused |
-| `synthetic_acceptance_length` | Unset | Mean tokens a verification commits under `"synthetic"`, in `[1, num_draft_tokens + 1]`, resolved to vLLM's minimum-variance acceptance rates; stated exactly when the method is `"synthetic"` |
+| `synthetic_acceptance_length` | Unset | Mean tokens a verification commits under `"synthetic"`, in `[1, num_speculative_tokens + 1]`, resolved to vLLM's minimum-variance acceptance rates; stated exactly when the method is `"synthetic"` |
 
 ### `migration_config`
 

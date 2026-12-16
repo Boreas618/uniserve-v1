@@ -1432,7 +1432,7 @@ fn a_shape_rolled_back_on_trial_captures_no_further_bucket() {
         let options = crate::runner::GraphOptions {
             buckets: crate::runner::buckets::Buckets::new(Vec::new()),
             candidates: stated.max_logprobs,
-            drafts: stated.num_draft_tokens,
+            drafts: stated.num_speculative_tokens,
             rejection_sampling: (
                 stated.rejection_sample_method,
                 stated.draft_sample_method,

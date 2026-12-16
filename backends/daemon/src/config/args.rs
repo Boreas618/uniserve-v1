@@ -615,7 +615,7 @@ mod tests {
     fn the_rejection_sampling_method_takes_effect_by_a_generation() {
         let speculating = |options: &str| {
             package(&format!(
-                "[speculative_config]\nnum_draft_tokens = 3\n{options}"
+                "[speculative_config]\nnum_speculative_tokens = 3\n{options}"
             ))
         };
         let (standard, engine) = lowered(&speculating("")).unwrap();
@@ -656,7 +656,7 @@ mod tests {
     fn a_separate_drafter_takes_effect_by_a_generation() {
         let drafting = |options: &str| {
             package(&format!(
-                "[speculative_config]\nnum_draft_tokens = 7\n{options}"
+                "[speculative_config]\nnum_speculative_tokens = 7\n{options}"
             ))
         };
         let (own, engine) = lowered(&drafting("")).unwrap();
@@ -685,6 +685,25 @@ mod tests {
                 .is_err_and(|error| error.to_string().contains("state one of them")),
             "{both:?}"
         );
+
+        // Opt-in empty `[speculative_config]` parses as `Some(default)` (distinct from omitted
+        // `None`), round-trips through `printed()`, and triggers a generation update; legacy
+        // `num_draft_tokens` is refused cleanly.
+        let (omitted, _) = parse(&package("")).unwrap();
+        assert_eq!(omitted.engine.speculative, None);
+        let (opted_in, _) = parse(&package("[speculative_config]\n")).unwrap();
+        assert_eq!(
+            opted_in.engine.speculative,
+            Some(proto::config::SpeculativeConfig::default())
+        );
+        let changes = proto::reload::changes(Some(&omitted), &opted_in);
+        assert_eq!(
+            proto::reload::UpdateKinds::of(&changes).heaviest(),
+            Some(proto::reload::UpdateKind::Generation)
+        );
+        let (reprinted, _) = parse(&printed(&opted_in).unwrap()).unwrap();
+        assert_eq!(reprinted.engine.speculative, opted_in.engine.speculative);
+        assert!(parse(&package("[speculative_config]\nnum_draft_tokens = 3\n")).is_err());
     }
 
     /// Expert parallelism, prefix caching and the scheduler budgets reach the engine

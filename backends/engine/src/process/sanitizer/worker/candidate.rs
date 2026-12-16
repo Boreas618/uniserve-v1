@@ -726,7 +726,7 @@ fn profile_opened_rank(
 
     let unserved =
         Arc::new(crate::modules::kernels::generation(generation).with_sources(Arc::clone(sources)));
-    let width = stated.num_draft_tokens.saturating_add(1);
+    let width = stated.num_speculative_tokens.saturating_add(1);
     rank.watch.phase("profiling candidate model");
     let profile = service::lock(&rank.runner)
         .profile_shadow_model(background, &opened.model, &unserved, buckets, width)
@@ -779,7 +779,7 @@ fn finish_remodel_rank(
         wanted,
         ..
     } = item;
-    let width = stated.num_draft_tokens.saturating_add(1);
+    let width = stated.num_speculative_tokens.saturating_add(1);
     loaded.extend(opened.modules);
     let compiled_at = began.elapsed();
 
@@ -1824,7 +1824,7 @@ pub(in crate::process::sanitizer) fn judged(options: &GraphOptions) -> GraphOpti
 }
 
 pub(super) fn same_model_options(stated: &GraphOptions, golden: &GraphOptions) -> bool {
-    stated.num_draft_tokens == golden.num_draft_tokens
+    stated.num_speculative_tokens == golden.num_speculative_tokens
         && stated.rejection_sample_method == golden.rejection_sample_method
         && stated.draft_sample_method == golden.draft_sample_method
         && stated.synthetic_acceptance_length == golden.synthetic_acceptance_length
@@ -1833,7 +1833,7 @@ pub(super) fn same_model_options(stated: &GraphOptions, golden: &GraphOptions) -
 
 fn target(model_runner: &ModelRunner, options: &GraphOptions) -> Target {
     let mut target = Target::of(model_runner.engine_config(), model_runner.experts());
-    target.drafts = options.num_draft_tokens;
+    target.drafts = options.num_speculative_tokens;
     target.rejection_sampling = (
         options.rejection_sample_method,
         options.draft_sample_method,

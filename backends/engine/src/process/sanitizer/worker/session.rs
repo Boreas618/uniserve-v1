@@ -901,7 +901,7 @@ fn prepare_golden_launch(spec: &SanitizerRunConfig) -> proto::config::EngineArgs
     let config = &mut launch.engine_config;
     config.cuda_graph.clone_from(&golden.cuda_graph);
     config.max_logprobs = golden.max_logprobs;
-    config.speculative.num_draft_tokens = golden.num_draft_tokens;
+    config.speculative.num_speculative_tokens = Some(golden.num_speculative_tokens);
     config.speculative.rejection_sample_method = golden.rejection_sample_method;
     config.speculative.draft_sample_method = golden.draft_sample_method;
     config.speculative.synthetic_acceptance_length = golden.synthetic_acceptance_length;
@@ -1034,7 +1034,7 @@ fn build_shape_and_buckets(
             .map(|bucket| bucket.rows)
             .max()
             .unwrap_or(1),
-        drafts: launch.engine_config.speculative.num_draft_tokens,
+        drafts: launch.engine_config.speculative.num_speculative_tokens(),
         max_prefill_chunk,
         vocabulary: 0,
         expert_union,

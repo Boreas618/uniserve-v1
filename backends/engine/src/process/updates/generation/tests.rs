@@ -693,7 +693,7 @@ fn generation_measurement_exposes_new_kernel_sources_from_stated_package() {
         let runners = crate::runner::GraphOptions {
             buckets: crate::runner::buckets::Buckets::new(Vec::new()),
             candidates: stated.max_logprobs,
-            drafts: stated.num_draft_tokens,
+            drafts: stated.num_speculative_tokens,
             rejection_sampling: (
                 stated.rejection_sample_method,
                 stated.draft_sample_method,
@@ -909,7 +909,7 @@ fn a_generations_staging_states_whether_its_runners_compute_it_in_shapes_of_thei
         let runners = crate::runner::GraphOptions {
             buckets: crate::runner::buckets::Buckets::new(Vec::new()),
             candidates: stated.max_logprobs,
-            drafts: stated.num_draft_tokens,
+            drafts: stated.num_speculative_tokens,
             rejection_sampling: (
                 stated.rejection_sample_method,
                 stated.draft_sample_method,
@@ -1103,48 +1103,60 @@ fn generation_kernels_synchronizes_leader_and_peer_prepare_inside_one_boundary()
         let op_modules = Arc::clone(&peer_modules);
         let peer_operate: Operate =
             std::sync::Arc::new(move |background, operation| match operation {
-            DataOperation::AwaitModules { generation } => op_modules
-                .await_staged(generation)
-                .map(OperatedReply::Bool)
-                .map_err(|e| {
-                    crate::executor::messages::MainProcessResponseError::non_fatal(format!("{e:#}"))
-                }),
-            DataOperation::LoadModules { generation } => op_modules
-                .run_load(background, generation)
-                .map(|()| OperatedReply::Unit)
-                .map_err(|e| {
-                    crate::executor::messages::MainProcessResponseError::non_fatal(format!("{e:#}"))
-                }),
-            DataOperation::AwaitRoom { generation } => op_modules
-                .await_room(generation)
-                .map(OperatedReply::Room)
-                .map_err(|e| {
-                    crate::executor::messages::MainProcessResponseError::non_fatal(format!("{e:#}"))
-                }),
-            DataOperation::RoomMade { generation } => op_modules
-                .room_made(generation)
-                .map(|()| OperatedReply::Unit)
-                .map_err(|e| {
-                    crate::executor::messages::MainProcessResponseError::non_fatal(format!("{e:#}"))
-                }),
-            DataOperation::AwaitPrepare { generation } => op_modules
-                .await_prepare(generation)
-                .map(OperatedReply::Bool)
-                .map_err(|e| {
-                    crate::executor::messages::MainProcessResponseError::non_fatal(format!("{e:#}"))
-                }),
-            DataOperation::PrepareWorkers { generation } => op_modules
-                .run_prepare(background, generation)
-                .map(|()| OperatedReply::Unit)
-                .map_err(|e| {
-                    crate::executor::messages::MainProcessResponseError::non_fatal(format!("{e:#}"))
-                }),
-            other => Err(
-                crate::executor::messages::MainProcessResponseError::non_fatal(format!(
-                    "unexpected test data operation: {other:?}"
-                )),
-            ),
-        });
+                DataOperation::AwaitModules { generation } => op_modules
+                    .await_staged(generation)
+                    .map(OperatedReply::Bool)
+                    .map_err(|e| {
+                        crate::executor::messages::MainProcessResponseError::non_fatal(format!(
+                            "{e:#}"
+                        ))
+                    }),
+                DataOperation::LoadModules { generation } => op_modules
+                    .run_load(background, generation)
+                    .map(|()| OperatedReply::Unit)
+                    .map_err(|e| {
+                        crate::executor::messages::MainProcessResponseError::non_fatal(format!(
+                            "{e:#}"
+                        ))
+                    }),
+                DataOperation::AwaitRoom { generation } => op_modules
+                    .await_room(generation)
+                    .map(OperatedReply::Room)
+                    .map_err(|e| {
+                        crate::executor::messages::MainProcessResponseError::non_fatal(format!(
+                            "{e:#}"
+                        ))
+                    }),
+                DataOperation::RoomMade { generation } => op_modules
+                    .room_made(generation)
+                    .map(|()| OperatedReply::Unit)
+                    .map_err(|e| {
+                        crate::executor::messages::MainProcessResponseError::non_fatal(format!(
+                            "{e:#}"
+                        ))
+                    }),
+                DataOperation::AwaitPrepare { generation } => op_modules
+                    .await_prepare(generation)
+                    .map(OperatedReply::Bool)
+                    .map_err(|e| {
+                        crate::executor::messages::MainProcessResponseError::non_fatal(format!(
+                            "{e:#}"
+                        ))
+                    }),
+                DataOperation::PrepareWorkers { generation } => op_modules
+                    .run_prepare(background, generation)
+                    .map(|()| OperatedReply::Unit)
+                    .map_err(|e| {
+                        crate::executor::messages::MainProcessResponseError::non_fatal(format!(
+                            "{e:#}"
+                        ))
+                    }),
+                other => Err(
+                    crate::executor::messages::MainProcessResponseError::non_fatal(format!(
+                        "unexpected test data operation: {other:?}"
+                    )),
+                ),
+            });
 
         let cancel_modules = Arc::clone(&peer_modules);
         let close_modules = Arc::clone(&peer_modules);

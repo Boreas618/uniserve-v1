@@ -485,10 +485,12 @@ mod tests {
             ("max_logprobs", |config: &mut Config| {
                 config.engine.max_logprobs = 5
             }),
-            (
-                "speculative_config.num_draft_tokens",
-                |config: &mut Config| config.engine.speculative.num_draft_tokens = 4,
-            ),
+            ("speculative_config", |config: &mut Config| {
+                config.engine.speculative = Some(proto::config::SpeculativeConfig {
+                    num_speculative_tokens: Some(4),
+                    ..proto::config::SpeculativeConfig::default()
+                })
+            }),
             ("cuda_graph_config", |config: &mut Config| {
                 config.engine.cuda_graph.decode_batch_sizes = Some(vec![
                     NonZeroU32::new(1).unwrap(),
@@ -688,7 +690,10 @@ mod tests {
         // none and between two counts.
         let drafting = |drafts: u32| {
             let mut config = crate::test_support::default_config();
-            config.engine.speculative.num_draft_tokens = drafts;
+            config.engine.speculative = Some(proto::config::SpeculativeConfig {
+                num_speculative_tokens: Some(drafts),
+                ..proto::config::SpeculativeConfig::default()
+            });
             Epoch::of(config).expect("the configuration resolves")
         };
         let is_generation_only = |a: &Epoch, b: &Epoch| {
@@ -703,7 +708,7 @@ mod tests {
         // the drafts' drafter is: another one is a generation as well.
         let separate = |directory: &str| {
             let mut config = drafting(2).config;
-            config.engine.speculative.model_dir = Some(directory.into());
+            config.engine.speculative.as_mut().unwrap().model_dir = Some(directory.into());
             Epoch::of(config).expect("the configuration resolves")
         };
         assert!(is_generation_only(&drafting(2), &separate("/a")));

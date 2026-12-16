@@ -1070,7 +1070,7 @@ def test_a_speculating_deployments_kernel_generation_is_verified_and_commits(
         {
             "model": CHECKPOINTS["qwen3.6"].model,
             "served_model_name": name,
-            "speculative_config": {"num_draft_tokens": SPECULATED_DRAFTS},
+            "speculative_config": {"num_speculative_tokens": SPECULATED_DRAFTS},
         },
     )
     _kernel_generation(deployments, repository, name, options)
@@ -1102,7 +1102,7 @@ def test_a_speculating_groups_kernel_generation_is_verified_and_commits(
             "model": CHECKPOINTS["qwen3.6"].model,
             "served_model_name": name,
             "tensor_parallel_size": 4,
-            "speculative_config": {"num_draft_tokens": SPECULATED_DRAFTS},
+            "speculative_config": {"num_speculative_tokens": SPECULATED_DRAFTS},
         },
     )
     _kernel_generation(deployments, repository, name, options)
@@ -1189,9 +1189,10 @@ def test_speculation_turns_on_and_off_in_place_under_requests(
     one next token a row, and its arena lays out no spare pages, the pages of
     each request slot's state ring a strided step keeps the recurrent state
     after each of its tokens in. While a closed loop of greedy requests runs,
-    the package states ``speculative_config.num_draft_tokens`` 3: a generation
-    inside the serving engine, whose verifications continue from four tokens a
-    row. Its shape holds a slot future of its own and spare pages of its own,
+    the package states ``speculative_config.num_speculative_tokens`` 3: a
+    generation inside the serving engine, whose verifications continue from four
+    tokens a row. Its shape holds a slot future of its own and spare pages of
+    its own,
     made beside the serving shape and handed each slot's next token at the
     switch. The deployment's KV cache fills its quota on the single GPU, so the
     generation first makes room for those pages in the epoch's own KV cache.
@@ -1251,7 +1252,11 @@ def test_speculation_turns_on_and_off_in_place_under_requests(
                     server.package,
                     merged(
                         current,
-                        {"speculative_config": {"num_draft_tokens": drafts}},
+                        {
+                            "speculative_config": {
+                                "num_speculative_tokens": drafts
+                            }
+                        },
                     ),
                     dependencies=serving,
                     main=QWEN36_MAIN,
