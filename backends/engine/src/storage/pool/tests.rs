@@ -1330,7 +1330,31 @@ fn sync_entries_refuses_unmapped_step_slots_without_mapping_and_accepts_premappe
     platform::background::run(platform::Admission::Immediate, |background| {
         use proto::config::WriteProtection;
 
-        let layout = hybrid_gpu_layout();
+        // Size the recurrent state field to 96 KiB (`[32, 768]` F32) so 3 spares/slot occupy
+        // 288 KiB/slot and `slots_per_step_chunk` derives `ceil(2 MiB / 288 KiB) = 8` slots/chunk
+        // (20 slots -> 3 chunks of 8, 8, 4 slots) from the real VMM granule math.
+        let kv_field = |name: &str| StateField {
+            name: name.to_owned(),
+            dtype: DType::BF16,
+            dims: vec![2, 256],
+        };
+        let kv = ContextLayout::appended_planes(
+            "kv",
+            (0, 0),
+            2,
+            vec![kv_field("keys"), kv_field("values")],
+        );
+        let delta = ContextLayout::overwritten(
+            "gdn",
+            0,
+            vec![vec![StateField {
+                name: "recurrent".to_owned(),
+                dtype: DType::F32,
+                dims: vec![32, 768],
+            }]],
+        );
+        let layout =
+            std::sync::Arc::new(super::CacheLayout::new(&[kv, delta], 64, DType::BF16).unwrap());
         let unit = super::layout::MAX_ALIGN;
         let slots = 20u32;
         let spares_per_slot = 3u32;
