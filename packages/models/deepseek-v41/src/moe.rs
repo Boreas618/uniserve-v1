@@ -27,14 +27,15 @@ use crate::hyper::Partial;
 pub use crate::hyper::RoutedSum;
 use crate::kernels::{
     Align, AlignArgs, Combine, CombineArgs, ExpertDown, ExpertDownAccum, ExpertDownAccumArgs,
-    ExpertDownArgs, ExpertUp, ExpertUpArgs, Grouping, MegaMoEArgs, ROUTER_PARTIALS, Route,
-    RouteArgs, RoutedExperts, RoutedExpertsArgs, RouterOverlap, RouterOverlapArgs, RouterPhase,
-    SHARED_OVERLAP_MAX_TOKENS, SharedDownCombine, SharedDownCombineArgs, SharedOverlapArgs,
-    SharedOverlapCombine, SharedOverlapCombineArgs, SharedUpSwigluQuant, SharedUpSwigluQuantArgs,
-    SwigluQuant, SwigluQuantArgs, capability_at_least, device_sms, expert_down_joins_before,
-    launch_add_bf16_f32, launch_align_dispatched, launch_combine_masked, launch_mega_moe,
-    launch_pack_dispatched_routes, launch_pack_quantize_dispatched, launch_remap_routes,
-    launch_unpack_routes, mega_moe_buffer, routed_record_len, router_is_overlapped, router_records,
+    ExpertDownArgs, ExpertUp, ExpertUpArgs, Grouping, MEGA_MOE_STAGED_TOPK, MegaMoEArgs,
+    MegaMoeInputOffsets, ROUTER_PARTIALS, Route, RouteArgs, RoutedExperts, RoutedExpertsArgs,
+    RouterOverlap, RouterOverlapArgs, RouterPhase, SHARED_OVERLAP_MAX_TOKENS, SharedDownCombine,
+    SharedDownCombineArgs, SharedOverlapArgs, SharedOverlapCombine, SharedOverlapCombineArgs,
+    SharedUpSwigluQuant, SharedUpSwigluQuantArgs, SwigluQuant, SwigluQuantArgs,
+    capability_at_least, device_sms, expert_down_joins_before, launch_add_bf16_f32,
+    launch_align_dispatched, launch_combine_masked, launch_mega_moe, launch_pack_dispatched_routes,
+    launch_pack_quantize_dispatched, launch_remap_routes, launch_unpack_routes, mega_moe_buffer,
+    mega_moe_input_offsets, routed_record_len, router_is_overlapped, router_records,
     router_route_align_is_overlapped, router_scratch, shared_down_is_overlapped,
     shared_is_overlapped, start_router, start_shared_down, start_shared_expert,
     supports_deep_gemm_mega_moe, supports_down_accum, supports_routed_experts, supports_sm100_moe,
@@ -773,6 +774,200 @@ impl Experts {
     /// `Axis::Tensor`.
     pub fn reduces(&self) -> bool {
         self.reduces
+    }
+
+    /// Whether this MoE block executes through DeepGEMM MegaMoE over `Axis::Experts`.
+    pub fn is_mega_moe(&self) -> bool {
+        matches!(self.weights, ExpertWeights::Mega(_))
+    }
+
+    /// Reserves this layer's `Axis::Experts` DeepGEMM MegaMoE symmetric buffer and computes the
+    /// exact `sym.unicast` staging offsets + dynamic `block_m` for zero-copy direct-write from the
+    /// preceding norm/quant and router kernels. Returns `Ok(None)` when this layer does not use
+    /// MegaMoE or under `Target::Meta` where symmetric buffers are not lent.
+    pub fn mega_moe_staging(
+        &self,
+        tokens: usize,
+        hidden: usize,
+    ) -> Result<Option<(collective::Symmetric, MegaMoeInputOffsets)>> {
+        let ExpertWeights::Mega(mega) = &self.weights else {
+            return Ok(None);
+        };
+        let experts = self.gate.len();
+        let held = self.held.len();
+        let intermediate = mega.l2_weights.width() * 2;
+        let Some(sym) = mega_moe_buffer(
+            Axis::Experts,
+            experts,
+            held,
+            hidden,
+            intermediate,
+            self.top,
+            1,
+        )?
+        .filter(|s| {
+            s.ranks as usize * held == experts && s.rank as usize * held == self.held.start
+        }) else {
+            return Ok(None);
+        };
+        let offsets = mega_moe_input_offsets(sym.ranks as usize, held, tokens, hidden, self.top);
+        Ok(Some((sym, offsets)))
+    }
+
+    /// Executes a DeepGEMM MegaMoE layer whose inputs were already written directly into
+    /// `sym.unicast` as indicated by `staged_flags` (`MEGA_MOE_STAGED_ACTS`,
+    /// `MEGA_MOE_STAGED_TOPK`). When `MEGA_MOE_STAGED_TOPK` is unset, routes `x` into temporary
+    /// `(ids, weights)` and lets `mega_moe_sm100` stage only the compact top-k metadata.
+    pub fn forward_mega_staged<F>(
+        &self,
+        x: &Tensor,
+        x_codes: Option<&Tensor>,
+        x_scales: Option<&Tensor>,
+        mut sym: collective::Symmetric,
+        staged_flags: u32,
+        before_combine: F,
+    ) -> Result<Partial>
+    where
+        F: FnOnce() -> Result<()>,
+    {
+        let ExpertWeights::Mega(mega) = &self.weights else {
+            return Err(Error::new(
+                "forward_mega_staged called on non-MegaMoE layer",
+            ));
+        };
+        let tokens = x.len();
+        let hidden = x.width();
+        let (top, held) = (self.top, self.held.len());
+        let experts = self.gate.len();
+        let topk_staged = (staged_flags & MEGA_MOE_STAGED_TOPK) != 0;
+        let routed_pair = if topk_staged {
+            None
+        } else {
+            Some(self.route_ids_weights(x, tokens, hidden, experts, top, held)?)
+        };
+        let live = hlse::compute::live_rows()?;
+        let mut routed_out = x.like();
+        launch_mega_moe(
+            MegaMoEArgs {
+                x_codes,
+                x_scales,
+                ids: routed_pair.as_ref().map(|(ids, _)| ids),
+                weights: routed_pair.as_ref().map(|(_, w)| w),
+                live: live.is_bound().then_some(&live),
+                top,
+                staged_flags,
+                l1_weights: &mega.l1_weights,
+                l1_scales: &mega.l1_scales,
+                l2_weights: &mega.l2_weights,
+                l2_scales: &mega.l2_scales,
+                shared_l1_weights: Some(&mega.shared_l1_weights),
+                shared_l1_scales: Some(&mega.shared_l1_scales),
+                shared_l2_weights: Some(&mega.shared_l2_weights),
+                shared_l2_scales: Some(&mega.shared_l2_scales),
+                out: &mut routed_out,
+            },
+            &mut sym,
+        )?;
+        drop((routed_pair, live));
+        before_combine()?;
+        Ok(Partial::Rows(routed_out))
+    }
+
+    /// Computes local `(ids: [tokens, top] U32, weights: [tokens, top] F32)` routes for `DEP`.
+    fn route_ids_weights(
+        &self,
+        x: &Tensor,
+        tokens: usize,
+        hidden: usize,
+        experts: usize,
+        top: usize,
+        held: usize,
+    ) -> Result<(Tensor, Tensor)> {
+        let mut ids = Tensor::temporary(&[tokens, top], DType::U32);
+        let mut weights = Tensor::temporary(&[tokens, top], DType::F32);
+        let use_router_overlap = router_is_overlapped(
+            tokens,
+            hidden,
+            experts,
+            top,
+            self.held.clone(),
+            x,
+            (&self.gate, &self.bias),
+        )? || (x.dtype() == DType::Bf16
+            && self.gate.dtype() == DType::Bf16
+            && router_route_align_is_overlapped(
+                tokens,
+                hidden,
+                experts,
+                top,
+                self.held.start,
+                held,
+                &self.bias,
+            )?);
+        let direct_ids_weights = use_router_overlap
+            && self.identity_slots
+            && ((tokens <= 8 && hidden == 5120 && matches!(experts, 128 | 384))
+                || (tokens > 8 && hidden.is_multiple_of(64) && experts.is_multiple_of(8)));
+        if direct_ids_weights {
+            let mut logits = Tensor::temporary(&[tokens, experts], DType::F32);
+            let (mut partials, mut counters) = router_scratch();
+            call::<RouterOverlap>(RouterOverlapArgs {
+                x,
+                weight: &self.gate,
+                bias: &self.bias,
+                logits: &mut logits,
+                routes: &mut ids,
+                aligned: &mut weights,
+                partials: &mut partials,
+                counters: &mut counters,
+                first: self.held.start,
+                held,
+                scale: self.scale,
+                phase: RouterPhase::IdsWeights,
+            })?;
+            drop((logits, partials, counters));
+        } else {
+            let mut routes = Tensor::temporary(&[tokens, 2 * top], DType::I32);
+            if use_router_overlap {
+                let grouping = Grouping::new(tokens * top, held);
+                let mut dummy_aligned = Tensor::temporary(&[grouping.elements()], DType::I32);
+                let mut logits = Tensor::temporary(&[tokens, experts], DType::F32);
+                let (mut partials, mut counters) = router_scratch();
+                call::<RouterOverlap>(RouterOverlapArgs {
+                    x,
+                    weight: &self.gate,
+                    bias: &self.bias,
+                    logits: &mut logits,
+                    routes: &mut routes,
+                    aligned: &mut dummy_aligned,
+                    partials: &mut partials,
+                    counters: &mut counters,
+                    first: self.held.start,
+                    held,
+                    scale: self.scale,
+                    phase: RouterPhase::RoutesOnly,
+                })?;
+                drop((dummy_aligned, logits, partials, counters));
+            } else {
+                let mut logits = Tensor::temporary(&[tokens, experts], DType::F32);
+                call::<Gemm>(GemmArgs::nxk(x, &self.gate, &mut logits))?;
+                call::<Route>(RouteArgs {
+                    logits: &logits,
+                    bias: &self.bias,
+                    scale: self.scale,
+                    out: &mut routes,
+                })?;
+                drop(logits);
+            }
+            launch_unpack_routes(
+                &routes,
+                (!self.identity_slots).then_some(&self.slots),
+                &mut ids,
+                &mut weights,
+            )?;
+            drop(routes);
+        }
+        Ok((ids, weights))
     }
 
     /// The block over BF16 `x` and pre-quantized MXFP8 `(x_codes, x_scales)`, returning this TP
@@ -1530,90 +1725,7 @@ impl Experts {
         }
 
         // 1. Local routing -> `(ids: [tokens, top] U32, weights: [tokens, top] F32)`.
-        let mut ids = Tensor::temporary(&[tokens, top], DType::U32);
-        let mut weights = Tensor::temporary(&[tokens, top], DType::F32);
-        let use_router_overlap = router_is_overlapped(
-            tokens,
-            hidden,
-            experts,
-            top,
-            self.held.clone(),
-            x,
-            (&self.gate, &self.bias),
-        )? || (x.dtype() == DType::Bf16
-            && self.gate.dtype() == DType::Bf16
-            && router_route_align_is_overlapped(
-                tokens,
-                hidden,
-                experts,
-                top,
-                self.held.start,
-                held,
-                &self.bias,
-            )?);
-        let direct_ids_weights = use_router_overlap
-            && self.identity_slots
-            && ((tokens <= 8 && hidden == 5120 && matches!(experts, 128 | 384))
-                || (tokens > 8 && hidden.is_multiple_of(64) && experts.is_multiple_of(8)));
-        if direct_ids_weights {
-            let mut logits = Tensor::temporary(&[tokens, experts], DType::F32);
-            let (mut partials, mut counters) = router_scratch();
-            call::<RouterOverlap>(RouterOverlapArgs {
-                x,
-                weight: &self.gate,
-                bias: &self.bias,
-                logits: &mut logits,
-                routes: &mut ids,
-                aligned: &mut weights,
-                partials: &mut partials,
-                counters: &mut counters,
-                first: self.held.start,
-                held,
-                scale: self.scale,
-                phase: RouterPhase::IdsWeights,
-            })?;
-            drop((logits, partials, counters));
-        } else {
-            let mut routes = Tensor::temporary(&[tokens, 2 * top], DType::I32);
-            if use_router_overlap {
-                let grouping = Grouping::new(tokens * top, held);
-                let mut dummy_aligned = Tensor::temporary(&[grouping.elements()], DType::I32);
-                let mut logits = Tensor::temporary(&[tokens, experts], DType::F32);
-                let (mut partials, mut counters) = router_scratch();
-                call::<RouterOverlap>(RouterOverlapArgs {
-                    x,
-                    weight: &self.gate,
-                    bias: &self.bias,
-                    logits: &mut logits,
-                    routes: &mut routes,
-                    aligned: &mut dummy_aligned,
-                    partials: &mut partials,
-                    counters: &mut counters,
-                    first: self.held.start,
-                    held,
-                    scale: self.scale,
-                    phase: RouterPhase::RoutesOnly,
-                })?;
-                drop((dummy_aligned, logits, partials, counters));
-            } else {
-                let mut logits = Tensor::temporary(&[tokens, experts], DType::F32);
-                call::<Gemm>(GemmArgs::nxk(x, &self.gate, &mut logits))?;
-                call::<Route>(RouteArgs {
-                    logits: &logits,
-                    bias: &self.bias,
-                    scale: self.scale,
-                    out: &mut routes,
-                })?;
-                drop(logits);
-            }
-            launch_unpack_routes(
-                &routes,
-                (!self.identity_slots).then_some(&self.slots),
-                &mut ids,
-                &mut weights,
-            )?;
-            drop(routes);
-        }
+        let (ids, weights) = self.route_ids_weights(x, tokens, hidden, experts, top, held)?;
 
         // 2-4. Cross-rank token exchange + local routed experts + partial combine.
         //
@@ -1649,11 +1761,13 @@ impl Experts {
                 let live = hlse::compute::live_rows()?;
                 launch_mega_moe(
                     MegaMoEArgs {
-                        x_codes,
-                        x_scales,
-                        ids: &ids,
-                        weights: &weights,
+                        x_codes: Some(x_codes),
+                        x_scales: Some(x_scales),
+                        ids: Some(&ids),
+                        weights: Some(&weights),
                         live: live.is_bound().then_some(&live),
+                        top,
+                        staged_flags: 0,
                         l1_weights: &mega.l1_weights,
                         l1_scales: &mega.l1_scales,
                         l2_weights: &mega.l2_weights,

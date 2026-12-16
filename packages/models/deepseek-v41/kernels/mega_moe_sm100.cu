@@ -65,21 +65,30 @@
 #ifndef DG_MEGA_SMS
 #define DG_MEGA_SMS 144
 #endif
+#ifndef DG_MEGA_BLOCK_M
+#define DG_MEGA_BLOCK_M 128
+#endif
+#ifndef DG_MEGA_NUM_STAGES
+#define DG_MEGA_NUM_STAGES 7
+#endif
 #ifndef DG_MEGA_RING_TOKENS
-#define DG_MEGA_RING_TOKENS 22528
+#define DG_MEGA_RING_TOKENS 22656
 #endif
 #ifndef DG_MEGA_SF_RING_TOKENS
-#define DG_MEGA_SF_RING_TOKENS 22528
+#define DG_MEGA_SF_RING_TOKENS 45312
 #endif
 #ifndef DG_MEGA_FP8_COMBINE
 #define DG_MEGA_FP8_COMBINE 0
 #endif
 
+static constexpr uint32_t kStagedActsBit = 1u;
+static constexpr uint32_t kStagedTopkBit = 2u;
+
 typedef struct hlse_mega_moe_call {
-  const void* x_codes_ptr;            // *u8   [tokens, hidden] FP8
-  const void* x_scales_ptr;           // *u8   [tokens, hidden / 32] E8M0
-  const void* ids_ptr;                // *u32  [tokens, top]
-  const void* weights_ptr;            // *fp32 [tokens, top]
+  const void* x_codes_ptr;            // *u8   [tokens, hidden] FP8 (optional when staged_flags & 1)
+  const void* x_scales_ptr;           // *u8   [tokens, hidden / 32] E8M0 (optional when staged_flags & 1)
+  const void* ids_ptr;                // *u32  [tokens, top] (optional when staged_flags & 2)
+  const void* weights_ptr;            // *fp32 [tokens, top] (optional when staged_flags & 2)
   const void* live_ptr;               // *u32  optional [1] live token count
   const void* l1_weights_ptr;         // *u8   [held, 2 * inter, hidden / 2] FP4 interleaved(8)
   const void* l1_scales_ptr;          // *u8   [held, hidden / 128, 2 * inter] u32 UTCCP
@@ -97,12 +106,13 @@ typedef struct hlse_mega_moe_call {
   int64_t local_bytes;
   int64_t tokens;
   int64_t rank;
+  int64_t staged_flags;
   char error[512];
 } hlse_mega_moe_call;
 
-static_assert(offsetof(hlse_mega_moe_call, error) == 168,
+static_assert(offsetof(hlse_mega_moe_call, error) == 176,
               "hlse_mega_moe_call::error offset must match mega_moe_sm100_build.py");
-static_assert(sizeof(hlse_mega_moe_call) == 680,
+static_assert(sizeof(hlse_mega_moe_call) == 688,
               "hlse_mega_moe_call size must match mega_moe_sm100_build.py");
 
 namespace {
@@ -122,13 +132,13 @@ static constexpr uint32_t kRingTokens = static_cast<uint32_t>(DG_MEGA_RING_TOKEN
 static constexpr uint32_t kSFRingTokens = static_cast<uint32_t>(DG_MEGA_SF_RING_TOKENS);
 static constexpr bool kUseFp8Combine = (DG_MEGA_FP8_COMBINE != 0);
 
-static constexpr uint32_t kBlockM = 128;
+static constexpr uint32_t kBlockM = static_cast<uint32_t>(DG_MEGA_BLOCK_M);
 static constexpr uint32_t kBlockN = 128;
 static constexpr uint32_t kBlockK = 128;
 static constexpr uint32_t kStoreBlockM = 32;
-static constexpr uint32_t kSFBlockM = 128;
+static constexpr uint32_t kSFBlockM = ((kBlockM + 127u) / 128u) * 128u;
 static constexpr uint32_t kSFBlockN = 128;
-static constexpr uint32_t kNumStages = 7;
+static constexpr uint32_t kNumStages = static_cast<uint32_t>(DG_MEGA_NUM_STAGES);
 static constexpr uint32_t kNumBytesPerPull = (kHidden % 5120u == 0u) ? 5120u : 2560u;
 static constexpr uint32_t kNumDispatchThreads = 128;
 static constexpr uint32_t kNumNonEpilogueThreads = 128;
@@ -137,15 +147,44 @@ static constexpr uint32_t kNumMegaThreads =
     kNumDispatchThreads + kNumNonEpilogueThreads + kNumEpilogueThreads;
 static constexpr uint32_t kSharedSFTokens = layout::get_num_max_shared_sf_tokens(kMaxTokens);
 
-// Exact SharedStorage footprint matching `sm100_fp8_fp4_mega_moe_impl` template parameters.
-static constexpr size_t kMegaSmemBytes = 221184u;
+// Exact SharedStorage footprint matching `sm100_fp8_fp4_mega_moe_impl` template parameters
+// (mirrors its `alignas(1024) struct SharedStorage` field layout).
+struct MegaSmemMirror {
+  alignas(1024) uint32_t expert_token_count[kExperts];
+  alignas(1024) uint8_t dispatch_send_buffer[kNumDispatchThreads / 32u][kNumBytesPerPull];
+  union {
+    alignas(1024) uint8_t l1[2][2][kStoreBlockM * (kBlockN / 2u)];
+    alignas(1024) nv_bfloat16 l2[2][kStoreBlockM * kBlockN];
+  } smem_d;
+  alignas(1024) uint8_t smem_a[kNumStages][(kBlockM / 2u) * kBlockK];
+  alignas(1024) uint8_t smem_b[kNumStages][kBlockN * kBlockK];
+  uint32_t smem_sfa[kNumStages][kSFBlockM];
+  uint32_t smem_sfb[kNumStages][kSFBlockN];
+  float2 amax_reduction[kNumEpilogueThreads / 32u][kStoreBlockM / 2u];
+  sched::TaskInfo<(kShared > 0)> task_infos[2];
+  cutlass::arch::ClusterTransactionBarrier dispatch_barriers[kNumDispatchThreads / 32u];
+  cutlass::arch::ClusterTransactionBarrier full_barriers[kNumStages];
+  cutlass::arch::ClusterTransactionBarrier empty_barriers[kNumStages];
+  cutlass::arch::ClusterTransactionBarrier tmem_full_barriers[2];
+  cutlass::arch::ClusterTransactionBarrier tmem_empty_barriers[2];
+  cutlass::arch::ClusterTransactionBarrier combine_barriers[(kNumEpilogueThreads / 32u) * 2u];
+  cutlass::arch::ClusterTransactionBarrier task_info_full_barriers[2];
+  cutlass::arch::ClusterTransactionBarrier task_info_empty_barriers[2];
+  uint32_t tmem_ptr_in_smem;
+  float nvfp4_sf_inv_lut[1];
+};
+static constexpr size_t kMegaSmemBytes = sizeof(MegaSmemMirror);
+static_assert(kMegaSmemBytes <= 227u * 1024u,
+              "MegaMoE SharedStorage exceeds SM100 dynamic shared memory limit");
 
 // Stage EvoServe's pre-quantized `(x_codes, x_scales, ids, weights)` into DeepGEMM's symmetric
 // input slots (`input_token_buffer`, `input_sf_buffer`, `input_topk_idx_buffer`,
 // `input_topk_weights_buffer`, and UTCCP-swizzled `shared_l1_sf_buffer`). Rows `>= live_tokens`
 // get `topk_idx = -1, topk_weights = 0.0f` and zeroed `x_codes` so CUDA-graph padded rows emit
 // zero routed traffic and clean zeros on shared-expert combine.
-extern "C" __global__ void __launch_bounds__(256, 4) mega_moe_stage_inputs_kernel(
+// Use 128 threads (`__launch_bounds__(128, 8)`) so up to 1184 tokens fit in one resident wave on
+// 148-SM GB200 while issuing coalesced 16 B vector loads/stores.
+extern "C" __global__ void __launch_bounds__(128, 8) mega_moe_stage_inputs_kernel(
     const uint8_t* __restrict__ x_codes,
     const uint8_t* __restrict__ x_scales,
     const uint32_t* __restrict__ ids,
@@ -218,8 +257,9 @@ extern "C" __global__ void __launch_bounds__(256, 4) mega_moe_stage_inputs_kerne
     }
   }
 
-  // 3. Copy `(ids -> i64, weights -> f32)`, masking padded rows to `(-1, 0.0f)`.
-  if (tid < kTop) {
+  // 3. Copy `(ids -> i64, weights -> f32)`, masking padded rows to `(-1, 0.0f)` unless topk was
+  //    already written directly into `sym_unicast` (`ids == nullptr`).
+  if (tid < kTop && ids != nullptr && weights != nullptr) {
     const size_t off = static_cast<size_t>(bid) * kTop + tid;
     if (is_live) {
       uint32_t eid = 0u;
@@ -245,6 +285,55 @@ extern "C" __global__ void __launch_bounds__(256, 4) mega_moe_stage_inputs_kerne
   (void)dst_topk_idx;
   (void)dst_topk_weights;
   (void)dst_shared_l1_sf;
+  (void)tokens;
+  __trap();
+#endif
+}
+
+// Lightweight top-k-only staging kernel used when the preceding RMSNorm+Quant already wrote
+// `(input_token_buffer, input_sf_buffer, shared_l1_sf_buffer)` directly into `sym_unicast`
+// (`staged_flags == kStagedActsBit`). Converts `(ids: u32 -> i64, weights: f32)` and masks rows
+// `>= live_tokens` to `(-1, 0.0f)`.
+extern "C" __global__ void __launch_bounds__(256, 4) mega_moe_stage_topk_kernel(
+    const uint32_t* __restrict__ ids,
+    const float* __restrict__ weights,
+    const uint32_t* __restrict__ live_ptr,
+    int64_t* __restrict__ dst_topk_idx,
+    float* __restrict__ dst_topk_weights,
+    uint32_t tokens) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  asm volatile("griddepcontrol.wait;" : : : "memory");
+  uint32_t live = tokens;
+  if (live_ptr != nullptr) {
+    uint32_t raw_live = 0u;
+    asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(raw_live) : "l"(live_ptr) : "memory");
+    if (raw_live < live) {
+      live = raw_live;
+    }
+  }
+  const uint32_t total = tokens * kTop;
+  const uint32_t live_elems = live * kTop;
+  const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < total) {
+    if (idx < live_elems) {
+      uint32_t eid = 0u;
+      float w = 0.0f;
+      asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(eid) : "l"(ids + idx) : "memory");
+      asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(w) : "l"(weights + idx) : "memory");
+      dst_topk_idx[idx] = static_cast<int64_t>(eid);
+      dst_topk_weights[idx] = w;
+    } else {
+      dst_topk_idx[idx] = -1;
+      dst_topk_weights[idx] = 0.0f;
+    }
+  }
+  asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
+#else
+  (void)ids;
+  (void)weights;
+  (void)live_ptr;
+  (void)dst_topk_idx;
+  (void)dst_topk_weights;
   (void)tokens;
   __trap();
 #endif
@@ -344,10 +433,19 @@ int32_t use_mega_moe(hlse_mega_moe_call* call, void* raw_stream) {
       return fail(call, "mega_moe_sm100: null shared expert pointer");
     }
   }
-  if (call->tokens > 0 &&
-      (call->x_codes_ptr == nullptr || call->x_scales_ptr == nullptr || call->ids_ptr == nullptr ||
-       call->weights_ptr == nullptr || call->out_ptr == nullptr)) {
-    return fail(call, "mega_moe_sm100: null token operand pointer");
+  const uint32_t staged_flags = static_cast<uint32_t>(call->staged_flags);
+  const bool acts_staged = (staged_flags & kStagedActsBit) != 0u;
+  const bool topk_staged = (staged_flags & kStagedTopkBit) != 0u;
+  if (call->tokens > 0) {
+    if (call->out_ptr == nullptr) {
+      return fail(call, "mega_moe_sm100: null out_ptr");
+    }
+    if (!acts_staged && (call->x_codes_ptr == nullptr || call->x_scales_ptr == nullptr)) {
+      return fail(call, "mega_moe_sm100: null activation pointer when acts are not pre-staged");
+    }
+    if (!topk_staged && (call->ids_ptr == nullptr || call->weights_ptr == nullptr)) {
+      return fail(call, "mega_moe_sm100: null route pointer when topk is not pre-staged");
+    }
   }
 
   // Construct DeepGEMM SymBuffer and MegaMoEBuffer from the same rank base VA
@@ -394,32 +492,50 @@ int32_t use_mega_moe(hlse_mega_moe_call* call, void* raw_stream) {
 
   cudaStream_t stream = static_cast<cudaStream_t>(raw_stream);
 
-  // 1. Stage local pre-quantized MXFP8 activations, topk routes, and UTCCP shared_l1_sf.
+  // 1. Stage local pre-quantized MXFP8 activations, topk routes, and UTCCP shared_l1_sf unless
+  //    already written directly into `sym_unicast` by preceding norm/quant and router kernels.
   const uint32_t tokens = static_cast<uint32_t>(call->tokens);
-  if (tokens > 0u) {
-    cudaLaunchConfig_t stage_cfg = {};
-    stage_cfg.gridDim = dim3(tokens, 1u, 1u);
-    stage_cfg.blockDim = dim3(256u, 1u, 1u);
-    stage_cfg.stream = stream;
+  if (tokens > 0u && !(acts_staged && topk_staged)) {
     cudaLaunchAttribute stage_attr = {};
     stage_attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
     stage_attr.val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t stage_cfg = {};
+    stage_cfg.stream = stream;
     stage_cfg.attrs = &stage_attr;
     stage_cfg.numAttrs = 1;
-    const cudaError_t stage_err = cudaLaunchKernelEx(
-        &stage_cfg,
-        mega_moe_stage_inputs_kernel,
-        static_cast<const uint8_t*>(call->x_codes_ptr),
-        static_cast<const uint8_t*>(call->x_scales_ptr),
-        static_cast<const uint32_t*>(call->ids_ptr),
-        static_cast<const float*>(call->weights_ptr),
-        static_cast<const uint32_t*>(call->live_ptr),
-        buf.input_token_buffer.get_base_ptr<uint8_t>(),
-        buf.input_sf_buffer.get_base_ptr<uint8_t>(),
-        buf.input_topk_idx_buffer.get_base_ptr<int64_t>(),
-        buf.input_topk_weights_buffer.get_base_ptr<float>(),
-        buf.shared_l1_sf_buffer.get_base_ptr<uint8_t>(),
-        tokens);
+    cudaError_t stage_err = cudaSuccess;
+    if (acts_staged) {
+      const uint32_t total = tokens * kTop;
+      const uint32_t blocks = (total + 255u) / 256u;
+      stage_cfg.gridDim = dim3(blocks, 1u, 1u);
+      stage_cfg.blockDim = dim3(256u, 1u, 1u);
+      stage_err = cudaLaunchKernelEx(
+          &stage_cfg,
+          mega_moe_stage_topk_kernel,
+          static_cast<const uint32_t*>(call->ids_ptr),
+          static_cast<const float*>(call->weights_ptr),
+          static_cast<const uint32_t*>(call->live_ptr),
+          buf.input_topk_idx_buffer.get_base_ptr<int64_t>(),
+          buf.input_topk_weights_buffer.get_base_ptr<float>(),
+          tokens);
+    } else {
+      stage_cfg.gridDim = dim3(tokens, 1u, 1u);
+      stage_cfg.blockDim = dim3(128u, 1u, 1u);
+      stage_err = cudaLaunchKernelEx(
+          &stage_cfg,
+          mega_moe_stage_inputs_kernel,
+          static_cast<const uint8_t*>(call->x_codes_ptr),
+          static_cast<const uint8_t*>(call->x_scales_ptr),
+          static_cast<const uint32_t*>(call->ids_ptr),
+          static_cast<const float*>(call->weights_ptr),
+          static_cast<const uint32_t*>(call->live_ptr),
+          buf.input_token_buffer.get_base_ptr<uint8_t>(),
+          buf.input_sf_buffer.get_base_ptr<uint8_t>(),
+          buf.input_topk_idx_buffer.get_base_ptr<int64_t>(),
+          buf.input_topk_weights_buffer.get_base_ptr<float>(),
+          buf.shared_l1_sf_buffer.get_base_ptr<uint8_t>(),
+          tokens);
+    }
     if (stage_err != cudaSuccess) {
       return fail(call, cudaGetErrorString(stage_err));
     }

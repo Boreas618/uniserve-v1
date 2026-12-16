@@ -29,6 +29,8 @@ def compile(request):
         "DG_MEGA_TOP": int(request.field("top")),
         "DG_MEGA_RANKS": int(request.field("ranks")),
         "DG_MEGA_SMS": int(request.field("sms")),
+        "DG_MEGA_BLOCK_M": int(request.field("block_m")),
+        "DG_MEGA_NUM_STAGES": int(request.field("num_stages")),
         "DG_MEGA_RING_TOKENS": int(request.field("ring_tokens")),
         "DG_MEGA_SF_RING_TOKENS": int(request.field("sf_ring_tokens")),
         "DG_MEGA_FP8_COMBINE": int(request.field("fp8_combine")),
@@ -67,6 +69,7 @@ def compile(request):
             "local_bytes": "i64",
             "tokens": "i64",
             "rank": "i64",
+            "staged_flags": "i64",
         },
         "error_bytes": 512,
     }
