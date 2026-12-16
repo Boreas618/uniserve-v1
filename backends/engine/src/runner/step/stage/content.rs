@@ -397,6 +397,7 @@ impl ContentState {
             let bytes = *row * rows as u64;
             let from = crate::runner::span(&spilled.narrow(0, skip, rows)?, bytes)?;
             let to = crate::runner::span(&tensor.narrow(0, token, rows)?, bytes)?;
+            platform::trace::try_step_outputs(stream, &[&from])?;
             issued.join(platform::copy(&to, &from, stream)?)?;
         }
         Ok(issued)

@@ -342,12 +342,58 @@ pub(super) struct Cuda {
 
 impl Cuda {
     /// States, in the memory trace and live ledger, a forward these graphs issued on their stream
-    /// over their region, holding `region`'s own traced lease: called before the point recorded
-    /// behind it.
-    pub(super) fn traced_forward(&self) -> Result<()> {
+    /// over their region, holding `region`'s own traced lease, and witnesses filling writes on
+    /// every contiguous non-empty device output tensor produced by that forward so subsequent
+    /// readback copies see initialized ranges.
+    ///
+    /// When `held` is provided, output sub-slice leases ride on that existing stream recording
+    /// event with zero extra CUDA events; otherwise a local recording event keeps them live until
+    /// `self.stream` passes the forward.
+    pub(super) fn traced_forward(
+        &self,
+        outputs: &[Tensor],
+        held: Option<&mut platform::Event<platform::Recording>>,
+    ) -> Result<()> {
         // A forward writes some of its region's bytes, which fills it for no reader, and reads
         // the device tables written on its stream.
         platform::trace::try_step(&self.stream, &self.region)?;
+        if outputs.is_empty() || !platform::trace::wants("issue") {
+            return Ok(());
+        }
+        let mut leases = Vec::with_capacity(outputs.len());
+        for output in outputs {
+            if !output.is_contiguous() {
+                continue;
+            }
+            let Some(size) = output.dtype().storage_bytes(output.elem_count()) else {
+                continue;
+            };
+            if size == 0 {
+                continue;
+            }
+            if let Ok(lease) = crate::runner::span(output, size as u64) {
+                leases.push(lease);
+            }
+        }
+        if leases.is_empty() {
+            return Ok(());
+        }
+        let refs: Vec<&Lease> = leases.iter().collect();
+        platform::trace::try_step_outputs(&self.stream, &refs)?;
+        match held {
+            Some(recording) => {
+                for lease in leases {
+                    recording.hold(lease);
+                }
+            }
+            None => {
+                let mut recording = platform::Event::recording(&self.stream);
+                for lease in leases {
+                    recording.hold(lease);
+                }
+                drop(recording.record()?);
+            }
+        }
         Ok(())
     }
 }
@@ -2862,9 +2908,12 @@ impl Graphs {
             executable.launch(backend)
         });
         drop(launch_permit);
+        if let Err(err) = launched.and_then(|inner| inner) {
+            drop(held);
+            return Err(err);
+        }
+        cuda.traced_forward(&graph.outputs, Some(&mut held))?;
         drop(held);
-        launched??;
-        cuda.traced_forward()?;
         cuda.done.record(&cuda.stream)?;
         // Record the first launch of this graph handle in `GraphLifecycle` so `evict_unused` sees
         // accurate `rec.launched` state without growing `stream_queue` per step.

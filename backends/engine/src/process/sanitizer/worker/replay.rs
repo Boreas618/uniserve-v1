@@ -3470,6 +3470,18 @@ fn queue_probe_readback(
 
     let pinned = readback.ensure(background, total)?;
     let dst = pinned.lease();
+    if platform::trace::wants("issue") {
+        let mut written: Vec<&platform::Lease> = Vec::with_capacity(4);
+        written.push(&chosen_src);
+        if let Some((logits_src, _)) = &logits_lease {
+            written.push(logits_src);
+        }
+        if let Some((future_src, lengths_src, _)) = &state_leases {
+            written.push(future_src);
+            written.push(lengths_src);
+        }
+        platform::trace::try_step_outputs(stream, &written)?;
+    }
     let mut batch = platform::CopyBatch::new();
     batch.push(dst.slice(0, chosen_len as u64)?, chosen_src)?;
     let logits_meta = if let Some((logits_src, meta)) = logits_lease {

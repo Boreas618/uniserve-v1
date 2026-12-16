@@ -2162,7 +2162,8 @@ impl Graphs {
 
         // The forward's own copies read the slot, so the slot is free only behind them.
         self.with_buffer(|buffer| buffer.release(slot, &cuda.stream))?;
-        cuda.traced_forward()?;
+        let traced_outputs = outputs.as_deref().unwrap_or(&[]);
+        cuda.traced_forward(traced_outputs, None)?;
         cuda.done.record(&cuda.stream)?;
 
         // A forward that ran launched what the bucket's profile run did.
@@ -2319,7 +2320,7 @@ impl Graphs {
             point?;
         }
         cleared?;
-        cuda.traced_forward()?;
+        cuda.traced_forward(&[], None)?;
         cuda.done.record(&cuda.stream)?;
         out
     }
@@ -2940,6 +2941,7 @@ impl Graphs {
         let cuda = self.cuda()?;
         drop(prep.held);
         let read_result = launch_result.and_then(|()| {
+            cuda.traced_forward(&[], None)?;
             computing(Some(&cuda.launching), runner.packages(), || {
                 read(&cuda.stream)
             })
@@ -2948,7 +2950,6 @@ impl Graphs {
         cuda.launching.set_expert_load(prep.load);
 
         let released = self.with_buffer(|buffer| buffer.release(prep.slot, &cuda.stream));
-        cuda.traced_forward()?;
         let recorded = cuda.done.record(&cuda.stream);
         let synced = cuda.stream.synchronize();
         let value = read_result?;
@@ -3147,6 +3148,7 @@ impl Graphs {
         drop(held);
 
         let read_result = launch_result.and_then(|()| {
+            cuda.traced_forward(&[], None)?;
             let graphs = self.shadow_graphs.borrow();
             let outputs = graphs.get(&key).and_then(|graph| graph.outputs.as_ref());
             computing(Some(&cuda.launching), runner.packages(), || {
@@ -3157,7 +3159,6 @@ impl Graphs {
         cuda.launching.set_expert_load(load);
 
         let released = self.with_buffer(|buffer| buffer.release(slot, &cuda.stream));
-        cuda.traced_forward()?;
         let recorded = cuda.done.record(&cuda.stream);
         let synced = cuda.stream.synchronize();
         let value = read_result?;

@@ -689,11 +689,22 @@ impl Slots {
                 // A slot has seen no token and holds no bias before its first request, and a
                 // fresh allocation holds what its pages held last: the zeros are written on the
                 // stream, ahead of the first forward that reads a table.
-                drop(platform::fill_u8(
-                    &storage.lease().slice(0, bytes as u64)?,
-                    0,
-                    &stream,
-                )?);
+                let mut filled =
+                    platform::fill_u8(&storage.lease().slice(0, bytes as u64)?, 0, &stream)?;
+                if platform::trace::wants("issue") {
+                    let future_len = (shapes[Table::Future as usize].0.elem_count() as u64) * 4;
+                    let lengths_len = (shapes[Table::Lengths as usize].0.elem_count() as u64) * 4;
+                    let future_slice = storage
+                        .lease()
+                        .slice(offsets[Table::Future as usize], future_len)?;
+                    let lengths_slice = storage
+                        .lease()
+                        .slice(offsets[Table::Lengths as usize], lengths_len)?;
+                    platform::trace::try_step_outputs(&stream, &[&future_slice, &lengths_slice])?;
+                    filled.hold(future_slice);
+                    filled.hold(lengths_slice);
+                }
+                drop(filled);
 
                 Some(Device {
                     stream,

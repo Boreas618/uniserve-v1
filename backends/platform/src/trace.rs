@@ -793,6 +793,37 @@ pub fn try_step(stream: &crate::Stream, region: &crate::Lease) -> crate::Result<
     )
 }
 
+/// Records and checks filling writes (`write=true, fill=true`) on `stream` for every non-empty
+/// output lease produced by a kernel or graph forward step so subsequent D2H/D2D reads observe
+/// them initialized under `DeviceModel` (`NoUninitRead`) while still enforcing `ReadOnly`,
+/// `Guard`, `Lease`, `Order`, and `Unended`.
+///
+/// No-op when neither memory tracing nor the live device ledger wants `issue` records.
+pub fn try_step_outputs(stream: &crate::Stream, outputs: &[&crate::Lease]) -> crate::Result<()> {
+    try_step_outputs_raw(stream.raw(), outputs)
+}
+
+pub(crate) fn try_step_outputs_raw(
+    stream_raw: usize,
+    outputs: &[&crate::Lease],
+) -> crate::Result<()> {
+    if outputs.is_empty() || !wants("issue") {
+        return Ok(());
+    }
+    let ops: Vec<IssueOp> = outputs
+        .iter()
+        .filter(|lease| lease.bytes() > 0 && lease.raw_address() != 0)
+        .map(|lease| IssueOp {
+            range: Range::Address(lease.raw_address()),
+            write: true,
+            fill: true,
+            moved: false,
+            lease: lease.trace_id(),
+        })
+        .collect();
+    try_issue_batch(stream_raw, &ops)
+}
+
 /// While the returned guard lives, the uses this thread issues belong to batch `batch` of
 /// `rank`.
 pub fn batch(rank: Rank, batch: u64) -> BatchScope {
@@ -1368,6 +1399,128 @@ mod tests {
                 crate::ledger::MAX_UNMAPPED_TOMBSTONES,
                 crate::ledger::MAX_UNMAPPED_TOMBSTONES
             )
+        );
+    }
+
+    /// Child helper invoked by [`step_outputs_under_live_device_ledger`] with
+    /// `HLSE_DEVICE_LEDGER=1` (pure CPU, zero GPU opened).
+    #[test]
+    #[ignore = "[hw:helper] child helper invoked by step_outputs_under_live_device_ledger"]
+    fn step_outputs_live_device_ledger_child() {
+        if std::env::var("HLSE_TEST_STEP_OUTPUTS_LEDGER_CHILD").as_deref() != Ok("1") {
+            return;
+        }
+        use crate::ledger::{DeviceRuleError, Rule};
+        use crate::regions::RegionAccess;
+        use crate::{DevicePtr, DeviceRange, Error, Lease};
+        use std::sync::Arc;
+
+        let stream_raw = 0x9999_0001usize;
+        let region_base = 0x4468_0000_0000_u64;
+        let region_bytes = 0x20_0000_usize;
+        let out_offset = 0xd1300_u64;
+        let out_bytes = 4096_u64;
+        let owner = Arc::new(());
+
+        map_range(
+            Range::Address(region_base),
+            region_bytes as u64,
+            RegionAccess::ReadWrite,
+        );
+        // SAFETY: synthetic pure-CPU device range; never dereferenced.
+        let region = unsafe {
+            Lease::new(
+                Arc::clone(&owner),
+                DeviceRange::new(DevicePtr::from_address(region_base), region_bytes),
+            )
+        };
+        let out_a = region
+            .narrow(region_base + out_offset, out_bytes)
+            .expect("narrow output sub-slice");
+
+        // 1. Reading the output sub-slice before declaring the forward's output write refuses
+        //    `Rule::Unwritten`.
+        let err = try_issue(
+            stream_raw,
+            Range::Address(region_base + out_offset),
+            (false, false),
+            false,
+            out_a.trace_id(),
+        )
+        .expect_err("unwritten output sub-slice read must refuse Unwritten");
+        assert!(matches!(
+            err,
+            Error::Ledger(DeviceRuleError {
+                op: "issue",
+                rule: Rule::Unwritten,
+            })
+        ));
+
+        // 2. Declaring the forward's output write via `try_step_outputs_raw` followed by a D2H
+        //    read on the same stream passes with 0 refusals.
+        try_step_outputs_raw(stream_raw, &[&out_a]).expect("step output write must pass");
+        let read_lease = region
+            .narrow(region_base + out_offset, out_bytes)
+            .expect("readback lease");
+        try_issue(
+            stream_raw,
+            Range::Address(region_base + out_offset),
+            (false, false),
+            false,
+            read_lease.trace_id(),
+        )
+        .expect("D2H read after try_step_outputs must pass");
+
+        let point = try_record(stream_raw).expect("record point");
+        try_observe(point).expect("observe point");
+        drop(read_lease);
+        drop(out_a);
+        drop(region);
+        release(Range::Address(region_base));
+        unmap(Range::Address(region_base));
+
+        // 3. `try_step_outputs_raw` must STILL refuse writes into `ReadOnly` regions.
+        let ro_base = 0x4469_0000_0000_u64;
+        map_range(Range::Address(ro_base), 0x10000, RegionAccess::ReadOnly);
+        // SAFETY: synthetic pure-CPU device range; never dereferenced.
+        let ro_lease = unsafe {
+            Lease::new(
+                Arc::clone(&owner),
+                DeviceRange::new(DevicePtr::from_address(ro_base), 0x10000),
+            )
+        };
+        let ro_err = try_step_outputs_raw(stream_raw, &[&ro_lease])
+            .expect_err("try_step_outputs into ReadOnly region must refuse ReadOnly");
+        assert!(matches!(
+            ro_err,
+            Error::Ledger(DeviceRuleError {
+                op: "issue",
+                rule: Rule::ReadOnly,
+            })
+        ));
+        drop(ro_lease);
+        release(Range::Address(ro_base));
+        unmap(Range::Address(ro_base));
+        try_record(stream_raw).expect("clean teardown leaves zero pending refusals");
+    }
+
+    #[test]
+    fn step_outputs_under_live_device_ledger() {
+        let exe = std::env::current_exe().expect("current test binary");
+        let status = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "trace::tests::step_outputs_live_device_ledger_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(crate::ledger::ENV, "1")
+            .env("HLSE_TEST_STEP_OUTPUTS_LEDGER_CHILD", "1")
+            .status()
+            .expect("spawn step_outputs live ledger child");
+        assert!(
+            status.success(),
+            "step_outputs_live_device_ledger_child failed: {status}"
         );
     }
 }
