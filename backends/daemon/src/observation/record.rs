@@ -25,9 +25,9 @@ use super::{Error, ExportPolicy, Fields, Instrument, Kind, Labels, Store};
 /// Per-target cold state tracking deduplicated conformance refusal log events.
 #[derive(Default)]
 struct TargetCold {
-    /// How many of each checker's kept refusals this target appended as events, by epoch and
-    /// checker: an engine states every kept refusal in each report ([`Recorder::conformance`]).
-    stated: BTreeMap<(u64, String), usize>,
+    /// How many of each checker's kept refusals this target appended as events, by epoch, host,
+    /// and checker: an engine states every kept refusal in each report ([`Recorder::conformance`]).
+    stated: BTreeMap<(u64, String, String), usize>,
 }
 
 /// The deployment's writer of the observation store; clones share one recorder.
@@ -759,17 +759,27 @@ impl Recorder {
         );
     }
 
-    /// Records what each checker of the device interface engine `replica`'s main process runs
-    /// found since the process started, labelled by `replica`, `epoch`, and `checker`.
-    pub(crate) fn conformance(&self, replica: u32, epoch: u64, checked: &[Conformance]) {
+    /// Records what each checker of the device interface engine `replica`'s process on `host`
+    /// found since the process started, labelled by `replica`, `epoch`, `checker`, and (when
+    /// non-empty) `host`.
+    pub(crate) fn conformance(
+        &self,
+        replica: u32,
+        epoch: u64,
+        host: &str,
+        checked: &[Conformance],
+    ) {
         let revision = self.revision();
         for checker in checked {
-            let labels: Labels = [
+            let mut labels: Labels = [
                 ("replica".to_owned(), replica.to_string()),
                 ("epoch".to_owned(), epoch.to_string()),
                 ("checker".to_owned(), checker.checker.clone()),
             ]
             .into();
+            if !host.is_empty() {
+                labels.insert("host".to_owned(), host.to_owned());
+            }
             self.set(
                 "hlse_conformance_inputs",
                 &labels,
@@ -787,7 +797,7 @@ impl Recorder {
                 let mut cold = service::lock(cold);
                 let stated = cold
                     .stated
-                    .entry((epoch, checker.checker.clone()))
+                    .entry((epoch, host.to_owned(), checker.checker.clone()))
                     .or_default();
                 let before = *stated;
                 *stated = checker.refused.len().max(before);
@@ -863,16 +873,20 @@ impl Recorder {
         }
     }
 
-    /// Records one device memory report of replica `replica`'s main process of `epoch`.
-    pub(crate) fn memory(&self, replica: u32, epoch: u64, devices: &[DeviceMemory]) {
+    /// Records one device memory report of replica `replica`'s engine process on `host` of
+    /// `epoch`.
+    pub(crate) fn memory(&self, replica: u32, epoch: u64, host: &str, devices: &[DeviceMemory]) {
         let revision = self.revision();
         for device in devices {
-            let labels: Labels = [
+            let mut labels: Labels = [
                 ("replica".to_owned(), replica.to_string()),
                 ("epoch".to_owned(), epoch.to_string()),
                 ("device".to_owned(), device.device.to_string()),
             ]
             .into();
+            if !host.is_empty() {
+                labels.insert("host".to_owned(), host.to_owned());
+            }
             self.set(
                 "hlse_memory_budget_bytes",
                 &labels,
@@ -890,18 +904,21 @@ impl Recorder {
         }
     }
 
-    /// Records where each rank of replica `replica`'s main process of `epoch` took its weights
-    /// from since it started.
-    pub(crate) fn weights(&self, replica: u32, epoch: u64, ranks: &[WeightLoad]) {
+    /// Records where each rank of replica `replica`'s engine process on `host` of `epoch` took
+    /// its weights from since it started.
+    pub(crate) fn weights(&self, replica: u32, epoch: u64, host: &str, ranks: &[WeightLoad]) {
         let revision = self.revision();
         for rank in ranks {
-            let labels: Labels = [
+            let mut labels: Labels = [
                 ("replica".to_owned(), replica.to_string()),
                 ("epoch".to_owned(), epoch.to_string()),
                 ("rank".to_owned(), rank.rank.to_string()),
                 ("device".to_owned(), rank.device.to_string()),
             ]
             .into();
+            if !host.is_empty() {
+                labels.insert("host".to_owned(), host.to_owned());
+            }
             self.set(
                 "hlse_weights_checkpoint_bytes",
                 &labels,
@@ -1268,22 +1285,51 @@ mod tests {
         };
 
         let target = recorder().target();
-        target.conformance(1, 4, &[report(40, Vec::new())]);
+        target.conformance(1, 4, "host-a", &[report(40, Vec::new())]);
         assert_eq!(reading(&target, "hlse_conformance_inputs"), Some(40.0));
         assert_eq!(reading(&target, "hlse_conformance_refusals"), Some(0.0));
 
-        target.conformance(1, 4, &[report(42, vec![unmap.clone()])]);
-        target.conformance(1, 4, &[report(45, vec![unmap.clone()])]);
+        target.conformance(1, 4, "host-a", &[report(42, vec![unmap.clone()])]);
+        target.conformance(1, 4, "host-a", &[report(45, vec![unmap.clone()])]);
         assert_eq!(reading(&target, "hlse_conformance_inputs"), Some(45.0));
         assert_eq!(reading(&target, "hlse_conformance_refusals"), Some(1.0));
         let events = refusals(&target);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].labels["epoch"], "4");
+        assert_eq!(events[0].labels["host"], "host-a");
         assert_eq!(events[0].fields["rule"], "Leased");
         assert_eq!(events[0].fields["input"], "unmap range=addr:0x60000000");
 
+        // A second host reporting the same checker on the same replica/epoch emits its own
+        // refusal log and keeps its own gauge series without overwriting `host-a`.
+        target.conformance(1, 4, "host-b", &[report(99, vec![unmap.clone()])]);
+        let multi_events = refusals(&target);
+        assert_eq!(multi_events.len(), 2);
+        assert!(multi_events.iter().any(|e| e.labels["host"] == "host-a"));
+        assert!(multi_events.iter().any(|e| e.labels["host"] == "host-b"));
+        assert_eq!(
+            target
+                .store()
+                .stats()
+                .series("hlse_conformance_inputs")
+                .label("host", "host-a")
+                .window(Duration::from_secs(60))
+                .last(),
+            Some(45.0)
+        );
+        assert_eq!(
+            target
+                .store()
+                .stats()
+                .series("hlse_conformance_inputs")
+                .label("host", "host-b")
+                .window(Duration::from_secs(60))
+                .last(),
+            Some(99.0)
+        );
+
         let next = recorder().target();
-        next.conformance(1, 4, &[report(47, vec![unmap])]);
+        next.conformance(1, 4, "host-a", &[report(47, vec![unmap])]);
         assert_eq!(reading(&next, "hlse_conformance_inputs"), Some(47.0));
         assert_eq!(reading(&next, "hlse_conformance_refusals"), Some(1.0));
         assert_eq!(refusals(&next).len(), 1);

@@ -27,7 +27,8 @@ use proto::config::EngineArgs;
 use std::collections::BTreeMap;
 use std::os::fd::AsRawFd as _;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
@@ -375,16 +376,17 @@ impl EngineControl {
         let started = await_started(&mut links, &mut controls, &launches, parked)?;
 
         let mut clients = Vec::with_capacity(launches.len());
-        let mut sinks = std::iter::once(stats);
-        for (((((reader, writer), control), version), abi_identity), (launch, ready)) in links
-            .into_iter()
-            .zip(controls)
-            .zip(versions)
-            .zip(abis)
-            .zip(launches.iter().zip(started))
+        let hosts: Vec<&str> = launches.iter().map(|launch| launch.host.as_str()).collect();
+        let sinks = world_stats_sinks(stats, &hosts);
+        for ((((((reader, writer), control), version), abi_identity), sink), (launch, ready)) in
+            links
+                .into_iter()
+                .zip(controls)
+                .zip(versions)
+                .zip(abis)
+                .zip(sinks)
+                .zip(launches.iter().zip(started))
         {
-            // A peer holds no scheduler, so it reports no statistics.
-            let sink = sinks.next().unwrap_or_else(|| Box::new(|_| {}));
             let process = EngineProcess {
                 engine: launch.engine,
                 processes: self.processes.clone(),
@@ -766,8 +768,9 @@ impl EngineControl {
         drop(awaiting);
 
         let mut clients = Vec::with_capacity(processes.len());
-        let mut sinks = std::iter::once(stats);
-        for (slot, (host, engine)) in slots.into_iter().zip(processes) {
+        let hosts: Vec<&str> = processes.iter().map(|(host, _)| host.as_str()).collect();
+        let sinks = world_stats_sinks(stats, &hosts);
+        for ((slot, sink), (host, engine)) in slots.into_iter().zip(sinks).zip(processes) {
             let TargetSlot::Ready {
                 reader,
                 writer,
@@ -785,8 +788,6 @@ impl EngineControl {
                 version,
                 "the update's target joined this daemon"
             );
-            // A peer holds no scheduler, so it reports no statistics.
-            let sink = sinks.next().unwrap_or_else(|| Box::new(|_| {}));
             // The update supervises the process on a connection of its own; this daemon's
             // supervision stops it all the same, by its launch number.
             let process = EngineProcess {
@@ -825,6 +826,21 @@ impl EngineControl {
     /// (an engine attaching to the next image of another build offers the one version it speaks),
     /// is another engine, or reports anything but ready.
     pub fn adopt(
+        &self,
+        engine: u64,
+        epoch: u64,
+        control: Option<Connection>,
+        stats: StatsSink,
+        abandoned: Option<&Cancellation>,
+    ) -> anyhow::Result<EngineClient> {
+        let sink = world_stats_sinks(stats, &[self.host.as_str()])
+            .into_iter()
+            .next()
+            .context("single-host stats sink fan-out was empty")?;
+        self.adopt_one(engine, epoch, control, sink, abandoned)
+    }
+
+    fn adopt_one(
         &self,
         engine: u64,
         epoch: u64,
@@ -882,7 +898,8 @@ impl EngineControl {
     /// Adopts an already-running engine world across a daemon exec or planned leader handover:
     /// accepts the scheduler engine (`processes[0]`) and every peer engine (`processes[1..]`),
     /// each under the control connection `controls` hands over for it, tagging each with its
-    /// recorded host identity.
+    /// recorded host identity and forwarding process-level GPU, weight, and conformance reports
+    /// from every node.
     pub fn adopt_world(
         &self,
         processes: &[(String, u64)],
@@ -894,12 +911,17 @@ impl EngineControl {
         let ((head_host, head_engine), rest) = processes
             .split_first()
             .context("an adopted engine world names no process")?;
+        let hosts: Vec<&str> = processes.iter().map(|(host, _)| host.as_str()).collect();
+        let mut sinks = world_stats_sinks(stats, &hosts).into_iter();
+        let head_sink = sinks
+            .next()
+            .context("adopted engine world stats sink fan-out was empty")?;
         let WorldControls {
             head,
             peers: peer_controls,
         } = controls;
         let scheduler = self
-            .adopt(*head_engine, epoch, head, stats, abandoned)?
+            .adopt_one(*head_engine, epoch, head, head_sink, abandoned)?
             .on_host(head_host);
         if rest.is_empty() {
             return Ok(scheduler);
@@ -907,10 +929,10 @@ impl EngineControl {
         // A peer the handoff names no connection for is adopted as a borrowed front.
         let mut peer_controls = peer_controls.into_iter();
         let mut peers = Vec::with_capacity(rest.len());
-        for (peer_host, peer_engine) in rest {
+        for ((peer_host, peer_engine), sink) in rest.iter().zip(sinks) {
             let control = peer_controls.next().flatten();
             let peer = self
-                .adopt(*peer_engine, epoch, control, Box::new(|_| {}), abandoned)?
+                .adopt_one(*peer_engine, epoch, control, sink, abandoned)?
                 .on_host(peer_host);
             peers.push(peer);
         }
@@ -2100,6 +2122,124 @@ fn local_devices(host: &str, config: &proto::config::EngineConfig) -> anyhow::Re
         "the rank layout names no device for this rank: no rank of the deployment runs on {host}"
     );
     Ok(devices)
+}
+
+/// Fans out one deployment [`StatsSink`] across every engine node in a world (`hosts[0..N]`),
+/// stamping each node's `host` onto its process-level [`Stats::Memory`], [`Stats::Weights`], and
+/// [`Stats::Conformance`] reports and forwarding [`Stats::Ended`] exactly once after the final
+/// node's link closes (or its sink drops on partial world startup failure).
+pub(crate) fn world_stats_sinks(stats: StatsSink, hosts: &[&str]) -> Vec<StatsSink> {
+    struct SharedStats {
+        sink: StatsSink,
+        remaining: AtomicUsize,
+        last_epoch: AtomicU64,
+    }
+
+    impl SharedStats {
+        fn finish_one(&self, epoch: u64) {
+            if epoch != 0 {
+                self.last_epoch.store(epoch, Ordering::Release);
+            }
+            if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                let final_epoch = if epoch != 0 {
+                    epoch
+                } else {
+                    self.last_epoch.load(Ordering::Acquire)
+                };
+                (self.sink)(super::protocol::Stats::Ended { epoch: final_epoch });
+            }
+        }
+    }
+
+    struct NodeSinkGuard {
+        shared: Arc<SharedStats>,
+        finished: AtomicBool,
+    }
+
+    impl NodeSinkGuard {
+        fn finish(&self, epoch: u64) {
+            if !self.finished.swap(true, Ordering::AcqRel) {
+                self.shared.finish_one(epoch);
+            }
+        }
+    }
+
+    impl Drop for NodeSinkGuard {
+        fn drop(&mut self) {
+            self.finish(0);
+        }
+    }
+
+    if hosts.is_empty() {
+        return Vec::new();
+    }
+    let shared = Arc::new(SharedStats {
+        sink: stats,
+        remaining: AtomicUsize::new(hosts.len()),
+        last_epoch: AtomicU64::new(0),
+    });
+    hosts
+        .iter()
+        .map(|&host| {
+            let host = host.to_owned();
+            let guard = NodeSinkGuard {
+                shared: Arc::clone(&shared),
+                finished: AtomicBool::new(false),
+            };
+            let sink: StatsSink = Box::new(move |report| {
+                use super::protocol::Stats;
+                match report {
+                    Stats::Memory {
+                        epoch,
+                        host: reported_host,
+                        devices,
+                    } => {
+                        let host = if reported_host.is_empty() {
+                            host.clone()
+                        } else {
+                            reported_host
+                        };
+                        (guard.shared.sink)(Stats::Memory {
+                            epoch,
+                            host,
+                            devices,
+                        });
+                    }
+                    Stats::Weights {
+                        epoch,
+                        host: reported_host,
+                        ranks,
+                    } => {
+                        let host = if reported_host.is_empty() {
+                            host.clone()
+                        } else {
+                            reported_host
+                        };
+                        (guard.shared.sink)(Stats::Weights { epoch, host, ranks });
+                    }
+                    Stats::Conformance {
+                        epoch,
+                        host: reported_host,
+                        checked,
+                    } => {
+                        let host = if reported_host.is_empty() {
+                            host.clone()
+                        } else {
+                            reported_host
+                        };
+                        (guard.shared.sink)(Stats::Conformance {
+                            epoch,
+                            host,
+                            checked,
+                        });
+                    }
+                    Stats::Ended { epoch } => guard.finish(epoch),
+                    other => (guard.shared.sink)(other),
+                }
+            });
+            sink
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -1773,10 +1773,12 @@ fn record_reports(reports: &std::sync::mpsc::Receiver<Report>, stats: &StatsSink
             Report::Process(metrics) => {
                 stats(Stats::Memory {
                     epoch,
+                    host: String::new(),
                     devices: metrics.memory,
                 });
                 stats(Stats::Weights {
                     epoch,
+                    host: String::new(),
                     ranks: metrics.weights,
                 });
                 if metrics.schedule_refusals > 0 {
@@ -1788,6 +1790,7 @@ fn record_reports(reports: &std::sync::mpsc::Receiver<Report>, stats: &StatsSink
                 if !metrics.conformance.is_empty() {
                     stats(Stats::Conformance {
                         epoch,
+                        host: String::new(),
                         checked: metrics.conformance,
                     });
                 }

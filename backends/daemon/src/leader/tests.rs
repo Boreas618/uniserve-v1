@@ -1221,3 +1221,42 @@ async fn leave_update_preserves_healthy_engine_and_watcher() {
     );
     assert_eq!(*service::lock(&stops), vec![151]);
 }
+
+/// Config and adoption accessors on a `Leader` initialized with zero replicas fall back to the
+/// deployment's stored `Config` instead of panicking on `replicas()[0]`.
+#[tokio::test]
+async fn empty_replica_leader_config_and_adopt_do_not_panic() {
+    let mut config = crate::test_support::default_config();
+    config.service.server.max_request_body = 42_000;
+    config.checkpoint.media.timeout = std::time::Duration::from_secs(77);
+
+    let (updates, epochs) = crate::test_support::test_updater_with_epochs();
+    let leader = crate::Leader::new_optional(
+        Vec::new(),
+        &config,
+        crate::leader::ModelKind::Chat,
+        Arc::new(crate::updates::observe::Observer::new(
+            std::time::Duration::from_secs(60),
+        )),
+        crate::test_support::recorder(),
+        updates,
+        epochs,
+    )
+    .expect("leader initializes cleanly with zero replicas");
+
+    assert!(leader.replicas().is_empty());
+    assert_eq!(
+        leader.serving_config().service.server.max_request_body,
+        42_000
+    );
+    assert_eq!(leader.server_config().max_request_body, 42_000);
+    assert_eq!(
+        leader.media_config().timeout,
+        std::time::Duration::from_secs(77)
+    );
+
+    let mut adopted = config.clone();
+    adopted.service.server.max_request_body = 84_000;
+    leader.adopt_first(adopted, false, false, false, None, Vec::new(), false);
+    assert_eq!(leader.server_config().max_request_body, 84_000);
+}

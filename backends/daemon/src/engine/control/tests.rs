@@ -723,3 +723,99 @@ fn join_target_fails_fast_when_first_host_fails_before_second_host_dials_and_on_
         "{text3}"
     );
 }
+
+/// Verifies `world_stats_sinks` preserves GPU memory, weight-load, and conformance reports from
+/// all hosts `0..N` with distinct `host` labels, and emits `Stats::Ended` exactly once after the
+/// final host closes (including when a peer sink is dropped without an explicit `Ended` event).
+#[test]
+fn world_stats_sinks_forwards_all_hosts_with_host_tag_and_emits_ended_once() {
+    use std::sync::{Arc, Mutex};
+
+    use proto::request::wire;
+
+    use crate::engine::protocol::Stats;
+
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let capture = Arc::clone(&seen);
+    let sink: StatsSink = Box::new(move |report| {
+        let tag = match report {
+            Stats::Memory { epoch, host, .. } => format!("mem:{epoch}:{host}"),
+            Stats::Weights { epoch, host, .. } => format!("weights:{epoch}:{host}"),
+            Stats::Conformance { epoch, host, .. } => format!("conf:{epoch}:{host}"),
+            Stats::Ended { epoch } => format!("ended:{epoch}"),
+            _ => "other".to_owned(),
+        };
+        service::lock(&capture).push(tag);
+    });
+
+    let mut sinks = world_stats_sinks(sink, &["node-0", "node-1"]).into_iter();
+    let s0 = sinks.next().unwrap();
+    let s1 = sinks.next().unwrap();
+
+    s0(Stats::Memory {
+        epoch: 7,
+        host: String::new(),
+        devices: vec![wire::DeviceMemory {
+            device: 0,
+            budget: 100,
+            pools: Vec::new(),
+        }],
+    });
+    s1(Stats::Memory {
+        epoch: 7,
+        host: String::new(),
+        devices: vec![wire::DeviceMemory {
+            device: 0,
+            budget: 200,
+            pools: Vec::new(),
+        }],
+    });
+    s1(Stats::Weights {
+        epoch: 7,
+        host: String::new(),
+        ranks: vec![wire::WeightLoad {
+            rank: 4,
+            device: 0,
+            checkpoint_bytes: 512,
+            derived_bytes: 0,
+            published: 0,
+        }],
+    });
+    s1(Stats::Conformance {
+        epoch: 7,
+        host: String::new(),
+        checked: vec![wire::Conformance {
+            checker: "device_model".to_owned(),
+            inputs: 10,
+            refusals: 0,
+            refused: Vec::new(),
+        }],
+    });
+
+    // First node closing must NOT fire `Stats::Ended` while peer `node-1` is still live.
+    s0(Stats::Ended { epoch: 7 });
+    assert_eq!(
+        *service::lock(&seen),
+        vec![
+            "mem:7:node-0",
+            "mem:7:node-1",
+            "weights:7:node-1",
+            "conf:7:node-1",
+        ]
+    );
+
+    // Dropping the second sink without an explicit `Stats::Ended` still triggers exactly one
+    // terminal `Stats::Ended` carrying the last observed epoch.
+    drop(s0);
+    drop(s1);
+    assert_eq!(
+        *service::lock(&seen),
+        vec![
+            "mem:7:node-0",
+            "mem:7:node-1",
+            "weights:7:node-1",
+            "conf:7:node-1",
+            "ended:7",
+        ]
+    );
+}

@@ -42,6 +42,26 @@ struct EpochTable {
     highest: u64,
 }
 
+/// Atomic routing decision announced by the updater: which epoch currently serves new requests
+/// and the thousandths share (`0..=hlse_core::updater::WHOLE`) routed to that epoch when split
+/// beside its predecessor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Route {
+    /// The epoch requests were last moved to.
+    pub epoch: u64,
+    /// Thousandths of new requests routed to `epoch` (`hlse_core::updater::WHOLE` = 100%).
+    pub share: u32,
+}
+
+impl Default for Route {
+    fn default() -> Self {
+        Self {
+            epoch: 0,
+            share: hlse_core::updater::WHOLE,
+        }
+    }
+}
+
 /// The epochs a deployment's daemon keeps and the processes it manages on
 /// its node: the state its sampled gauges (`hlse_epoch_state`) and `process` events
 /// report and a change is routed by.
@@ -51,13 +71,9 @@ pub struct Epochs {
     /// The node's process table, which the daemon that supervises the node's processes keeps
     /// current as they start and end; these records add what each launch is.
     processes: ProcessTable,
-    /// The epoch requests were last moved to: the request path of this daemon follows it by
-    /// moving its hold onto that epoch's engine.
-    served: tokio::sync::watch::Sender<u64>,
-    /// The thousandths of the new requests of the replicas an update moves that the served
-    /// epoch takes, the rest staying on the epoch each replica serves
-    /// (`hlse_core::updater::WHOLE`: every one).
-    share: tokio::sync::watch::Sender<u32>,
+    /// Single atomic `(epoch, share)` watch so readers never observe a torn epoch/share pair
+    /// across rollback or share-steering transitions.
+    route: tokio::sync::watch::Sender<Route>,
 }
 
 impl Default for Epochs {
@@ -65,8 +81,7 @@ impl Default for Epochs {
         Self {
             records: Mutex::default(),
             processes: ProcessTable::default(),
-            served: tokio::sync::watch::Sender::new(0),
-            share: tokio::sync::watch::Sender::new(hlse_core::updater::WHOLE),
+            route: tokio::sync::watch::Sender::new(Route::default()),
         }
     }
 }
@@ -83,31 +98,52 @@ impl Epochs {
         }
     }
 
-    /// States that `epoch` takes `share` thousandths of the new requests of the replicas an
-    /// update moves from now on, the rest staying on the epoch each serves.
-    pub fn announce_route(&self, epoch: u64, share: u32) {
-        self.share.send_replace(share);
-        self.served.send_replace(epoch);
+    /// Atomically announces that `epoch` takes `share` thousandths of the new requests of the
+    /// replicas an update moves from now on, the rest staying on the epoch each serves.
+    ///
+    /// Driven by `supervision::processes::Processes::route` on `core::Updater` route effects.
+    pub(crate) fn announce_route(&self, epoch: u64, share: u32) {
+        self.route.send_replace(Route { epoch, share });
+    }
+
+    /// The current atomic `(epoch, share)` routing state.
+    pub fn routed(&self) -> Route {
+        *self.route.borrow()
     }
 
     /// The thousandths of the new requests the served epoch takes now.
     pub fn routed_share(&self) -> u32 {
-        *self.share.borrow()
+        self.route.borrow().share
     }
 
-    /// The thousandths of the new requests the served epoch takes, as they change.
-    pub fn share(&self) -> tokio::sync::watch::Receiver<u32> {
-        self.share.subscribe()
-    }
-
-    /// The epoch that was last stated to serve, as it changes.
-    pub fn served(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.served.subscribe()
+    /// Watches the deployment's atomic `(epoch, share)` routing state as it changes.
+    pub fn route(&self) -> tokio::sync::watch::Receiver<Route> {
+        self.route.subscribe()
     }
 
     /// Records `record` as epoch `epoch`'s, replacing what was recorded of
     /// that epoch before, and advances the monotonic epoch high-water mark.
-    pub fn record(&self, epoch: u64, mut record: EpochStatus) -> EpochId {
+    ///
+    /// Restricted at compile time to [`crate::updates`] via [`crate::updates::CoreWriteWitness`]
+    /// so every production epoch-record mutation flows through the formally verified
+    /// `hlse_core::updater::Updater` state machine.
+    pub(crate) fn record(
+        &self,
+        epoch: u64,
+        mut record: EpochStatus,
+        _witness: crate::updates::CoreWriteWitness,
+    ) -> EpochId {
+        record.epoch = epoch;
+        let mut table = service::lock(&self.records);
+        table.highest = table.highest.max(epoch);
+        table.records.insert(epoch, record);
+        EpochId(epoch)
+    }
+
+    /// Test-only helper for unit tests that observe [`Epochs`] directly without driving an
+    /// [`crate::updates::Updater`].
+    #[cfg(test)]
+    pub(crate) fn record_for_test(&self, epoch: u64, mut record: EpochStatus) -> EpochId {
         record.epoch = epoch;
         let mut table = service::lock(&self.records);
         table.highest = table.highest.max(epoch);
@@ -118,7 +154,7 @@ impl Epochs {
     /// Advances the monotonic epoch high-water mark to at least `epoch`, without recording a
     /// live epoch entry. Used across daemon `exec`, planned leader handover, and pre-fix Storage
     /// Server adoption so previously issued or discarded epoch numbers are never reused.
-    pub fn observe_epoch(&self, epoch: u64) {
+    pub(crate) fn observe_epoch(&self, epoch: u64) {
         let mut table = service::lock(&self.records);
         table.highest = table.highest.max(epoch);
     }
@@ -133,7 +169,7 @@ impl Epochs {
 
     /// Allocates the next strictly greater epoch number above `floor` and every epoch previously
     /// recorded, observed, or allocated, advancing the high-water mark atomically.
-    pub fn allocate_epoch(&self, floor: u64) -> u64 {
+    pub(crate) fn allocate_epoch(&self, floor: u64) -> u64 {
         let mut table = service::lock(&self.records);
         let max_known = table
             .highest
@@ -178,32 +214,37 @@ impl Epochs {
             .map(|(epoch, record)| (EpochId(*epoch), record.clone()))
     }
 
-    /// Records `adopted`, a process the daemon's next image took over: the
-    /// row its daemon's service already lists for the same launch (group, rank
-    /// and launch generation) takes the epoch, build and state it serves under
-    /// and keeps the pid the service read; a row is added when none lists it.
-    pub fn adopt_process(&self, adopted: ManagedProcess) {
-        let mut processes = self.processes();
-        let listed = processes.iter_mut().find(|row| {
-            row.group == adopted.group
-                && row.rank == adopted.rank
-                && row.generation == adopted.generation
-        });
-        match listed {
-            Some(row) => {
-                row.epoch = adopted.epoch;
-                row.build = adopted.build;
-                row.state = adopted.state;
-                row.interface = adopted.interface;
+    /// Records `adopted`, a process the daemon's next image took over, atomically under the
+    /// process-table mutex: the row its daemon's service already lists for the same launch
+    /// (group, rank and launch generation) takes the epoch, build and state it serves under and
+    /// keeps the pid the service read; a row is added when none lists it.
+    pub(crate) fn adopt_process(&self, adopted: ManagedProcess) {
+        self.update_processes(|processes| {
+            let listed = processes.iter_mut().find(|row| {
+                row.group == adopted.group
+                    && row.rank == adopted.rank
+                    && row.generation == adopted.generation
+            });
+            match listed {
+                Some(row) => {
+                    row.epoch = adopted.epoch;
+                    row.build = adopted.build;
+                    row.state = adopted.state;
+                    row.interface = adopted.interface;
+                }
+                None => processes.push(adopted),
             }
-            None => processes.push(adopted),
-        }
-        self.set_processes(processes);
+        });
     }
 
-    /// Replaces the node's process table with `processes`.
-    pub fn set_processes(&self, processes: Vec<ManagedProcess>) {
-        *service::lock(&self.processes) = processes;
+    /// Atomically mutates the node's process table in place under its mutex, preventing
+    /// read-modify-write lost updates between supervision and epoch adoption.
+    pub(crate) fn update_processes<R>(
+        &self,
+        update: impl FnOnce(&mut Vec<ManagedProcess>) -> R,
+    ) -> R {
+        let mut processes = service::lock(&self.processes);
+        update(&mut processes)
     }
 
     /// The node's process table.
@@ -709,10 +750,10 @@ mod tests {
         let epochs = Epochs::default();
         let mut first = record();
         first.status = CoreEpochStatus::Trial;
-        epochs.record(1, first);
+        epochs.record_for_test(1, first);
         let mut second = record();
         second.status = CoreEpochStatus::Preparing;
-        epochs.record(2, second);
+        epochs.record_for_test(2, second);
         assert_eq!(
             epochs
                 .serving()
@@ -753,7 +794,7 @@ mod tests {
     #[test]
     fn epoch_allocation_is_strictly_monotonic_across_observations_and_records() {
         let epochs = Epochs::default();
-        epochs.record(2, record());
+        epochs.record_for_test(2, record());
         assert_eq!(epochs.highest_epoch(), 2);
 
         // Failed trials that never commit still advance the monotonic watermark.
@@ -765,9 +806,119 @@ mod tests {
         // the next allocation jumps directly to 5.
         let resumed = Epochs::default();
         resumed.observe_epoch(epochs.highest_epoch());
-        resumed.record(2, record());
+        resumed.record_for_test(2, record());
         assert_eq!(resumed.highest_epoch(), 4);
         assert_eq!(resumed.allocate_epoch(2), 5);
         assert_eq!(resumed.highest_epoch(), 5);
+    }
+
+    /// Announcing a route transition publishes `(epoch, share)` in one atomic watch update so a
+    /// rollback from a split-share trial `(2, WHOLE / 2)` back to `(1, WHOLE)` never exposes a
+    /// torn `(2, WHOLE)` state to subscribers.
+    #[test]
+    fn announce_route_publishes_epoch_and_share_atomically() {
+        let epochs = std::sync::Arc::new(Epochs::default());
+        let whole = hlse_core::updater::WHOLE;
+        epochs.announce_route(2, whole / 2);
+
+        let mut rx = epochs.route();
+        assert_eq!(
+            *rx.borrow_and_update(),
+            Route {
+                epoch: 2,
+                share: whole / 2
+            }
+        );
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_epochs = std::sync::Arc::clone(&epochs);
+        let reader_stop = std::sync::Arc::clone(&stop);
+        let reader = std::thread::spawn(move || {
+            let rx = reader_epochs.route();
+            while !reader_stop.load(std::sync::atomic::Ordering::Acquire) {
+                let seen = *rx.borrow();
+                assert!(
+                    seen == Route {
+                        epoch: 2,
+                        share: whole / 2
+                    } || seen
+                        == Route {
+                            epoch: 1,
+                            share: whole
+                        },
+                    "observed torn route state: {seen:?}"
+                );
+            }
+        });
+
+        for _ in 0..2_000 {
+            epochs.announce_route(1, whole);
+            epochs.announce_route(2, whole / 2);
+        }
+        epochs.announce_route(1, whole);
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        reader.join().expect("reader thread completes");
+
+        assert!(rx.has_changed().expect("sender alive"));
+        assert_eq!(
+            *rx.borrow_and_update(),
+            Route {
+                epoch: 1,
+                share: whole
+            }
+        );
+        assert_eq!(
+            epochs.routed(),
+            Route {
+                epoch: 1,
+                share: whole
+            }
+        );
+        assert_eq!(epochs.routed_share(), whole);
+    }
+
+    /// Concurrent `adopt_process` and `update_processes` mutations serialize under the process
+    /// table lock without losing updates from either writer.
+    #[test]
+    fn adopt_process_and_update_processes_never_drop_concurrent_writes() {
+        let epochs = std::sync::Arc::new(Epochs::default());
+        let writers = 4u64;
+        let per_writer = 50u64;
+        std::thread::scope(|scope| {
+            for worker in 0..writers {
+                let epochs = std::sync::Arc::clone(&epochs);
+                scope.spawn(move || {
+                    for index in 0..per_writer {
+                        let generation = worker * 1_000 + index + 1;
+                        if worker % 2 == 0 {
+                            epochs.adopt_process(ManagedProcess {
+                                group: "engine".to_owned(),
+                                rank: 0,
+                                pid: Some(generation as u32),
+                                epoch: Some(1),
+                                build: "build".to_owned(),
+                                generation,
+                                state: proto::admin::ProcessState::Serving,
+                                interface: None,
+                            });
+                        } else {
+                            epochs.update_processes(|rows| {
+                                rows.push(ManagedProcess {
+                                    group: "engine".to_owned(),
+                                    rank: 0,
+                                    pid: Some(generation as u32),
+                                    epoch: Some(1),
+                                    build: "build".to_owned(),
+                                    generation,
+                                    state: proto::admin::ProcessState::Serving,
+                                    interface: None,
+                                });
+                            });
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(epochs.processes().len(), (writers * per_writer) as usize);
     }
 }

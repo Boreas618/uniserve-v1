@@ -129,12 +129,20 @@ pub(crate) fn stats_sink(observer: Arc<Observer>, recorder: Recorder, replica: u
             };
             recorder.scheduler(at, &stats);
         }
-        Stats::Memory { epoch, devices } => recorder.memory(replica, epoch, &devices),
-        Stats::Weights { epoch, ranks } => recorder.weights(replica, epoch, &ranks),
+        Stats::Memory {
+            epoch,
+            host,
+            devices,
+        } => recorder.memory(replica, epoch, &host, &devices),
+        Stats::Weights { epoch, host, ranks } => recorder.weights(replica, epoch, &host, &ranks),
         Stats::RoutingRefusals { epoch, refusals } => {
             recorder.routing_refusals(replica, epoch, refusals)
         }
-        Stats::Conformance { epoch, checked } => recorder.conformance(replica, epoch, &checked),
+        Stats::Conformance {
+            epoch,
+            host,
+            checked,
+        } => recorder.conformance(replica, epoch, &host, &checked),
         Stats::LivePages { epoch, pages } => {
             for (index, page) in pages.into_iter().enumerate() {
                 let scheduler = u32::try_from(index).unwrap_or(u32::MAX);

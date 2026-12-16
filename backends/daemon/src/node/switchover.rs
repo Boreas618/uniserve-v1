@@ -280,16 +280,21 @@ pub(crate) fn build_adopted_leader(
         &config.service.server.video_jobs,
         crate::leader::jobs::unix_now(),
     );
-    if let Some((interface, build)) = first_meta {
-        record_adopted(
-            epoch_records,
-            recorder,
+    let first_record = if let Some((interface, build)) = first_meta {
+        Some((
             served_epoch,
-            (first_snapshot.engine, interface, build.as_deref()),
-            adopted_pids.get(&first_snapshot.engine).copied(),
-            (&options, &first_served),
-        )?;
-    }
+            record_adopted(
+                epoch_records,
+                recorder,
+                served_epoch,
+                (first_snapshot.engine, interface, build.as_deref()),
+                adopted_pids.get(&first_snapshot.engine).copied(),
+                (&options, &first_served),
+            )?,
+        ))
+    } else {
+        None
+    };
     if admissions_paused {
         leader.pause_all();
         info!("admissions stay closed across the switchover");
@@ -299,6 +304,7 @@ pub(crate) fn build_adopted_leader(
         first_snapshot.paused,
         first_snapshot.asleep,
         first_snapshot.sleep_paused,
+        first_record,
         first_snapshot.unavailable,
         start_monitoring,
     );
@@ -311,18 +317,23 @@ pub(crate) fn build_adopted_leader(
             client,
         } = adopted;
         relaunches.push(snapshot.relaunch);
-        if let Some(client) = &client
+        let replica_record = if let Some(client) = &client
             && epoch_records.recorded(served.epoch).is_none()
         {
-            record_adopted(
-                epoch_records,
-                recorder,
+            Some((
                 served.epoch,
-                (snapshot.engine, client.interface(), client.build()),
-                adopted_pids.get(&snapshot.engine).copied(),
-                (&options, &served.engine_config),
-            )?;
-        }
+                record_adopted(
+                    epoch_records,
+                    recorder,
+                    served.epoch,
+                    (snapshot.engine, client.interface(), client.build()),
+                    adopted_pids.get(&snapshot.engine).copied(),
+                    (&options, &served.engine_config),
+                )?,
+            ))
+        } else {
+            None
+        };
         leader.adopt_replica(
             index + 1,
             &options,
@@ -333,6 +344,7 @@ pub(crate) fn build_adopted_leader(
             snapshot.paused,
             snapshot.asleep,
             snapshot.sleep_paused,
+            replica_record,
             snapshot.unavailable,
         );
     }
@@ -523,9 +535,9 @@ pub(super) async fn adopt_replicas(
     .context("the engines' adoption did not complete")?
 }
 
-/// Records the epoch `epoch` a replica's adopted engine serves, as the engine `engine` (its launch,
-/// interface and build) of process `pid` states it, of the configuration `options` and the engine
-/// configuration `served` it was launched with, and adopts that process into the epochs' table.
+/// Builds the adopted epoch record for `epoch`, records its process in the metrics recorder and
+/// node process table, and returns the [`proto::admin::EpochStatus`] to be adopted exclusively
+/// through [`crate::updates::Updater::adopt_records`].
 pub(super) fn record_adopted(
     epochs: &crate::epoch::Epochs,
     recorder: &Recorder,
@@ -533,12 +545,11 @@ pub(super) fn record_adopted(
     engine: (u64, Option<u32>, Option<&str>),
     pid: Option<u32>,
     (options, served): (&Config, &proto::config::EngineConfig),
-) -> anyhow::Result<()> {
+) -> anyhow::Result<proto::admin::EpochStatus> {
     let (record, process) = adopted_epoch(epoch, engine, pid, (options, served))?;
-    epochs.record(epoch, record);
     recorder.process(&crate::config::leader_host(options), &process);
     epochs.adopt_process(process);
-    Ok(())
+    Ok(record)
 }
 
 pub(super) fn adopted_epoch(

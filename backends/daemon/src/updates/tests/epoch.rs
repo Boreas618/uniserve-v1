@@ -279,7 +279,7 @@ fn an_epoch_update_moves_two_replicas_to_one() {
         serde_json::json!({ "serving": 2, "target": 1 })
     );
     assert_eq!(deployment.status()["phase"], "trial");
-    assert_eq!(*deployment.epochs.served().borrow(), TARGET);
+    assert_eq!(deployment.epochs.routed().epoch, TARGET);
 }
 
 /// An epoch update that moves one replica leaves the other serving its epoch: only the moved
@@ -394,7 +394,7 @@ fn a_change_of_the_replica_count_moves_every_replica() {
                 "{case}"
             );
             assert_eq!(deployment.status()["phase"], "trial", "{case}");
-            assert_eq!(*deployment.epochs.served().borrow(), TARGET, "{case}");
+            assert_eq!(deployment.epochs.routed().epoch, TARGET, "{case}");
 
             if commit {
                 assert!(deployment.updater.commit().is_some());
@@ -427,7 +427,7 @@ fn a_change_of_the_replica_count_moves_every_replica() {
                 // Each previous engine, parked on trial, is promoted again: none is started anew.
                 assert!(deployment.updater.relaunches().is_empty(), "{case}");
                 assert_eq!(deployment.status()["phase"], "rolled_back", "{case}");
-                assert_eq!(*deployment.epochs.served().borrow(), SERVING, "{case}");
+                assert_eq!(deployment.epochs.routed().epoch, SERVING, "{case}");
                 // Each previous engine serves again and grows into what the targets' release
                 // freed.
                 for engine in &previous {
@@ -571,7 +571,7 @@ fn requests_go_to_the_target_from_its_first_serving() {
     deployment.engines.engine(SPAWNED_PEER).withhold();
     deployment.run();
 
-    assert_eq!(*deployment.epochs.served().borrow(), TARGET);
+    assert_eq!(deployment.epochs.routed().epoch, TARGET);
     assert!(deployment.engines.received(PREVIOUS).is_empty());
     assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Switching)));
 
@@ -604,7 +604,7 @@ fn a_refused_spawn_or_claim_abandons_the_update() {
     assert_eq!(deployment.status()["failure"]["kind"], "claim_failed");
     assert_eq!(deployment.engines.stops(), vec![Some(SPAWNED)]);
     assert!(deployment.engines.received(PREVIOUS).is_empty());
-    assert_eq!(*deployment.epochs.served().borrow(), 0);
+    assert_eq!(deployment.epochs.routed().epoch, 0);
 }
 
 /// A target that exits while it prepares abandons the update; the storage of the epoch it would
@@ -761,13 +761,13 @@ fn a_rollback_while_switching_promotes_the_previous_epoch_before_the_target_drai
         })
     );
     assert_eq!(names(&deployment.engines.received(SPAWNED)), ["promote"]);
-    assert_eq!(*deployment.epochs.served().borrow(), TARGET);
+    assert_eq!(deployment.epochs.routed().epoch, TARGET);
     assert_eq!(deployment.record(TARGET).status, CoreEpochStatus::Released);
 
     // Releasing PREVIOUS's withheld reports (`Drained`, `Serving`) returns traffic to SERVING,
     // drains and stops SPAWNED, and retires TARGET without ever entering `trial`.
     deployment.release(PREVIOUS);
-    assert_eq!(*deployment.epochs.served().borrow(), SERVING);
+    assert_eq!(deployment.epochs.routed().epoch, SERVING);
     assert_eq!(
         deployment.engines.received(SPAWNED)[1],
         command::Kind::Drain(process::Drain {
@@ -817,7 +817,7 @@ fn a_rollback_ends_on_the_targets_hand_back_without_its_drained() {
         (HOST, &[TARGET][..])
     );
     deployment.release(PREVIOUS);
-    assert_eq!(*deployment.epochs.served().borrow(), SERVING);
+    assert_eq!(deployment.epochs.routed().epoch, SERVING);
     assert_eq!(
         names(&deployment.engines.received(SPAWNED)),
         ["promote", "drain"]
@@ -1016,7 +1016,7 @@ fn a_target_that_faults_on_trial_is_stopped_instead_of_drained() {
         names(&deployment.engines.received(PREVIOUS)),
         ["drain", "promote", "grow"]
     );
-    assert_eq!(*deployment.epochs.served().borrow(), SERVING);
+    assert_eq!(deployment.epochs.routed().epoch, SERVING);
 }
 
 /// A target lost on trial of an update whose plan does not relaunch lost targets (what the
@@ -1037,7 +1037,7 @@ fn a_target_lost_on_trial_starts_only_the_previous_epoch_again() {
     deployment.run();
     assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Switching)));
     deployment.relaunch(PREVIOUS, Ok(RELAUNCHED));
-    assert_eq!(*deployment.epochs.served().borrow(), SERVING);
+    assert_eq!(deployment.epochs.routed().epoch, SERVING);
     deployment.settle();
     assert_eq!(deployment.status()["phase"], "rolled_back");
     assert_eq!(deployment.status()["failure"]["kind"], "process_exit");
@@ -1064,7 +1064,7 @@ fn a_target_lost_while_switching_rolls_the_update_back_without_starting_it_again
     deployment.engines.exit(HOST, SPAWNED, "signal: 9");
     deployment.run();
     assert!(deployment.updater.relaunches().is_empty());
-    assert_eq!(*deployment.epochs.served().borrow(), SERVING);
+    assert_eq!(deployment.epochs.routed().epoch, SERVING);
     assert_eq!(deployment.status()["phase"], "rolled_back");
     assert_eq!(deployment.status()["failure"]["kind"], "process_exit");
 }
@@ -1090,7 +1090,7 @@ fn a_target_lost_on_trial_starts_again_and_the_trial_goes_on() {
     deployment.updater.commit().expect("an update is on trial");
     deployment.run();
     assert_eq!(deployment.status()["phase"], "committed");
-    assert_eq!(*deployment.epochs.served().borrow(), TARGET);
+    assert_eq!(deployment.epochs.routed().epoch, TARGET);
 }
 
 /// A target lost on trial of an update whose plan relaunches lost targets, whose start in its
@@ -1115,7 +1115,7 @@ fn a_target_lost_on_trial_that_does_not_start_again_rolls_the_update_back() {
     assert_eq!(names(&deployment.engines.received(PREVIOUS))[1], "promote");
     assert_eq!(deployment.status()["phase"], "rolled_back");
     assert_eq!(deployment.status()["failure"]["kind"], "process_exit");
-    assert_eq!(*deployment.epochs.served().borrow(), SERVING);
+    assert_eq!(deployment.epochs.routed().epoch, SERVING);
 }
 
 /// A target lost while the switch runs, before it served, of an update whose plan relaunches lost
@@ -1139,13 +1139,13 @@ fn a_target_lost_while_switching_starts_again_and_the_switch_goes_on() {
     deployment.engines.exit(HOST, SPAWNED, "signal: 9");
     deployment.run();
     assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Switching)));
-    assert_ne!(*deployment.epochs.served().borrow(), TARGET);
+    assert_ne!(deployment.epochs.routed().epoch, TARGET);
 
     deployment.relaunch(SPAWNED, Ok(STARTED));
     deployment.engines.serve(STARTED);
     deployment.run();
     assert_eq!(deployment.status()["phase"], "trial");
-    assert_eq!(*deployment.epochs.served().borrow(), TARGET);
+    assert_eq!(deployment.epochs.routed().epoch, TARGET);
 }
 
 /// A target that fails while the switch runs, before the serving engine was
@@ -1174,7 +1174,7 @@ fn a_target_that_fails_while_switching_leaves_the_serving_engine_serving() {
     // Never drained nor promoted, it only grows into what the stopped target's release freed.
     assert_eq!(names(&deployment.engines.received(PREVIOUS)), ["grow"]);
     assert!(deployment.engines.stops().contains(&Some(SPAWNED)));
-    assert_eq!(*deployment.epochs.served().borrow(), SERVING);
+    assert_eq!(deployment.epochs.routed().epoch, SERVING);
 }
 
 /// A serving engine whose regions the target maps (the target states them shared) that faults
@@ -1203,7 +1203,7 @@ fn a_serving_engine_whose_regions_the_target_maps_rolls_the_update_back_when_it_
 
     assert_eq!(deployment.status()["phase"], "rolled_back");
     assert_eq!(deployment.status()["failure"]["kind"], "device_fault");
-    assert_eq!(*deployment.epochs.served().borrow(), SERVING);
+    assert_eq!(deployment.epochs.routed().epoch, SERVING);
     assert_eq!(deployment.engines.stops(), vec![Some(SPAWNED)]);
 }
 
@@ -1230,7 +1230,7 @@ fn a_serving_engine_whose_regions_no_target_maps_leaves_the_update_going_when_it
 
     deployment.release(PREVIOUS);
     assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Trial)));
-    assert_eq!(*deployment.epochs.served().borrow(), TARGET);
+    assert_eq!(deployment.epochs.routed().epoch, TARGET);
 }
 
 /// An explicit drain fault (`FaultKind::Drain`, such as the target having no room for migrated
@@ -1273,7 +1273,7 @@ fn a_drain_fault_during_cross_layout_switch_rolls_back_immediately_and_unblocks_
     deployment.release(PREVIOUS);
     assert_eq!(deployment.status()["phase"], "rolled_back");
     assert_eq!(deployment.status()["failure"]["kind"], "drain_fault");
-    assert_eq!(*deployment.epochs.served().borrow(), SERVING);
+    assert_eq!(deployment.epochs.routed().epoch, SERVING);
     assert_eq!(deployment.engines.stops(), vec![Some(SPAWNED)]);
     assert_eq!(deployment.updater.in_flight(), None);
 
@@ -1292,7 +1292,7 @@ fn an_epoch_trial_commits_at_its_end() {
     deployment.updater.conclude(1);
     deployment.run();
     assert_ne!(deployment.status()["phase"], "rolled_back");
-    assert_ne!(*deployment.epochs.served().borrow(), SERVING);
+    assert_ne!(deployment.epochs.routed().epoch, SERVING);
 }
 
 /// The previous epoch stays parked through the trial: a rollback on trial promotes its drained
@@ -1333,12 +1333,12 @@ fn a_rollback_on_trial_promotes_the_parked_previous_epoch_and_only_a_commit_stop
             }),
         ]
     );
-    assert_eq!(*rolled_back.epochs.served().borrow(), TARGET);
+    assert_eq!(rolled_back.epochs.routed().epoch, TARGET);
     assert_eq!(names(&rolled_back.engines.received(SPAWNED)), ["promote"]);
 
     // Its `Serving` returns new requests to it, and the target drains and stops.
     rolled_back.release(PREVIOUS);
-    assert_eq!(*rolled_back.epochs.served().borrow(), SERVING);
+    assert_eq!(rolled_back.epochs.routed().epoch, SERVING);
     assert_eq!(
         names(&rolled_back.engines.received(SPAWNED)),
         ["promote", "drain"]
@@ -1377,13 +1377,13 @@ fn a_previous_engine_that_exited_on_trial_is_started_again_for_a_rollback() {
         .expect("an update is on trial");
     deployment.run();
     assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Switching)));
-    assert_eq!(*deployment.epochs.served().borrow(), TARGET);
+    assert_eq!(deployment.epochs.routed().epoch, TARGET);
     assert_eq!(names(&deployment.engines.received(SPAWNED)), ["promote"]);
 
     // Its owner started it again at a new launch generation: requests return
     // to it, and the target drains.
     deployment.relaunch(PREVIOUS, Ok(RELAUNCHED));
-    assert_eq!(*deployment.epochs.served().borrow(), SERVING);
+    assert_eq!(deployment.epochs.routed().epoch, SERVING);
     deployment.run();
     assert_eq!(
         names(&deployment.engines.received(SPAWNED)),
@@ -1451,7 +1451,7 @@ fn the_unavailable_marks_cross_a_daemon_handover() {
 
     let successor = Deployment::new(Refusals::default());
     assert_eq!(successor.updater.unavailable(&deployment.target), None);
-    successor.updater.adopt_records(marks);
+    successor.updater.adopt_records(Vec::new(), marks);
     assert_eq!(
         successor
             .updater
@@ -1525,7 +1525,7 @@ fn a_previous_epoch_that_does_not_start_again_is_reported_unserved() {
         .rollback(decision("worse"))
         .expect("an update is on trial");
     deployment.run();
-    assert_eq!(*deployment.epochs.served().borrow(), TARGET);
+    assert_eq!(deployment.epochs.routed().epoch, TARGET);
 
     let refusal = "the GPUs the epoch ran on are held by another deployment";
     deployment.relaunch(PREVIOUS, Err(refusal));
@@ -1544,7 +1544,7 @@ fn a_previous_epoch_that_does_not_start_again_is_reported_unserved() {
     );
     // The previous epoch was never stated to serve again: no request returns to an engine that
     // did not start.
-    assert_ne!(*deployment.epochs.served().borrow(), SERVING);
+    assert_ne!(deployment.epochs.routed().epoch, SERVING);
 }
 
 /// A rollback at the operator's decision whose previous engine does not start again leaves the
@@ -1714,7 +1714,7 @@ fn a_relaunch_stated_at_the_launch_it_replaces_is_no_start() {
         .as_array()
         .expect("the status names the replicas left unserved");
     assert_eq!(unserved.len(), 1, "{unserved:?}");
-    assert_ne!(*deployment.epochs.served().borrow(), SERVING);
+    assert_ne!(deployment.epochs.routed().epoch, SERVING);
 }
 
 /// A commit whose stops of the previous epoch's engine are not proven, here because its node does
@@ -1968,7 +1968,7 @@ fn an_epoch_update_with_no_target_is_abandoned_at_preparation() {
     deployment.run();
     assert_eq!(deployment.status()["phase"], "abandoned");
     assert_eq!(deployment.updater.in_flight(), None);
-    assert_ne!(*deployment.epochs.served().borrow(), TARGET);
+    assert_ne!(deployment.epochs.routed().epoch, TARGET);
     assert!(names(&deployment.engines.received(PREVIOUS)).is_empty());
 
     let update = deployment.epoch(2, LONG);
@@ -1993,13 +1993,13 @@ fn a_part_share_keeps_the_previous_epoch_serving_until_it_is_whole() {
     let update = part_share(&mut deployment);
     deployment.apply(update);
     assert_eq!(deployment.status()["phase"], "trial");
-    assert_eq!(*deployment.epochs.served().borrow(), TARGET);
-    assert_eq!(*deployment.epochs.share().borrow(), WHOLE / 2);
+    assert_eq!(deployment.epochs.routed().epoch, TARGET);
+    assert_eq!(deployment.epochs.routed().share, WHOLE / 2);
     assert!(names(&deployment.engines.received(PREVIOUS)).is_empty());
 
     deployment.updater.steer(false, WHOLE);
     deployment.run();
-    assert_eq!(*deployment.epochs.share().borrow(), WHOLE);
+    assert_eq!(deployment.epochs.routed().share, WHOLE);
     assert_eq!(names(&deployment.engines.received(PREVIOUS)), ["drain"]);
 
     deployment.updater.commit().expect("an update is on trial");
@@ -2016,7 +2016,7 @@ fn a_commit_makes_a_part_share_whole_and_drains_the_previous_epoch_first() {
     deployment.apply(update);
     deployment.updater.commit().expect("an update is on trial");
     deployment.run();
-    assert_eq!(*deployment.epochs.share().borrow(), WHOLE);
+    assert_eq!(deployment.epochs.routed().share, WHOLE);
     assert_eq!(names(&deployment.engines.received(PREVIOUS)), ["drain"]);
     assert_eq!(deployment.status()["phase"], "committed");
 }

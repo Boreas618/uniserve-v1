@@ -313,48 +313,74 @@ impl Gpus {
                 return Err(ClaimError::NeedsRecovery(NeedsRecovery { gpu, action }));
             }
         }
-        let mut newly_claimed = Vec::new();
+        /// Linear RAII rollback guard for a batch GPU claim.
+        ///
+        /// Every newly acquired kernel OFD lock is inserted into `held` immediately upon
+        /// `lock() == Ok(true)` and tracked in `newly_claimed`. On any early exit (error or
+        /// panic unwind), `Drop` unlocks each newly acquired GPU in reverse order and removes it
+        /// from `held` only when `unlock()` succeeds, matching [`Gpus::release`] so a held kernel
+        /// OFD lock is never dropped from `self.held`.
+        struct ClaimGuard<'a> {
+            file: &'a File,
+            held: &'a mut BTreeSet<u32>,
+            newly_claimed: Vec<u32>,
+        }
+
+        impl ClaimGuard<'_> {
+            fn commit(mut self) {
+                self.newly_claimed.clear();
+            }
+        }
+
+        impl Drop for ClaimGuard<'_> {
+            fn drop(&mut self) {
+                for gpu in self.newly_claimed.drain(..).rev() {
+                    match unlock(self.file, gpu) {
+                        Ok(()) => {
+                            self.held.remove(&gpu);
+                        }
+                        Err(error) => {
+                            // Retain `gpu` in `self.held` so subsequent `release()` or `Gpus::drop`
+                            // retries unlocking instead of leaking the kernel OFD lock.
+                            tracing::warn!(
+                                gpu,
+                                %error,
+                                "rolling back a partial GPU claim failed; keeping lock tracked in held set"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut guard = ClaimGuard {
+            file: &self.file,
+            held: &mut self.held,
+            newly_claimed: Vec::new(),
+        };
         for &gpu in gpus {
-            if self.held.contains(&gpu) {
+            if guard.held.contains(&gpu) {
                 continue;
             }
-            let locked = match lock(&self.file, gpu) {
-                Ok(locked) => locked,
-                Err(error) => {
-                    self.rollback_claims(&newly_claimed);
-                    return Err(ClaimError::Io(error));
-                }
-            };
+            let locked = lock(guard.file, gpu)?;
             if !locked {
-                self.rollback_claims(&newly_claimed);
                 return Err(ClaimError::Held(ForeignGpu {
                     gpu,
-                    holder: self.named(gpu)?,
+                    holder: read_slot(guard.file, gpu)?,
                 }));
             }
+            // Track the kernel OFD lock immediately after acquisition so even a subsequent
+            // `write_all_at` failure or panic unwinds through `ClaimGuard::drop`.
+            guard.held.insert(gpu);
+            guard.newly_claimed.push(gpu);
+
             let mut slot = self.holder.as_bytes().to_vec();
             slot.resize(SLOT as usize, 0);
-            if let Err(error) = self.file.write_all_at(&slot, offset(gpu)) {
-                let _ = unlock(&self.file, gpu);
-                self.rollback_claims(&newly_claimed);
-                return Err(ClaimError::Io(error));
-            }
-            self.held.insert(gpu);
-            newly_claimed.push(gpu);
+            guard.file.write_all_at(&slot, offset(gpu))?;
             tracing::info!(gpu, "claimed a GPU for the deployment");
         }
+        guard.commit();
         Ok(())
-    }
-
-    /// Releases GPUs claimed earlier in the same [`Self::claim_with`] call when a later GPU in the
-    /// batch cannot be claimed, leaving `self.held` unchanged on failure.
-    fn rollback_claims(&mut self, claimed: &[u32]) {
-        for &gpu in claimed {
-            self.held.remove(&gpu);
-            if let Err(error) = unlock(&self.file, gpu) {
-                tracing::warn!(gpu, %error, "rolling back a partial GPU claim failed");
-            }
-        }
     }
 
     /// Inspects the registration file at `path` for each physical ordinal in `gpus`, returning
@@ -462,11 +488,6 @@ impl Gpus {
         running_epochs: &BTreeSet<u64>,
     ) -> bool {
         self.retention.reconcile(authoritative, running_epochs)
-    }
-
-    /// The holder `gpu`'s slot names.
-    fn named(&self, gpu: u32) -> io::Result<String> {
-        read_slot(&self.file, gpu)
     }
 
     /// Checkpoints the claims in place into `fds`, leaving `self` holding none so its drop keeps
@@ -1336,5 +1357,36 @@ mod tests {
             Devices::listed("GPU-22222222").visible(&host),
             vec![(0, 2, Some(u2.to_string()))]
         );
+    }
+
+    /// When a multi-GPU batch claim fails mid-batch on a foreign-held GPU, the RAII `ClaimGuard`
+    /// unlocks every newly acquired GPU (so another deployment can immediately claim it) while
+    /// preserving any GPUs that were already held before the batch started.
+    #[test]
+    fn partial_batch_claim_rolls_back_new_locks_and_preserves_existing_claims() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(NODE);
+        let mut first = Gpus::open(&path, "alpha", Devices::All).unwrap();
+        let mut second = Gpus::open(&path, "beta", Devices::All).unwrap();
+
+        // Alpha already holds GPU 0; beta holds GPU 2.
+        first.claim(&[0]).unwrap();
+        second.claim(&[2]).unwrap();
+
+        // Alpha tries to claim [0, 1, 2]: GPU 0 is already held, GPU 1 locks cleanly, GPU 2 fails
+        // because beta holds it. GPU 1 must be rolled back (unlocked and removed from alpha.held),
+        // while GPU 0 remains held by alpha.
+        let err = first
+            .claim(&[0, 1, 2])
+            .expect_err("batch containing foreign-held GPU 2 must fail");
+        assert!(matches!(err, ClaimError::Held(ref foreign) if foreign.gpu == 2));
+        assert_eq!(first.held(), &BTreeSet::from([0]));
+
+        // Because GPU 1's kernel OFD lock was cleanly released on rollback, beta can claim GPU 1.
+        second.claim(&[1]).unwrap();
+        assert_eq!(second.held(), &BTreeSet::from([1, 2]));
+
+        // GPU 0 is still held by alpha.
+        assert!(matches!(second.claim(&[0]), Err(ClaimError::Held(_))));
     }
 }

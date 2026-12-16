@@ -249,6 +249,11 @@ impl ModuleKeysWriter {
     }
 }
 
+/// Compile-time capability token proving an [`Epochs::record`] mutation originates inside the
+/// formally verified `hlse_core::updater::Updater` transition engine (`crate::updates`), never
+/// from an unverified side-channel write.
+pub(crate) struct CoreWriteWitness(());
+
 /// The daemon's updater: the backend of [`hlse_core::updater::Updater`]. It carries out each
 /// output and gives the machine each one's end, and holds the machine's lock only while the
 /// machine takes an input and gives its outputs: every node's reply is awaited outside it.
@@ -900,7 +905,7 @@ impl Updater {
                 record
             }
         };
-        self.epochs.record(epoch, record);
+        self.epochs.record(epoch, record, CoreWriteWitness(()));
     }
 
     /// Takes the replies that arrived and the deadlines that passed, giving the machine the end
@@ -1912,8 +1917,10 @@ impl Updater {
     /// Takes the epoch records the table holds and the unavailable marks `marks` a daemon's
     /// previous image carried across its exec: the machine records them, and the epoch table is
     /// written back from its outputs.
-    pub(crate) fn adopt_records(&self, marks: Vec<Unavailable>) {
-        let records = self.epochs.records().into_iter().collect();
+    /// Adopts epoch `records` and unavailable `marks` through the formally verified
+    /// `hlse_core::updater::Updater` (`core::Input::Adopt`), updating the [`Epochs`] read
+    /// projection exclusively from inside `crate::updates`.
+    pub(crate) fn adopt_records(&self, records: Vec<(u64, EpochStatus)>, marks: Vec<Unavailable>) {
         self.adopt(records, marks, Vec::new(), Vec::new());
     }
 
@@ -1940,7 +1947,7 @@ impl Updater {
                         generation: record.generation,
                     },
                 ));
-                self.epochs.record(epoch, record);
+                self.epochs.record(epoch, record, CoreWriteWitness(()));
             }
             let mut core_marks = Vec::with_capacity(marks.len());
             for mark in marks {

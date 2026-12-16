@@ -340,18 +340,21 @@ impl Deployment {
 
         let serving =
             Epoch::of(crate::test_support::default_config()).expect("the configuration resolves");
-        let recorded = epochs.record(
-            SERVING,
-            EpochStatus {
-                epoch: SERVING,
-                engine_config: serving.engine.clone(),
-                previous: None,
-                status: CoreEpochStatus::Serving,
-                generation: Some(1),
-            },
-        );
         // The updater takes the serving epoch's record as a daemon's next image does.
-        updater.adopt_records(Vec::new());
+        updater.adopt_records(
+            vec![(
+                SERVING,
+                EpochStatus {
+                    epoch: SERVING,
+                    engine_config: serving.engine.clone(),
+                    previous: None,
+                    status: CoreEpochStatus::Serving,
+                    generation: Some(1),
+                },
+            )],
+            Vec::new(),
+        );
+        let recorded = epochs.recorded(SERVING).expect("serving epoch adopted");
         let mut target = serving.clone();
         target.engine.package = Some(std::sync::Arc::new(proto::config::Package {
             directory: "/deployment".to_owned(),

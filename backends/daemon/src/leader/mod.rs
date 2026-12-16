@@ -72,6 +72,9 @@ pub struct Leader {
     /// The name the API serves, which a change renames from the next request on: in place, or
     /// at the commit of the update that carries it ([`rename_at_commit`]).
     served_model_name: Arc<std::sync::Mutex<Arc<str>>>,
+    /// Deployment-level fallback configuration initialized from startup/adopted options so
+    /// config accessors never panic if the replica list is empty.
+    config: std::sync::Mutex<Config>,
     model_kind: ModelKind,
     replicas: Arc<Replicas>,
     updates: Arc<Updater>,
@@ -172,18 +175,27 @@ impl Leader {
 
     /// Current configuration snapshot of the serving deployment.
     pub(crate) fn serving_config(&self) -> Config {
-        self.replicas()[0].config()
+        self.replicas().first().map_or_else(
+            || service::lock(&self.config).clone(),
+            |replica| replica.config(),
+        )
     }
 
     /// Lightweight snapshot of the serving deployment's [`crate::config::ServerConfig`].
     pub(crate) fn server_config(&self) -> crate::config::ServerConfig {
-        self.replicas()[0].server_config()
+        self.replicas().first().map_or_else(
+            || service::lock(&self.config).service.server.clone(),
+            |replica| replica.server_config(),
+        )
     }
 
     /// The deployment's condition media policy (`media_config`), whose request total sizes the
     /// video submissions' body allowance.
     pub(crate) fn media_config(&self) -> crate::config::MediaConfig {
-        self.replicas()[0].media_config()
+        self.replicas().first().map_or_else(
+            || service::lock(&self.config).checkpoint.media.clone(),
+            |replica| replica.media_config(),
+        )
     }
 
     /// The engine control bound to the deployment's first replica, if any.
@@ -276,29 +288,40 @@ impl Leader {
         }
     }
 
-    /// Applies adopted configuration, pause/sleep state, and unavailable marks to replica 0.
+    /// Applies adopted configuration, pause/sleep state, epoch record, and unavailable marks to
+    /// replica 0.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "adopted replica options, pause/sleep flags, epoch record, unavailable marks, and standby toggle"
+    )]
     pub(crate) fn adopt_first(
         &self,
         options: Config,
         paused: bool,
         asleep: bool,
         sleep_paused: bool,
+        adopted_record: Option<(u64, proto::admin::EpochStatus)>,
         unavailable: Vec<Unavailable>,
         start_standby: bool,
     ) {
-        let first = Arc::clone(&self.replicas()[0]);
-        first.set_config(options);
-        first.adopt_pause(paused, asleep, sleep_paused);
-        self.updates.adopt_records(unavailable);
-        if start_standby {
-            first.start_standby();
+        *service::lock(&self.config) = options.clone();
+        let records: Vec<_> = adopted_record.into_iter().collect();
+        if let Some(first) = self.replicas().first().cloned() {
+            first.set_config(options);
+            first.adopt_pause(paused, asleep, sleep_paused);
+            self.updates.adopt_records(records, unavailable);
+            if start_standby {
+                first.start_standby();
+            }
+        } else {
+            self.updates.adopt_records(records, unavailable);
         }
     }
 
     /// Adds a secondary replica adopted across an exec handoff and starts monitoring it.
     #[expect(
         clippy::too_many_arguments,
-        reason = "each adopted replica's options, engine client, control, launch, observer, pause state and rollback marks"
+        reason = "each adopted replica's options, engine client, control, launch, observer, pause state, epoch record and rollback marks"
     )]
     pub(crate) fn adopt_replica(
         &self,
@@ -311,6 +334,7 @@ impl Leader {
         paused: bool,
         asleep: bool,
         sleep_paused: bool,
+        adopted_record: Option<(u64, proto::admin::EpochStatus)>,
         unavailable: Vec<Unavailable>,
     ) {
         let has_client = client.is_some();
@@ -324,7 +348,8 @@ impl Leader {
         replica.set_control(control);
         replica.set_served(served);
         replica.adopt_pause(paused, asleep, sleep_paused);
-        self.updates.adopt_records(unavailable);
+        self.updates
+            .adopt_records(adopted_record.into_iter().collect(), unavailable);
         if has_client {
             replica.monitor();
         }
@@ -584,19 +609,19 @@ impl Leader {
             .and_then(|replica| replica.client())
             .and_then(|client| Some((client.engine()?, client.interface())))
         {
-            let mut processes = leader.epochs.processes();
-            processes.retain(|process| process.generation != engine);
-            processes.push(proto::admin::ManagedProcess {
-                group: crate::engine::control::ENGINE_GROUP.to_owned(),
-                rank: 0,
-                pid: None,
-                epoch: Some(epoch),
-                build: deployment.engine.executable.clone(),
-                generation: engine,
-                state: proto::admin::ProcessState::Serving,
-                interface,
+            leader.epochs.update_processes(|processes| {
+                processes.retain(|process| process.generation != engine);
+                processes.push(proto::admin::ManagedProcess {
+                    group: crate::engine::control::ENGINE_GROUP.to_owned(),
+                    rank: 0,
+                    pid: None,
+                    epoch: Some(epoch),
+                    build: deployment.engine.executable.clone(),
+                    generation: engine,
+                    state: proto::admin::ProcessState::Serving,
+                    interface,
+                });
             });
-            leader.epochs.set_processes(processes);
         }
         let publishing = Arc::clone(&control);
         tokio::task::spawn_blocking(move || {
@@ -642,7 +667,11 @@ impl Leader {
             updates,
             epochs,
         )?;
-        let replica = Arc::clone(&engine.replicas()[0]);
+        let replica = engine
+            .replicas()
+            .first()
+            .cloned()
+            .context("leader initialized with no first replica")?;
         replica.set_control(control);
         replica.set_served(served);
         Ok(engine)
@@ -683,6 +712,7 @@ impl Leader {
         );
         Ok(Self {
             served_model_name: Arc::new(std::sync::Mutex::new(Arc::from(served_model_name))),
+            config: std::sync::Mutex::new(replica_options),
             model_kind,
             replicas,
             updates,

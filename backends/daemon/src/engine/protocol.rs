@@ -431,6 +431,8 @@ pub enum Stats {
     Memory {
         /// The epoch the engine serves.
         epoch: u64,
+        /// The node host that reported this device memory snapshot (stamped by `EngineControl`).
+        host: String,
         /// Per-device budget and pool mappings.
         devices: Vec<wire::DeviceMemory>,
     },
@@ -438,6 +440,8 @@ pub enum Stats {
     Weights {
         /// The epoch the engine serves.
         epoch: u64,
+        /// The node host that reported these ranks' weight loads (stamped by `EngineControl`).
+        host: String,
         /// Per-rank weight loading byte breakdown.
         ranks: Vec<wire::WeightLoad>,
     },
@@ -455,6 +459,8 @@ pub enum Stats {
     Conformance {
         /// The epoch the engine serves.
         epoch: u64,
+        /// The node host that ran these conformance checks (stamped by `EngineControl`).
+        host: String,
         /// One entry per checker the process runs.
         checked: Vec<wire::Conformance>,
     },

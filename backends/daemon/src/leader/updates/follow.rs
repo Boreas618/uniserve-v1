@@ -732,14 +732,14 @@ impl EpochFollow {
         updater: &Arc<crate::updates::Updater>,
         number: u64,
         clients: &mut [Arc<EngineClient>],
-        served: &mut watch::Receiver<u64>,
+        route: &mut watch::Receiver<crate::epoch::Route>,
         phases: &mut watch::Receiver<Option<(u64, Stage)>>,
     ) -> Option<Vec<core::Relaunch>> {
         let mut requests = updater.watch_requests();
         let mut phase = updater.phase_of(number);
         let mut deferred: Vec<core::Relaunch> = Vec::new();
         loop {
-            if *served.borrow_and_update() >= self.epoch {
+            if route.borrow_and_update().epoch >= self.epoch {
                 return Some(deferred);
             }
             if phase.is_none_or(Stage::ended) {
@@ -785,7 +785,7 @@ impl EpochFollow {
                 }
             }
             tokio::select! {
-                changed = served.changed() => {
+                changed = route.changed() => {
                     if changed.is_err() {
                         return None;
                     }
@@ -867,7 +867,7 @@ impl EpochFollow {
         &mut self,
         first: &Arc<Replica>,
         clients: &[Arc<EngineClient>],
-        share: &mut watch::Receiver<u32>,
+        route: &mut watch::Receiver<crate::epoch::Route>,
     ) {
         self.before = self
             .previous
@@ -881,7 +881,8 @@ impl EpochFollow {
             .map(|(client, _)| client.clone())
             .collect();
 
-        if *share.borrow_and_update() < core::WHOLE {
+        let current = *route.borrow_and_update();
+        if current.share < core::WHOLE {
             for (index, (client, (args, _))) in clients.iter().zip(&self.targets).enumerate() {
                 let replica = self.replicas.create_replica(
                     &self.config,
@@ -904,7 +905,7 @@ impl EpochFollow {
             info!(
                 epoch = self.epoch,
                 replicas = self.beside.len(),
-                share = *share.borrow(),
+                share = current.share,
                 "the update's targets serve a part of the new requests beside the replicas they \
                  replace"
             );
@@ -1286,14 +1287,14 @@ impl Replicas {
             return;
         };
 
-        let mut served = self.epochs().served();
+        let mut route = self.epochs().route();
         let Some(mut deferred) = follow
             .wait_for_switch(
                 first,
                 updater,
                 number,
                 &mut clients,
-                &mut served,
+                &mut route,
                 &mut phases,
             )
             .await
@@ -1302,8 +1303,7 @@ impl Replicas {
         };
         drop(preparation);
 
-        let mut share = self.epochs().share();
-        follow.activate_targets(first, &clients, &mut share);
+        follow.activate_targets(first, &clients, &mut route);
 
         let previous_epoch = follow
             .before
@@ -1323,7 +1323,10 @@ impl Replicas {
                 phase = updater.phase_of(number);
                 continue;
             }
-            if !follow.returned && *served.borrow_and_update() < follow.epoch {
+            // Read `(epoch, share)` from one atomic snapshot so a rollback announcing
+            // `(previous_epoch, WHOLE)` can never be observed as `(target_epoch, WHOLE)`.
+            let current_route = *route.borrow_and_update();
+            if !follow.returned && current_route.epoch < follow.epoch {
                 follow.returned = true;
                 if !follow.wal_settled {
                     settle_rolled_back_trial(
@@ -1345,7 +1348,8 @@ impl Replicas {
             }
             if !follow.returned
                 && follow.routed.is_empty()
-                && *share.borrow_and_update() >= core::WHOLE
+                && current_route.epoch >= follow.epoch
+                && current_route.share >= core::WHOLE
             {
                 follow.make_whole(&clients);
                 follow.retire_beside(&follow.routed);
@@ -1360,17 +1364,12 @@ impl Replicas {
                 follow.revoke_unproven(updater, &clients).await;
             }
             tokio::select! {
-                changed = served.changed() => {
+                changed = route.changed() => {
                     if changed.is_err() {
                         break;
                     }
                 }
                 changed = requests.changed() => {
-                    if changed.is_err() {
-                        break;
-                    }
-                }
-                changed = share.changed(), if follow.routed.is_empty() && !follow.returned => {
                     if changed.is_err() {
                         break;
                     }

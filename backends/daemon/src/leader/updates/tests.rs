@@ -293,7 +293,7 @@ async fn serving(directory: &std::path::Path) -> Leader {
     )
     .unwrap();
     leader.replicas()[0].set_control(Arc::new(control));
-    leader.epochs().record(
+    leader.epochs().record_for_test(
         1,
         EpochStatus {
             epoch: 1,
@@ -385,7 +385,7 @@ async fn engines_of_another_build_than_the_daemons_image_are_an_epoch() {
     let epochs = leader.epochs();
     let (serving, mut record) = epochs.serving().unwrap();
     record.engine_config.executable = "1.0.0+0123456789abcdef".to_owned();
-    epochs.record(serving.number(), record);
+    epochs.record_for_test(serving.number(), record);
 
     let current = changed(&leader, |_| {});
     assert!(
@@ -424,7 +424,7 @@ fn serving_scripted(
         replica.set_control(supervised_control(supervision, directory, &config));
         replica.set_served(proto::config::EngineArgs::new(serving.clone()));
     }
-    leader.epochs().record(
+    leader.epochs().record_for_test(
         1,
         EpochStatus {
             epoch: 1,
@@ -606,7 +606,7 @@ async fn every_host_of_the_asked_world_holds_the_target_kernel_sources_first() {
         replica.set_control(supervised_control(&supervision, directory.path(), &config));
         replica.set_served(proto::config::EngineArgs::new(serving.clone()));
     }
-    leader.epochs().record(
+    leader.epochs().record_for_test(
         1,
         EpochStatus {
             epoch: 1,
@@ -690,8 +690,8 @@ async fn the_committed_serving_epoch_is_published_on_its_worlds_hosts() {
         generation: Some(1),
     };
     let epochs = leader.epochs();
-    epochs.record(1, record(1, hlse_core::updater::EpochRecordState::Serving));
-    epochs.record(2, record(2, hlse_core::updater::EpochRecordState::Trial));
+    epochs.record_for_test(1, record(1, hlse_core::updater::EpochRecordState::Serving));
+    epochs.record_for_test(2, record(2, hlse_core::updater::EpochRecordState::Trial));
     let served = move |epoch| proto::config::EngineArgs {
         epoch,
         ..proto::config::EngineArgs::new(engine_config.clone())
@@ -793,7 +793,7 @@ async fn an_abandoned_program_update_restores_a_build_that_landed_after_it() {
     for replica in leader.replicas() {
         replica.set_served(proto::config::EngineArgs::new(serving.clone()));
     }
-    let recorded = leader.epochs().record(
+    let recorded = leader.epochs().record_for_test(
         1,
         EpochStatus {
             epoch: 1,
@@ -1370,17 +1370,20 @@ async fn a_committed_updates_predecessor_answers_its_requests_whose_ends_arrive_
     );
     let updater = Arc::new(crate::updates::Updater::new(Arc::clone(&epochs), processes));
     let serving = Epoch::of(options.clone()).expect("the configuration resolves");
-    let recorded = epochs.record(
-        1,
-        EpochStatus {
-            epoch: 1,
-            engine_config: serving.engine.clone(),
-            previous: None,
-            status: hlse_core::updater::EpochRecordState::Serving,
-            generation: Some(1),
-        },
+    updater.adopt_records(
+        vec![(
+            1,
+            EpochStatus {
+                epoch: 1,
+                engine_config: serving.engine.clone(),
+                previous: None,
+                status: hlse_core::updater::EpochRecordState::Serving,
+                generation: Some(1),
+            },
+        )],
+        Vec::new(),
     );
-    updater.adopt_records(Vec::new());
+    let recorded = epochs.recorded(1).expect("serving epoch adopted");
 
     // The previous epoch's engine, whose request link crosses the network.
     let (daemon_end, engine_end, network) = crate::test_support::DelayedLink::open();
@@ -1967,17 +1970,20 @@ async fn run_generation_trial_rollback_scenario(
     );
     let updater = Arc::new(crate::updates::Updater::new(Arc::clone(&epochs), processes));
     let serving = Epoch::of(options.clone()).expect("the configuration resolves");
-    let recorded = epochs.record(
-        1,
-        EpochStatus {
-            epoch: 1,
-            engine_config: serving.engine.clone(),
-            previous: None,
-            status: hlse_core::updater::EpochRecordState::Serving,
-            generation: Some(1),
-        },
+    updater.adopt_records(
+        vec![(
+            1,
+            EpochStatus {
+                epoch: 1,
+                engine_config: serving.engine.clone(),
+                previous: None,
+                status: hlse_core::updater::EpochRecordState::Serving,
+                generation: Some(1),
+            },
+        )],
+        Vec::new(),
     );
-    updater.adopt_records(Vec::new());
+    let recorded = epochs.recorded(1).expect("serving epoch adopted");
 
     // Scripted request link that accepts both requests and forwards events pushed on `emit_tx`.
     let (daemon_end, mut engine_end, network) = crate::test_support::DelayedLink::open();
@@ -2203,10 +2209,10 @@ async fn healthy_generation_trial_rollback_keeps_inflight_streams_alive() {
     use proto::request::{Event, FinishReason};
 
     let (leader, mut emitted_stream, mut clean_stream, emit_tx, network) =
-        run_generation_trial_rollback_scenario(Failure::new(
+        Box::pin(run_generation_trial_rollback_scenario(Failure::new(
             FailureKind::Decision,
             "the command that submitted the change was interrupted".to_owned(),
-        ))
+        )))
         .await;
 
     let recv_t = Duration::from_secs(5);
@@ -2257,10 +2263,10 @@ async fn soft_fault_generation_trial_rollback_terminates_emitted_streams_and_res
     use proto::request::{Event, FinishReason};
 
     let (leader, mut emitted_stream, mut clean_stream, emit_tx, network) =
-        run_generation_trial_rollback_scenario(Failure::new(
+        Box::pin(run_generation_trial_rollback_scenario(Failure::new(
             FailureKind::NonFiniteLogits,
             "non-finite logits for request 1".to_owned(),
-        ))
+        )))
         .await;
 
     let recv_t = Duration::from_secs(5);
@@ -2946,7 +2952,7 @@ async fn run_program_swap(leader: &Leader, number: u64, digest: &str, launches: 
     for replica in leader.replicas() {
         replica.set_served(proto::config::EngineArgs::new(serving.clone()));
     }
-    let recorded = leader.epochs().record(
+    let recorded = leader.epochs().record_for_test(
         1,
         EpochStatus {
             epoch: 1,
@@ -5028,17 +5034,20 @@ fn apply_preparing_epoch_update(
     targets: &[(proto::config::EngineArgs, Vec<(String, u64)>)],
 ) {
     let serving = Epoch::of(options.clone()).expect("serving config resolves");
-    let recorded = epochs.record(
-        1,
-        EpochStatus {
-            epoch: 1,
-            engine_config: serving.engine.clone(),
-            previous: None,
-            status: hlse_core::updater::EpochRecordState::Serving,
-            generation: Some(1),
-        },
+    updater.adopt_records(
+        vec![(
+            1,
+            EpochStatus {
+                epoch: 1,
+                engine_config: serving.engine.clone(),
+                previous: None,
+                status: hlse_core::updater::EpochRecordState::Serving,
+                generation: Some(1),
+            },
+        )],
+        Vec::new(),
     );
-    updater.adopt_records(Vec::new());
+    let recorded = epochs.recorded(1).expect("serving epoch adopted");
     let mut target = serving.clone();
     target.engine.package = Some(std::sync::Arc::new(proto::config::Package {
         directory: "/deployment".to_owned(),
@@ -5488,17 +5497,20 @@ async fn failed_rollback_relaunch_after_drain_command_failure_settles_kept_and_u
         );
         let updater = Arc::new(crate::updates::Updater::new(Arc::clone(&epochs), processes));
         let serving = Epoch::of(options.clone()).expect("serving config resolves");
-        let recorded = epochs.record(
-            1,
-            EpochStatus {
-                epoch: 1,
-                engine_config: serving.engine.clone(),
-                previous: None,
-                status: hlse_core::updater::EpochRecordState::Serving,
-                generation: Some(1),
-            },
+        updater.adopt_records(
+            vec![(
+                1,
+                EpochStatus {
+                    epoch: 1,
+                    engine_config: serving.engine.clone(),
+                    previous: None,
+                    status: hlse_core::updater::EpochRecordState::Serving,
+                    generation: Some(1),
+                },
+            )],
+            Vec::new(),
         );
-        updater.adopt_records(Vec::new());
+        let recorded = epochs.recorded(1).expect("serving epoch adopted");
 
         let (daemon_end, _engine_end) = std::os::unix::net::UnixStream::pair().unwrap();
         let reader = service::Connection::new(daemon_end).unwrap();

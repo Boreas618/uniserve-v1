@@ -503,37 +503,38 @@ impl Processes {
         let Some(launch) = self.launches.get(&generation) else {
             return;
         };
-        let mut processes = self.epochs.processes();
-        let mut found = false;
         // The version of the engine interface: the greeting's, or the row's of an engine this
         // updater adopted, which the daemon's next image states from the engine's attachment.
-        let mut interface = launch.interface;
-        for process in &mut processes {
-            let ours = process.group == launch.group
-                && process.rank == launch.rank
-                && process.generation == generation;
-            if ours {
-                interface = interface.or(process.interface);
-                process.state = state.clone();
-                process.pid = launch.pid;
-                process.epoch = launch.epoch;
-                process.interface = interface;
-                found = true;
+        let interface = self.epochs.update_processes(|processes| {
+            let mut found = false;
+            let mut interface = launch.interface;
+            for process in processes.iter_mut() {
+                let ours = process.group == launch.group
+                    && process.rank == launch.rank
+                    && process.generation == generation;
+                if ours {
+                    interface = interface.or(process.interface);
+                    process.state = state.clone();
+                    process.pid = launch.pid;
+                    process.epoch = launch.epoch;
+                    process.interface = interface;
+                    found = true;
+                }
             }
-        }
-        if !found {
-            processes.push(ManagedProcess {
-                group: launch.group.clone(),
-                rank: launch.rank,
-                pid: launch.pid,
-                epoch: launch.epoch,
-                build: String::new(),
-                generation,
-                state: state.clone(),
-                interface,
-            });
-        }
-        self.epochs.set_processes(processes);
+            if !found {
+                processes.push(ManagedProcess {
+                    group: launch.group.clone(),
+                    rank: launch.rank,
+                    pid: launch.pid,
+                    epoch: launch.epoch,
+                    build: String::new(),
+                    generation,
+                    state: state.clone(),
+                    interface,
+                });
+            }
+            interface
+        });
         self.recorder.process(
             &launch.host,
             &ManagedProcess {
@@ -732,13 +733,16 @@ impl Processes {
         let (group, rank) = (launch.group.clone(), launch.rank);
         self.row(generation, ProcessState::Serving);
         // The row of a launch this updater did not start names no build until it is stated.
-        let mut processes = self.epochs.processes();
-        for process in &mut processes {
-            if process.group == group && process.rank == rank && process.generation == generation {
-                process.build.clone_from(&build);
+        self.epochs.update_processes(|processes| {
+            for process in processes {
+                if process.group == group
+                    && process.rank == rank
+                    && process.generation == generation
+                {
+                    process.build.clone_from(&build);
+                }
             }
-        }
-        self.epochs.set_processes(processes);
+        });
     }
 
     /// States that `epoch` takes `share` thousandths of the new requests of the replicas the
@@ -913,16 +917,18 @@ mod tests {
     fn an_engine_is_the_launch_generation_it_was_launched_under() {
         let (epochs, mut engines, mut processes) = processes();
         // A row another writer keeps is not replaced.
-        epochs.set_processes(vec![ManagedProcess {
-            group: String::new(),
-            rank: 0,
-            pid: Some(1),
-            epoch: None,
-            build: "daemon".to_owned(),
-            generation: 0,
-            state: ProcessState::Serving,
-            interface: None,
-        }]);
+        epochs.update_processes(|rows| {
+            *rows = vec![ManagedProcess {
+                group: String::new(),
+                rank: 0,
+                pid: Some(1),
+                epoch: None,
+                build: "daemon".to_owned(),
+                generation: 0,
+                state: ProcessState::Serving,
+                interface: None,
+            }];
+        });
 
         let pid = start(&mut processes, &spawn("n0", 7), &launch());
         assert_eq!(pid, testkit::process::pid(7));

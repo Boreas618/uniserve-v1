@@ -87,18 +87,21 @@ impl Deployment {
 
         let serving =
             Epoch::of(crate::test_support::default_config()).expect("the configuration resolves");
-        let recorded = epochs.record(
-            SERVING,
-            EpochStatus {
-                epoch: SERVING,
-                engine_config: serving.engine.clone(),
-                previous: None,
-                status: CoreEpochStatus::Serving,
-                generation: Some(1),
-            },
-        );
         // The updater takes the serving epoch's record as a daemon's next image does.
-        updater.adopt_records(Vec::new());
+        updater.adopt_records(
+            vec![(
+                SERVING,
+                EpochStatus {
+                    epoch: SERVING,
+                    engine_config: serving.engine.clone(),
+                    previous: None,
+                    status: CoreEpochStatus::Serving,
+                    generation: Some(1),
+                },
+            )],
+            Vec::new(),
+        );
+        let recorded = epochs.recorded(SERVING).expect("serving epoch adopted");
         // The target serves another module of the deployment's root package.
         let mut target = serving.clone();
         target.engine.package = Some(std::sync::Arc::new(proto::config::Package {
@@ -1033,7 +1036,7 @@ fn a_switch_to_files_that_process_requests_otherwise_drains_completely() {
     deployment.settle();
     deployment.engines.start_spawned(BUILD);
     deployment.run();
-    assert_eq!(*deployment.epochs.served().borrow(), TARGET);
+    assert_eq!(deployment.epochs.routed().epoch, TARGET);
     assert_eq!(
         deployment.engines.received(PREVIOUS),
         [command::Kind::Drain(process::Drain {
@@ -1084,12 +1087,12 @@ fn an_epoch_update_promotes_the_target_and_then_drains_the_serving_engine() {
     assert_eq!(deployment.updater.in_flight(), Some((1, Stage::Switching)));
     assert_eq!(names(&deployment.engines.received(SPAWNED)), ["promote"]);
     assert!(deployment.engines.received(PREVIOUS).is_empty());
-    assert_eq!(*deployment.epochs.served().borrow(), 0);
+    assert_eq!(deployment.epochs.routed().epoch, 0);
 
     // Its `Serving` routes new requests to it, and the serving engine
     // drains: both epochs step until it drained.
     deployment.release(SPAWNED);
-    assert_eq!(*deployment.epochs.served().borrow(), TARGET);
+    assert_eq!(deployment.epochs.routed().epoch, TARGET);
     assert_eq!(
         deployment.engines.received(SPAWNED),
         [command::Kind::Promote(process::Promote {
@@ -1722,14 +1725,9 @@ fn a_killed_engine_of_a_closed_epoch_is_retained_by_its_epoch() {
     );
     deployment.run();
     // The service publishes the node's live processes alone: the ended ones' rows go.
-    deployment.epochs.set_processes(
-        deployment
-            .epochs
-            .processes()
-            .into_iter()
-            .filter(|row| ![KILLED, FAILED_START].contains(&row.generation))
-            .collect(),
-    );
+    deployment.epochs.update_processes(|rows| {
+        rows.retain(|row| ![KILLED, FAILED_START].contains(&row.generation));
+    });
 
     let closed = deployment.updater.closed_engines(&[SERVING].into());
     assert_eq!(closed.epochs, [SERVING]);
@@ -1899,17 +1897,19 @@ fn switching_a_program_marks_stale_probed_gauges_while_keeping_counters_and_new_
 
     let serving =
         Epoch::of(crate::test_support::default_config()).expect("the configuration resolves");
-    epochs.record(
-        SERVING,
-        EpochStatus {
-            epoch: SERVING,
-            engine_config: serving.engine.clone(),
-            previous: None,
-            status: CoreEpochStatus::Serving,
-            generation: Some(1),
-        },
+    updater.adopt_records(
+        vec![(
+            SERVING,
+            EpochStatus {
+                epoch: SERVING,
+                engine_config: serving.engine.clone(),
+                previous: None,
+                status: CoreEpochStatus::Serving,
+                generation: Some(1),
+            },
+        )],
+        Vec::new(),
     );
-    updater.adopt_records(Vec::new());
 
     let labels: crate::observation::Labels = [
         ("replica".to_owned(), "0".to_owned()),
