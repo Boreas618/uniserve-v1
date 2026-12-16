@@ -1339,3 +1339,280 @@ async fn empty_replica_leader_config_and_adopt_do_not_panic() {
     leader.adopt_first(adopted, false, false, false, None, Vec::new(), false);
     assert_eq!(leader.server_config().max_request_body, 84_000);
 }
+
+/// When a disaggregated route names a `decode_slot` whose replica is not serving, `Replicas::route`
+/// must re-route through `Schedule::pick` instead of blindly collapsing decode onto `prefill_slot`.
+#[tokio::test]
+async fn route_reroutes_when_named_decode_slot_is_unavailable_instead_of_collapsing_to_prefill() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use crate::engine::client::{EngineClient, EngineProcess};
+    use proto::request::wire::{self, engine_command, from_engine, to_engine};
+
+    let supervision = crate::test_support::Supervision::serve(|_| Ok(()));
+    let mut clients = Vec::new();
+    let route_calls = Arc::new(AtomicUsize::new(0));
+    let mut threads = Vec::new();
+
+    for engine_id in [201u64, 202u64] {
+        let (daemon, link) = std::os::unix::net::UnixStream::pair().unwrap();
+        let reader = service::Connection::new(daemon).unwrap();
+        let writer = reader.writer().unwrap();
+        clients.push(Arc::new(
+            EngineClient::new(
+                reader,
+                writer,
+                1,
+                crate::test_support::engine_info(),
+                EngineState::Serving,
+                Box::new(|_| {}),
+                EngineProcess {
+                    engine: engine_id,
+                    processes: supervision.processes.clone(),
+                    control: None,
+                },
+            )
+            .unwrap(),
+        ));
+        let calls = Arc::clone(&route_calls);
+        let mut engine_conn = service::Connection::new(link).unwrap();
+        threads.push(std::thread::spawn(move || {
+            while let Ok(Some(msg)) = engine_conn.recv::<wire::ToEngine>(Duration::from_secs(5)) {
+                if let Some(to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(engine_command::Kind::Route(route)),
+                })) = msg.kind
+                {
+                    calls.fetch_add(1, Ordering::AcqRel);
+                    let operated = wire::Operated {
+                        id: route.id,
+                        error: String::new(),
+                        reports: Some(wire::operated::Reports::Routed(wire::Routed {
+                            prefill_slot: Some(0),
+                            decode_slot: Some(1),
+                        })),
+                    };
+                    engine_conn
+                        .deliver(&wire::FromEngine {
+                            kind: Some(from_engine::Kind::Operated(operated)),
+                        })
+                        .unwrap();
+                }
+            }
+        }));
+    }
+
+    let leader = leader_over("reroute-missing-decode".into(), clients);
+    let (replica, target) = leader
+        .replicas
+        .route(&text_request(), Some((0, 0)), Some((9, 0)), None)
+        .await
+        .expect("re-route succeeds");
+    assert_eq!(replica.ordinal(), 0);
+    assert_eq!(target.first.replica, 0);
+    assert_eq!(target.decode.as_ref().map(|d| d.replica), Some(1));
+    assert_eq!(route_calls.load(Ordering::Acquire), 1);
+
+    drop(leader);
+    for t in threads {
+        let _ = t.join();
+    }
+}
+
+/// Explicit heterogeneous `Prefill` + `Decode` `[[replicas]]` pools (with `package = None`) route
+/// both fresh prompts (`prefill=0, decode=1`) and decode continuations (`prefill=1, decode=1`)
+/// locally in-daemon with zero `EngineOp::Route` IPC calls.
+#[tokio::test]
+async fn heterogeneous_prefill_decode_pools_route_locally_with_zero_ipc() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use crate::engine::client::{EngineClient, EngineProcess};
+    use proto::config::{ReplicaConfig, ReplicaRole};
+    use proto::request::wire::{self, engine_command, to_engine};
+
+    let supervision = crate::test_support::Supervision::serve(|_| Ok(()));
+    let mut clients = Vec::new();
+    let ipc_routes = Arc::new(AtomicUsize::new(0));
+    let mut threads = Vec::new();
+
+    for engine_id in [211u64, 212u64] {
+        let (daemon, link) = std::os::unix::net::UnixStream::pair().unwrap();
+        let reader = service::Connection::new(daemon).unwrap();
+        let writer = reader.writer().unwrap();
+        clients.push(Arc::new(
+            EngineClient::new(
+                reader,
+                writer,
+                1,
+                crate::test_support::engine_info(),
+                EngineState::Serving,
+                Box::new(|_| {}),
+                EngineProcess {
+                    engine: engine_id,
+                    processes: supervision.processes.clone(),
+                    control: None,
+                },
+            )
+            .unwrap(),
+        ));
+        let calls = Arc::clone(&ipc_routes);
+        let mut engine_conn = service::Connection::new(link).unwrap();
+        threads.push(std::thread::spawn(move || {
+            while let Ok(Some(msg)) = engine_conn.recv::<wire::ToEngine>(Duration::from_secs(5)) {
+                if let Some(to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(engine_command::Kind::Route(_)),
+                })) = msg.kind
+                {
+                    calls.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+        }));
+    }
+
+    let mut config = crate::test_support::default_config();
+    config.placement.replicas = vec![
+        ReplicaConfig {
+            role: ReplicaRole::Prefill,
+            ..Default::default()
+        },
+        ReplicaConfig {
+            role: ReplicaRole::Decode,
+            ..Default::default()
+        },
+    ];
+    let leader =
+        crate::test_support::leader_serving(config, crate::config::ModelKind::Chat, clients);
+
+    let (replica, target) = leader
+        .replicas
+        .route(&text_request(), None, None, None)
+        .await
+        .expect("local heterogeneous route succeeds");
+    assert_eq!(replica.ordinal(), 0);
+    assert_eq!(target.first.replica, 0);
+    assert_eq!(target.decode.as_ref().map(|d| d.replica), Some(1));
+
+    let mut continuation = text_request();
+    if let proto::request::Request::Generation(ref mut generation) = continuation {
+        generation.generated_token_ids = vec![42];
+    }
+    let (replica, target) = leader
+        .replicas
+        .route(&continuation, None, None, None)
+        .await
+        .expect("local continuation route succeeds");
+    assert_eq!(replica.ordinal(), 1);
+    assert_eq!(target.first.replica, 1);
+    assert!(target.decode.is_none());
+
+    assert_eq!(
+        ipc_routes.load(Ordering::Acquire),
+        0,
+        "heterogeneous Prefill/Decode pools must route locally without EngineOp::Route IPC"
+    );
+
+    drop(leader);
+    for t in threads {
+        let _ = t.join();
+    }
+}
+
+/// `Replicas::routed` distributes `EngineOp::Route` across serving clients and fails over to a
+/// healthy sibling replica when one replica fails `Route` with an error.
+#[tokio::test]
+async fn route_fails_over_across_serving_replicas_on_rpc_error() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use crate::engine::client::{EngineClient, EngineProcess};
+    use proto::request::wire::{self, engine_command, from_engine, to_engine};
+
+    let supervision = crate::test_support::Supervision::serve(|_| Ok(()));
+    let mut clients = Vec::new();
+    let replica0_calls = Arc::new(AtomicUsize::new(0));
+    let replica1_calls = Arc::new(AtomicUsize::new(0));
+    let mut threads = Vec::new();
+
+    for (engine_id, counter, fail) in [
+        (221u64, Arc::clone(&replica0_calls), true),
+        (222u64, Arc::clone(&replica1_calls), false),
+    ] {
+        let (daemon, link) = std::os::unix::net::UnixStream::pair().unwrap();
+        let reader = service::Connection::new(daemon).unwrap();
+        let writer = reader.writer().unwrap();
+        clients.push(Arc::new(
+            EngineClient::new(
+                reader,
+                writer,
+                1,
+                crate::test_support::engine_info(),
+                EngineState::Serving,
+                Box::new(|_| {}),
+                EngineProcess {
+                    engine: engine_id,
+                    processes: supervision.processes.clone(),
+                    control: None,
+                },
+            )
+            .unwrap(),
+        ));
+        let mut engine_conn = service::Connection::new(link).unwrap();
+        threads.push(std::thread::spawn(move || {
+            while let Ok(Some(msg)) = engine_conn.recv::<wire::ToEngine>(Duration::from_secs(5)) {
+                if let Some(to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(engine_command::Kind::Route(route)),
+                })) = msg.kind
+                {
+                    counter.fetch_add(1, Ordering::AcqRel);
+                    let operated = if fail {
+                        wire::Operated {
+                            id: route.id,
+                            error: "injected route error".to_owned(),
+                            reports: None,
+                        }
+                    } else {
+                        wire::Operated {
+                            id: route.id,
+                            error: String::new(),
+                            reports: Some(wire::operated::Reports::Routed(wire::Routed {
+                                prefill_slot: Some(1),
+                                decode_slot: Some(1),
+                            })),
+                        }
+                    };
+                    engine_conn
+                        .deliver(&wire::FromEngine {
+                            kind: Some(from_engine::Kind::Operated(operated)),
+                        })
+                        .unwrap();
+                }
+            }
+        }));
+    }
+
+    let leader = leader_over("route-failover".into(), clients);
+    let (replica, target) = leader
+        .replicas
+        .route(&text_request(), None, None, None)
+        .await
+        .expect("route fails over from replica 0 to replica 1");
+    assert_eq!(replica.ordinal(), 1);
+    assert_eq!(target.first.replica, 1);
+    assert_eq!(replica0_calls.load(Ordering::Acquire), 1);
+    assert_eq!(replica1_calls.load(Ordering::Acquire), 1);
+
+    let (replica, _) = leader
+        .replicas
+        .route(&text_request(), None, None, None)
+        .await
+        .expect("second route hits replica 1 directly");
+    assert_eq!(replica.ordinal(), 1);
+    assert_eq!(replica0_calls.load(Ordering::Acquire), 1);
+    assert_eq!(replica1_calls.load(Ordering::Acquire), 2);
+
+    drop(leader);
+    for t in threads {
+        let _ = t.join();
+    }
+}

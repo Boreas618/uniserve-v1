@@ -556,6 +556,9 @@ pub(crate) struct Replicas {
     /// The next waiter number ([`Self::route`]): each request the deployment's schedule is asked
     /// to route takes one, under which the router counts its wait for a route.
     waiters: AtomicU64,
+    /// Monotonic round-robin cursor distributing tie-breaks and `EngineOp::Route` / `RouteBatch`
+    /// RPCs evenly across all serving replicas instead of pinning to replica 0.
+    route_cursor: AtomicUsize,
     /// Monotonic counter incremented before each committed program swap re-evaluation so in-flight
     /// submissions detect racing swaps with a single lock-free atomic read and stale swaps abort.
     program_epoch: Arc<AtomicU64>,
@@ -664,6 +667,7 @@ impl Replicas {
                 epochs,
                 held: AtomicUsize::new(0),
                 waiters: AtomicU64::new(1),
+                route_cursor: AtomicUsize::new(0),
                 program_epoch: Arc::new(AtomicU64::new(0)),
                 program_epoch_notify: Arc::new(tokio::sync::Notify::new()),
                 handoff_gate: Arc::new(tokio::sync::Mutex::new(HandoffGate::default())),
@@ -1082,6 +1086,9 @@ impl Replicas {
         // its first ask, so a request whose route stands takes none.
         let mut waiter = None;
         let mut route_wait_started: Option<tokio::time::Instant> = None;
+        // Cached lightweight wire projection of `request` for `EngineOp::Route`: encoded at most
+        // once across deferral retries and never computed at all for local zero-IPC routes.
+        let mut encoded_route_request: Option<Vec<u8>> = None;
         loop {
             self.wait_ready().await?;
             let mut serving = self.serving_now();
@@ -1105,7 +1112,38 @@ impl Replicas {
                     .position(|c| c.slot.replica == pair.0 && c.slot.scheduler == pair.1)
             };
             if let Some(prefill) = prefill_slot.and_then(find) {
-                let decode = decode_slot.and_then(find).unwrap_or(prefill);
+                let resolved_decode = match decode_slot {
+                    Some(pair) => find(pair),
+                    None => Some(prefill),
+                };
+                if let Some(decode) = resolved_decode {
+                    return Ok(target(&candidates, (prefill, decode)));
+                }
+                // A named disaggregated decode target is no longer serving (or lies on the
+                // excluded side of an epoch update): fall through to re-route through the
+                // schedule instead of silently collapsing decode onto the prefill replica.
+            }
+
+            // Local zero-IPC routing for `Request::Media`: `EngineOp::Route` never invokes Wasm
+            // `Schedule::pick` for media requests, so serializing the payload over IPC is pure
+            // overhead. Break equal-load ties round-robin via `route_cursor`.
+            if matches!(request, Request::Media(_)) {
+                if lender.is_some() {
+                    return Err(SubmitError::Unavailable(
+                        "media requests do not support held re-routing".to_owned(),
+                    ));
+                }
+                if let Some(chosen) = pick_least_loaded(&candidates, &self.route_cursor, |_| true) {
+                    return Ok(target(&candidates, (chosen, chosen)));
+                }
+            }
+
+            // Local zero-IPC role-aware routing for explicit heterogeneous `Prefill` / `Decode`
+            // pools (`[[replicas]]` with `package = None`): pick directly from live `(running,
+            // free, role)` snapshots without serializing the prompt over IPC to an engine.
+            if let Some((prefill, decode)) =
+                self.route_local_heterogeneous(request, &candidates, lender)
+            {
                 return Ok(target(&candidates, (prefill, decode)));
             }
 
@@ -1149,7 +1187,11 @@ impl Replicas {
                     })
                     .and_then(|index| u32::try_from(index).ok())
             });
-            (prefill_slot, decode_slot) = self.routed(request, &candidates, waiter, held).await?;
+            let encoded =
+                encoded_route_request.get_or_insert_with(|| encode_route_projection(request));
+            (prefill_slot, decode_slot) = self
+                .routed(&serving, encoded, &candidates, waiter, held)
+                .await?;
             if prefill_slot.is_none() {
                 // Wait event-driven for any scheduler stats report (free KV positions), request
                 // completion, replica/engine status change, or the configured `starvation_timeout`
@@ -1233,7 +1275,7 @@ impl Replicas {
 
         let mut eligible = Vec::with_capacity(active.len());
         let mut wire_items = Vec::with_capacity(active.len());
-        let mut router_client: Option<Arc<EngineClient>> = None;
+        let mut router_clients: Vec<Arc<EngineClient>> = Vec::new();
 
         for item in active {
             let Some(current_slot) = resolve_candidate(
@@ -1257,8 +1299,11 @@ impl Replicas {
             else {
                 continue;
             };
-            if router_client.is_none() {
-                router_client = Some(client);
+            if !router_clients
+                .iter()
+                .any(|existing| Arc::ptr_eq(existing, &client))
+            {
+                router_clients.push(client);
             }
             let current_coords = (
                 candidates[current_slot].slot.replica,
@@ -1287,31 +1332,40 @@ impl Replicas {
             });
         }
 
-        let Some(router_client) = router_client else {
+        if router_clients.is_empty() {
             return;
-        };
-        let routed_slots = match router_client
-            .operate(EngineOp::RouteBatch {
-                slots,
-                items: wire_items,
-            })
-            .await
-        {
-            Ok(EngineReply::RoutedBatch(results)) => results,
-            Ok(other) => {
-                warn!(
-                    ?other,
-                    "live batch re-evaluation route returned an unexpected reply"
-                );
-                return;
+        }
+        let start = self.route_cursor.fetch_add(1, Ordering::Relaxed) % router_clients.len();
+        let mut routed_slots = None;
+        for offset in 0..router_clients.len() {
+            let router_client = &router_clients[(start + offset) % router_clients.len()];
+            match router_client
+                .operate(EngineOp::RouteBatch {
+                    slots: slots.clone(),
+                    items: wire_items.clone(),
+                })
+                .await
+            {
+                Ok(EngineReply::RoutedBatch(results)) => {
+                    routed_slots = Some(results);
+                    break;
+                }
+                Ok(other) => {
+                    warn!(
+                        ?other,
+                        "live batch re-evaluation route returned an unexpected reply"
+                    );
+                }
+                Err(error) => {
+                    warn!(
+                        %error,
+                        "live batch re-evaluation route failed after program swap; trying next replica"
+                    );
+                }
             }
-            Err(error) => {
-                warn!(
-                    %error,
-                    "live batch re-evaluation route failed after program swap"
-                );
-                return;
-            }
+        }
+        let Some(routed_slots) = routed_slots else {
+            return;
         };
 
         let mut decided = Vec::with_capacity(eligible.len());
@@ -1526,36 +1580,114 @@ impl Replicas {
         }
     }
 
-    /// The route the deployment's schedule chooses for `request` over the serving `candidates`,
-    /// as `(replica, scheduler)` coordinates; `None` where it placed the request nowhere. `waiter`
-    /// is the request's waiter number, under which the router counts its wait.
-    async fn routed(
+    /// Local zero-IPC role-aware routing for explicit heterogeneous `Prefill`/`Decode` pools
+    /// (`[[replicas]]` with no custom Wasm schedule package). Returns `None` when the deployment
+    /// uses homogeneous unified replicas or a custom Wasm schedule package so `Schedule::pick`
+    /// remains authoritative.
+    fn route_local_heterogeneous(
         &self,
         request: &Request,
+        candidates: &[Candidate],
+        lender: Option<&proto::request::Lend>,
+    ) -> Option<(usize, usize)> {
+        use proto::config::ReplicaRole;
+
+        let first = candidates.first()?;
+        let config = first.replica.config();
+        if config.placement.replicas.is_empty() || config.engine.package.is_some() {
+            return None;
+        }
+        let roles = replica_roles_of(&config)?;
+        let has_prefill = candidates.iter().any(|c| {
+            roles
+                .get(c.replica.ordinal())
+                .is_some_and(|r| *r == ReplicaRole::Prefill)
+        });
+        let has_decode = candidates.iter().any(|c| {
+            roles
+                .get(c.replica.ordinal())
+                .is_some_and(|r| *r == ReplicaRole::Decode)
+        });
+        if !has_prefill || !has_decode {
+            return None;
+        }
+        let role_of = |c: &Candidate| {
+            roles
+                .get(c.replica.ordinal())
+                .copied()
+                .unwrap_or(ReplicaRole::Unified)
+        };
+        let continues = lender.is_some()
+            || matches!(
+                request,
+                Request::Generation(generation)
+                    if generation.lend.is_some() || !generation.generated_token_ids.is_empty()
+            );
+        let decode = pick_least_loaded(candidates, &self.route_cursor, |c| {
+            matches!(role_of(c), ReplicaRole::Decode | ReplicaRole::Unified)
+        })?;
+        if continues {
+            return Some((decode, decode));
+        }
+        let prefill = pick_least_loaded(candidates, &self.route_cursor, |c| {
+            matches!(role_of(c), ReplicaRole::Prefill | ReplicaRole::Unified)
+        })?;
+        Some((prefill, decode))
+    }
+
+    /// The route the deployment's schedule chooses for `encoded_request` over the serving
+    /// `candidates`, as `(replica, scheduler)` coordinates; `None` where it placed the request
+    /// nowhere. Distributes `EngineOp::Route` round-robin across all serving clients and fails
+    /// over to remaining healthy clients if one transport errors.
+    async fn routed(
+        &self,
+        serving: &[Arc<Replica>],
+        encoded_request: &[u8],
         candidates: &[Candidate],
         waiter: u64,
         held: Option<u32>,
     ) -> Result<(Option<(u32, u32)>, Option<(u32, u32)>), SubmitError> {
         let slots = wire_slots_of(candidates);
-        let client = self.wait_client().await?;
-        let operation = EngineOp::Route {
-            request: request.encode_wire(),
-            slots,
-            waiter,
-            held,
-        };
-        let (prefill, decode) = match client.operate(operation).await {
-            Ok(EngineReply::Routed { prefill, decode }) => (prefill, decode),
-            Ok(other) => {
-                return Err(SubmitError::Unavailable(format!(
-                    "the engine answered a route with {other:?}"
-                )));
+        let mut clients: Vec<Arc<EngineClient>> = serving
+            .iter()
+            .filter_map(|replica| replica.client())
+            .filter(|client| client.is_serving())
+            .collect();
+        if clients.is_empty() {
+            clients.push(self.wait_client().await?);
+        }
+        let start = self.route_cursor.fetch_add(1, Ordering::Relaxed) % clients.len();
+        let mut last_error: Option<SubmitError> = None;
+        let mut answer = None;
+        for offset in 0..clients.len() {
+            let client = &clients[(start + offset) % clients.len()];
+            let operation = EngineOp::Route {
+                request: encoded_request.to_vec(),
+                slots: slots.clone(),
+                waiter,
+                held,
+            };
+            match client.operate(operation).await {
+                Ok(EngineReply::Routed { prefill, decode }) => {
+                    answer = Some((prefill, decode));
+                    break;
+                }
+                Ok(other) => {
+                    last_error = Some(SubmitError::Unavailable(format!(
+                        "the engine answered a route with {other:?}"
+                    )));
+                }
+                Err(error) => {
+                    last_error = Some(SubmitError::Unavailable(format!(
+                        "the deployment's schedule did not route the request: {error}"
+                    )));
+                }
             }
-            Err(error) => {
-                return Err(SubmitError::Unavailable(format!(
-                    "the deployment's schedule did not route the request: {error}"
-                )));
-            }
+        }
+        let Some((prefill, decode)) = answer else {
+            return Err(last_error.unwrap_or_else(|| {
+                SubmitError::Unavailable("no replica serves requests".to_owned())
+            }));
         };
         let coordinates = |slot: Option<u32>| {
             let candidate = candidates.get(usize::try_from(slot?).ok()?)?;
@@ -1800,4 +1932,112 @@ fn resolve_candidate(
     );
     let first = matches.next()?;
     matches.next().is_none().then_some(first)
+}
+
+/// Encodes `request` for `EngineOp::Route`, stripping raw encoded multimodal image bytes that
+/// `RouterCore::route` never reads (it inspects only `!images.is_empty()` and prompt metadata).
+fn encode_route_projection(request: &Request) -> Vec<u8> {
+    if let Request::Generation(generation) = request
+        && generation
+            .multimodal_inputs
+            .images
+            .iter()
+            .any(|image| !image.encoded.is_empty())
+    {
+        let mut stripped = generation.clone();
+        for image in &mut stripped.multimodal_inputs.images {
+            image.encoded.clear();
+        }
+        return Request::Generation(stripped).encode_wire();
+    }
+    request.encode_wire()
+}
+
+/// Picks the eligible candidate with the fewest `running` requests (preferring slots with
+/// `free > 0` when any eligible slot reports free KV positions), breaking ties round-robin via
+/// `cursor` instead of always biasing toward index 0.
+fn pick_least_loaded(
+    candidates: &[Candidate],
+    cursor: &AtomicUsize,
+    eligible: impl Fn(&Candidate) -> bool,
+) -> Option<usize> {
+    let n = candidates.len();
+    if n == 0 {
+        return None;
+    }
+    let start = cursor.fetch_add(1, Ordering::Relaxed) % n;
+    let any_free = candidates
+        .iter()
+        .any(|candidate| eligible(candidate) && candidate.slot.free.is_some_and(|free| free > 0));
+    let mut best: Option<(usize, usize)> = None;
+    for offset in 0..n {
+        let index = (start + offset) % n;
+        let candidate = &candidates[index];
+        if !eligible(candidate) {
+            continue;
+        }
+        if any_free && candidate.slot.free == Some(0) {
+            continue;
+        }
+        if best.is_none_or(|(_, running)| candidate.slot.running < running) {
+            best = Some((index, candidate.slot.running));
+        }
+    }
+    best.map(|(index, _)| index)
+}
+
+/// Resolves the [`proto::config::ReplicaRole`] of each expanded replica index for a heterogeneous
+/// `[[replicas]]` deployment. Uses an O(N) direct expansion without constructing full
+/// `WorkerGroupConfig` tables for shorthand pools, falling back to `EngineConfig::expand_replicas`
+/// only when a pool declares explicit `worker_groups`.
+fn replica_roles_of(config: &Config) -> Option<Vec<proto::config::ReplicaRole>> {
+    if config.placement.replicas.is_empty() {
+        return None;
+    }
+    if config
+        .placement
+        .replicas
+        .iter()
+        .all(|spec| spec.worker_groups.is_none())
+    {
+        let mut roles = Vec::with_capacity(config.placement.replicas.len());
+        for spec in &config.placement.replicas {
+            let dp = spec.data_parallel_size.map_or(1, |n| n.get());
+            let tp = spec
+                .tensor_parallel_size
+                .unwrap_or(config.placement.tensor_parallel_size)
+                .get();
+            let ep = spec
+                .moe
+                .as_ref()
+                .map_or(config.engine.moe.expert_parallel, |m| m.expert_parallel);
+            let replicas_in_pool = if ep && tp == 1 && dp > 1 {
+                let host = spec
+                    .engine_host
+                    .as_deref()
+                    .or(config.placement.engine_host.as_deref())
+                    .or_else(|| config.placement.hosts.first().map(String::as_str))
+                    .unwrap_or("");
+                let device = spec.device.as_ref().unwrap_or(&config.placement.device);
+                1 + device
+                    .worker_hosts
+                    .iter()
+                    .filter(|other| !other.is_empty() && other.as_str() != host)
+                    .count()
+            } else {
+                dp
+            };
+            roles.extend(std::iter::repeat_n(spec.role, replicas_in_pool));
+        }
+        return Some(roles);
+    }
+    let expanded = crate::config::engine_config(config)
+        .ok()
+        .and_then(|engine| engine.expand_replicas().ok())?;
+    Some(
+        expanded
+            .into_iter()
+            .map(|replica| replica.parallel.role)
+            .collect(),
+    )
 }
