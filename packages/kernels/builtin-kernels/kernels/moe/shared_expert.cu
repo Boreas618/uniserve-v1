@@ -909,15 +909,20 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
                 float a2 = s_out[row][(vc << 2) + 2];
                 float a3 = s_out[row][(vc << 2) + 3];
 
-                if (top == 8) {
-                    const int32_t p0 = s_perm[row][0];
-                    const int32_t p1 = s_perm[row][1];
-                    const int32_t p2 = s_perm[row][2];
-                    const int32_t p3 = s_perm[row][3];
-                    const int32_t p4 = s_perm[row][4];
-                    const int32_t p5 = s_perm[row][5];
-                    const int32_t p6 = s_perm[row][6];
-                    const int32_t p7 = s_perm[row][7];
+                auto acc4 = [&](const uint2& v, float w) {
+                    accumulate_routed_pair(v.x, w, a0, a1);
+                    accumulate_routed_pair(v.y, w, a2, a3);
+                };
+                int32_t r = 0;
+                for (; r + 7 < top; r += 8) {
+                    const int32_t p0 = s_perm[row][r + 0];
+                    const int32_t p1 = s_perm[row][r + 1];
+                    const int32_t p2 = s_perm[row][r + 2];
+                    const int32_t p3 = s_perm[row][r + 3];
+                    const int32_t p4 = s_perm[row][r + 4];
+                    const int32_t p5 = s_perm[row][r + 5];
+                    const int32_t p6 = s_perm[row][r + 6];
+                    const int32_t p7 = s_perm[row][r + 7];
                     const uint2 v0 = (p0 >= 0) ? prod_u2[static_cast<int64_t>(p0) * n_u2 + col_u2] : zero2;
                     const uint2 v1 = (p1 >= 0) ? prod_u2[static_cast<int64_t>(p1) * n_u2 + col_u2] : zero2;
                     const uint2 v2 = (p2 >= 0) ? prod_u2[static_cast<int64_t>(p2) * n_u2 + col_u2] : zero2;
@@ -926,27 +931,33 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
                     const uint2 v5 = (p5 >= 0) ? prod_u2[static_cast<int64_t>(p5) * n_u2 + col_u2] : zero2;
                     const uint2 v6 = (p6 >= 0) ? prod_u2[static_cast<int64_t>(p6) * n_u2 + col_u2] : zero2;
                     const uint2 v7 = (p7 >= 0) ? prod_u2[static_cast<int64_t>(p7) * n_u2 + col_u2] : zero2;
-                    auto acc4 = [&](const uint2& v, float w) {
-                        accumulate_routed_pair(v.x, w, a0, a1);
-                        accumulate_routed_pair(v.y, w, a2, a3);
-                    };
-                    if (p0 >= 0) acc4(v0, s_rw[row][0]);
-                    if (p1 >= 0) acc4(v1, s_rw[row][1]);
-                    if (p2 >= 0) acc4(v2, s_rw[row][2]);
-                    if (p3 >= 0) acc4(v3, s_rw[row][3]);
-                    if (p4 >= 0) acc4(v4, s_rw[row][4]);
-                    if (p5 >= 0) acc4(v5, s_rw[row][5]);
-                    if (p6 >= 0) acc4(v6, s_rw[row][6]);
-                    if (p7 >= 0) acc4(v7, s_rw[row][7]);
-                } else {
-                    for (int32_t r = 0; r < top; ++r) {
-                        const int32_t p = s_perm[row][r];
-                        if (p >= 0) {
-                            const uint2 v = prod_u2[static_cast<int64_t>(p) * n_u2 + col_u2];
-                            const float w = s_rw[row][r];
-                            accumulate_routed_pair(v.x, w, a0, a1);
-                            accumulate_routed_pair(v.y, w, a2, a3);
-                        }
+                    if (p0 >= 0) acc4(v0, s_rw[row][r + 0]);
+                    if (p1 >= 0) acc4(v1, s_rw[row][r + 1]);
+                    if (p2 >= 0) acc4(v2, s_rw[row][r + 2]);
+                    if (p3 >= 0) acc4(v3, s_rw[row][r + 3]);
+                    if (p4 >= 0) acc4(v4, s_rw[row][r + 4]);
+                    if (p5 >= 0) acc4(v5, s_rw[row][r + 5]);
+                    if (p6 >= 0) acc4(v6, s_rw[row][r + 6]);
+                    if (p7 >= 0) acc4(v7, s_rw[row][r + 7]);
+                }
+                for (; r + 3 < top; r += 4) {
+                    const int32_t p0 = s_perm[row][r + 0];
+                    const int32_t p1 = s_perm[row][r + 1];
+                    const int32_t p2 = s_perm[row][r + 2];
+                    const int32_t p3 = s_perm[row][r + 3];
+                    const uint2 v0 = (p0 >= 0) ? prod_u2[static_cast<int64_t>(p0) * n_u2 + col_u2] : zero2;
+                    const uint2 v1 = (p1 >= 0) ? prod_u2[static_cast<int64_t>(p1) * n_u2 + col_u2] : zero2;
+                    const uint2 v2 = (p2 >= 0) ? prod_u2[static_cast<int64_t>(p2) * n_u2 + col_u2] : zero2;
+                    const uint2 v3 = (p3 >= 0) ? prod_u2[static_cast<int64_t>(p3) * n_u2 + col_u2] : zero2;
+                    if (p0 >= 0) acc4(v0, s_rw[row][r + 0]);
+                    if (p1 >= 0) acc4(v1, s_rw[row][r + 1]);
+                    if (p2 >= 0) acc4(v2, s_rw[row][r + 2]);
+                    if (p3 >= 0) acc4(v3, s_rw[row][r + 3]);
+                }
+                for (; r < top; ++r) {
+                    const int32_t p = s_perm[row][r];
+                    if (p >= 0) {
+                        acc4(prod_u2[static_cast<int64_t>(p) * n_u2 + col_u2], s_rw[row][r]);
                     }
                 }
                 const __nv_bfloat162 lo = __floats2bfloat162_rn(a0, a1);
@@ -983,15 +994,16 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
                 acc[j] = s_out[row][(vc << 3) + j];
             }
 
-            if (top == 8) {
-                const int32_t p0 = s_perm[row][0];
-                const int32_t p1 = s_perm[row][1];
-                const int32_t p2 = s_perm[row][2];
-                const int32_t p3 = s_perm[row][3];
-                const int32_t p4 = s_perm[row][4];
-                const int32_t p5 = s_perm[row][5];
-                const int32_t p6 = s_perm[row][6];
-                const int32_t p7 = s_perm[row][7];
+            int32_t r = 0;
+            for (; r + 7 < top; r += 8) {
+                const int32_t p0 = s_perm[row][r + 0];
+                const int32_t p1 = s_perm[row][r + 1];
+                const int32_t p2 = s_perm[row][r + 2];
+                const int32_t p3 = s_perm[row][r + 3];
+                const int32_t p4 = s_perm[row][r + 4];
+                const int32_t p5 = s_perm[row][r + 5];
+                const int32_t p6 = s_perm[row][r + 6];
+                const int32_t p7 = s_perm[row][r + 7];
                 const uint4 v0 = (p0 >= 0) ? prod_u4[static_cast<int64_t>(p0) * n_u4 + col_u4] : zero4;
                 const uint4 v1 = (p1 >= 0) ? prod_u4[static_cast<int64_t>(p1) * n_u4 + col_u4] : zero4;
                 const uint4 v2 = (p2 >= 0) ? prod_u4[static_cast<int64_t>(p2) * n_u4 + col_u4] : zero4;
@@ -1000,21 +1012,34 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
                 const uint4 v5 = (p5 >= 0) ? prod_u4[static_cast<int64_t>(p5) * n_u4 + col_u4] : zero4;
                 const uint4 v6 = (p6 >= 0) ? prod_u4[static_cast<int64_t>(p6) * n_u4 + col_u4] : zero4;
                 const uint4 v7 = (p7 >= 0) ? prod_u4[static_cast<int64_t>(p7) * n_u4 + col_u4] : zero4;
-                if (p0 >= 0) accumulate_routed_vec8(v0, s_rw[row][0], acc);
-                if (p1 >= 0) accumulate_routed_vec8(v1, s_rw[row][1], acc);
-                if (p2 >= 0) accumulate_routed_vec8(v2, s_rw[row][2], acc);
-                if (p3 >= 0) accumulate_routed_vec8(v3, s_rw[row][3], acc);
-                if (p4 >= 0) accumulate_routed_vec8(v4, s_rw[row][4], acc);
-                if (p5 >= 0) accumulate_routed_vec8(v5, s_rw[row][5], acc);
-                if (p6 >= 0) accumulate_routed_vec8(v6, s_rw[row][6], acc);
-                if (p7 >= 0) accumulate_routed_vec8(v7, s_rw[row][7], acc);
-            } else {
-                for (int32_t r = 0; r < top; ++r) {
-                    const int32_t p = s_perm[row][r];
-                    if (p >= 0) {
-                        const uint4 v = prod_u4[static_cast<int64_t>(p) * n_u4 + col_u4];
-                        accumulate_routed_vec8(v, s_rw[row][r], acc);
-                    }
+                if (p0 >= 0) accumulate_routed_vec8(v0, s_rw[row][r + 0], acc);
+                if (p1 >= 0) accumulate_routed_vec8(v1, s_rw[row][r + 1], acc);
+                if (p2 >= 0) accumulate_routed_vec8(v2, s_rw[row][r + 2], acc);
+                if (p3 >= 0) accumulate_routed_vec8(v3, s_rw[row][r + 3], acc);
+                if (p4 >= 0) accumulate_routed_vec8(v4, s_rw[row][r + 4], acc);
+                if (p5 >= 0) accumulate_routed_vec8(v5, s_rw[row][r + 5], acc);
+                if (p6 >= 0) accumulate_routed_vec8(v6, s_rw[row][r + 6], acc);
+                if (p7 >= 0) accumulate_routed_vec8(v7, s_rw[row][r + 7], acc);
+            }
+            for (; r + 3 < top; r += 4) {
+                const int32_t p0 = s_perm[row][r + 0];
+                const int32_t p1 = s_perm[row][r + 1];
+                const int32_t p2 = s_perm[row][r + 2];
+                const int32_t p3 = s_perm[row][r + 3];
+                const uint4 v0 = (p0 >= 0) ? prod_u4[static_cast<int64_t>(p0) * n_u4 + col_u4] : zero4;
+                const uint4 v1 = (p1 >= 0) ? prod_u4[static_cast<int64_t>(p1) * n_u4 + col_u4] : zero4;
+                const uint4 v2 = (p2 >= 0) ? prod_u4[static_cast<int64_t>(p2) * n_u4 + col_u4] : zero4;
+                const uint4 v3 = (p3 >= 0) ? prod_u4[static_cast<int64_t>(p3) * n_u4 + col_u4] : zero4;
+                if (p0 >= 0) accumulate_routed_vec8(v0, s_rw[row][r + 0], acc);
+                if (p1 >= 0) accumulate_routed_vec8(v1, s_rw[row][r + 1], acc);
+                if (p2 >= 0) accumulate_routed_vec8(v2, s_rw[row][r + 2], acc);
+                if (p3 >= 0) accumulate_routed_vec8(v3, s_rw[row][r + 3], acc);
+            }
+            for (; r < top; ++r) {
+                const int32_t p = s_perm[row][r];
+                if (p >= 0) {
+                    const uint4 v = prod_u4[static_cast<int64_t>(p) * n_u4 + col_u4];
+                    accumulate_routed_vec8(v, s_rw[row][r], acc);
                 }
             }
 

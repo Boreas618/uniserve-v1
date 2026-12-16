@@ -216,20 +216,23 @@ __device__ __forceinline__ void routes_up_gate(
     extern __shared__ uint4 s_x[];
     const int32_t token = route / top;
 
-    // Fast path for hidden_size == 2048 or 2560 (32-byte aligned, full 8-column CTA): stage 128 or
-    // 160 x 256-bit vectors while resolving `ids[route]`, issue the first 2 streaming 256-bit
-    // weight loads BEFORE `__syncthreads()` to overlap `s_x8` staging, then keep 4-6 LDG.256 in
-    // flight within 64 registers (0 spills, 4 blocks/SM).
-    if ((hidden_size == 2048 || hidden_size == 2560) &&
+    // General 256-bit streaming fast path for any positive multiple of 512 elements (32 warp
+    // lanes x 16 BF16/FP16 elements per 256-bit `u64x4` vector), 32-byte aligned, on a full
+    // 8-column CTA: stage `s_x8` while resolving `ids[route]`, issue the first streaming 256-bit
+    // weight loads BEFORE `__syncthreads()` to overlap staging, then software-pipeline subsequent
+    // 512-element chunks within 64 registers (0 spills, 4 blocks/SM).
+    if ((hidden_size & 511) == 0 &&
+        hidden_size >= 512 &&
         (blockIdx.x * 8 + 8) <= intermediate &&
         (reinterpret_cast<uintptr_t>(hidden) & 31) == 0 &&
         (reinterpret_cast<uintptr_t>(up_gate) & 31) == 0) {
-        const int32_t x_vecs8 = hidden_size >> 4;  // 128 or 160
+        const int32_t x_vecs8 = hidden_size >> 4;
+        const int32_t chunks = hidden_size >> 9;
         u64x4* s_x8 = reinterpret_cast<u64x4*>(s_x);
         const u64x4* x_row8 = reinterpret_cast<const u64x4*>(
             hidden + static_cast<int64_t>(token) * hidden_size);
-        if (threadIdx.x < x_vecs8) {
-            s_x8[threadIdx.x] = x_row8[threadIdx.x];
+        for (int32_t i = threadIdx.x; i < x_vecs8; i += 256) {
+            s_x8[i] = x_row8[i];
         }
 
         const int32_t local_e = static_cast<int32_t>(ids[route]) - first_expert;
@@ -252,41 +255,24 @@ __device__ __forceinline__ void routes_up_gate(
         const u64x4* up_p = e_base + (kb_base * rows_m + r_up) * 4 + inner;
         const u64x4* gt_p = e_base + (kb_base * rows_m + r_gate) * 4 + inner;
 
-        const u64x4 u0 = ld256_weight_na(up_p + 0 * kb_step);
-        const u64x4 g0 = ld256_weight_na(gt_p + 0 * kb_step);
+        u64x4 u_cur = ld256_weight_na(up_p);
+        u64x4 g_cur = ld256_weight_na(gt_p);
         __syncthreads();
-        const u64x4 u1 = ld256_weight_na(up_p + 1 * kb_step);
-        const u64x4 g1 = ld256_weight_na(gt_p + 1 * kb_step);
-        const u64x4 x0 = s_x8[lane + 0];
-        float up_acc = dot16_u64x4<T>(x0, u0);
-        float gate_acc = dot16_u64x4<T>(x0, g0);
 
-        const u64x4 u2 = ld256_weight_na(up_p + 2 * kb_step);
-        const u64x4 g2 = ld256_weight_na(gt_p + 2 * kb_step);
-        const u64x4 x1 = s_x8[lane + 32];
-        up_acc += dot16_u64x4<T>(x1, u1);
-        gate_acc += dot16_u64x4<T>(x1, g1);
-
-        const u64x4 u3 = ld256_weight_na(up_p + 3 * kb_step);
-        const u64x4 g3 = ld256_weight_na(gt_p + 3 * kb_step);
-        const u64x4 x2 = s_x8[lane + 64];
-        up_acc += dot16_u64x4<T>(x2, u2);
-        gate_acc += dot16_u64x4<T>(x2, g2);
-
-        if (hidden_size == 2560) {
-            const u64x4 u4 = ld256_weight_na(up_p + 4 * kb_step);
-            const u64x4 g4 = ld256_weight_na(gt_p + 4 * kb_step);
-            const u64x4 x3 = s_x8[lane + 96];
-            up_acc += dot16_u64x4<T>(x3, u3);
-            gate_acc += dot16_u64x4<T>(x3, g3);
-
-            const u64x4 x4 = s_x8[lane + 128];
-            up_acc += dot16_u64x4<T>(x4, u4);
-            gate_acc += dot16_u64x4<T>(x4, g4);
-        } else {
-            const u64x4 x3 = s_x8[lane + 96];
-            up_acc += dot16_u64x4<T>(x3, u3);
-            gate_acc += dot16_u64x4<T>(x3, g3);
+        float up_acc = 0.0f;
+        float gate_acc = 0.0f;
+        for (int32_t c = 0; c < chunks; ++c) {
+            const u64x4 x_cur = s_x8[c * 32 + lane];
+            u64x4 u_next{};
+            u64x4 g_next{};
+            if (c + 1 < chunks) {
+                u_next = ld256_weight_na(up_p + static_cast<int64_t>(c + 1) * kb_step);
+                g_next = ld256_weight_na(gt_p + static_cast<int64_t>(c + 1) * kb_step);
+            }
+            up_acc += dot16_u64x4<T>(x_cur, u_cur);
+            gate_acc += dot16_u64x4<T>(x_cur, g_cur);
+            u_cur = u_next;
+            g_cur = g_next;
         }
         up_acc = warp_reduce_sum(up_acc);
         gate_acc = warp_reduce_sum(gate_acc);

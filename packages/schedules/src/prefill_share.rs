@@ -36,10 +36,19 @@ pub struct PrefillShare {
 }
 
 impl PrefillShare {
-    /// The schedule that gives prefill at most `share` of a step's tokens, clamped to (0, 1].
+    /// The schedule that gives prefill at most `share` of a step's tokens, where `share` is
+    /// finite and in `(0.0, 1.0]`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `share` is non-finite or outside `(0.0, 1.0]`.
     pub fn new(share: f64) -> Self {
+        assert!(
+            share.is_finite() && share > 0.0 && share <= 1.0,
+            "PrefillShare share must be finite and in (0.0, 1.0], got {share}"
+        );
         Self {
-            share: share.clamp(f64::MIN_POSITIVE, 1.0),
+            share,
             remaining: 0,
         }
     }
@@ -214,5 +223,13 @@ mod tests {
         let given = base.preempt(&mut PrefillShare::new(0.25), Shortage::new(0, 16), blocks);
 
         assert_eq!(given, ["block 1", "request 2", "request 3", "request 1"]);
+    }
+
+    #[test]
+    fn rejects_non_finite_or_out_of_range_share() {
+        for invalid in [0.0, -0.25, 1.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let result = std::panic::catch_unwind(|| PrefillShare::new(invalid));
+            assert!(result.is_err(), "share={invalid} must be rejected");
+        }
     }
 }

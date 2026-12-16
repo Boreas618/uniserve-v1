@@ -47,9 +47,10 @@ use crate::ops::{
 use crate::prelude::*;
 use crate::quantization::Quantization;
 
-/// The tower's normalizations' variance floor, and its rotary base.
-const LAYER_NORM_EPS: f32 = 1e-6;
-const ROPE_THETA: f32 = 10_000.0;
+/// Default normalization variance floor and rotary base of Hugging Face's `Qwen3VLVisionConfig`
+/// when a checkpoint omits `layer_norm_eps` or `rope_theta` under `vision_config`.
+const DEFAULT_LAYER_NORM_EPS: f32 = 1e-6;
+const DEFAULT_ROPE_THETA: f32 = 10_000.0;
 
 /// The function of a model that takes images which computes one image's rows into its context
 /// keyed by content.
@@ -75,6 +76,8 @@ pub struct VisionConfig {
     in_channels: usize,
     temporal_patch_size: usize,
     patch_size: usize,
+    layer_norm_eps: f32,
+    rope_theta: f32,
     deepstack: Vec<usize>,
     /// The width of a merged row: the language model's.
     pub out_hidden: usize,
@@ -110,6 +113,10 @@ struct VisionFile {
     temporal_patch_size: usize,
     #[serde(default = "VisionFile::patch_size")]
     patch_size: usize,
+    #[serde(default = "VisionFile::layer_norm_eps")]
+    layer_norm_eps: f32,
+    #[serde(default = "VisionFile::rope_theta")]
+    rope_theta: f32,
     #[serde(default)]
     deepstack_visual_indexes: Vec<usize>,
     out_hidden_size: usize,
@@ -126,6 +133,14 @@ impl VisionFile {
 
     const fn patch_size() -> usize {
         16
+    }
+
+    const fn layer_norm_eps() -> f32 {
+        DEFAULT_LAYER_NORM_EPS
+    }
+
+    const fn rope_theta() -> f32 {
+        DEFAULT_ROPE_THETA
     }
 }
 
@@ -166,6 +181,8 @@ impl VisionConfig {
             in_channels: vision.in_channels,
             temporal_patch_size: vision.temporal_patch_size,
             patch_size: vision.patch_size,
+            layer_norm_eps: vision.layer_norm_eps,
+            rope_theta: vision.rope_theta,
             deepstack: vision.deepstack_visual_indexes,
             out_hidden: vision.out_hidden_size,
             image_token: stated.image_token_id,
@@ -360,13 +377,15 @@ fn position_weights(side: usize, (height, width): (usize, usize), merge: usize) 
 struct LayerNorm {
     weight: Tensor,
     bias: Tensor,
+    eps: f32,
 }
 
 impl LayerNorm {
-    fn new(weights: &Weights<'_>, width: usize) -> Result<Self> {
+    fn new(weights: &Weights<'_>, width: usize, eps: f32) -> Result<Self> {
         Ok(Self {
             weight: weights.at("weight").tensor(&[width], Parallel::None)?,
             bias: weights.at("bias").tensor(&[width], Parallel::None)?,
+            eps,
         })
     }
 
@@ -376,7 +395,7 @@ impl LayerNorm {
                 x,
                 weight: &self.weight,
                 bias: &self.bias,
-                eps: LAYER_NORM_EPS,
+                eps: self.eps,
                 out,
             })
         })
@@ -577,7 +596,7 @@ impl VisionTower {
         let merger = |weights: Weights<'_>, postshuffle: bool| -> Result<PatchMerger> {
             let norm_width = if postshuffle { merged_width } else { hidden };
             Ok(PatchMerger {
-                norm: LayerNorm::new(&weights.at("norm"), norm_width)?,
+                norm: LayerNorm::new(&weights.at("norm"), norm_width, config.layer_norm_eps)?,
                 fc1: col_linear(weights.at("linear_fc1"), merged_width, merged_width)?,
                 fc2: out_linear(weights.at("linear_fc2"), merged_width, config.out_hidden)?,
                 postshuffle,
@@ -602,10 +621,10 @@ impl VisionTower {
                     Linear::concat(quantization, hidden, &[(qkv_mod, &runs[..])])?.with_bias(bias)
                 };
                 Ok(VisionBlock {
-                    norm1: LayerNorm::new(&block.at("norm1"), hidden)?,
+                    norm1: LayerNorm::new(&block.at("norm1"), hidden, config.layer_norm_eps)?,
                     qkv,
                     proj: out_linear(block.at("attn").at("proj"), hidden, hidden)?,
-                    norm2: LayerNorm::new(&block.at("norm2"), hidden)?,
+                    norm2: LayerNorm::new(&block.at("norm2"), hidden, config.layer_norm_eps)?,
                     fc1: col_linear(
                         block.at("mlp").at("linear_fc1"),
                         hidden,
@@ -646,7 +665,7 @@ impl VisionTower {
                 .at("pos_embed")
                 .at("weight")
                 .tensor(&[config.side * config.side, hidden], Parallel::None)?,
-            rotary: Rotary::repeated(ROPE_THETA, head_dim, 2)?,
+            rotary: Rotary::repeated(config.rope_theta, head_dim, 2)?,
             blocks,
             merger: merger(weights.at("merger"), false)?,
             deepstack_mergers,
@@ -1100,6 +1119,8 @@ mod tests {
             in_channels: 3,
             temporal_patch_size: 2,
             patch_size: 16,
+            layer_norm_eps: DEFAULT_LAYER_NORM_EPS,
+            rope_theta: DEFAULT_ROPE_THETA,
             deepstack: Vec::new(),
             out_hidden: 16,
             image_token: 1,
@@ -1157,6 +1178,28 @@ mod tests {
 
         let valid = VisionConfig::from_json(&make(2304), "config.json").unwrap();
         assert_eq!(valid.side, 48);
+        assert_eq!(valid.layer_norm_eps, DEFAULT_LAYER_NORM_EPS);
+        assert_eq!(valid.rope_theta, DEFAULT_ROPE_THETA);
+
+        let custom = serde_json::json!({
+            "vision_config": {
+                "depth": 27,
+                "hidden_size": 1152,
+                "num_heads": 16,
+                "spatial_merge_size": 2,
+                "num_position_embeddings": 2304,
+                "out_hidden_size": 2048,
+                "layer_norm_eps": 1e-5,
+                "rope_theta": 50_000.0
+            },
+            "image_token_id": 151655,
+            "video_token_id": 151656
+        })
+        .to_string()
+        .into_bytes();
+        let parsed_custom = VisionConfig::from_json(&custom, "config.json").unwrap();
+        assert_eq!(parsed_custom.layer_norm_eps, 1e-5);
+        assert_eq!(parsed_custom.rope_theta, 50_000.0);
 
         for invalid in [0, 15, 17, 2305] {
             let err = VisionConfig::from_json(&make(invalid), "config.json").unwrap_err();

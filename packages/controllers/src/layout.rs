@@ -120,7 +120,34 @@ impl Parallelism {
 
     /// The controller of `bounds`, sampling every `period` (at least one observation bucket), with
     /// nothing measured.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bounds.weight` is non-finite or outside `(0.0, 1.0]`, `bounds.margin` is
+    /// non-finite or negative, any layout has `tp == 0` or `dp == 0`, or `bounds.running` is
+    /// non-finite or not strictly ascending.
     pub fn with_period(bounds: Bounds, period: Duration) -> Self {
+        assert!(
+            bounds.weight.is_finite() && bounds.weight > 0.0 && bounds.weight <= 1.0,
+            "Parallelism bounds.weight must be finite and in (0.0, 1.0], got {}",
+            bounds.weight
+        );
+        assert!(
+            bounds.margin.is_finite() && bounds.margin >= 0.0,
+            "Parallelism bounds.margin must be finite and >= 0.0, got {}",
+            bounds.margin
+        );
+        assert!(
+            bounds.layouts.iter().all(|&(tp, dp)| tp > 0 && dp > 0),
+            "Parallelism bounds.layouts entries must have positive (tp, dp), got {:?}",
+            bounds.layouts
+        );
+        assert!(
+            bounds.running.iter().all(|v| v.is_finite())
+                && bounds.running.windows(2).all(|w| w[0] < w[1]),
+            "Parallelism bounds.running must be finite and strictly ascending, got {:?}",
+            bounds.running
+        );
         Self {
             bounds,
             period: period.max(MIN_OBSERVATION_BUCKET),
@@ -709,5 +736,46 @@ mod tests {
         base.series(TOKENS, 120.0);
         assert_eq!(tune_layout(&mut base, &mut layout, 2, 1), Some((1, 2)));
         assert_eq!(layout.records.get(&(0, 0)).map(|r| r.mean), Some(120.0));
+    }
+
+    #[test]
+    fn rejects_invalid_weight_margin_layouts_or_running_bounds() {
+        for bad in [
+            Bounds {
+                weight: 0.0,
+                ..bounds()
+            },
+            Bounds {
+                weight: 1.5,
+                ..bounds()
+            },
+            Bounds {
+                weight: f64::NAN,
+                ..bounds()
+            },
+            Bounds {
+                margin: -0.1,
+                ..bounds()
+            },
+            Bounds {
+                margin: f64::NAN,
+                ..bounds()
+            },
+            Bounds {
+                layouts: vec![(0, 2)],
+                ..bounds()
+            },
+            Bounds {
+                running: vec![16.0, 16.0],
+                ..bounds()
+            },
+            Bounds {
+                running: vec![16.0, f64::NAN],
+                ..bounds()
+            },
+        ] {
+            let result = std::panic::catch_unwind(|| Parallelism::new(bad));
+            assert!(result.is_err(), "invalid layout bounds must be rejected");
+        }
     }
 }

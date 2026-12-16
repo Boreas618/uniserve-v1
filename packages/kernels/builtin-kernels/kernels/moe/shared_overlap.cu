@@ -454,23 +454,24 @@ extern "C" __global__ void __launch_bounds__(64) hlse_combine_add_f32_bf16(
   uint4* out_u4 = reinterpret_cast<uint4*>(out);
   const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
 
-  if (top == 8) {
-    const int32_t p0 = expanded_to_permuted[r_base + 0];
-    const int32_t p1 = expanded_to_permuted[r_base + 1];
-    const int32_t p2 = expanded_to_permuted[r_base + 2];
-    const int32_t p3 = expanded_to_permuted[r_base + 3];
-    const int32_t p4 = expanded_to_permuted[r_base + 4];
-    const int32_t p5 = expanded_to_permuted[r_base + 5];
-    const int32_t p6 = expanded_to_permuted[r_base + 6];
-    const int32_t p7 = expanded_to_permuted[r_base + 7];
-    const float w0 = route_weights[r_base + 0];
-    const float w1 = route_weights[r_base + 1];
-    const float w2 = route_weights[r_base + 2];
-    const float w3 = route_weights[r_base + 3];
-    const float w4 = route_weights[r_base + 4];
-    const float w5 = route_weights[r_base + 5];
-    const float w6 = route_weights[r_base + 6];
-    const float w7 = route_weights[r_base + 7];
+  int32_t r = 0;
+  for (; r + 7 < top; r += 8) {
+    const int32_t p0 = expanded_to_permuted[r_base + r + 0];
+    const int32_t p1 = expanded_to_permuted[r_base + r + 1];
+    const int32_t p2 = expanded_to_permuted[r_base + r + 2];
+    const int32_t p3 = expanded_to_permuted[r_base + r + 3];
+    const int32_t p4 = expanded_to_permuted[r_base + r + 4];
+    const int32_t p5 = expanded_to_permuted[r_base + r + 5];
+    const int32_t p6 = expanded_to_permuted[r_base + r + 6];
+    const int32_t p7 = expanded_to_permuted[r_base + r + 7];
+    const float w0 = route_weights[r_base + r + 0];
+    const float w1 = route_weights[r_base + r + 1];
+    const float w2 = route_weights[r_base + r + 2];
+    const float w3 = route_weights[r_base + r + 3];
+    const float w4 = route_weights[r_base + r + 4];
+    const float w5 = route_weights[r_base + r + 5];
+    const float w6 = route_weights[r_base + r + 6];
+    const float w7 = route_weights[r_base + r + 7];
 
     const uint4 v0 = (p0 >= 0) ? prod_u4[static_cast<int64_t>(p0) * n_u4 + col_u4] : zero4;
     const uint4 v1 = (p1 >= 0) ? prod_u4[static_cast<int64_t>(p1) * n_u4 + col_u4] : zero4;
@@ -489,13 +490,32 @@ extern "C" __global__ void __launch_bounds__(64) hlse_combine_add_f32_bf16(
     if (p5 >= 0) accumulate_routed_vec8(v5, w5, acc);
     if (p6 >= 0) accumulate_routed_vec8(v6, w6, acc);
     if (p7 >= 0) accumulate_routed_vec8(v7, w7, acc);
-  } else {
-    for (int32_t r = 0; r < top; ++r) {
-      const int32_t p = expanded_to_permuted[r_base + r];
-      if (p >= 0) {
-        const uint4 v = prod_u4[static_cast<int64_t>(p) * n_u4 + col_u4];
-        accumulate_routed_vec8(v, route_weights[r_base + r], acc);
-      }
+  }
+  for (; r + 3 < top; r += 4) {
+    const int32_t p0 = expanded_to_permuted[r_base + r + 0];
+    const int32_t p1 = expanded_to_permuted[r_base + r + 1];
+    const int32_t p2 = expanded_to_permuted[r_base + r + 2];
+    const int32_t p3 = expanded_to_permuted[r_base + r + 3];
+    const float w0 = route_weights[r_base + r + 0];
+    const float w1 = route_weights[r_base + r + 1];
+    const float w2 = route_weights[r_base + r + 2];
+    const float w3 = route_weights[r_base + r + 3];
+
+    const uint4 v0 = (p0 >= 0) ? prod_u4[static_cast<int64_t>(p0) * n_u4 + col_u4] : zero4;
+    const uint4 v1 = (p1 >= 0) ? prod_u4[static_cast<int64_t>(p1) * n_u4 + col_u4] : zero4;
+    const uint4 v2 = (p2 >= 0) ? prod_u4[static_cast<int64_t>(p2) * n_u4 + col_u4] : zero4;
+    const uint4 v3 = (p3 >= 0) ? prod_u4[static_cast<int64_t>(p3) * n_u4 + col_u4] : zero4;
+
+    if (p0 >= 0) accumulate_routed_vec8(v0, w0, acc);
+    if (p1 >= 0) accumulate_routed_vec8(v1, w1, acc);
+    if (p2 >= 0) accumulate_routed_vec8(v2, w2, acc);
+    if (p3 >= 0) accumulate_routed_vec8(v3, w3, acc);
+  }
+  for (; r < top; ++r) {
+    const int32_t p = expanded_to_permuted[r_base + r];
+    if (p >= 0) {
+      const uint4 v = prod_u4[static_cast<int64_t>(p) * n_u4 + col_u4];
+      accumulate_routed_vec8(v, route_weights[r_base + r], acc);
     }
   }
 

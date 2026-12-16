@@ -155,8 +155,17 @@ pub struct Speculation {
 }
 
 impl Speculation {
-    /// The schedule that verifies a draft whose survival probability is at least `keep`.
+    /// The schedule that verifies a draft whose survival probability is at least `keep`
+    /// (`[0.0, 1.0]`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `keep` is non-finite or outside `[0.0, 1.0]`.
     pub fn new(keep: f64) -> Self {
+        assert!(
+            keep.is_finite() && (0.0..=1.0).contains(&keep),
+            "Speculation keep must be finite and within [0.0, 1.0], got {keep}"
+        );
         Self {
             keep,
             measured: HashMap::new(),
@@ -711,5 +720,13 @@ mod tests {
         restored.restore(snap);
         let acc = restored.measured.get(&RequestId(7)).expect("restored req");
         assert_eq!((acc.accepted, acc.rejected, acc.computed), (11, 3, 42));
+    }
+
+    #[test]
+    fn rejects_non_finite_or_out_of_range_keep() {
+        for invalid in [-0.01, 1.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let result = std::panic::catch_unwind(|| Speculation::new(invalid));
+            assert!(result.is_err(), "keep={invalid} must be rejected");
+        }
     }
 }

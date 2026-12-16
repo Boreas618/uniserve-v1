@@ -47,9 +47,6 @@ namespace {
 constexpr int kMaxRanks = 64;
 constexpr int kMaxTop = 32;
 constexpr int kThreads = 256;
-/// The most blocks a launch takes: every one of them fits on the device at once,
-/// so a block that waits for a flag never keeps out the block that sets it.
-constexpr int kMaxBlocks = 256;
 
 /// The bytes of one row of `hidden` elements of `dtype`, or -1 for a type that
 /// is not an activation.
@@ -133,6 +130,7 @@ struct Transport {
   int64_t dtype;
   int64_t device;
   int64_t row;
+  int32_t multiprocessors;
   bool pdl;
   Layout layout;
   CUdeviceptr base;    // `ranks` windows of `window` bytes, this rank's at `rank * window`
@@ -831,12 +829,13 @@ cudaError_t launch_exchange_kernel(
   return cudaGetLastError();
 }
 
-/// The grid of one launch: a block per row, up to what the device holds at once.
-int blocks_of(int64_t rows) {
-  if (rows <= 0) {
+/// The grid of one launch: one block per row, bounded by the device's multiprocessor count so
+/// every CTA is co-resident and a block waiting on a peer flag never blocks the CTA setting it.
+int blocks_of(int64_t rows, int32_t max_blocks) {
+  if (rows <= 0 || max_blocks <= 1) {
     return 1;
   }
-  return static_cast<int>(rows < kMaxBlocks ? rows : kMaxBlocks);
+  return static_cast<int>(rows < max_blocks ? rows : max_blocks);
 }
 
 /// Refuses a lifecycle call whose shape the transport cannot hold; zero for one it can.
@@ -889,6 +888,18 @@ extern "C" int32_t hlse_expert_exchange_create(hlse_exchange_lifecycle* call,
                            static_cast<CUdevice>(call->device)) == CUDA_SUCCESS) {
     transport->pdl = cc_major >= 9;
   }
+  int multiprocessors = 0;
+  const CUresult sm_status =
+      cuDeviceGetAttribute(&multiprocessors, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
+                           static_cast<CUdevice>(call->device));
+  if (sm_status != CUDA_SUCCESS || multiprocessors <= 0) {
+    std::free(transport);
+    return sm_status != CUDA_SUCCESS
+               ? driver_refusal(call->error, "cuDeviceGetAttribute(MULTIPROCESSOR_COUNT)",
+                                sm_status)
+               : refuse(call->error, "expert_exchange read a non-positive multiprocessor count");
+  }
+  transport->multiprocessors = multiprocessors;
   const int64_t scale_row = (call->hidden % 32 == 0) ? (call->hidden / 32) : 0;
   transport->layout = layout_of(call->ranks, call->max_tokens, row, scale_row, call->top);
   const int32_t mapped =
@@ -1049,7 +1060,7 @@ extern "C" int32_t hlse_launch(hlse_exchange_call* call, void* stream) {
       dispatch_scales = static_cast<const char*>(call->scales);
       dispatch_scale_row = transport->hidden / 32;
     }
-    const int blocks = blocks_of(call->tokens);
+    const int blocks = blocks_of(call->tokens, transport->multiprocessors);
     const DispatchParams params{peers,
                                 transport->layout,
                                 static_cast<const char*>(call->states),
@@ -1067,12 +1078,13 @@ extern "C" int32_t hlse_launch(hlse_exchange_call* call, void* stream) {
     launch_err =
         launch_exchange_kernel(transport->pdl, dispatch_kernel, blocks, kThreads, raw, params);
   } else if (call->mode == HLSE_EXCHANGE_COMBINE) {
-    // Split wide hidden rows across 2 CTAs per token when token count is small so small-batch
-    // decode fills one full SM wave on Blackwell instead of leaving half the SMs idle.
-    const int32_t splits = (call->tokens > 0 && call->tokens <= 64 && transport->hidden >= 2048)
+    // Split wide hidden rows across 2 CTAs per token while 2 * tokens fits in one SM wave and
+    // each row spans at least one full coalesced 256-thread x 16B vector pass.
+    const int32_t splits = (call->tokens > 0 && call->tokens * 2 <= transport->multiprocessors &&
+                            transport->row >= static_cast<int64_t>(kThreads) * 16)
                                ? 2
                                : 1;
-    const int blocks = blocks_of(call->tokens * splits);
+    const int blocks = blocks_of(call->tokens * splits, transport->multiprocessors);
     const CombineParams params{peers,
                                transport->layout,
                                call->out,

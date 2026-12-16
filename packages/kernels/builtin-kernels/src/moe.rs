@@ -581,7 +581,7 @@ impl Kernel<TopkSoftmax> for Router {
         }
         // Spread small/medium decode and verify batches across available SMs (1 warp/CTA) instead
         // of packing tokens onto a fraction of the GPU.
-        let warps: usize = if tokens <= crate::triton::multiprocessors().unwrap_or(128) {
+        let warps: usize = if tokens <= crate::triton::multiprocessors().unwrap_or(1) {
             1
         } else {
             4
@@ -648,7 +648,7 @@ impl Kernel<TopkSigmoid> for SigmoidRouter {
         if tokens == 0 || experts == 0 {
             return Ok(());
         }
-        let warps: usize = if tokens <= crate::triton::multiprocessors().unwrap_or(128) {
+        let warps: usize = if tokens <= crate::triton::multiprocessors().unwrap_or(1) {
             1
         } else {
             4

@@ -217,9 +217,7 @@ impl Kernel<MarkovArgmax> for MarkovGreedy {
             // Every tile height fits two CTAs a multiprocessor, so capping the parts at twice the
             // multiprocessors runs a shard of up to that many 128-column tiles in one wave.
             let tiles = a.columns.div_ceil(128);
-            let parts = tiles
-                .min(multiprocessors()?.saturating_mul(2))
-                .clamp(1, 512);
+            let parts = tiles.min(multiprocessors()?.saturating_mul(2)).max(1);
             let mut partial = Tensor::temporary(&[rows, parts, 2], DType::I32);
             let module = compute::module(
                 MARKOV_ARGMAX_SM100,

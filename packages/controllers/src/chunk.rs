@@ -60,7 +60,23 @@ impl Chunk {
 
     /// The controller of `bounds`, observing and tuning every `period` (at least one observation
     /// bucket).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bounds.low == 0`, `bounds.low > bounds.high`, or either latency target is zero.
     pub fn with_period(bounds: Bounds, period: Duration) -> Self {
+        assert!(
+            bounds.low > 0 && bounds.low <= bounds.high,
+            "Chunk bounds must satisfy 0 < low <= high, got low={}, high={}",
+            bounds.low,
+            bounds.high
+        );
+        assert!(
+            !bounds.tpot.is_zero() && !bounds.ttft.is_zero(),
+            "Chunk latency targets must be positive, got tpot={:?}, ttft={:?}",
+            bounds.tpot,
+            bounds.ttft
+        );
         Self {
             bounds,
             period: period.max(MIN_OBSERVATION_BUCKET),
@@ -166,5 +182,28 @@ mod tests {
 
         let next = base.run(|| Chunk::new(BOUNDS).tune(&options));
         assert_eq!(next.map(|next| next.chunked_prefill_size), Some(3000));
+    }
+
+    #[test]
+    fn rejects_invalid_bounds_and_zero_targets() {
+        for bad in [
+            Bounds { low: 0, ..BOUNDS },
+            Bounds {
+                low: 4096,
+                high: 2048,
+                ..BOUNDS
+            },
+            Bounds {
+                tpot: Duration::ZERO,
+                ..BOUNDS
+            },
+            Bounds {
+                ttft: Duration::ZERO,
+                ..BOUNDS
+            },
+        ] {
+            let result = std::panic::catch_unwind(|| Chunk::new(bad));
+            assert!(result.is_err(), "bounds={bad:?} must be rejected");
+        }
     }
 }
