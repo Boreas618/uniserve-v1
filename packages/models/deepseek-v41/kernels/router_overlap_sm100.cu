@@ -145,16 +145,17 @@ cudaError_t launch_pdl(void (*kernel)(Args...),
 }
 
 template <typename... Args>
-cudaError_t launch_pdl_cluster(void (*kernel)(Args...),
-                               dim3 grid,
-                               int threads,
-                               int cluster,
-                               cudaStream_t stream,
-                               Args... args) {
+cudaError_t launch_pdl_cluster_smem(void (*kernel)(Args...),
+                                    dim3 grid,
+                                    int threads,
+                                    int cluster,
+                                    size_t dynamic_smem,
+                                    cudaStream_t stream,
+                                    Args... args) {
   cudaLaunchConfig_t config = {};
   config.gridDim = grid;
   config.blockDim = dim3(static_cast<unsigned>(threads), 1, 1);
-  config.dynamicSmemBytes = 0;
+  config.dynamicSmemBytes = dynamic_smem;
   config.stream = stream;
   cudaLaunchAttribute attrs[2] = {};
   attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
@@ -170,6 +171,16 @@ cudaError_t launch_pdl_cluster(void (*kernel)(Args...),
   config.attrs = attrs;
   config.numAttrs = num_attrs;
   return cudaLaunchKernelEx(&config, kernel, args...);
+}
+
+template <typename... Args>
+cudaError_t launch_pdl_cluster(void (*kernel)(Args...),
+                               dim3 grid,
+                               int threads,
+                               int cluster,
+                               cudaStream_t stream,
+                               Args... args) {
+  return launch_pdl_cluster_smem(kernel, grid, threads, cluster, 0, stream, args...);
 }
 
 // ============================================================================
@@ -3207,6 +3218,11 @@ __device__ __forceinline__ float4 router_reduce_splits_f4(
   if (splits == 1) {
     return ld_relaxed_gpu_f4(row_base);
   }
+  if (splits == 2) {
+    const float4 p0 = ld_relaxed_gpu_f4(row_base);
+    const float4 p1 = ld_relaxed_gpu_f4(row_base + sp_stride);
+    return make_float4(p0.x + p1.x, p0.y + p1.y, p0.z + p1.z, p0.w + p1.w);
+  }
   float4 s0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
   float4 s1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
   float4 s2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -4899,11 +4915,11 @@ constexpr size_t kTcgen05SmemBytes =
 
 // Raises the `tcgen05` gate's dynamic shared memory and carveout on `device` once.
 template <typename KernelFn>
-cudaError_t ensure_tcgen05_smem(int device, KernelFn kernel, size_t smem) {
-  static hlse_device::KernelSmemCache<1> cache;
+cudaError_t ensure_tcgen05_smem(int device, int slot, KernelFn kernel, size_t smem) {
+  static hlse_device::KernelSmemCache<2> cache;
   // Match `MaxShared` (`228 KiB` SMEM partition) across `hc_spread_lite -> router_gate_tcgen05
   // -> route_align_sk_16w -> SharedOverlap + ExpertUp` to eliminate per-SM carveout drains.
-  return cache.ensure(device, 0, kernel, smem, /*max_shared=*/true);
+  return cache.ensure(device, slot, kernel, smem, /*max_shared=*/true);
 }
 
 // Per-device once-init setting `cudaSharedmemCarveoutMaxShared` on the split-K route-align kernels
@@ -5299,6 +5315,257 @@ extern "C" __global__ void __launch_bounds__(192, 2) router_gate_tcgen05_w128x32
 #endif
 }
 
+// 8-CTA cluster split-K variant of `router_gate_tcgen05_w128x32_sk_f32`:
+// `grid = (splits, n_tiles, m_tiles)` with `__cluster_dims__(8, 1, 1)` reduces each 8-CTA
+// K-split cluster in DSMEM (`st.async.weak.shared::cluster.v4.f32`, 2 KiB/peer, zero extra SMEM)
+// and writes `splits / 8` reduced partial slices (10x less global traffic at `m = 33..128`).
+extern "C" __global__ void __cluster_dims__(8, 1, 1) __launch_bounds__(192, 2)
+    router_gate_tcgen05_w128x32_sk_c8_f32(
+        const __grid_constant__ CUtensorMap w_tmap,
+        const __grid_constant__ CUtensorMap x_tmap,
+        float* __restrict__ partials,
+        uint32_t* __restrict__ counters,
+        int32_t m,
+        int32_t k,
+        int32_t n_pad,
+        int32_t slabs_per_split) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  static constexpr int kBN_W = 128;
+  static constexpr int kBM_X = 32;
+  static constexpr int kBK = 64;
+  static constexpr int kStages = kTcgen05Stages;
+  static constexpr uint32_t kIdesc =
+      (static_cast<uint32_t>(kBN_W / 16) << 24) |
+      (static_cast<uint32_t>(kBM_X / 8) << 17) |
+      (1u << 10) | (1u << 7) | (1u << 4);
+
+  extern __shared__ __align__(1024) uint8_t smem_raw[];
+  uint8_t (*s_w)[kTcgen05WBytes] =
+      reinterpret_cast<uint8_t (*)[kTcgen05WBytes]>(smem_raw);
+  uint8_t (*s_x)[kTcgen05XBytes] =
+      reinterpret_cast<uint8_t (*)[kTcgen05XBytes]>(smem_raw + kStages * kTcgen05WBytes);
+  uint64_t* s_mbars = reinterpret_cast<uint64_t*>(s_x + kStages);
+  uint32_t* s_tmem_ptr = reinterpret_cast<uint32_t*>(s_mbars + 3 * kStages + 2);
+
+  const int32_t tid = threadIdx.x;
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t sp = static_cast<int32_t>(blockIdx.x);
+  const int32_t n_base = static_cast<int32_t>(blockIdx.y) * kBN_W;
+  const int32_t m_base = static_cast<int32_t>(blockIdx.z) * kBM_X;
+  const uint32_t c_rank = static_cast<uint32_t>(sp & 7);
+  const int32_t cluster_z = sp >> 3;
+
+  const int32_t k_start = sp * slabs_per_split * kBK;
+  const int32_t k_end = min(k_start + slabs_per_split * kBK, k);
+  const int32_t n_slabs = (k_end > k_start) ? ((k_end - k_start) / kBK) : 0;
+  const int32_t pre_n = (n_slabs < kStages) ? n_slabs : kStages;
+
+  const uint32_t mb_wfull = router_smem_u32(&s_mbars[0]);
+  const uint32_t mb_xfull = router_smem_u32(&s_mbars[kStages]);
+  const uint32_t mb_emp = router_smem_u32(&s_mbars[2 * kStages]);
+  const uint32_t acc_full = router_smem_u32(&s_mbars[3 * kStages]);
+  const uint32_t mb_dsmem = router_smem_u32(&s_mbars[3 * kStages + 1]);
+
+  const uint64_t pf_policy = router_l2_evict_normal();
+  const uint64_t w_hint = (gridDim.z > 1u) ? pf_policy : kRouterL2EvictFirst;
+
+  if (tid == 128) {
+#pragma unroll
+    for (int s = 0; s < kStages; ++s) {
+      router_mbar_init(mb_wfull + static_cast<uint32_t>(s) * 8u, 1u);
+      router_mbar_init(mb_xfull + static_cast<uint32_t>(s) * 8u, 1u);
+      router_mbar_init(mb_emp + static_cast<uint32_t>(s) * 8u, 1u);
+    }
+    router_mbar_init(acc_full, 1u);
+    router_mbar_init(mb_dsmem, 1u);
+    asm volatile("fence.mbarrier_init.release.cluster;" : : : "memory");
+    if (pre_n > 0) {
+#pragma unroll
+      for (int32_t p = 0; p < kStages; ++p) {
+        if (p < pre_n) {
+          const uint32_t wf = mb_wfull + static_cast<uint32_t>(p) * 8u;
+          router_mbar_expect_tx(wf, static_cast<uint32_t>(kTcgen05WBytes));
+          router_tma_load_2d_hint(
+              router_smem_u32(s_w[p]), &w_tmap, (k_start + p * kBK) * 2, n_base, wf, w_hint);
+        }
+      }
+    }
+  } else if (warp == 0) {
+    if (n_slabs > kStages && router_elect_one()) {
+      const int32_t m_tile = static_cast<int32_t>(blockIdx.z);
+      const int32_t m_tiles = static_cast<int32_t>(gridDim.z);
+      for (int32_t p = kStages + m_tile; p < n_slabs; p += m_tiles) {
+        router_tma_prefetch_2d(&w_tmap, (k_start + p * kBK) * 2, n_base, pf_policy);
+      }
+    }
+  }
+
+  ROUTER_PDL_WAIT();
+
+  if (counters != nullptr && blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 &&
+      tid < static_cast<int32_t>(kCounters)) {
+    st_relaxed_gpu_u32(counters + tid, 0u);
+  }
+
+  if (warp == 0) {
+    const uint32_t a = router_smem_u32(s_tmem_ptr);
+    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 32;"
+                 :
+                 : "r"(a)
+                 : "memory");
+    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;" : : : "memory");
+  }
+  __syncthreads();
+
+  const uint32_t tmem = s_tmem_ptr[0];
+  float (*s_epi)[128] = reinterpret_cast<float (*)[128]>(smem_raw);
+  float (*s_recv)[4][128] = reinterpret_cast<float (*)[4][128]>(smem_raw + 16384);
+
+  if (warp == 4) {
+    if (router_elect_one()) {
+      const uint64_t x_hint = kRouterL2EvictLast;
+      for (int32_t si = 0; si < pre_n; ++si) {
+        const int32_t k_byte = (k_start + si * kBK) * 2;
+        const uint32_t xf = mb_xfull + static_cast<uint32_t>(si) * 8u;
+        router_mbar_expect_tx(xf, static_cast<uint32_t>(kTcgen05XBytes));
+        router_tma_load_2d_hint(router_smem_u32(s_x[si]), &x_tmap, k_byte, m_base, xf, x_hint);
+      }
+      for (int32_t si = kStages; si < n_slabs; ++si) {
+        const uint32_t stage = static_cast<uint32_t>(si & (kStages - 1));
+        const uint32_t empty_ph = static_cast<uint32_t>(((si >> 2) - 1) & 1);
+        router_mbar_wait(mb_emp + stage * 8u, empty_ph);
+        const int32_t k_byte = (k_start + si * kBK) * 2;
+        const uint32_t wf = mb_wfull + stage * 8u;
+        const uint32_t xf = mb_xfull + stage * 8u;
+        router_mbar_expect_tx(wf, static_cast<uint32_t>(kTcgen05WBytes));
+        router_tma_load_2d_hint(router_smem_u32(s_w[stage]), &w_tmap, k_byte, n_base, wf, w_hint);
+        router_mbar_expect_tx(xf, static_cast<uint32_t>(kTcgen05XBytes));
+        router_tma_load_2d_hint(router_smem_u32(s_x[stage]), &x_tmap, k_byte, m_base, xf, x_hint);
+      }
+    }
+  } else if (warp == 5) {
+    if (router_elect_one()) {
+      asm volatile("tcgen05.fence::after_thread_sync;" : : : "memory");
+      for (int32_t si = 0; si < n_slabs; ++si) {
+        const uint32_t stage = static_cast<uint32_t>(si & (kStages - 1));
+        const uint32_t full_ph = static_cast<uint32_t>((si >> 2) & 1);
+        router_mbar_wait(mb_wfull + stage * 8u, full_ph);
+        router_mbar_wait(mb_xfull + stage * 8u, full_ph);
+        asm volatile("tcgen05.fence::after_thread_sync;" : : : "memory");
+        const uint64_t da = router_make_desc_sw128(router_smem_u32(s_w[stage]));
+        const uint64_t db = router_make_desc_sw128(router_smem_u32(s_x[stage]));
+        router_tcgen05_mma_bf16(tmem, da + 0u, db + 0u, kIdesc, (si > 0) ? 1 : 0);
+        router_tcgen05_mma_bf16(tmem, da + 2u, db + 2u, kIdesc, 1);
+        router_tcgen05_mma_bf16(tmem, da + 4u, db + 4u, kIdesc, 1);
+        router_tcgen05_mma_bf16(tmem, da + 6u, db + 6u, kIdesc, 1);
+        router_tcgen05_commit(mb_emp + stage * 8u);
+      }
+      router_tcgen05_commit(acc_full);
+    }
+  } else {
+    router_mbar_wait(acc_full, 0u);
+    asm volatile("tcgen05.fence::after_thread_sync;" : : : "memory");
+    const uint32_t row_tmem = tmem + (static_cast<uint32_t>(warp) << 21);
+    float v[32];
+    router_tcgen05_ld_32x32b_x32(v, row_tmem);
+    asm volatile("tcgen05.wait::ld.sync.aligned;" : : : "memory");
+    asm volatile("tcgen05.fence::before_thread_sync;" : : : "memory");
+
+    const int32_t e_loc = warp * 32 + lane;
+#pragma unroll
+    for (int t = 0; t < 32; ++t) {
+      s_epi[t][e_loc] = v[t];
+    }
+  }
+
+  if (tid == 0) {
+    router_mbar_expect_tx(mb_dsmem, 7u * 2048u);
+  }
+  __syncthreads();
+  asm volatile(
+      "barrier.cluster.arrive.relaxed.aligned;\n"
+      "barrier.cluster.wait.aligned;\n"
+      :
+      :
+      : "memory");
+
+  if (warp < 4) {
+    const int32_t t0 = warp * 8;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      const int32_t t = t0 + r;
+      const uint32_t dst_rank = static_cast<uint32_t>(t >> 2);
+      const int32_t loc_t = t & 3;
+      const float4 f4 = *reinterpret_cast<const float4*>(&s_epi[t][lane * 4]);
+      if (dst_rank == c_rank) {
+        *reinterpret_cast<float4*>(&s_recv[c_rank][loc_t][lane * 4]) = f4;
+      } else {
+        const uint32_t rem_dst =
+            router_mapa_cluster(router_smem_u32(&s_recv[c_rank][loc_t][lane * 4]), dst_rank);
+        const uint32_t rem_mb = router_mapa_cluster(mb_dsmem, dst_rank);
+        asm volatile(
+            "st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.v4.f32 "
+            "[%0], {%1, %2, %3, %4}, [%5];"
+            :
+            : "r"(rem_dst), "f"(f4.x), "f"(f4.y), "f"(f4.z), "f"(f4.w), "r"(rem_mb)
+            : "memory");
+      }
+    }
+  }
+  if (tid == 0) {
+    router_mbar_wait(mb_dsmem, 0u);
+  }
+  __syncthreads();
+
+  if (warp < 4) {
+    const int32_t row = m_base + static_cast<int32_t>(c_rank) * 4 + warp;
+    if (row < m) {
+      const float4 p0 = *reinterpret_cast<const float4*>(&s_recv[0][warp][lane * 4]);
+      const float4 p1 = *reinterpret_cast<const float4*>(&s_recv[1][warp][lane * 4]);
+      const float4 p2 = *reinterpret_cast<const float4*>(&s_recv[2][warp][lane * 4]);
+      const float4 p3 = *reinterpret_cast<const float4*>(&s_recv[3][warp][lane * 4]);
+      const float4 p4 = *reinterpret_cast<const float4*>(&s_recv[4][warp][lane * 4]);
+      const float4 p5 = *reinterpret_cast<const float4*>(&s_recv[5][warp][lane * 4]);
+      const float4 p6 = *reinterpret_cast<const float4*>(&s_recv[6][warp][lane * 4]);
+      const float4 p7 = *reinterpret_cast<const float4*>(&s_recv[7][warp][lane * 4]);
+      const float sx = ((p0.x + p1.x) + (p2.x + p3.x)) + ((p4.x + p5.x) + (p6.x + p7.x));
+      const float sy = ((p0.y + p1.y) + (p2.y + p3.y)) + ((p4.y + p5.y) + (p6.y + p7.y));
+      const float sz = ((p0.z + p1.z) + (p2.z + p3.z)) + ((p4.z + p5.z) + (p6.z + p7.z));
+      const float sw = ((p0.w + p1.w) + (p2.w + p3.w)) + ((p4.w + p5.w) + (p6.w + p7.w));
+      const int64_t sp_base = static_cast<int64_t>(cluster_z) * m * n_pad;
+      st_relaxed_gpu_f4(
+          partials + sp_base + static_cast<int64_t>(row) * n_pad + n_base + lane * 4,
+          sx, sy, sz, sw);
+    }
+  }
+
+  asm volatile(
+      "barrier.cluster.arrive.relaxed.aligned;\n"
+      "barrier.cluster.wait.aligned;\n"
+      :
+      :
+      : "memory");
+  __syncthreads();
+  if (warp == 0) {
+    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 32;"
+                 :
+                 : "r"(tmem)
+                 : "memory");
+    ROUTER_PDL_RELEASE();
+  }
+#else
+  (void)w_tmap;
+  (void)x_tmap;
+  (void)partials;
+  (void)counters;
+  (void)m;
+  (void)k;
+  (void)n_pad;
+  (void)slabs_per_split;
+#endif
+}
+
 // The split of the 2D-TMA `tcgen05` split-K `gate` over `[tokens, experts]` (`m`, `n`) and
 // `hidden` (`k`): `splits` partial products of `slabs_per_split` 64-wide K slabs each, each
 // `[m, n_pad]` FP32 in the partials. False when the shape takes no split-K gate. A function of
@@ -5334,10 +5601,10 @@ bool gate_sk_split(const hlse_router_overlap_call* call,
   //   and `splits = 20` (`4` slabs/CTA, `60-80` CTAs) for narrow `n <= 128` (DSpark);
   // - `m > 128` (BS=64): 1-wave `120` CTAs (`splits = 5` Target, `splits = 20` DSpark).
   int32_t splits = 0;
-  if (m <= 64) {
+  if (m <= 32) {
     splits = 20;
   } else if (m <= 128) {
-    splits = (n <= 128) ? 20 : 16;
+    splits = (k_slabs >= 16 && (k_slabs % 16) == 0) ? 16 : ((n <= 128) ? 20 : 16);
   } else {
     splits = (120 + base_ctas - 1) / base_ctas;
     if (splits > 20) splits = 20;
@@ -5351,6 +5618,14 @@ bool gate_sk_split(const hlse_router_overlap_call* call,
   *out_n_pad = n_pad;
   *out_slabs_per_split = slabs_per_split;
   return true;
+}
+
+bool gate_sk_uses_cluster8(const hlse_router_overlap_call* call,
+                           int32_t splits,
+                           int32_t slabs_per_split) {
+  const int32_t k_slabs = static_cast<int32_t>(call->hidden) / 64;
+  return call->tokens > 32 && splits == 16 && slabs_per_split > 0 &&
+         splits * slabs_per_split == k_slabs;
 }
 
 // Launches main-stream 2D-TMA `tcgen05` (`W128xX32`) split-K BF16->FP32 `gate` into
@@ -5389,8 +5664,38 @@ bool launch_gate_tcgen05_sk(const hlse_router_overlap_call* call,
     return false;
   }
 
+  if (gate_sk_uses_cluster8(call, splits, slabs_per_split)) {
+    const cudaError_t smem_err =
+        ensure_tcgen05_smem(device, 1, router_gate_tcgen05_w128x32_sk_c8_f32, kTcgen05SmemBytes);
+    if (smem_err == cudaSuccess) {
+      const dim3 grid(
+          static_cast<unsigned>(splits),
+          static_cast<unsigned>(n_tiles),
+          static_cast<unsigned>(m_tiles));
+      *out_splits = splits / 8;
+      *out_n_pad = n_pad;
+      *out_err = launch_pdl_cluster_smem(
+          router_gate_tcgen05_w128x32_sk_c8_f32,
+          grid,
+          192,
+          8,
+          kTcgen05SmemBytes,
+          stream,
+          w_tmap,
+          x_tmap,
+          scratch->partials,
+          scratch->done_cnt,
+          m,
+          k,
+          n_pad,
+          slabs_per_split);
+      return true;
+    }
+    (void)cudaGetLastError();
+  }
+
   const cudaError_t smem_err =
-      ensure_tcgen05_smem(device, router_gate_tcgen05_w128x32_sk_f32, kTcgen05SmemBytes);
+      ensure_tcgen05_smem(device, 0, router_gate_tcgen05_w128x32_sk_f32, kTcgen05SmemBytes);
   if (smem_err != cudaSuccess) {
     (void)cudaGetLastError();
     return false;
@@ -6047,8 +6352,10 @@ extern "C" int32_t hlse_launch(hlse_router_overlap_call* call, void* raw_stream)
       return fail(call->error, sizeof(call->error),
                   "router_overlap_sm100 phase=5 follows no split-K gate");
     }
+    const int32_t eff_splits =
+        gate_sk_uses_cluster8(call, splits, slabs_per_split) ? (splits / 8) : splits;
     const cudaError_t status = launch_route_align_multi_sk(
-        call, scratch.partials, n_pad, splits, scratch.done_cnt + 1, device, stream, false);
+        call, scratch.partials, n_pad, eff_splits, scratch.done_cnt + 1, device, stream, false);
     return status == cudaSuccess
                ? 0
                : fail(call->error, sizeof(call->error), cudaGetErrorString(status));
@@ -6125,7 +6432,11 @@ extern "C" int32_t hlse_plan(
     return fail(reported->error, sizeof(reported->error),
                 "router_overlap_sm100 cannot read CUDA device");
   }
-  if (ensure_tcgen05_smem(device, router_gate_tcgen05_w128x32_sk_f32, kTcgen05SmemBytes) !=
+  if (ensure_tcgen05_smem(device, 0, router_gate_tcgen05_w128x32_sk_f32, kTcgen05SmemBytes) !=
+      cudaSuccess) {
+    (void)cudaGetLastError();
+  }
+  if (ensure_tcgen05_smem(device, 1, router_gate_tcgen05_w128x32_sk_c8_f32, kTcgen05SmemBytes) !=
       cudaSuccess) {
     (void)cudaGetLastError();
   }
