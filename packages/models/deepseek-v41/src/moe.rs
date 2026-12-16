@@ -27,17 +27,17 @@ use crate::hyper::Partial;
 pub use crate::hyper::RoutedSum;
 use crate::kernels::{
     Align, AlignArgs, Combine, CombineArgs, ExpertDown, ExpertDownAccum, ExpertDownAccumArgs,
-    ExpertDownArgs, ExpertUp, ExpertUpArgs, Grouping, ROUTER_PARTIALS, Route, RouteArgs,
-    RoutedExperts, RoutedExpertsArgs, RouterOverlap, RouterOverlapArgs, RouterPhase,
+    ExpertDownArgs, ExpertUp, ExpertUpArgs, Grouping, MegaMoEArgs, ROUTER_PARTIALS, Route,
+    RouteArgs, RoutedExperts, RoutedExpertsArgs, RouterOverlap, RouterOverlapArgs, RouterPhase,
     SHARED_OVERLAP_MAX_TOKENS, SharedDownCombine, SharedDownCombineArgs, SharedOverlapArgs,
     SharedOverlapCombine, SharedOverlapCombineArgs, SharedUpSwigluQuant, SharedUpSwigluQuantArgs,
     SwigluQuant, SwigluQuantArgs, capability_at_least, device_sms, expert_down_joins_before,
-    launch_add_bf16_f32, launch_align_dispatched, launch_combine_masked,
+    launch_add_bf16_f32, launch_align_dispatched, launch_combine_masked, launch_mega_moe,
     launch_pack_dispatched_routes, launch_pack_quantize_dispatched, launch_remap_routes,
-    launch_unpack_routes, routed_record_len, router_is_overlapped, router_records,
+    launch_unpack_routes, mega_moe_buffer, routed_record_len, router_is_overlapped, router_records,
     router_route_align_is_overlapped, router_scratch, shared_down_is_overlapped,
     shared_is_overlapped, start_router, start_shared_down, start_shared_expert,
-    supports_down_accum, supports_routed_experts, supports_sm100_moe,
+    supports_deep_gemm_mega_moe, supports_down_accum, supports_routed_experts, supports_sm100_moe,
 };
 use crate::linear::{BlockScaled, quantize};
 
@@ -213,23 +213,56 @@ pub(crate) fn resolve_expert_order(
     Ok((held_experts, slots, identity))
 }
 
-/// A layer's routed experts and its shared expert, on one rank.
-pub struct Experts {
-    /// `[experts, hidden]` BF16: the router, whose logits are FP32.
-    gate: Tensor,
-    /// `[experts]` FP32: each expert's bias in the choice of experts, not in their weights.
-    bias: Tensor,
+/// Standard routed + shared expert weights for `ExpertUp`/`ExpertDown` and `BlockScaled` shared
+/// expert paths (TP, non-SM100, or non-symmetric `DEP`).
+struct StandardWeights {
     /// `[held, 2 · inter_local, hidden / 2]` I8, the checkpoint's FP4 pairs: each held expert's
-    /// FP4 `w1` rows, then its `w3` rows; and their UE8M0 scales ([`up_gate_scales`]):
-    /// `[held, 2 · inter_local, hidden / 32]` in the checkpoint's order, or, where the native
-    /// `ExpertUp` reads them, the 512-byte `tcgen05.cp` slabs `[held, tiles, hidden / 128, 512]`
-    /// the load arranges once.
+    /// FP4 `w1` rows, then its `w3` rows; and their UE8M0 scales ([`up_gate_scales`]).
     up_gate: (Tensor, Tensor),
     /// `[held, hidden, inter_local / 2]` I8 and `[held, hidden, inter_local / 32]`.
     down: (Tensor, Tensor),
     /// The shared expert's `[w1 | w3]` and `w2`, sharded across `mesh.tensor`.
     shared_up_gate: BlockScaled,
     shared_down: BlockScaled,
+}
+
+/// Load-arranged weights and UTCCP (`Tiles::SwizzledK`) scale tensors for Blackwell DeepGEMM
+/// `sm100_fp8_fp4_mega_moe_impl` on `DEP` (`Axis::Experts`), loaded exclusively without retaining
+/// duplicate standard `up_gate`/`down`/`shared` copies.
+struct MegaMoeWeights {
+    /// `[held, 2 * inter, hidden / 2]` I8 FP4, 8-row gate/up interleaved.
+    l1_weights: Tensor,
+    /// `[held, hidden / 128, 2 * inter]` packed UTCCP UE8M0 scales (stored as E8M0 bytes).
+    l1_scales: Tensor,
+    /// `[held, hidden, inter / 2]` I8 FP4.
+    l2_weights: Tensor,
+    /// `[held, inter / 128, hidden]` packed UTCCP UE8M0 scales.
+    l2_scales: Tensor,
+    /// `[2 * inter, hidden]` FP8 E4M3, 8-row gate/up interleaved.
+    shared_l1_weights: Tensor,
+    /// `[hidden / 128, 2 * inter]` packed UTCCP UE8M0 scales for `shared_l1_weights`.
+    shared_l1_scales: Tensor,
+    /// `[hidden, inter]` FP8 E4M3.
+    shared_l2_weights: Tensor,
+    /// `[inter / 128, hidden]` packed UTCCP UE8M0 scales for `shared_l2_weights`.
+    shared_l2_scales: Tensor,
+}
+
+/// Mutually exclusive weight storage for an MoE layer so DeepGEMM MegaMoE incurs zero duplicate
+/// weight memory and cannot asymmetrically fall back across ranks to `dispatch_quantized`.
+enum ExpertWeights {
+    Standard(StandardWeights),
+    Mega(MegaMoeWeights),
+}
+
+/// A layer's routed experts and its shared expert, on one rank.
+pub struct Experts {
+    /// `[experts, hidden]` BF16: the router, whose logits are FP32.
+    gate: Tensor,
+    /// `[experts]` FP32: each expert's bias in the choice of experts, not in their weights.
+    bias: Tensor,
+    /// Routed + shared expert weights in either standard or DeepGEMM MegaMoE layout.
+    weights: ExpertWeights,
     /// `[experts]` U32 on the device: checkpoint expert id -> physical slot id.
     slots: Tensor,
     /// Whether `slots` is identity (`0..experts`).
@@ -412,91 +445,6 @@ impl Experts {
         // 32 scaled by an E8M0 exponent.
         let routed = weights.with_dtype(DType::I8).at("experts");
         let routed_scales = weights.with_dtype(DType::E8m0).at("experts");
-        let (up_gate, down) = if let Some(inter_split) = placement.inter_split {
-            let row_slice = inter_split.range(intermediate);
-            let col_w_slice = inter_split.range(intermediate / 2);
-            let col_s_slice = inter_split.range(intermediate / 32);
-            let row_sel: [(usize, &[Range<usize>]); 1] = [(0, std::slice::from_ref(&row_slice))];
-            let col_w_sel: [(usize, &[Range<usize>]); 1] =
-                [(1, std::slice::from_ref(&col_w_slice))];
-            let col_s_sel: [(usize, &[Range<usize>]); 1] =
-                [(1, std::slice::from_ref(&col_s_slice))];
-            (
-                (
-                    stack_selected(
-                        &routed,
-                        &held_experts,
-                        &["w1", "w3"],
-                        "weight",
-                        row_sel.as_slice(),
-                        &[count * 2 * inter_local, hidden / 2],
-                    )?
-                    .reshape(&[count, 2 * inter_local, hidden / 2])?,
-                    up_gate_scales(&routed_scales, &held_experts, row_slice.clone(), hidden)?,
-                ),
-                (
-                    stack_selected(
-                        &routed,
-                        &held_experts,
-                        &["w2"],
-                        "weight",
-                        col_w_sel.as_slice(),
-                        &[count * hidden, inter_local / 2],
-                    )?
-                    .reshape(&[count, hidden, inter_local / 2])?,
-                    stack_selected(
-                        &routed_scales,
-                        &held_experts,
-                        &["w2"],
-                        "scale",
-                        col_s_sel.as_slice(),
-                        &[count * hidden, inter_local / 32],
-                    )?
-                    .reshape(&[count, hidden, inter_local / 32])?,
-                ),
-            )
-        } else {
-            let whole: AxisRuns<'_> = &[];
-            (
-                (
-                    stack_selected(
-                        &routed,
-                        &held_experts,
-                        &["w1", "w3"],
-                        "weight",
-                        whole,
-                        &[count * 2 * inter_local, hidden / 2],
-                    )?
-                    .reshape(&[count, 2 * inter_local, hidden / 2])?,
-                    up_gate_scales(&routed_scales, &held_experts, 0..inter_local, hidden)?,
-                ),
-                (
-                    stack_selected(
-                        &routed,
-                        &held_experts,
-                        &["w2"],
-                        "weight",
-                        whole,
-                        &[count * hidden, inter_local / 2],
-                    )?
-                    .reshape(&[count, hidden, inter_local / 2])?,
-                    stack_selected(
-                        &routed_scales,
-                        &held_experts,
-                        &["w2"],
-                        "scale",
-                        whole,
-                        &[count * hidden, inter_local / 32],
-                    )?
-                    .reshape(&[count, hidden, inter_local / 32])?,
-                ),
-            )
-        };
-
-        // The shared expert is sharded across the tensor-parallel group (column-parallel up/gate,
-        // row-parallel down) so its partial sum adds locally to the routed partial before the
-        // single all-reduce per layer (or adds locally with zero all-reduce under DEP where
-        // `mesh.tensor.parts == 1`).
         let shared = weights.at("shared_experts");
         let shared_fp8 = shared.with_dtype(DType::Fp8);
         let shared_scale_weights = shared.with_dtype(DType::E8m0);
@@ -505,68 +453,309 @@ impl Experts {
                 "shared expert intermediate {intermediate} over {parts} ranks"
             )));
         }
-        let shared_rows = split.range(intermediate);
-        let shared_scales = split.range(intermediate / 32);
-        let shared_w_sel: [(usize, &[Range<usize>]); 1] = [(0, std::slice::from_ref(&shared_rows))];
-        let shared_s_sel: [(usize, &[Range<usize>]); 1] =
-            [(0, std::slice::from_ref(&shared_scales))];
-        let shared_up_weight = Weights::concat(
-            &[2 * shared_rows.len(), hidden],
-            &[
-                (shared_fp8.at("w1").at("weight"), shared_w_sel.as_slice()),
-                (shared_fp8.at("w3").at("weight"), shared_w_sel.as_slice()),
-            ],
-        )?;
-        let shared_up_scale = Weights::concat(
-            &[2 * shared_scales.len(), hidden / 32],
-            &[
+
+        // Load DeepGEMM MegaMoE 8-row gate/up interleaved weights and UTCCP (`Tiles::SwizzledK`)
+        // scales exclusively (zero duplicate `up_gate`/`down`/`shared` weight copies) whenever DEP
+        // runs on Blackwell SM10x with `tensor == 1`. Must not depend on `symmetric_ranks` because
+        // `Target::Meta` (`ReadAddedWeights` during hot-update) returns `None` for symmetric heaps
+        // while still requiring the exact same weight-layout decision as `Target::Runtime`.
+        let use_mega = placement.exchanges
+            && parts == 1
+            && !placement.shared_reduces
+            && supports_deep_gemm_mega_moe(experts, count, hidden, inter_local, top)?;
+
+        let expert_weights = if use_mega {
+            let whole: AxisRuns<'_> = &[];
+            // `Rows::Interleaved { block: 8 }` places the second half (`w1`) at even 8-row groups
+            // and the first half (`w3`) at odd 8-row groups, matching DeepGEMM's
+            // `[gate[0..8], up[0..8], gate[8..16], up[8..16], ...]` L1 layout.
+            let interleave_w = Layout::new(Rows::Interleaved { block: 8 }, Tiles::RowMajor);
+            let interleave_sf = Layout::new(Rows::Interleaved { block: 8 }, Tiles::SwizzledK);
+            let swizzled_k = Layout::new(Rows::Stored, Tiles::SwizzledK);
+
+            let routed_ref = &routed;
+            let routed_scales_ref = &routed_scales;
+            let l1_w_parts: Vec<(Weights<'_>, AxisRuns<'_>)> = held_experts
+                .iter()
+                .copied()
+                .flat_map(|expert| {
+                    ["w3", "w1"].into_iter().map(move |name| {
+                        (
+                            routed_ref
+                                .at(expert)
+                                .at(name)
+                                .at("weight")
+                                .layout(interleave_w),
+                            whole,
+                        )
+                    })
+                })
+                .collect();
+            let l1_weights = Weights::concat(&[count, 2 * inter_local, hidden / 2], &l1_w_parts)?;
+
+            let l1_s_parts: Vec<(Weights<'_>, AxisRuns<'_>)> = held_experts
+                .iter()
+                .copied()
+                .flat_map(|expert| {
+                    ["w3", "w1"].into_iter().map(move |name| {
+                        (
+                            routed_scales_ref
+                                .at(expert)
+                                .at(name)
+                                .at("scale")
+                                .layout(interleave_sf),
+                            whole,
+                        )
+                    })
+                })
+                .collect();
+            let l1_scales = Weights::concat(&[count, 2 * inter_local, hidden / 32], &l1_s_parts)?;
+
+            let l2_weights = stack_selected(
+                &routed,
+                &held_experts,
+                &["w2"],
+                "weight",
+                whole,
+                &[count * hidden, inter_local / 2],
+            )?
+            .reshape(&[count, hidden, inter_local / 2])?;
+
+            let l2_s_parts: Vec<(Weights<'_>, AxisRuns<'_>)> = held_experts
+                .iter()
+                .copied()
+                .map(|expert| {
+                    (
+                        routed_scales_ref
+                            .at(expert)
+                            .at("w2")
+                            .at("scale")
+                            .layout(swizzled_k),
+                        whole,
+                    )
+                })
+                .collect();
+            let l2_scales = Weights::concat(&[count, hidden, inter_local / 32], &l2_s_parts)?;
+
+            let shared_l1_weights = Weights::concat(
+                &[2 * inter_local, hidden],
+                &[
+                    (shared_fp8.at("w3").at("weight").layout(interleave_w), whole),
+                    (shared_fp8.at("w1").at("weight").layout(interleave_w), whole),
+                ],
+            )?;
+
+            // Shared L1 scales have 32-row blocks in the checkpoint (`[inter / 32, hidden / 32]`);
+            // to match the 8-row interleaved `shared_l1_weights`, repeat each `(w1[g], w3[g])`
+            // scale row 4× and expand each row by `block = 8` into `Tiles::SwizzledK`.
+            let sh_scale_rows = inter_local / 32;
+            let sh_row_ranges: Vec<Range<usize>> = (0..sh_scale_rows).map(|g| g..g + 1).collect();
+            let sh_row_sels: Vec<_> = sh_row_ranges
+                .iter()
+                .map(|r| [(0usize, std::slice::from_ref(r))])
+                .collect();
+            let sh_l1_sf_layout = Layout::new(Rows::Expanded { block: 8 }, Tiles::SwizzledK);
+            let mut sh_l1_s_parts: Vec<(Weights<'_>, AxisRuns<'_>)> =
+                Vec::with_capacity(sh_scale_rows * 8);
+            for sel in &sh_row_sels {
+                for _ in 0..4 {
+                    sh_l1_s_parts.push((
+                        shared_scale_weights
+                            .at("w1")
+                            .at("scale")
+                            .layout(sh_l1_sf_layout),
+                        sel.as_slice(),
+                    ));
+                    sh_l1_s_parts.push((
+                        shared_scale_weights
+                            .at("w3")
+                            .at("scale")
+                            .layout(sh_l1_sf_layout),
+                        sel.as_slice(),
+                    ));
+                }
+            }
+            let shared_l1_scales =
+                Weights::concat(&[sh_scale_rows * 8, hidden / 32], &sh_l1_s_parts)?;
+
+            let shared_l2_weights = shared_fp8
+                .at("w2")
+                .at("weight")
+                .tensor(&[hidden, inter_local], Parallel::None)?;
+
+            let sh_l2_sf_layout = Layout::new(Rows::Expanded { block: 32 }, Tiles::SwizzledK);
+            let shared_l2_scales = shared_scale_weights
+                .at("w2")
+                .at("scale")
+                .layout(sh_l2_sf_layout)
+                .tensor(&[hidden / 32, inter_local / 32], Parallel::None)?;
+
+            ExpertWeights::Mega(MegaMoeWeights {
+                l1_weights,
+                l1_scales,
+                l2_weights,
+                l2_scales,
+                shared_l1_weights,
+                shared_l1_scales,
+                shared_l2_weights,
+                shared_l2_scales,
+            })
+        } else {
+            let (up_gate, down) = if let Some(inter_split) = placement.inter_split {
+                let row_slice = inter_split.range(intermediate);
+                let col_w_slice = inter_split.range(intermediate / 2);
+                let col_s_slice = inter_split.range(intermediate / 32);
+                let row_sel: [(usize, &[Range<usize>]); 1] =
+                    [(0, std::slice::from_ref(&row_slice))];
+                let col_w_sel: [(usize, &[Range<usize>]); 1] =
+                    [(1, std::slice::from_ref(&col_w_slice))];
+                let col_s_sel: [(usize, &[Range<usize>]); 1] =
+                    [(1, std::slice::from_ref(&col_s_slice))];
                 (
-                    shared_scale_weights.at("w1").at("scale"),
-                    shared_s_sel.as_slice(),
-                ),
+                    (
+                        stack_selected(
+                            &routed,
+                            &held_experts,
+                            &["w1", "w3"],
+                            "weight",
+                            row_sel.as_slice(),
+                            &[count * 2 * inter_local, hidden / 2],
+                        )?
+                        .reshape(&[count, 2 * inter_local, hidden / 2])?,
+                        up_gate_scales(&routed_scales, &held_experts, row_slice.clone(), hidden)?,
+                    ),
+                    (
+                        stack_selected(
+                            &routed,
+                            &held_experts,
+                            &["w2"],
+                            "weight",
+                            col_w_sel.as_slice(),
+                            &[count * hidden, inter_local / 2],
+                        )?
+                        .reshape(&[count, hidden, inter_local / 2])?,
+                        stack_selected(
+                            &routed_scales,
+                            &held_experts,
+                            &["w2"],
+                            "scale",
+                            col_s_sel.as_slice(),
+                            &[count * hidden, inter_local / 32],
+                        )?
+                        .reshape(&[count, hidden, inter_local / 32])?,
+                    ),
+                )
+            } else {
+                let whole: AxisRuns<'_> = &[];
                 (
-                    shared_scale_weights.at("w3").at("scale"),
-                    shared_s_sel.as_slice(),
-                ),
-            ],
-        )?;
-        let shared_up_arranged = Weights::concat(
-            &[2 * shared_scales.len(), hidden / 32],
-            &[
-                (
-                    shared_scale_weights
-                        .at("w1")
-                        .at("scale")
-                        .layout(Mxfp8Gemm::WEIGHT_SCALES),
-                    shared_s_sel.as_slice(),
-                ),
-                (
-                    shared_scale_weights
-                        .at("w3")
-                        .at("scale")
-                        .layout(Mxfp8Gemm::WEIGHT_SCALES),
-                    shared_s_sel.as_slice(),
-                ),
-            ],
-        )?;
-        let shared_up_product_scale =
-            shared_up_arranged.reshape(&[shared_up_arranged.shape().iter().product()])?;
-        let row = match parts {
-            1 => Parallel::None,
-            _ => Parallel::Row(split),
+                    (
+                        stack_selected(
+                            &routed,
+                            &held_experts,
+                            &["w1", "w3"],
+                            "weight",
+                            whole,
+                            &[count * 2 * inter_local, hidden / 2],
+                        )?
+                        .reshape(&[count, 2 * inter_local, hidden / 2])?,
+                        up_gate_scales(&routed_scales, &held_experts, 0..inter_local, hidden)?,
+                    ),
+                    (
+                        stack_selected(
+                            &routed,
+                            &held_experts,
+                            &["w2"],
+                            "weight",
+                            whole,
+                            &[count * hidden, inter_local / 2],
+                        )?
+                        .reshape(&[count, hidden, inter_local / 2])?,
+                        stack_selected(
+                            &routed_scales,
+                            &held_experts,
+                            &["w2"],
+                            "scale",
+                            whole,
+                            &[count * hidden, inter_local / 32],
+                        )?
+                        .reshape(&[count, hidden, inter_local / 32])?,
+                    ),
+                )
+            };
+
+            // The shared expert is sharded across the tensor-parallel group (column-parallel
+            // up/gate, row-parallel down) so its partial sum adds locally to the routed partial
+            // before the single all-reduce per layer (or adds locally with zero all-reduce under
+            // DEP where `mesh.tensor.parts == 1`).
+            let shared_rows = split.range(intermediate);
+            let shared_scales = split.range(intermediate / 32);
+            let shared_w_sel: [(usize, &[Range<usize>]); 1] =
+                [(0, std::slice::from_ref(&shared_rows))];
+            let shared_s_sel: [(usize, &[Range<usize>]); 1] =
+                [(0, std::slice::from_ref(&shared_scales))];
+            let shared_up_weight = Weights::concat(
+                &[2 * shared_rows.len(), hidden],
+                &[
+                    (shared_fp8.at("w1").at("weight"), shared_w_sel.as_slice()),
+                    (shared_fp8.at("w3").at("weight"), shared_w_sel.as_slice()),
+                ],
+            )?;
+            let shared_up_scale = Weights::concat(
+                &[2 * shared_scales.len(), hidden / 32],
+                &[
+                    (
+                        shared_scale_weights.at("w1").at("scale"),
+                        shared_s_sel.as_slice(),
+                    ),
+                    (
+                        shared_scale_weights.at("w3").at("scale"),
+                        shared_s_sel.as_slice(),
+                    ),
+                ],
+            )?;
+            let shared_up_arranged = Weights::concat(
+                &[2 * shared_scales.len(), hidden / 32],
+                &[
+                    (
+                        shared_scale_weights
+                            .at("w1")
+                            .at("scale")
+                            .layout(Mxfp8Gemm::WEIGHT_SCALES),
+                        shared_s_sel.as_slice(),
+                    ),
+                    (
+                        shared_scale_weights
+                            .at("w3")
+                            .at("scale")
+                            .layout(Mxfp8Gemm::WEIGHT_SCALES),
+                        shared_s_sel.as_slice(),
+                    ),
+                ],
+            )?;
+            let shared_up_product_scale =
+                shared_up_arranged.reshape(&[shared_up_arranged.shape().iter().product()])?;
+            let row = match parts {
+                1 => Parallel::None,
+                _ => Parallel::Row(split),
+            };
+            let shared_down = BlockScaled::new(shared_fp8.at("w2"), intermediate, hidden, row)?;
+
+            ExpertWeights::Standard(StandardWeights {
+                up_gate,
+                down,
+                shared_up_gate: BlockScaled::from_parts_arranged(
+                    shared_up_weight,
+                    Some(shared_up_scale),
+                    Some(shared_up_product_scale),
+                )?,
+                shared_down,
+            })
         };
 
         Ok(Self {
             gate: gate_weight,
             bias,
-            up_gate,
-            down,
-            shared_up_gate: BlockScaled::from_parts_arranged(
-                shared_up_weight,
-                Some(shared_up_scale),
-                Some(shared_up_product_scale),
-            )?,
-            shared_down: BlockScaled::new(shared_fp8.at("w2"), intermediate, hidden, row)?,
+            weights: expert_weights,
             slots,
             identity_slots,
             held: placement.held,
@@ -607,20 +796,25 @@ impl Experts {
             return self.forward_exchanged(x, x_codes, x_scales, before_combine);
         }
 
+        let ExpertWeights::Standard(std) = &self.weights else {
+            return Err(Error::new(
+                "MegaMoE weights are only valid on exchanged DEP MoE layers",
+            ));
+        };
         let tokens = x.len();
         let hidden = x.width();
         let (top, held) = (self.top, self.held.len());
         let experts = self.gate.len();
         let grouping = Grouping::new(tokens * top, held);
-        let intermediate = self.down.0.width() * 2;
-        let shared_inter = self.shared_up_gate.features() / 2;
+        let intermediate = std.down.0.width() * 2;
+        let shared_inter = std.shared_up_gate.features() / 2;
 
         let shared_fused = if matches!(top, 3 | 6)
             && hidden.is_multiple_of(128)
             && shared_inter.is_multiple_of(64)
             && let (Some((su_w, su_s)), Some((sd_w, sd_s))) = (
-                self.shared_up_gate.quantized_parts(),
-                self.shared_down.quantized_parts(),
+                std.shared_up_gate.quantized_parts(),
+                std.shared_down.quantized_parts(),
             ) {
             Some((su_w, su_s, sd_w, sd_s))
         } else {
@@ -725,7 +919,7 @@ impl Experts {
                 held,
                 hidden,
                 intermediate,
-                self.up_gate.1.shape().len() == 4,
+                std.up_gate.1.shape().len() == 4,
             );
 
         // At 1-8 tokens the router's one-cluster top-k also writes the chain's route record
@@ -997,10 +1191,10 @@ impl Experts {
                 scales: x_scales,
                 routes: &routes,
                 record: if record_in_router { &aligned } else { &unbound },
-                up_gate: &self.up_gate.0,
-                up_scale: &self.up_gate.1,
-                down: &self.down.0,
-                down_scale: &self.down.1,
+                up_gate: &std.up_gate.0,
+                up_scale: &std.up_gate.1,
+                down: &std.down.0,
+                down_scale: &std.down.1,
                 first: self.held.start,
                 limit: self.limit,
                 out: &mut routed,
@@ -1026,8 +1220,8 @@ impl Experts {
             scales: x_scales,
             aligned: &aligned,
             routes: &routes,
-            up_gate: &self.up_gate.0,
-            scale: &self.up_gate.1,
+            up_gate: &std.up_gate.0,
+            scale: &std.up_gate.1,
             limit: self.limit,
             h_codes: &mut h_codes,
             h_scales: &mut h_scales,
@@ -1052,7 +1246,7 @@ impl Experts {
                 // Above `BLOCK_LINEAR_MAX_ROWS`, arithmetic intensity favors 2SM cuBLASLt
                 // `Mxfp8Gemm` + streaming `SwigluQuant` + 2SM `Mxfp8Gemm` over 1SM
                 // `SharedUpSwigluQuant`.
-                self.shared(x_codes, x_scales)?
+                self.shared(std, x_codes, x_scales)?
             } else {
                 let (sh_codes, sh_scales) = match shared_ready {
                     Some(ready) => ready,
@@ -1072,12 +1266,12 @@ impl Experts {
                     }
                 };
                 let accum_f32 =
-                    self.shared_down
+                    std.shared_down
                         .local_quantized_input(&sh_codes, &sh_scales, 1, DType::F32)?;
                 drop((sh_codes, sh_scales));
                 accum_f32
             };
-            let out = self.down_onto_shared(&h_codes, &h_scales, &aligned, accum_f32)?;
+            let out = self.down_onto_shared(std, &h_codes, &h_scales, &aligned, accum_f32)?;
             drop((h_codes, h_scales, aligned, routes));
             return Ok(out);
         }
@@ -1102,7 +1296,7 @@ impl Experts {
                 if let Some(wait_spread) = before_combine.take() {
                     wait_spread()?;
                 }
-                let out = self.down_onto_shared(&h_codes, &h_scales, &aligned, shared_out)?;
+                let out = self.down_onto_shared(std, &h_codes, &h_scales, &aligned, shared_out)?;
                 drop((h_codes, h_scales, aligned, routes));
                 return Ok(out);
             }
@@ -1141,8 +1335,8 @@ impl Experts {
             h_codes: &h_codes,
             h_scales: &h_scales,
             aligned: &aligned,
-            down: &self.down.0,
-            scale: &self.down.1,
+            down: &std.down.0,
+            scale: &std.down.1,
             out: &mut products,
         })?;
         drop((h_codes, h_scales, aligned));
@@ -1165,12 +1359,12 @@ impl Experts {
                 shared_out
             } else if let Some((sh_codes, sh_scales)) = shared_ready {
                 let s =
-                    self.shared_down
+                    std.shared_down
                         .local_quantized_input(&sh_codes, &sh_scales, 1, DType::F32)?;
                 drop((sh_codes, sh_scales));
                 s
             } else {
-                self.shared(x_codes, x_scales)?
+                self.shared(std, x_codes, x_scales)?
             };
             if capability_at_least(10, 0)?
                 && matches!(top, 3 | 6)
@@ -1214,7 +1408,7 @@ impl Experts {
                 // cuBLASLt `Mxfp8Gemm` (with load-arranged weight scales and 1D pre-swizzled
                 // `SwigluQuant` scales) and fuse the FP32 shared output with BF16 routed products
                 // in streaming `SharedOverlapCombine`.
-                let shared_out = self.shared(x_codes, x_scales)?;
+                let shared_out = self.shared(std, x_codes, x_scales)?;
                 call::<SharedOverlapCombine>(SharedOverlapCombineArgs {
                     shared_out: &shared_out,
                     products: &products,
@@ -1253,7 +1447,7 @@ impl Experts {
                 drop((sh_codes, sh_scales, products, routes));
             }
         } else {
-            let shared = self.shared(x_codes, x_scales)?;
+            let shared = self.shared(std, x_codes, x_scales)?;
             call::<Combine>(CombineArgs {
                 products: &products,
                 routes: &routes,
@@ -1285,54 +1479,54 @@ impl Experts {
         let hidden = x.width();
         let (top, held) = (self.top, self.held.len());
         let experts = self.gate.len();
-        let shared_inter = self.shared_up_gate.features() / 2;
-
-        let shared_fused = if matches!(top, 3 | 6)
-            && hidden.is_multiple_of(128)
-            && shared_inter.is_multiple_of(64)
-            && let (Some((su_w, su_s)), Some((sd_w, sd_s))) = (
-                self.shared_up_gate.quantized_parts(),
-                self.shared_down.quantized_parts(),
-            ) {
-            Some((su_w, su_s, sd_w, sd_s))
-        } else {
-            None
-        };
-
-        let overlap_shared = match shared_fused {
-            Some((su_w, su_s, sd_w, sd_s)) => shared_is_overlapped(
-                tokens,
-                hidden,
-                shared_inter,
-                top,
-                (x_codes, x_scales),
-                (su_w, su_s),
-                (sd_w, sd_s),
-            )?,
-            None => false,
-        };
 
         let mut shared_buffers: Option<(Tensor, Tensor, Tensor)> = None;
         let mut shared_started: Option<Started<'_>> = None;
-        if let (true, Some((su_w, su_s, sd_w, sd_s))) = (overlap_shared, shared_fused) {
-            let (sh_codes, sh_scales, shared_out) = shared_buffers.insert((
-                Tensor::temporary(&[tokens, shared_inter], DType::Fp8),
-                Tensor::temporary(&[tokens, shared_inter / 32], DType::E8m0),
-                Tensor::temporary(&[tokens, hidden], DType::F32),
-            ));
-            shared_started = Some(start_shared_expert(SharedOverlapArgs {
-                x_codes,
-                x_scales,
-                up_weight: su_w,
-                up_scale: su_s,
-                down_weight: sd_w,
-                down_scale: sd_s,
-                sh_codes,
-                sh_scales,
-                shared_out,
-                top,
-                limit: self.limit,
-            })?);
+        if let ExpertWeights::Standard(std) = &self.weights {
+            let shared_inter = std.shared_up_gate.features() / 2;
+            let shared_fused = if matches!(top, 3 | 6)
+                && hidden.is_multiple_of(128)
+                && shared_inter.is_multiple_of(64)
+                && let (Some((su_w, su_s)), Some((sd_w, sd_s))) = (
+                    std.shared_up_gate.quantized_parts(),
+                    std.shared_down.quantized_parts(),
+                ) {
+                Some((su_w, su_s, sd_w, sd_s))
+            } else {
+                None
+            };
+            let overlap_shared = match shared_fused {
+                Some((su_w, su_s, sd_w, sd_s)) => shared_is_overlapped(
+                    tokens,
+                    hidden,
+                    shared_inter,
+                    top,
+                    (x_codes, x_scales),
+                    (su_w, su_s),
+                    (sd_w, sd_s),
+                )?,
+                None => false,
+            };
+            if let (true, Some((su_w, su_s, sd_w, sd_s))) = (overlap_shared, shared_fused) {
+                let (sh_codes, sh_scales, shared_out) = shared_buffers.insert((
+                    Tensor::temporary(&[tokens, shared_inter], DType::Fp8),
+                    Tensor::temporary(&[tokens, shared_inter / 32], DType::E8m0),
+                    Tensor::temporary(&[tokens, hidden], DType::F32),
+                ));
+                shared_started = Some(start_shared_expert(SharedOverlapArgs {
+                    x_codes,
+                    x_scales,
+                    up_weight: su_w,
+                    up_scale: su_s,
+                    down_weight: sd_w,
+                    down_scale: sd_s,
+                    sh_codes,
+                    sh_scales,
+                    shared_out,
+                    top,
+                    limit: self.limit,
+                })?);
+            }
         }
 
         // 1. Local routing -> `(ids: [tokens, top] U32, weights: [tokens, top] F32)`.
@@ -1423,10 +1617,61 @@ impl Experts {
 
         // 2-4. Cross-rank token exchange + local routed experts + partial combine.
         //
-        // When activations are already block-scaled MXFP8 (`Fp8` codes + `E8m0` scales), dispatch
-        // the quantized pair directly (`collective::dispatch_quantized`): this halves NVLink
-        // dispatch bytes (`5,280 B/tok` vs `10,240 B/tok`) and skips post-dispatch quantization.
+        // When `ExpertWeights::Mega` is loaded (Blackwell `sm_100` `DEP` with an `Axis::Experts`
+        // symmetric heap), EVERY rank unconditionally enters DeepGEMM's persistent 2SM MegaMoE
+        // with in-kernel shared expert (zero cross-rank collective divergence across unequal
+        // per-rank token counts). Otherwise run `collective::dispatch_quantized` (or BF16
+        // `collective::dispatch`) + `ExpertUp`/`ExpertDown`/`combine` + `self.shared`.
         let mut routed_out = x.like();
+        let std = match &self.weights {
+            ExpertWeights::Mega(mega) => {
+                let intermediate = mega.l2_weights.width() * 2;
+                let maybe_sym =
+                    mega_moe_buffer(Axis::Experts, experts, held, hidden, intermediate, top, 1)?
+                        .filter(|s| {
+                            s.ranks as usize * held == experts
+                                && s.rank as usize * held == self.held.start
+                        });
+                let Some(mut sym) = maybe_sym else {
+                    if !hlse::compute::loads_modules()? {
+                        // Meta extent-learning walk (`Target::Meta`) lends no symmetric buffers
+                        // and executes no kernels; `routed_out` already holds the `[tokens, hidden]`
+                        // BF16 output shape.
+                        drop((ids, weights));
+                        before_combine()?;
+                        return Ok(Partial::Rows(routed_out));
+                    }
+                    return Err(Error::new(
+                        "DeepGEMM MegaMoE weights loaded without matching Axis::Experts \
+                         symmetric heap",
+                    ));
+                };
+                let live = hlse::compute::live_rows()?;
+                launch_mega_moe(
+                    MegaMoEArgs {
+                        x_codes,
+                        x_scales,
+                        ids: &ids,
+                        weights: &weights,
+                        live: live.is_bound().then_some(&live),
+                        l1_weights: &mega.l1_weights,
+                        l1_scales: &mega.l1_scales,
+                        l2_weights: &mega.l2_weights,
+                        l2_scales: &mega.l2_scales,
+                        shared_l1_weights: Some(&mega.shared_l1_weights),
+                        shared_l1_scales: Some(&mega.shared_l1_scales),
+                        shared_l2_weights: Some(&mega.shared_l2_weights),
+                        shared_l2_scales: Some(&mega.shared_l2_scales),
+                        out: &mut routed_out,
+                    },
+                    &mut sym,
+                )?;
+                drop((ids, weights, live));
+                before_combine()?;
+                return Ok(Partial::Rows(routed_out));
+            }
+            ExpertWeights::Standard(std) => std,
+        };
         if capability_at_least(10, 0)?
             && x_codes.dtype() == DType::Fp8
             && x_scales.dtype() == DType::E8m0
@@ -1474,6 +1719,7 @@ impl Experts {
                         None
                     };
                 self.run_exchanged_experts(
+                    std,
                     &dispatched.codes,
                     &dispatched.scales,
                     &d_routes,
@@ -1524,6 +1770,7 @@ impl Experts {
                     quantize(&dispatched.hidden)?
                 };
                 self.run_exchanged_experts(
+                    std,
                     &d_codes,
                     &d_scales,
                     &d_routes,
@@ -1547,7 +1794,7 @@ impl Experts {
             drop((sh_codes, sh_scales));
             shared_out
         } else {
-            self.shared(x_codes, x_scales)?
+            self.shared(std, x_codes, x_scales)?
         };
         if self.shared_reduces {
             collective::all_reduce(Axis::Tensor, &mut shared_out)?;
@@ -1574,6 +1821,7 @@ impl Experts {
     #[allow(clippy::too_many_arguments)]
     fn run_exchanged_experts(
         &self,
+        std: &StandardWeights,
         d_codes: &Tensor,
         d_scales: &Tensor,
         d_routes: &Tensor,
@@ -1585,7 +1833,7 @@ impl Experts {
         let (received, hidden) = (d_codes.len(), d_codes.width());
         let (top, held) = (self.top, self.held.len());
         let experts = self.gate.len();
-        let intermediate = self.down.0.width() * 2;
+        let intermediate = std.down.0.width() * 2;
         let expert_shards = (experts / held.max(1)).max(1);
         let d_grouping = Grouping::for_sharded(received * top, held, expert_shards);
         let owned_aligned;
@@ -1610,8 +1858,8 @@ impl Experts {
             scales: d_scales,
             aligned: d_aligned,
             routes: d_routes,
-            up_gate: &self.up_gate.0,
-            scale: &self.up_gate.1,
+            up_gate: &std.up_gate.0,
+            scale: &std.up_gate.1,
             limit: self.limit,
             h_codes: &mut h_codes,
             h_scales: &mut h_scales,
@@ -1623,8 +1871,8 @@ impl Experts {
             h_codes: &h_codes,
             h_scales: &h_scales,
             aligned: d_aligned,
-            down: &self.down.0,
-            scale: &self.down.1,
+            down: &std.down.0,
+            scale: &std.down.1,
             out: &mut products,
         })?;
         drop((h_codes, h_scales));
@@ -1650,6 +1898,7 @@ impl Experts {
     /// path sums it here into BF16 rows ([`RoutedSum::sum`]). Both sums are the same bits.
     fn down_onto_shared(
         &self,
+        std: &StandardWeights,
         h_codes: &Tensor,
         h_scales: &Tensor,
         aligned: &Tensor,
@@ -1661,8 +1910,8 @@ impl Experts {
             h_codes,
             h_scales,
             aligned,
-            down: &self.down.0,
-            scale: &self.down.1,
+            down: &std.down.0,
+            scale: &std.down.1,
             top: self.top,
             routes: &mut routes,
         })?;
@@ -1688,8 +1937,8 @@ impl Experts {
 
     /// This rank's share of the shared expert over pre-quantized `x`:
     /// `w2_local(silu(min(w1_local x, limit)) · clamp(w3_local x, ±limit))`, FP32.
-    fn shared(&self, x_codes: &Tensor, x_scales: &Tensor) -> Result<Tensor> {
-        let up_gate = self
+    fn shared(&self, std: &StandardWeights, x_codes: &Tensor, x_scales: &Tensor) -> Result<Tensor> {
+        let up_gate = std
             .shared_up_gate
             .forward_quantized(x_codes, x_scales, 1, DType::Bf16)?;
         let rows = x_codes.len();
@@ -1715,7 +1964,7 @@ impl Experts {
             scales: &mut h_scales,
         })?;
         drop(up_gate);
-        self.shared_down
+        std.shared_down
             .local_quantized_input(&h_codes, &h_scales, 1, DType::F32)
     }
 }

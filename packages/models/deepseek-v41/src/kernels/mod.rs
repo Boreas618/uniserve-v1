@@ -77,6 +77,7 @@ pub mod hyper;
 pub mod indexer;
 pub mod kv;
 pub mod linear;
+pub mod mega_moe;
 pub mod moe;
 pub mod rope;
 pub mod router;
@@ -90,6 +91,7 @@ pub use hyper::*;
 pub use indexer::*;
 pub use kv::*;
 pub use linear::*;
+pub use mega_moe::*;
 pub use moe::*;
 pub use rope::*;
 pub use router::*;
@@ -218,6 +220,17 @@ pub(super) const HC_SPREAD_OVERLAP_SM100: Source = Source::Cuda {
         hlse::kernel_file!("overlap_launch.cuh", "overlap_launch.cuh"),
     ],
     module: "hc_spread_overlap_build",
+};
+
+/// Native Blackwell `sm_100a` single-launch 2SM persistent symmetric MegaMoE for `DEP`
+/// (`Axis::Experts`).
+pub(super) const MEGA_MOE_SM100: Source = Source::Cuda {
+    files: &[
+        hlse::kernel_file!("mega_moe_sm100_build.py", "mega_moe_sm100_build.py"),
+        hlse::kernel_file!("mega_moe_sm100.cu", "mega_moe_sm100.cu"),
+        hlse::kernel_file!("device_state.cuh", "device_state.cuh"),
+    ],
+    module: "mega_moe_sm100_build",
 };
 
 /// Zero-barrier 3-ring NVSwitch Multimem Lamport collectives (`AllReduce + hc_post + hc_reduce +
