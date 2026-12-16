@@ -135,6 +135,24 @@ KERNELS = {
             "eps": "fp32",
         },
     ),
+    "dsv41_dspark_write_context_packed_sm100": (
+        2,
+        {
+            "kv_all_ptr": "*bf16",
+            "kv_norm0_ptr": "*bf16",
+            "kv_norm1_ptr": "*bf16",
+            "kv_norm2_ptr": "*bf16",
+            "positions_ptr": "*i32",
+            "freq_ptr": "*fp32",
+            "slots_ptr": "*i64",
+            "plane_ptr": "*bf16",
+            "width": "i64",
+            "page": "i64",
+            "page_stride": "i64",
+            "stage_stride": "i64",
+            "eps": "fp32",
+        },
+    ),
     "dsv41_dspark_prepare_entries_sm100": (
         2,
         {

@@ -5,6 +5,7 @@ use hlse::compute::{self, Arg, Constant, File, Grid, Source, Started, Value};
 use hlse::kernel::{Kernel, call};
 use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, register};
+use layers::ops::TensorExt;
 
 use super::kv::page_stride;
 use super::{ATTEND_SM100, Param, capability_at_least, device_sms, launch, warps};
@@ -50,6 +51,28 @@ const DSPARK_CUDA: Source = Source::Cuda {
         hlse::kernel_file!("dspark_cuda_build.py", "dspark_cuda_build.py"),
     ],
     module: "dspark_cuda_build",
+};
+
+/// Blackwell `sm_100a` `tcgen05` 2D-TMA multi-depth BF16-base DSpark Markov chain (`Source::Cuda`).
+const DSPARK_MARKOV_BF16_SM100: Source = Source::Cuda {
+    files: &[
+        hlse::kernel_file!("dspark_markov_bf16_sm100.cu", "dspark_markov_bf16_sm100.cu"),
+        hlse::kernel_file!("dspark_markov_bf16_build.py", "dspark_markov_bf16_build.py"),
+    ],
+    module: "dspark_markov_bf16_build",
+};
+
+/// Request-grouped Blackwell `sm_100a` `tcgen05` DSpark block attention (`8 heads x D drafts` per
+/// CTA, sharing KV loads and MXFP8 dequant across all `D` draft tokens of a request).
+const DSPARK_ATTEND_SM100: Source = Source::Cuda {
+    files: &[
+        hlse::kernel_file!("dspark_attend_sm100.cu", "dspark_attend_sm100.cu"),
+        hlse::kernel_file!(
+            "dspark_attend_sm100_build.py",
+            "dspark_attend_sm100_build.py"
+        ),
+    ],
+    module: "dspark_attend_sm100_build",
 };
 
 /// Physical split-N factor for local vocab argmax: fills idle SMs when `rows <= sms / 4` while
@@ -379,6 +402,43 @@ impl Kernel<DsparkAttentionQuant> for DsparkAttentionQuantKernel {
         let page = a.draft_plane.shape()[1];
         let pitch = a.tables.width();
         let page_stride = page_stride(a.draft_plane)?;
+        if (2..=5).contains(&a.drafts)
+            && heads.is_multiple_of(8)
+            && dim == 512
+            && tokens == requests * a.drafts
+        {
+            let module =
+                compute::module(DSPARK_ATTEND_SM100, &[("DRAFTS", Value::from(a.drafts))])?;
+            let mut args = vec![
+                Arg::Read(a.query),
+                Arg::Read(a.block_k_codes),
+                Arg::Read(a.block_k_scales),
+                Arg::Read(a.draft_plane),
+                Arg::Read(a.tables),
+                Arg::Read(a.anchor_pos),
+                Arg::Read(a.block_pos),
+                Arg::Read(a.sink),
+                Arg::Read(a.freq),
+                Arg::Write(a.codes),
+                Arg::Write(a.scales),
+                Arg::from(requests),
+                Arg::from(heads),
+                Arg::from(width),
+                Arg::from(pitch),
+                Arg::from(page_stride),
+                Arg::from(a.stage_off),
+                Arg::from(page),
+                Arg::from(a.window),
+                Arg::from(a.scale),
+            ];
+            return compute::launch(
+                &module,
+                Grid {
+                    blocks: [requests, heads / 8, 1],
+                },
+                &mut args,
+            );
+        }
         let module = compute::module(
             ATTEND_SM100,
             &[
@@ -832,6 +892,169 @@ impl Kernel<DsparkWriteContextAll> for DsparkWriteContextAllKernel {
 }
 
 operator! {
+    /// Fused 3-stage `DsparkWriteContext` reading a single packed `[tokens, 3 * 512]` BF16
+    /// projection produced by stacked `wkv_all`.
+    DsparkWriteContextPacked, DsparkWriteContextPackedArgs = "dspark_write_context_packed" {
+        kv_all: read,
+        kv_norm0: read,
+        kv_norm1: read,
+        kv_norm2: read,
+        positions: read,
+        freq: read,
+        slots: read,
+        plane: write,
+        stage_stride: integer,
+        eps: float,
+    }
+}
+
+struct DsparkWriteContextPackedKernel;
+
+impl Kernel<DsparkWriteContextPacked> for DsparkWriteContextPackedKernel {
+    fn launch(&self, a: DsparkWriteContextPackedArgs<'_>) -> Result<()> {
+        let tokens = a.kv_all.len();
+        if tokens == 0 {
+            return Ok(());
+        }
+        let width = a.plane.width();
+        let page = a.plane.shape()[1];
+        let page_stride = page_stride(a.plane)?;
+        let total_dim = a.kv_all.width();
+        let rope = 2 * a.freq.len();
+        if capability_at_least(10, 0)?
+            && total_dim == 1536
+            && rope == 64
+            && a.kv_all.dtype() == DType::Bf16
+            && a.kv_norm0.dtype() == DType::Bf16
+            && a.kv_norm1.dtype() == DType::Bf16
+            && a.kv_norm2.dtype() == DType::Bf16
+            && a.positions.dtype() == DType::I32
+            && a.freq.dtype() == DType::F32
+            && a.slots.dtype() == DType::I64
+            && a.plane.dtype() == DType::Bf16
+        {
+            let module = compute::module(
+                DSPARK_CUDA,
+                &[(
+                    "KERNEL",
+                    Value::Text("dsv41_dspark_write_context_packed_sm100"),
+                )],
+            )?;
+            let mut args = vec![
+                Arg::Read(a.kv_all),
+                Arg::Read(a.kv_norm0),
+                Arg::Read(a.kv_norm1),
+                Arg::Read(a.kv_norm2),
+                Arg::Read(a.positions),
+                Arg::Read(a.freq),
+                Arg::Read(a.slots),
+                Arg::Write(a.plane),
+                Arg::from(width),
+                Arg::from(page),
+                Arg::from(page_stride),
+                Arg::from(a.stage_stride),
+                Arg::from(a.eps),
+            ];
+            return compute::launch(
+                &module,
+                Grid {
+                    blocks: [tokens, 3, 1],
+                },
+                &mut args,
+            );
+        }
+        let stage_dim = total_dim / 3;
+        for (stage, kv_norm) in [a.kv_norm0, a.kv_norm1, a.kv_norm2].into_iter().enumerate() {
+            let kv = a
+                .kv_all
+                .narrow(1, stage * stage_dim, stage_dim)?
+                .contiguous()?;
+            call::<DsparkWriteContext>(DsparkWriteContextArgs {
+                kv: &kv,
+                kv_norm,
+                positions: a.positions,
+                freq: a.freq,
+                slots: a.slots,
+                plane: a.plane,
+                stage_off: stage * a.stage_stride,
+                eps: a.eps,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+operator! {
+    /// Blackwell `sm_100a` multi-depth BF16-base greedy Markov chain writing `Proposal::{tokens,
+    /// parents}` directly for single-shard (`tp = 1`) deployments with L2-hot `markov_weight`.
+    DsparkMarkovChainBf16, DsparkMarkovChainBf16Args = "dspark_markov_chain_bf16" {
+        embed: read,
+        anchors: read,
+        head: read,
+        base: read,
+        tokens_out: write,
+        parents_out: write,
+        columns: integer,
+        first: integer,
+        drafts: integer,
+    }
+}
+
+struct DsparkMarkovChainBf16Kernel;
+
+impl Kernel<DsparkMarkovChainBf16> for DsparkMarkovChainBf16Kernel {
+    fn launch(&self, a: DsparkMarkovChainBf16Args<'_>) -> Result<()> {
+        let rows = a.anchors.len();
+        if rows == 0 || a.drafts == 0 {
+            return Ok(());
+        }
+        let stride = a.base.width();
+        let vocab = a.embed.len();
+        if a.columns == 0
+            || a.columns > stride
+            || a.columns > a.head.len()
+            || a.head.width() != 256
+            || a.embed.width() != 256
+            || a.base.dtype() != DType::Bf16
+            || a.embed.dtype() != DType::Bf16
+            || a.head.dtype() != DType::Bf16
+            || a.anchors.dtype() != DType::U32
+            || a.tokens_out.dtype() != DType::U32
+            || a.parents_out.dtype() != DType::I32
+        {
+            return Err(Error::new(
+                "dspark_markov_chain_bf16: incompatible operand shapes or dtypes",
+            ));
+        }
+        let tiles = a.columns.div_ceil(128);
+        let parts = tiles.min(device_sms()?.saturating_mul(2)).max(1);
+        let partial_rows = rows.min(64);
+        let mut partial = Tensor::temporary(&[partial_rows, parts, 2], DType::I32);
+        let module = compute::module(DSPARK_MARKOV_BF16_SM100, &[])?;
+        compute::launch(
+            &module,
+            Grid::linear(1),
+            &mut [
+                Arg::Read(a.embed),
+                Arg::Read(a.anchors),
+                Arg::Read(a.head),
+                Arg::Read(a.base),
+                Arg::Write(&mut partial),
+                Arg::Write(a.tokens_out),
+                Arg::Write(a.parents_out),
+                Arg::from(rows),
+                Arg::from(stride),
+                Arg::from(a.columns),
+                Arg::from(a.first),
+                Arg::from(a.drafts),
+                Arg::from(vocab),
+                Arg::from(parts),
+            ],
+        )
+    }
+}
+
+operator! {
     /// Prepares DSpark `next_ids`, `last_idx`, and resolved `draft_slots` (from `draft_tables`).
     DsparkPrepareEntries, DsparkPrepareEntriesArgs = "dspark_prepare_entries" {
         ids: read,
@@ -1082,6 +1305,8 @@ pub(super) fn register() {
     register::kernel::<StreamMeanCat>("", StreamMeanCatKernel);
     register::kernel::<DsparkWriteContext>("", DsparkWriteContextKernel);
     register::kernel::<DsparkWriteContextAll>("", DsparkWriteContextAllKernel);
+    register::kernel::<DsparkWriteContextPacked>("", DsparkWriteContextPackedKernel);
+    register::kernel::<DsparkMarkovChainBf16>("", DsparkMarkovChainBf16Kernel);
     register::kernel::<DsparkBuildBlock>("", DsparkBuildBlockKernel);
     register::kernel::<DsparkPrepareEntries>("", DsparkPrepareEntriesKernel);
     register::kernel::<DsparkPackProposal>("", DsparkPackProposalKernel);

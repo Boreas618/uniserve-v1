@@ -26,7 +26,9 @@ use hlse::model::Proposal;
 use hlse::progress::{Acceptance, Drafting, Rule};
 use layers::nn::dspark::Markov;
 use layers::nn::{Embedding, RmsNorm};
-use layers::ops::{DraftBlock as DraftBlockOp, DraftBlockArgs, KvWrite, KvWriteArgs};
+use layers::ops::{
+    DraftBlock as DraftBlockOp, DraftBlockArgs, KvWrite, KvWriteArgs, Mxfp8Gemm, Mxfp8GemmArgs,
+};
 use layers::prelude::*;
 use layers::step::greedy;
 
@@ -35,12 +37,13 @@ use crate::config::{AttentionConfig, Config, MAX_DSPARK_BLOCK_SIZE};
 use crate::hyper::{Connection, HcMixes, NormQuant, Partial, Streams, lamport_reduce_argmax};
 use crate::kernels::{
     DsparkAttend, DsparkAttendArgs, DsparkAttentionQuant, DsparkAttentionQuantArgs,
-    DsparkBuildBlock, DsparkBuildBlockArgs, DsparkPrepareEntries, DsparkPrepareEntriesArgs,
-    DsparkWriteContext, DsparkWriteContextAll, DsparkWriteContextAllArgs, DsparkWriteContextArgs,
-    RopeHeads, RopeHeadsArgs, RopeHeadsInvQuant, RopeHeadsInvQuantArgs, SplitQKvNorm,
-    SplitQKvNormArgs, StreamMeanCat, StreamMeanCatArgs, StreamMeanQuantArgs, capability_at_least,
-    launch_stream_mean_quant, pack_dspark_proposal, start_stream_mean_quant,
-    supports_tcgen05_sm10x,
+    DsparkBuildBlock, DsparkBuildBlockArgs, DsparkMarkovChainBf16, DsparkMarkovChainBf16Args,
+    DsparkPrepareEntries, DsparkPrepareEntriesArgs, DsparkWriteContext, DsparkWriteContextAll,
+    DsparkWriteContextAllArgs, DsparkWriteContextArgs, DsparkWriteContextPacked,
+    DsparkWriteContextPackedArgs, Quantize, QuantizeArgs, RopeHeads, RopeHeadsArgs,
+    RopeHeadsInvQuant, RopeHeadsInvQuantArgs, SplitQKvNorm, SplitQKvNormArgs, StreamMeanCat,
+    StreamMeanCatArgs, StreamMeanQuantArgs, capability_at_least, launch_stream_mean_quant,
+    pack_dspark_proposal, start_stream_mean_quant, supports_tcgen05_sm10x,
 };
 use crate::linear::{BlockScaled, Head, quantize_swizzled};
 use crate::moe::Experts;
@@ -115,13 +118,38 @@ impl DraftAttention {
                 (scales.at("wkv").at("scale"), whole),
             ],
         )?;
+        let wq_kv_arranged = Weights::concat(
+            &[(q_lora_rank + dim) / 32, hidden / 32],
+            &[
+                (
+                    scales
+                        .at("wq_a")
+                        .at("scale")
+                        .layout(Mxfp8Gemm::WEIGHT_SCALES),
+                    whole,
+                ),
+                (
+                    scales
+                        .at("wkv")
+                        .at("scale")
+                        .layout(Mxfp8Gemm::WEIGHT_SCALES),
+                    whole,
+                ),
+            ],
+        )?;
+        let wq_kv_product_scale =
+            wq_kv_arranged.reshape(&[wq_kv_arranged.shape().iter().product()])?;
         // Slice `wkv` zero-copy from the tail of `wq_kv` instead of loading `wkv.{weight,scale}`
         // a second time: dim 0 is contiguous and 1024B/256B aligned (`q_lora_rank = 1280`).
         let wkv_weight = wq_kv_weight.narrow(0, q_lora_rank, dim)?;
         let wkv_scale = wq_kv_scale.narrow(0, q_lora_rank / 32, dim / 32)?;
 
         Ok(Self {
-            wq_kv: BlockScaled::from_parts(wq_kv_weight, Some(wq_kv_scale))?,
+            wq_kv: BlockScaled::from_parts_arranged(
+                wq_kv_weight,
+                Some(wq_kv_scale),
+                Some(wq_kv_product_scale),
+            )?,
             wkv: BlockScaled::from_parts(wkv_weight, Some(wkv_scale))?,
             q_norm: weights
                 .at("q_norm")
@@ -320,13 +348,16 @@ struct DraftBlock {
 enum DraftTail<'a> {
     NextNormQuant(&'a RmsNorm),
     FinalNorm(&'a RmsNorm),
+    FinalNormQuant(&'a RmsNorm),
 }
 
 /// What a draft block hands the next: the streams, their spread and the next block's normalized
-/// input (boxed, as `BlockOut`), or the final normalized rows.
+/// input (boxed, as `BlockOut`), the final normalized BF16 rows, or the final fused MXFP8
+/// normalized codes and scales directly for the MXFP8 draft `lm_head`.
 enum DraftOut {
     Streams(Box<(Tensor, HcMixes, NormQuant)>),
     Normalized(Tensor),
+    NormalizedQuant(Tensor, Tensor),
 }
 
 impl DraftBlock {
@@ -459,6 +490,29 @@ impl DraftBlock {
                     self.ffn.reduces(),
                 )?;
                 Ok(DraftOut::Normalized(normalized))
+            }
+            DraftTail::FinalNormQuant(final_norm) => {
+                let swizzle_out = sm100 && h.len() > 16 && h.width().is_multiple_of(32);
+                let (_h_next, _x, nc, ns) = if self.ffn.reduces() {
+                    streams.all_reduce_write_and_read_norm_quant(
+                        f,
+                        &h,
+                        &ffn_spread,
+                        final_norm,
+                        sm100,
+                        swizzle_out,
+                    )?
+                } else {
+                    streams.write_and_read_norm_quant_opts(
+                        &f.into_rows()?,
+                        &h,
+                        &ffn_spread,
+                        final_norm,
+                        sm100,
+                        swizzle_out,
+                    )?
+                };
+                Ok(DraftOut::NormalizedQuant(nc, ns))
             }
         }
     }
@@ -624,15 +678,35 @@ impl<'a> Captures<'a> {
     }
 }
 
+/// Draft-only pre-quantized MXFP8 copy of the target `lm_head` weight shard (`1×32` UE8M0
+/// per-row scales pre-swizzled in NVIDIA `128×4` `VEC32_UE8M0` layout for `Mxfp8Gemm`).
+/// Target verification always uses the exact BF16 `target_head` untouched, keeping speculative
+/// decoding 100% lossless while halving draft `lm_head` weight bandwidth and logit traffic.
+struct DraftHead {
+    /// `[shard_vocab, hidden]` E4M3.
+    codes: Tensor,
+    /// `[ceil128(shard_vocab) * ceil4(hidden / 32)]` E8M0 (1D `Mxfp8Gemm::WEIGHT_SCALES`).
+    scales: Tensor,
+}
+
 /// Complete 3-layer DSpark speculative drafter loaded from `mtp.{0,1,2}`.
 pub struct Dspark {
     main_proj: BlockScaled,
     main_norm: RmsNorm,
+    /// Stacked `[3 * head_dim, hidden]` FP8 `wkv` across the 3 drafter stages (with load-arranged
+    /// `Mxfp8Gemm::WEIGHT_SCALES`), collapsing 3 context KV GEMMs into 1.
+    wkv_all: Option<BlockScaled>,
     blocks: Vec<DraftBlock>,
     norm: RmsNorm,
+    /// Optional draft-only MXFP8 copy of `head.weight` on Blackwell `sm_100+`.
+    draft_head: Option<DraftHead>,
     /// The Markov head (`mtp.2.markov_head`): its `[vocab_size, dspark_markov_rank]` embedding
     /// whole, its head this TP rank's vocabulary shard; an FP32 chain.
     markov: Markov,
+    /// Retained references to `markov_head.{embed, head}` (zero extra VRAM; deduplicated by
+    /// `RetainedWeights`) for the fused Blackwell BF16-base multi-depth Markov chain.
+    markov_embed: Tensor,
+    markov_head_weight: Tensor,
     /// The target layers whose attention inputs `combine_hidden` reads, by capture slot.
     pub target_layers: TargetLayers,
     noise_token_id: usize,
@@ -724,6 +798,82 @@ impl Dspark {
             .collect::<Result<Vec<_>>>()?;
 
         let hidden = config.hidden_size;
+        let dim = config.attention.head_dim;
+        let wkv_all = if n_layers == 3 && blocks.iter().all(|b| b.attn.wkv.is_fp8()) {
+            let whole: AxisRuns<'_> = &[];
+            let w0 = mtp.at(0).at("attn").with_dtype(DType::Fp8).at("wkv");
+            let w1 = mtp.at(1).at("attn").with_dtype(DType::Fp8).at("wkv");
+            let w2 = mtp.at(2).at("attn").with_dtype(DType::Fp8).at("wkv");
+            let s0 = mtp.at(0).at("attn").with_dtype(DType::E8m0).at("wkv");
+            let s1 = mtp.at(1).at("attn").with_dtype(DType::E8m0).at("wkv");
+            let s2 = mtp.at(2).at("attn").with_dtype(DType::E8m0).at("wkv");
+            let weight = Weights::concat(
+                &[3 * dim, hidden],
+                &[
+                    (w0.at("weight"), whole),
+                    (w1.at("weight"), whole),
+                    (w2.at("weight"), whole),
+                ],
+            )?;
+            let scale = Weights::concat(
+                &[(3 * dim) / 32, hidden / 32],
+                &[
+                    (s0.at("scale"), whole),
+                    (s1.at("scale"), whole),
+                    (s2.at("scale"), whole),
+                ],
+            )?;
+            let arranged = Weights::concat(
+                &[(3 * dim) / 32, hidden / 32],
+                &[
+                    (s0.at("scale").layout(Mxfp8Gemm::WEIGHT_SCALES), whole),
+                    (s1.at("scale").layout(Mxfp8Gemm::WEIGHT_SCALES), whole),
+                    (s2.at("scale").layout(Mxfp8Gemm::WEIGHT_SCALES), whole),
+                ],
+            )?;
+            let product_scale = arranged.reshape(&[arranged.shape().iter().product()])?;
+            Some(BlockScaled::from_parts_arranged(
+                weight,
+                Some(scale),
+                Some(product_scale),
+            )?)
+        } else {
+            None
+        };
+
+        let split = mesh.tensor;
+        let tp_ranks = split.parts.max(1) as usize;
+        let tp_col = match tp_ranks {
+            1 => Parallel::None,
+            _ => Parallel::Column(split),
+        };
+        let draft_head = if capability_at_least(10, 0).unwrap_or(false)
+            && hidden.is_multiple_of(32)
+            && (tp_ranks == 1 || config.vocab_size.is_multiple_of(tp_ranks))
+            && let Ok(head_bf16) = weights
+                .at("head")
+                .at("weight")
+                .tensor(&[config.vocab_size, hidden], tp_col)
+            && head_bf16.dtype() == DType::Bf16
+            && head_bf16.len() > 16
+            && head_bf16.len().is_multiple_of(128)
+        {
+            let shard_vocab = head_bf16.len();
+            let mut codes = Tensor::new(&[shard_vocab, hidden], DType::Fp8);
+            let mut scales = Tensor::new(
+                &[shard_vocab.next_multiple_of(128) * (hidden / 32).next_multiple_of(4)],
+                DType::E8m0,
+            );
+            call::<Quantize>(QuantizeArgs {
+                x: &head_bf16,
+                codes: &mut codes,
+                scales: &mut scales,
+            })?;
+            Some(DraftHead { codes, scales })
+        } else {
+            None
+        };
+
         let markov_rank = dspark.dspark_markov_rank;
         let markov_head = mtp_last.at("markov_head");
         let markov = Markov::new(
@@ -731,6 +881,14 @@ impl Dspark {
             (config.vocab_size, markov_rank),
             mesh.tensor,
         )?;
+        let markov_embed = markov_head
+            .at("embed")
+            .at("weight")
+            .tensor(&[config.vocab_size, markov_rank], Parallel::None)?;
+        let markov_head_weight = markov_head
+            .at("head")
+            .at("weight")
+            .tensor(&[config.vocab_size, markov_rank], tp_col)?;
         let norm = RmsNorm::new(mtp_last.at("norm"), hidden, eps)?;
         let rates = Tensor::host(rates, &[rates.len()])?.to_device(norm.weight())?;
         let main_in_width = target_layers.len() * hidden;
@@ -743,9 +901,13 @@ impl Dspark {
                 Parallel::None,
             )?,
             main_norm: RmsNorm::new(mtp0.at("main_norm"), hidden, eps)?,
+            wkv_all,
             blocks,
             norm,
+            draft_head,
             markov,
+            markov_embed,
+            markov_head_weight,
             target_layers,
             noise_token_id: dspark.dspark_noise_token_id as usize,
             hidden_size: hidden,
@@ -970,10 +1132,26 @@ impl Dspark {
         drop(resolved_slots);
 
         // 2. Quantize `main_x` once (with 1D 128x4 pre-swizzled scales when `tokens > 16` on
-        //    sm_100+), project each stage's `wkv`, and write packed MXFP8 context keys into
-        //    `draft_plane` (single fused PDL CUDA launch when 3 stages, per-stage otherwise).
+        //    sm_100+), project context `wkv` (1 stacked GEMM when 3 FP8 stages), and write packed
+        //    MXFP8 context keys into `draft_plane` in a single fused PDL CUDA launch.
         let (main_codes, main_scales) = quantize_swizzled(main_x)?;
-        if let [b0, b1, b2] = self.blocks.as_slice() {
+        if let (Some(wkv_all), [b0, b1, b2]) = (&self.wkv_all, self.blocks.as_slice()) {
+            let kv_all = wkv_all.forward_quantized(&main_codes, &main_scales, 1, DType::Bf16)?;
+            drop((main_codes, main_scales));
+            call::<DsparkWriteContextPacked>(DsparkWriteContextPackedArgs {
+                kv_all: &kv_all,
+                kv_norm0: &b0.attn.kv_norm,
+                kv_norm1: &b1.attn.kv_norm,
+                kv_norm2: &b2.attn.kv_norm,
+                positions,
+                freq: rope.plain_freq(),
+                slots: &draft_slots,
+                plane: &mut draft_plane,
+                stage_stride: self.stage_stride,
+                eps: self.eps,
+            })?;
+            drop(kv_all);
+        } else if let [b0, b1, b2] = self.blocks.as_slice() {
             let kv0 = b0
                 .attn
                 .wkv
@@ -1045,7 +1223,11 @@ impl Dspark {
         drop(block_ids);
 
         // 4. Forward through the 3 DSpark blocks once, fusing adjacent post+reduce+norm+quant
-        //    and collapsing the final block directly into normalized hidden states.
+        //    and collapsing the final block directly into normalized (or MXFP8-quantized for the
+        //    greedy draft `lm_head`) hidden states.
+        let all_greedy = greedy(step.sampling);
+        let use_sampled = sampled && (self.keeps || !all_greedy);
+        let use_draft_head = !use_sampled && self.draft_head.is_some();
         let draft_step = DraftStep {
             block_pos: &block_pos,
             anchor_pos: &anchor_pos,
@@ -1057,9 +1239,11 @@ impl Dspark {
         let mut pre = None;
         let mut pre_input = None;
         let mut final_normalized = None;
+        let mut final_quantized = None;
         for (idx, block) in self.blocks.iter().enumerate() {
             let tail = match self.blocks.get(idx + 1) {
                 Some(next_block) => DraftTail::NextNormQuant(&next_block.attn_norm),
+                None if use_draft_head => DraftTail::FinalNormQuant(&self.norm),
                 None => DraftTail::FinalNorm(&self.norm),
             };
             let cur_h = h
@@ -1077,6 +1261,11 @@ impl Dspark {
                     pre_input = None;
                     final_normalized = Some(normed);
                 }
+                DraftOut::NormalizedQuant(codes, scales) => {
+                    pre = None;
+                    pre_input = None;
+                    final_quantized = Some((codes, scales));
+                }
             }
         }
         drop(pre_input);
@@ -1088,9 +1277,85 @@ impl Dspark {
             draft_slots,
         ));
 
-        // 5. Project local vocab shards for all `rows * D` block tokens and run the 3-step
+        // 5. Project local vocab shards for all `rows * D` block tokens and run the D-step
         //    Markov chain (greedy argmax by default, or lossless stochastic sampling when
-        //    `Drafting::Sampled`, retaining `[rows, 3, vocab]` FP32 distributions when `keeps`).
+        //    `Drafting::Sampled`, retaining `[rows, D, vocab]` FP32 distributions when `keeps`).
+        // The Markov head corrects the columns of the target head's shard: both split the
+        // vocabulary over the tensor axis, `⌈vocab / ranks⌉` tokens a rank.
+        let ranks = target_head.ranks();
+        let first = target_head.rank() * vocab.div_ceil(ranks);
+        if self.markov.shard().start != first {
+            return Err(Error::new(format!(
+                "the Markov head's shard {:?} is not the target head's, from token {first}",
+                self.markov.shard()
+            )));
+        }
+
+        // Fast greedy path on Blackwell: draft-only MXFP8 `lm_head` -> BF16 base logits + single-
+        // call multi-depth L2-hot BF16 Markov chain writing `Proposal::{tokens, parents}` directly
+        // when `tp = 1` (`ranks == 1`). Target verification stays exact BF16 (100% lossless).
+        if let (Some(draft_head), Some((norm_codes, norm_scales))) =
+            (&self.draft_head, final_quantized)
+        {
+            let shard_vocab = draft_head.codes.len();
+            let can_bf16_chain = ranks == 1
+                && supports_tcgen05_sm10x()?
+                && self.markov_embed.width() == 256
+                && self.markov_head_weight.width() == 256
+                && self.markov_embed.dtype() == DType::Bf16
+                && self.markov_head_weight.dtype() == DType::Bf16;
+            if can_bf16_chain {
+                let mut local_base =
+                    Tensor::temporary(&[rows * num_drafts, shard_vocab], DType::Bf16);
+                call::<Mxfp8Gemm>(Mxfp8GemmArgs {
+                    codes: &norm_codes,
+                    a_scale: &norm_scales,
+                    weight: &draft_head.codes,
+                    w_scale: &draft_head.scales,
+                    groups: 1,
+                    out: &mut local_base,
+                })?;
+                drop((norm_codes, norm_scales));
+
+                let mut prop_tokens = Tensor::temporary(&[rows, num_drafts], DType::U32);
+                let mut prop_parents = Tensor::temporary(&[rows, num_drafts], DType::I32);
+                call::<DsparkMarkovChainBf16>(DsparkMarkovChainBf16Args {
+                    embed: &self.markov_embed,
+                    anchors: &anchor_ids,
+                    head: &self.markov_head_weight,
+                    base: &local_base,
+                    tokens_out: &mut prop_tokens,
+                    parents_out: &mut prop_parents,
+                    columns: self.markov.shard().len(),
+                    first,
+                    drafts: num_drafts,
+                })?;
+                drop((local_base, anchor_ids));
+                return Ok(Proposal::new(prop_tokens, prop_parents));
+            }
+
+            let mut local_base = Tensor::temporary(&[rows * num_drafts, shard_vocab], DType::F32);
+            call::<Mxfp8Gemm>(Mxfp8GemmArgs {
+                codes: &norm_codes,
+                a_scale: &norm_scales,
+                weight: &draft_head.codes,
+                w_scale: &draft_head.scales,
+                groups: 1,
+                out: &mut local_base,
+            })?;
+            drop((norm_codes, norm_scales));
+            let drafts =
+                self.markov
+                    .greedy(&local_base, &anchor_ids, num_drafts, |local_best| {
+                        lamport_reduce_argmax(local_best, ranks, vocab)
+                    })?;
+            drop((local_base, anchor_ids));
+            let mut prop_tokens = Tensor::temporary(&[rows, num_drafts], DType::U32);
+            let mut prop_parents = Tensor::temporary(&[rows, num_drafts], DType::I32);
+            pack_dspark_proposal(&drafts, &mut prop_tokens, &mut prop_parents, vocab_cap)?;
+            return Ok(Proposal::new(prop_tokens, prop_parents));
+        }
+
         let normalized = match final_normalized {
             Some(normed) => normed,
             None => {
@@ -1103,23 +1368,11 @@ impl Dspark {
         let local_base = target_head.local_project(&normalized)?;
         drop(normalized);
 
-        // The Markov head corrects the columns of the target head's shard: both split the
-        // vocabulary over the tensor axis, `⌈vocab / ranks⌉` tokens a rank.
-        let ranks = target_head.ranks();
-        let first = target_head.rank() * vocab.div_ceil(ranks);
-        if self.markov.shard().start != first {
-            return Err(Error::new(format!(
-                "the Markov head's shard {:?} is not the target head's, from token {first}",
-                self.markov.shard()
-            )));
-        }
-
         let mut distributions = match self.keeps {
             true => Some(Tensor::temporary(&[rows, num_drafts, vocab], DType::F32)),
             false => None,
         };
-        let all_greedy = greedy(step.sampling);
-        let drafts = if sampled && (self.keeps || !all_greedy) {
+        let drafts = if use_sampled {
             let mut temperatures = Tensor::temporary(&[rows], DType::F32);
             let mut uniforms = Tensor::temporary(&[num_drafts, rows], DType::F32);
             let mut unused_anchors = Tensor::temporary(&[rows], DType::U32);

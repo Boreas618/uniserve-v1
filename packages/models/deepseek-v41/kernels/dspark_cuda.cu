@@ -836,6 +836,123 @@ extern "C" __global__ void __launch_bounds__(64) dsv41_dspark_write_context_all_
   DSV41_PDL_RELEASE();
 }
 
+// Grid: (tokens, 3, 1), Block: (64, 1, 1).
+// Fused 3-stage `DsparkWriteContext` reading a single packed `[tokens, 3 * 512]` BF16 projection
+// produced by stacked `wkv_all` (`1` GEMM instead of `3`), writing all 3 stages' MXFP8 context
+// keys into `plane_ptr`.
+extern "C" __global__ void __launch_bounds__(64) dsv41_dspark_write_context_packed_sm100(
+    const __nv_bfloat16* __restrict__ kv_all_ptr,
+    const __nv_bfloat16* __restrict__ kv_norm0_ptr,
+    const __nv_bfloat16* __restrict__ kv_norm1_ptr,
+    const __nv_bfloat16* __restrict__ kv_norm2_ptr,
+    const int32_t* __restrict__ positions_ptr,
+    const float* __restrict__ freq_ptr,
+    const int64_t* __restrict__ slots_ptr,
+    __nv_bfloat16* __restrict__ plane_ptr,
+    int64_t width,
+    int64_t page,
+    int64_t page_stride,
+    int64_t stage_stride,
+    float eps) {
+  HLSE_PDL_CONSTANT(kv_norm0_ptr);
+  HLSE_PDL_CONSTANT(kv_norm1_ptr);
+  HLSE_PDL_CONSTANT(kv_norm2_ptr);
+  HLSE_PDL_CONSTANT(freq_ptr);
+  const int64_t tok = blockIdx.x;
+  const int64_t stage = blockIdx.y;
+  const int tid = threadIdx.x;  // 0..63
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int c8 = tid * 8;
+
+  const __nv_bfloat16* kv_norm_ptr =
+      (stage == 0) ? kv_norm0_ptr : ((stage == 1) ? kv_norm1_ptr : kv_norm2_ptr);
+
+  __shared__ float s_sq[2];
+  __shared__ float s_cos[32];
+  __shared__ float s_sin[32];
+
+  const uint4 rg_pre = dsv41_ld_nc_u4(kv_norm_ptr + c8);
+  const float freq_pre = (tid < 32) ? __ldg(freq_ptr + tid) : 0.0f;
+
+  DSV41_PDL_WAIT();
+
+  const int64_t slot = dsv41_ld_i64(slots_ptr + tok);
+  if (slot >= 0) {
+    const uint4 rx = dsv41_ld_u4(kv_all_ptr + tok * 1536 + stage * 512 + c8);
+    if (tid < 32) {
+      const float pos = static_cast<float>(dsv41_ld_i32(positions_ptr + tok));
+      float s, c;
+      dsv41_sincosf(pos * freq_pre, &s, &c);
+      s_cos[tid] = c;
+      s_sin[tid] = s;
+    }
+    const __nv_bfloat162* bx = reinterpret_cast<const __nv_bfloat162*>(&rx);
+    float v[8];
+    float sq = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 f = __bfloat1622float2(bx[j]);
+      v[2 * j] = f.x;
+      v[2 * j + 1] = f.y;
+      sq = fmaf(f.x, f.x, fmaf(f.y, f.y, sq));
+    }
+#pragma unroll
+    for (int d = 16; d >= 1; d >>= 1) {
+      sq += __shfl_xor_sync(0xFFFFFFFFu, sq, d);
+    }
+    if (lane == 0) s_sq[warp] = sq;
+    __syncthreads();
+    const float rms = rsqrtf((s_sq[0] + s_sq[1]) * (1.0f / 512.0f) + eps);
+
+    const __nv_bfloat162* bg = reinterpret_cast<const __nv_bfloat162*>(&rg_pre);
+    float y[8];
+    float amax = 1e-4f;
+    if (tid >= 56) {
+      const int pair_base = (tid - 56) * 4;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float2 fg = __bfloat1622float2(bg[j]);
+        const float x0 = __bfloat162float(__float2bfloat16(v[2 * j] * rms * fg.x));
+        const float x1 = __bfloat162float(__float2bfloat16(v[2 * j + 1] * rms * fg.y));
+        const float c = s_cos[pair_base + j];
+        const float s = s_sin[pair_base + j];
+        const float r0 = __bfloat162float(__float2bfloat16(x0 * c - x1 * s));
+        const float r1 = __bfloat162float(__float2bfloat16(x0 * s + x1 * c));
+        y[2 * j] = r0;
+        y[2 * j + 1] = r1;
+        amax = fmaxf(amax, fmaxf(fabsf(r0), fabsf(r1)));
+      }
+    } else {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float2 fg = __bfloat1622float2(bg[j]);
+        const float y0 = __bfloat162float(__float2bfloat16(v[2 * j] * rms * fg.x));
+        const float y1 = __bfloat162float(__float2bfloat16(v[2 * j + 1] * rms * fg.y));
+        y[2 * j] = y0;
+        y[2 * j + 1] = y1;
+        amax = fmaxf(amax, fmaxf(fabsf(y0), fabsf(y1)));
+      }
+    }
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2, 4));
+    const uint8_t ec = dsv41_e8m0_pow2_ceil(amax * (1.0f / 448.0f));
+    const float inv = __uint_as_float(static_cast<uint32_t>(254u - ec) << 23);
+    uint16_t pk[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      pk[j] = dsv41_pack_e4m3x2(y[2 * j] * inv, y[2 * j + 1] * inv);
+    }
+    const int64_t row = (slot / page) * page_stride + (slot % page) * width;
+    uint8_t* dst = reinterpret_cast<uint8_t*>(plane_ptr + row + stage * stage_stride);
+    *reinterpret_cast<uint2*>(dst + c8) = *reinterpret_cast<const uint2*>(pk);
+    if ((tid & 3) == 0) {
+      dst[512 + (tid >> 2)] = ec;
+    }
+  }
+  DSV41_PDL_RELEASE();
+}
+
 // Grid: (rows, 1, 1), Block: (64, 1, 1).
 // PDL CUDA replacement for Triton `dspark_prepare_entries` (rev 271): computes `next_ids`,
 // `last_idx`, and resolves `draft_slots` directly from `draft_tables`, `positions`, `max_pages`,
