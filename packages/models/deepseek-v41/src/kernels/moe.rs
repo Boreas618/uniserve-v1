@@ -1306,12 +1306,14 @@ pub fn launch_unpack_routes(
 }
 
 /// Packs `dispatched.{ids, weights}` respecting `live [1]` U32 into `routes [received, 2*top]`
-/// I32 (writing `-1` expert ids for padding rows `>= live` so `Align` skips them).
+/// I32 (writing `-1` expert ids for padding rows `>= live` so `Align` skips them), and optionally
+/// zeroes `work_ctr[32]` for dynamic `ExpertUp` work stealing.
 pub fn launch_pack_dispatched_routes(
     ids: &Tensor,
     weights: &Tensor,
     live: Option<&Tensor>,
     routes: &mut Tensor,
+    work_ctr: Option<&mut Tensor>,
 ) -> Result<()> {
     let tokens = ids.len();
     let top = ids.width();
@@ -1332,7 +1334,10 @@ pub fn launch_pack_dispatched_routes(
         Arg::from(0usize),
         Arg::from(0usize),
         Arg::from(0usize),
-        Arg::from(0usize),
+        match work_ctr {
+            Some(w) => Arg::Write(w),
+            None => Arg::from(0usize),
+        },
         Arg::from(tokens),
         Arg::from(0usize),
         Arg::from(top),

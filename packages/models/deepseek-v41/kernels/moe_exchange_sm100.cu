@@ -228,6 +228,7 @@ __global__ void __launch_bounds__(256) pack_dispatched_routes_sm100(
     const float* __restrict__ weights_ptr,
     const uint32_t* __restrict__ live_ptr,
     int32_t* __restrict__ routes_ptr,
+    uint32_t* __restrict__ work_ctr_ptr,
     int64_t tokens,
     int64_t top) {
   asm volatile("griddepcontrol.wait;" : : : "memory");
@@ -235,6 +236,11 @@ __global__ void __launch_bounds__(256) pack_dispatched_routes_sm100(
   weights_ptr = launder_after_wait(weights_ptr);
   if (live_ptr != nullptr) {
     live_ptr = launder_after_wait(live_ptr);
+  }
+
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+  if (idx == 0 && work_ctr_ptr != nullptr) {
+    work_ctr_ptr[32] = 0u;
   }
 
   int64_t effective = tokens;
@@ -245,7 +251,6 @@ __global__ void __launch_bounds__(256) pack_dispatched_routes_sm100(
     }
   }
   const int64_t total = tokens * top;
-  const int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
   if (idx < total) {
     const int64_t tok = idx / top;
     const int64_t k = idx - tok * top;
@@ -613,6 +618,7 @@ extern "C" int32_t hlse_launch(hlse_moe_exchange_call* call, void* raw_stream) {
         static_cast<const float*>(call->weights_ptr),
         static_cast<const uint32_t*>(call->live_ptr),
         static_cast<int32_t*>(call->routes_ptr),
+        static_cast<uint32_t*>(call->work_ctr_ptr),
         call->tokens,
         call->top);
   } else if (call->op == 2) {

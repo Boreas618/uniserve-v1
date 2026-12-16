@@ -1236,7 +1236,6 @@ impl Experts {
         let hidden = x.width();
         let (top, held) = (self.top, self.held.len());
         let experts = self.gate.len();
-        let intermediate = self.down.0.width() * 2;
         let shared_inter = self.shared_up_gate.features() / 2;
 
         let shared_fused = if matches!(top, 3 | 6)
@@ -1350,96 +1349,100 @@ impl Experts {
         )?;
         drop(routes);
 
-        // 2. Cross-rank token exchange over `Axis::Experts`.
-        let mut dispatched = collective::dispatch(Axis::Experts, x, &ids, &weights)?;
-        drop((ids, weights));
+        // 2-4. Cross-rank token exchange + local routed experts + partial combine.
+        //
+        // When activations are already block-scaled MXFP8 (`Fp8` codes + `E8m0` scales), dispatch
+        // the quantized pair directly (`collective::dispatch_quantized`): this halves NVLink
+        // dispatch bytes (`5,280 B/tok` vs `10,240 B/tok`) and skips post-dispatch quantization.
+        let mut routed_out = x.like();
+        if is_sm10x()?
+            && x_codes.dtype() == DType::Fp8
+            && x_scales.dtype() == DType::E8m0
+            && hidden.is_multiple_of(32)
+        {
+            let mut dispatched = collective::dispatch_quantized(
+                Axis::Experts,
+                x_codes,
+                x_scales,
+                &ids,
+                &weights,
+                x.dtype(),
+            )?;
+            drop((ids, weights));
 
-        // 3. Local routed experts on received rows (strictly respecting `dispatched.live`).
-        let received = dispatched.hidden.len();
-        if received > 0 {
-            let live_opt = dispatched.live.is_bound().then_some(&dispatched.live);
-            let mut d_routes = Tensor::temporary(&[received, 2 * top], DType::I32);
-            let mut work_ctr = Tensor::temporary(&[64], DType::U32);
-            let (d_codes, d_scales) = if is_sm10x()?
-                && dispatched.hidden.dtype() == DType::Bf16
-                && hidden.is_multiple_of(32)
-                && (hidden / 8) >= top
-            {
-                let mut codes = Tensor::temporary(&[received, hidden], DType::Fp8);
-                let mut scales = Tensor::temporary(&[received, hidden / 32], DType::E8m0);
-                launch_pack_quantize_dispatched(
-                    &dispatched.ids,
-                    &dispatched.weights,
-                    live_opt,
-                    &dispatched.hidden,
-                    &mut d_routes,
-                    &mut codes,
-                    &mut scales,
-                    &mut work_ctr,
-                )?;
-                (codes, scales)
-            } else {
+            let received = dispatched.codes.len();
+            if received > 0 {
+                let live_opt = dispatched.live.is_bound().then_some(&dispatched.live);
+                let mut d_routes = Tensor::temporary(&[received, 2 * top], DType::I32);
+                let mut work_ctr = Tensor::temporary(&[64], DType::U32);
                 launch_pack_dispatched_routes(
                     &dispatched.ids,
                     &dispatched.weights,
                     live_opt,
                     &mut d_routes,
+                    Some(&mut work_ctr),
                 )?;
-                work_ctr = Tensor::temporary(&[1], DType::U32);
-                quantize(&dispatched.hidden)?
-            };
-            let expert_shards = (experts / held.max(1)).max(1);
-            let d_grouping = Grouping::for_sharded(received * top, held, expert_shards);
-            let mut d_aligned = Tensor::temporary(&[d_grouping.elements()], DType::I32);
-            call::<Align>(AlignArgs {
-                routes: &d_routes,
-                first: self.held.start,
-                held,
-                out: &mut d_aligned,
-            })?;
-            let mut h_codes = Tensor::temporary(&[d_grouping.capacity, intermediate], DType::Fp8);
-            let mut h_scales =
-                Tensor::temporary(&[d_grouping.capacity, intermediate / 32], DType::E8m0);
-            call::<ExpertUp>(ExpertUpArgs {
-                codes: &d_codes,
-                scales: &d_scales,
-                aligned: &d_aligned,
-                routes: &d_routes,
-                up_gate: &self.up_gate.0,
-                scale: &self.up_gate.1,
-                limit: self.limit,
-                h_codes: &mut h_codes,
-                h_scales: &mut h_scales,
-                work_ctr: &mut work_ctr,
-            })?;
-            drop((d_codes, d_scales, work_ctr));
+                self.run_exchanged_experts(
+                    &dispatched.codes,
+                    &dispatched.scales,
+                    &d_routes,
+                    &mut work_ctr,
+                    live_opt,
+                    &mut dispatched.sums,
+                )?;
+                drop((d_routes, work_ctr));
+            }
+            collective::combine_quantized(dispatched, &mut routed_out)?;
+        } else {
+            let mut dispatched = collective::dispatch(Axis::Experts, x, &ids, &weights)?;
+            drop((ids, weights));
 
-            let mut products = Tensor::temporary(&[received * top, hidden], DType::F32);
-            call::<ExpertDown>(ExpertDownArgs {
-                h_codes: &h_codes,
-                h_scales: &h_scales,
-                aligned: &d_aligned,
-                down: &self.down.0,
-                scale: &self.down.1,
-                out: &mut products,
-            })?;
-            drop((h_codes, h_scales, d_aligned));
-
-            launch_combine_masked(
-                &products,
-                &d_routes,
-                None,
-                live_opt,
-                self.held.start,
-                held,
-                &mut dispatched.sums,
-            )?;
-            drop((products, d_routes));
+            let received = dispatched.hidden.len();
+            if received > 0 {
+                let live_opt = dispatched.live.is_bound().then_some(&dispatched.live);
+                let mut d_routes = Tensor::temporary(&[received, 2 * top], DType::I32);
+                let mut work_ctr = Tensor::temporary(&[64], DType::U32);
+                let (d_codes, d_scales) = if is_sm10x()?
+                    && dispatched.hidden.dtype() == DType::Bf16
+                    && hidden.is_multiple_of(32)
+                    && (hidden / 8) >= top
+                {
+                    let mut codes = Tensor::temporary(&[received, hidden], DType::Fp8);
+                    let mut scales = Tensor::temporary(&[received, hidden / 32], DType::E8m0);
+                    launch_pack_quantize_dispatched(
+                        &dispatched.ids,
+                        &dispatched.weights,
+                        live_opt,
+                        &dispatched.hidden,
+                        &mut d_routes,
+                        &mut codes,
+                        &mut scales,
+                        &mut work_ctr,
+                    )?;
+                    (codes, scales)
+                } else {
+                    launch_pack_dispatched_routes(
+                        &dispatched.ids,
+                        &dispatched.weights,
+                        live_opt,
+                        &mut d_routes,
+                        None,
+                    )?;
+                    work_ctr = Tensor::temporary(&[1], DType::U32);
+                    quantize(&dispatched.hidden)?
+                };
+                self.run_exchanged_experts(
+                    &d_codes,
+                    &d_scales,
+                    &d_routes,
+                    &mut work_ctr,
+                    live_opt,
+                    &mut dispatched.sums,
+                )?;
+                drop((d_codes, d_scales, d_routes, work_ctr));
+            }
+            collective::combine(dispatched, &mut routed_out)?;
         }
-
-        // 4. Return local partial sums to each row's originating rank.
-        let mut routed_out = x.like();
-        collective::combine(dispatched, &mut routed_out)?;
 
         before_combine()?;
 
@@ -1471,6 +1474,71 @@ impl Experts {
         launch_add_bf16_f32(&routed_out, &shared_out, &mut out)?;
         drop((routed_out, shared_out));
         Ok(Partial::Rows(out))
+    }
+
+    /// Executes this rank's held routed experts over received MXFP8 `(d_codes, d_scales)` and
+    /// packed `d_routes`, accumulating masked local partial sums into `sums`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_exchanged_experts(
+        &self,
+        d_codes: &Tensor,
+        d_scales: &Tensor,
+        d_routes: &Tensor,
+        work_ctr: &mut Tensor,
+        live_opt: Option<&Tensor>,
+        sums: &mut Tensor,
+    ) -> Result<()> {
+        let (received, hidden) = (d_codes.len(), d_codes.width());
+        let (top, held) = (self.top, self.held.len());
+        let experts = self.gate.len();
+        let intermediate = self.down.0.width() * 2;
+        let expert_shards = (experts / held.max(1)).max(1);
+        let d_grouping = Grouping::for_sharded(received * top, held, expert_shards);
+        let mut d_aligned = Tensor::temporary(&[d_grouping.elements()], DType::I32);
+        call::<Align>(AlignArgs {
+            routes: d_routes,
+            first: self.held.start,
+            held,
+            out: &mut d_aligned,
+        })?;
+        let mut h_codes = Tensor::temporary(&[d_grouping.capacity, intermediate], DType::Fp8);
+        let mut h_scales =
+            Tensor::temporary(&[d_grouping.capacity, intermediate / 32], DType::E8m0);
+        call::<ExpertUp>(ExpertUpArgs {
+            codes: d_codes,
+            scales: d_scales,
+            aligned: &d_aligned,
+            routes: d_routes,
+            up_gate: &self.up_gate.0,
+            scale: &self.up_gate.1,
+            limit: self.limit,
+            h_codes: &mut h_codes,
+            h_scales: &mut h_scales,
+            work_ctr,
+        })?;
+
+        let mut products = Tensor::temporary(&[received * top, hidden], DType::F32);
+        call::<ExpertDown>(ExpertDownArgs {
+            h_codes: &h_codes,
+            h_scales: &h_scales,
+            aligned: &d_aligned,
+            down: &self.down.0,
+            scale: &self.down.1,
+            out: &mut products,
+        })?;
+        drop((h_codes, h_scales, d_aligned));
+
+        launch_combine_masked(
+            &products,
+            d_routes,
+            None,
+            live_opt,
+            self.held.start,
+            held,
+            sums,
+        )?;
+        drop(products);
+        Ok(())
     }
 
     /// The routed down projection ([`ExpertDownAccum`]) over `(h_codes, h_scales)` from
