@@ -177,12 +177,7 @@ pub struct Grouping {
 }
 
 impl Grouping {
-    pub fn new(routes: usize, held: usize) -> Self {
-        let tile = if routes <= held.saturating_mul(SMALL_TILE) {
-            SMALL_TILE
-        } else {
-            LARGE_TILE
-        };
+    pub fn with_tile(routes: usize, held: usize, tile: usize) -> Self {
         let active = routes.min(held);
         let tiles = match routes {
             0 => 0,
@@ -196,6 +191,39 @@ impl Grouping {
             tiles,
             tile,
         }
+    }
+
+    pub fn new(routes: usize, held: usize) -> Self {
+        let tile = if routes <= held.saturating_mul(SMALL_TILE) {
+            SMALL_TILE
+        } else {
+            LARGE_TILE
+        };
+        Self::with_tile(routes, held, tile)
+    }
+
+    /// Chooses the tile height using expected local routes (`ceil(routes / shards)`) so sharded
+    /// `DEP` unions keep `SMALL_TILE = 16` at decode/verify batch sizes (`c80` / `1024`-row
+    /// capacity classes) while still sizing `tiles` and `capacity` for all `routes` in the
+    /// worst-case skew.
+    pub fn for_sharded(routes: usize, held: usize, shards: usize) -> Self {
+        let expected_local = routes.div_ceil(shards.max(1));
+        let tile = if expected_local <= held.saturating_mul(SMALL_TILE) {
+            SMALL_TILE
+        } else {
+            LARGE_TILE
+        };
+        Self::with_tile(routes, held, tile)
+    }
+
+    /// Reconstructs the `Grouping` matching an already-allocated `aligned` tensor length
+    /// (`Grouping::elements`) so `Align`, `ExpertUp`, and `ExpertDown` always agree on `tile`.
+    pub fn from_aligned(aligned_len: usize, routes: usize, held: usize) -> Self {
+        let small = Self::with_tile(routes, held, SMALL_TILE);
+        if aligned_len == small.elements() {
+            return small;
+        }
+        Self::with_tile(routes, held, LARGE_TILE)
     }
 
     /// The I32 elements of [`Align`]'s output.
@@ -226,7 +254,7 @@ impl Kernel<Align> for AlignKernel {
         if routes == 0 {
             return Ok(());
         }
-        let grouping = Grouping::new(routes, a.held);
+        let grouping = Grouping::from_aligned(a.out.len(), routes, a.held);
         if is_sm10x()? && a.held <= 512 && matches!(grouping.tile, SMALL_TILE | LARGE_TILE) {
             return launch_moe_cuda(
                 &[
@@ -480,7 +508,7 @@ fn launch_sm100_expert_up(a: ExpertUpArgs<'_>, grouping: Grouping, top: usize) -
         return compute::launch(&module, Grid::linear(1), &mut args);
     }
 
-    if grouping.tile == 16 && tokens * depth <= 4 * 1024 * 1024 {
+    if grouping.tile == 16 && tokens * depth <= 8 * 1024 * 1024 {
         let grid_blocks = base_ctas.clamp(1, max_ctas);
         let mut args = [
             Arg::Read(codes),
@@ -771,7 +799,7 @@ impl Kernel<ExpertUp> for ExpertUpKernel {
         let (width, depth, top) = (a.h_codes.width(), a.codes.width(), a.routes.width() / 2);
         let routes = a.codes.len() * top;
         let held = a.up_gate.len();
-        let grouping = Grouping::new(routes, held);
+        let grouping = Grouping::from_aligned(a.aligned.len(), routes, held);
         if a.codes.is_empty() {
             return Ok(());
         }
@@ -845,7 +873,7 @@ impl Kernel<ExpertDown> for ExpertDownKernel {
     fn launch(&self, a: ExpertDownArgs<'_>) -> Result<()> {
         let routes = a.out.len();
         let held = a.down.len();
-        let grouping = Grouping::new(routes, held);
+        let grouping = Grouping::from_aligned(a.aligned.len(), routes, held);
         if routes == 0 {
             return Ok(());
         }
@@ -1264,6 +1292,8 @@ pub fn launch_unpack_routes(
         Arg::from(0usize),
         Arg::from(0usize),
         Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
         Arg::from(tokens),
         Arg::from(0usize),
         Arg::from(top),
@@ -1301,6 +1331,8 @@ pub fn launch_pack_dispatched_routes(
         Arg::from(0usize),
         Arg::from(0usize),
         Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
         Arg::from(tokens),
         Arg::from(0usize),
         Arg::from(top),
@@ -1308,6 +1340,51 @@ pub fn launch_pack_dispatched_routes(
         Arg::from(0usize),
         Arg::from(0usize),
         Arg::from(1usize),
+    ];
+    compute::launch(&module, Grid::linear(1), &mut args)
+}
+
+/// Fused Blackwell PDL post-dispatch kernel: packs `(ids, weights)` into `routes` (writing `-1`
+/// past `live`), zeroes `work_ctr[32]` for dynamic `ExpertUp`, and quantizes only live rows of
+/// `hidden` BF16 into `(codes, scales)` (bit-exact with `quantize_sm100`).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_pack_quantize_dispatched(
+    ids: &Tensor,
+    weights: &Tensor,
+    live: Option<&Tensor>,
+    hidden: &Tensor,
+    routes: &mut Tensor,
+    codes: &mut Tensor,
+    scales: &mut Tensor,
+    work_ctr: &mut Tensor,
+) -> Result<()> {
+    let (tokens, width) = (hidden.len(), hidden.width());
+    let top = ids.width();
+    if tokens == 0 {
+        return Ok(());
+    }
+    let module = compute::module(MOE_EXCHANGE_SM100, &[])?;
+    let mut args = [
+        Arg::Write(routes),
+        Arg::from(0usize),
+        Arg::Read(ids),
+        Arg::Read(weights),
+        match live {
+            Some(l) => Arg::Read(l),
+            None => Arg::from(0usize),
+        },
+        Arg::Read(hidden),
+        Arg::from(0usize),
+        Arg::Write(codes),
+        Arg::Write(scales),
+        Arg::Write(work_ctr),
+        Arg::from(tokens),
+        Arg::from(width),
+        Arg::from(top),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(0usize),
+        Arg::from(7usize),
     ];
     compute::launch(&module, Grid::linear(1), &mut args)
 }
@@ -1324,6 +1401,8 @@ pub fn launch_remap_routes(routes: &mut Tensor, slots: &Tensor) -> Result<()> {
     let mut args = [
         Arg::Write(routes),
         Arg::Read(slots),
+        Arg::from(0usize),
+        Arg::from(0usize),
         Arg::from(0usize),
         Arg::from(0usize),
         Arg::from(0usize),
@@ -1387,6 +1466,8 @@ pub fn launch_combine_masked(
             None => Arg::from(0usize),
         },
         Arg::Write(out),
+        Arg::from(0usize),
+        Arg::from(0usize),
         Arg::from(tokens),
         Arg::from(hidden),
         Arg::from(top),
@@ -1415,6 +1496,8 @@ pub fn launch_add_bf16_f32(routed: &Tensor, shared: &Tensor, out: &mut Tensor) -
         Arg::Read(routed),
         Arg::Read(shared),
         Arg::Write(out),
+        Arg::from(0usize),
+        Arg::from(0usize),
         Arg::from(tokens),
         Arg::from(hidden),
         Arg::from(0usize),

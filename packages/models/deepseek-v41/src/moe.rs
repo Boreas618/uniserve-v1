@@ -32,11 +32,11 @@ use crate::kernels::{
     SHARED_OVERLAP_MAX_TOKENS, SharedDownCombine, SharedDownCombineArgs, SharedOverlapArgs,
     SharedOverlapCombine, SharedOverlapCombineArgs, SharedUpSwigluQuant, SharedUpSwigluQuantArgs,
     SwigluQuant, SwigluQuantArgs, device_sms, expert_down_joins_before, is_sm10x,
-    launch_add_bf16_f32, launch_combine_masked, launch_pack_dispatched_routes, launch_remap_routes,
-    launch_unpack_routes, routed_record_len, router_is_overlapped, router_records,
-    router_route_align_is_overlapped, router_scratch, shared_down_is_overlapped,
-    shared_is_overlapped, start_router, start_shared_down, start_shared_expert,
-    supports_down_accum, supports_routed_experts, supports_sm100_moe,
+    launch_add_bf16_f32, launch_combine_masked, launch_pack_dispatched_routes,
+    launch_pack_quantize_dispatched, launch_remap_routes, launch_unpack_routes, routed_record_len,
+    router_is_overlapped, router_records, router_route_align_is_overlapped, router_scratch,
+    shared_down_is_overlapped, shared_is_overlapped, start_router, start_shared_down,
+    start_shared_expert, supports_down_accum, supports_routed_experts, supports_sm100_moe,
 };
 use crate::linear::{BlockScaled, quantize};
 
@@ -1359,14 +1359,37 @@ impl Experts {
         if received > 0 {
             let live_opt = dispatched.live.is_bound().then_some(&dispatched.live);
             let mut d_routes = Tensor::temporary(&[received, 2 * top], DType::I32);
-            launch_pack_dispatched_routes(
-                &dispatched.ids,
-                &dispatched.weights,
-                live_opt,
-                &mut d_routes,
-            )?;
-            let (d_codes, d_scales) = quantize(&dispatched.hidden)?;
-            let d_grouping = Grouping::new(received * top, held);
+            let mut work_ctr = Tensor::temporary(&[64], DType::U32);
+            let (d_codes, d_scales) = if is_sm10x()?
+                && dispatched.hidden.dtype() == DType::Bf16
+                && hidden.is_multiple_of(32)
+                && (hidden / 8) >= top
+            {
+                let mut codes = Tensor::temporary(&[received, hidden], DType::Fp8);
+                let mut scales = Tensor::temporary(&[received, hidden / 32], DType::E8m0);
+                launch_pack_quantize_dispatched(
+                    &dispatched.ids,
+                    &dispatched.weights,
+                    live_opt,
+                    &dispatched.hidden,
+                    &mut d_routes,
+                    &mut codes,
+                    &mut scales,
+                    &mut work_ctr,
+                )?;
+                (codes, scales)
+            } else {
+                launch_pack_dispatched_routes(
+                    &dispatched.ids,
+                    &dispatched.weights,
+                    live_opt,
+                    &mut d_routes,
+                )?;
+                work_ctr = Tensor::temporary(&[1], DType::U32);
+                quantize(&dispatched.hidden)?
+            };
+            let expert_shards = (experts / held.max(1)).max(1);
+            let d_grouping = Grouping::for_sharded(received * top, held, expert_shards);
             let mut d_aligned = Tensor::temporary(&[d_grouping.elements()], DType::I32);
             call::<Align>(AlignArgs {
                 routes: &d_routes,
@@ -1377,7 +1400,6 @@ impl Experts {
             let mut h_codes = Tensor::temporary(&[d_grouping.capacity, intermediate], DType::Fp8);
             let mut h_scales =
                 Tensor::temporary(&[d_grouping.capacity, intermediate / 32], DType::E8m0);
-            let mut work_ctr = Tensor::temporary(&[1], DType::U32);
             call::<ExpertUp>(ExpertUpArgs {
                 codes: &d_codes,
                 scales: &d_scales,

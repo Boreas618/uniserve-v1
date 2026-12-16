@@ -28,6 +28,8 @@ def compile(request):
             "products_ptr": "*u8",
             "shared_ptr": "*u8",
             "out_ptr": "*u8",
+            "scales_ptr": "*u8",
+            "work_ctr_ptr": "*u8",
             "tokens": "i64",
             "hidden": "i64",
             "top": "i64",

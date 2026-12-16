@@ -182,6 +182,12 @@ float bits_to_f32(int64_t bits) {
   return v;
 }
 
+[[maybe_unused]] __device__ __forceinline__ uint2 ld_global_u2(const void* ptr) {
+  uint2 v;
+  asm volatile("ld.global.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(ptr) : "memory");
+  return v;
+}
+
 [[maybe_unused]] __device__ __forceinline__ uint32_t ld_global_u32(const void* ptr) {
   uint32_t v;
   asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
@@ -3712,13 +3718,13 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_dn_kernel(
       int grp_base = strip_n * strip_g;
 
       const uint8_t* next_strip_ws = nullptr;
-      if (fast_576 && (strip + static_cast<int>(gridDim.x) < total_strips)) {
+      if (strip + static_cast<int>(gridDim.x) < total_strips) {
         int ns = strip + static_cast<int>(gridDim.x);
         int nb = ns / strips_per_block;
         int nsn = ns % strips_per_block;
         int ne = ld_global_i32(blocks_ptr + nb);
         int nw_row0 = ne * static_cast<int>(width) + (nsn * strip_g) * 256;
-        next_strip_ws = ws_raw_ptr + static_cast<int64_t>(nw_row0) * 18;
+        next_strip_ws = ws_raw_ptr + static_cast<int64_t>(nw_row0) * depth_s;
       }
 
       for (int g = 0; g < strip_g; ++g) {
@@ -3872,6 +3878,56 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_dn_kernel(
           finish_slab(
               4, fb4, hs4, make_uint4(w00_4, w01_4, w02_4, w03_4),
               make_uint4(w10_4, w11_4, w12_4, w13_4), true);
+        } else if (!has_tail_k && ((depth_s & 7) == 0) && ((k_slabs & 1) == 0) &&
+                   (((reinterpret_cast<uintptr_t>(ws_raw_ptr) |
+                      reinterpret_cast<uintptr_t>(h_scales_ptr)) &
+                     7u) == 0u)) {
+          // Vectorized paired-slab (`8 B` `uint2`) scale path for aligned depths such as `depth =
+          // 2304` (`depth_s = 72`, `k_slabs = 18` under DEP4/TEP4): halves scale load instructions,
+          // doubles L2 sector utilization, and prefetches the next tile's contiguous `ws_raw`
+          // (`256 * depth_s` B) into L2 in 128 B cache-line bursts to eliminate DRAM amplification.
+          const int ws_tile_bytes = static_cast<int>(256 * depth_s);
+          const uint8_t* next_ws = (g + 1 < strip_g) ? (ws0_base + ws_tile_bytes) : next_strip_ws;
+          if (strip == static_cast<int>(blockIdx.x) && g == 0) {
+            for (int off = lane * 128; off < ws_tile_bytes; off += 32 * 128) {
+              prefetch_l2(ws0_base + off);
+            }
+          }
+          for (int ks = 0; ks < k_slabs; ks += 2) {
+            uint32_t fb0 = issue_tma(ks, stage, false);
+            uint2 sv01 = make_uint2(0x7F7F7F7Fu, 0x7F7F7F7Fu);
+            if (lane < BLOCK_M) {
+              const uint8_t* ap =
+                  h_scales_ptr + static_cast<int64_t>(slot_base + lane) * depth_s + ks * 4;
+              sv01 = ld_global_u2(ap);
+            }
+            const uint8_t* ws0 = ws0_base + ks * 4;
+            const uint8_t* ws1 = ws1_base + ks * 4;
+            auto rd8 = [&](const uint8_t* base, int row) -> uint2 {
+              return __ldg(
+                  reinterpret_cast<const uint2*>(base + static_cast<int64_t>(row) * depth_s));
+            };
+            const uint2 a0 = rd8(ws0, lane);
+            const uint2 a1 = rd8(ws0, 32 + lane);
+            const uint2 a2 = rd8(ws0, 64 + lane);
+            const uint2 a3 = rd8(ws0, 96 + lane);
+            const uint2 b0 = rd8(ws1, lane);
+            const uint2 b1 = rd8(ws1, 32 + lane);
+            const uint2 b2 = rd8(ws1, 64 + lane);
+            const uint2 b3 = rd8(ws1, 96 + lane);
+            finish_slab(
+                ks, fb0, sv01.x, make_uint4(a0.x, a1.x, a2.x, a3.x),
+                make_uint4(b0.x, b1.x, b2.x, b3.x), false);
+            if (ks == 0 && next_ws != nullptr) {
+              for (int off = lane * 128; off < ws_tile_bytes; off += 32 * 128) {
+                prefetch_l2(next_ws + off);
+              }
+            }
+            uint32_t fb1 = issue_tma(ks + 1, stage, false);
+            finish_slab(
+                ks + 1, fb1, sv01.y, make_uint4(a0.y, a1.y, a2.y, a3.y),
+                make_uint4(b0.y, b1.y, b2.y, b3.y), false);
+          }
         } else {
           for (int ks = 0; ks < k_slabs; ++ks) {
             bool is_tail = (has_tail_k != 0) && (ks == full_k_slabs);
