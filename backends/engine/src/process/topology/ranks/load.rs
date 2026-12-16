@@ -917,14 +917,14 @@ pub(crate) fn load_ranks_with_hook(
     // shared among its ranks when profiling independently, or bounded on rank 0 when shared.
     // A shadow rank profiles its few probe buckets alone.
     // When loading a co-resident epoch beside live serving (`background.yields_to_online()`),
-    // never fan out up to 24 helper threads onto the serving process's CPUs: profile on the single
+    // never fan out helper threads onto the serving process's CPUs: profile on the single
     // low-priority background rank-load thread instead (and reuse the immutable profile cache when
     // the exact model/mesh/bucket configuration was already profiled in this process).
     let live_serving = background.yields_to_online();
     let profilers = match (model_runners.first(), backing) {
         (_, Backing::Sanitizer { .. }) | (None, _) => 1,
         _ if live_serving => 1,
-        (Some(first), _) if symmetric_tp => first.host_threads()?.get().clamp(1, 24),
+        (Some(first), _) if symmetric_tp => first.host_threads()?.get().max(1),
         (Some(first), _) => (first.host_threads()?.get() / count.max(1)).max(1),
     };
 
@@ -3167,7 +3167,8 @@ pub(crate) fn load_model_weights(
 /// What a load, an owner or a runner refuses, or a thread that cannot start or that panicked.
 /// The kernels and peaks of a rank's media calls over `records` ([`MediaRunner::profile`]),
 /// computed on `profilers` meta instances of the model at once: `meta` and as many more loaded
-/// from the checkpoint's headers as the records keep busy (at most [`MEDIA_PROFILERS`]). The
+/// from the checkpoint's headers as the records keep busy (bounded by the rank's host-thread
+/// budget and plan count). The
 /// records are dealt over the instances with each plan's whole computation fixed beforehand
 /// ([`MediaRunner::whole_plans`]), so the instances compute what one would; the kernels are
 /// their union and each peak the most any reached.
@@ -3189,9 +3190,7 @@ fn profile_media(
     Vec<ops::collective::DeferredSymmetric>,
 )> {
     let planned = MediaRunner::whole_plans(records);
-    let count = profilers
-        .clamp(1, MEDIA_PROFILERS)
-        .min(planned.len().max(1));
+    let count = profilers.max(1).min(planned.len().max(1));
     // The whole plans first, the costliest, dealt in turn, then the rest.
     let mut ordered: Vec<&(Arc<hlse::request::Media>, bool)> = planned.iter().collect();
     ordered.sort_by_key(|(_, whole)| !*whole);
@@ -3257,10 +3256,6 @@ fn profile_media(
     }
     Ok((keys, measured, deferred))
 }
-
-/// The most meta instances of the model one rank's media profile runs on at once: each holds a
-/// model instance and the calls' meta tensors.
-const MEDIA_PROFILERS: usize = 8;
 
 /// Returns a runner widened to `model_runner.widest` when any widest bucket is absent from the
 /// serving buckets, or `None` when the serving buckets already cover every widest bucket.

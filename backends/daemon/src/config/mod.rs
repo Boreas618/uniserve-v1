@@ -124,7 +124,7 @@ fn scoped_options() -> impl Iterator<Item = (&'static str, Scope)> {
         builtins: Every,
         max_running_requests: Every,
         max_num_batched_tokens: Of(Kind::Chat),
-        max_logprobs: Every,
+        max_logprobs: Of(Kind::Chat),
         mem_fraction_static: Every,
         kv_cache => "kv_cache_config": Every,
         // Classified field by field below.
@@ -922,6 +922,18 @@ pub fn validate(config: &Config, stated: &ExplicitKeys) -> anyhow::Result<()> {
 /// nothing on the host, so neither needs it.
 fn validate_kv_cache(config: &Config) -> anyhow::Result<()> {
     let kv = &config.engine.kv_cache;
+    if let Some(block_size) = kv.block_size {
+        anyhow::ensure!(
+            block_size.get().is_power_of_two(),
+            "invalid `kv_cache_config.block_size`: {} must be a power of two",
+            block_size.get()
+        );
+    }
+    anyhow::ensure!(
+        kv.host_ratio.is_finite() && kv.host_ratio > 0.0,
+        "invalid `kv_cache_config.host_ratio`: {} must be finite and positive",
+        kv.host_ratio
+    );
     anyhow::ensure!(
         !kv.prefix_caching || kv.host_tier || kv.host_gib.is_some(),
         "the package caches prefixes without a host tier (`kv_cache_config.host_tier = false`) \
@@ -1140,6 +1152,48 @@ fn validate_compute_and_graphs(config: &Config, stated: &ExplicitKeys) -> anyhow
                  in (0, 1]"
             );
         }
+        if let Some(scheduler) = &replica.scheduler {
+            if let Some(starvation) = scheduler.starvation_timeout {
+                anyhow::ensure!(
+                    !starvation.is_zero(),
+                    "invalid `replicas[{index}].scheduler_config.starvation_timeout`: it must be \
+                     positive when set"
+                );
+            }
+            anyhow::ensure!(
+                scheduler.balance_rel_threshold.is_finite()
+                    && scheduler.balance_rel_threshold >= 0.0,
+                "invalid `replicas[{index}].scheduler_config.balance_rel_threshold`: {} must be \
+                 finite and non-negative",
+                scheduler.balance_rel_threshold
+            );
+        }
+        if let Some(device) = &replica.device
+            && !device.devices.is_empty()
+        {
+            anyhow::ensure!(
+                device.device == proto::config::DeviceKind::Cuda,
+                "`replicas[{index}].device_config.devices` orders CUDA devices: `device` is `{}`",
+                device.device
+            );
+            if replica.worker_groups.is_none() {
+                let tp = replica
+                    .tensor_parallel_size
+                    .unwrap_or(config.placement.tensor_parallel_size)
+                    .get();
+                let dp = replica
+                    .data_parallel_size
+                    .unwrap_or(config.placement.data_parallel_size)
+                    .get();
+                anyhow::ensure!(
+                    device.devices.len() == tp * dp,
+                    "`replicas[{index}].device_config.devices` names {} devices for the {} ranks \
+                     of `tensor_parallel_size` × `data_parallel_size`",
+                    device.devices.len(),
+                    tp * dp
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -1190,12 +1244,48 @@ fn validate_timeouts_and_updates(config: &Config) -> anyhow::Result<()> {
             "invalid `kv_cache_config.lease`: it must be positive when set"
         );
     }
-    if let Some(bytes) = config.service.storage.peer_staging_bytes {
+    let storage = &config.service.storage;
+    anyhow::ensure!(
+        storage.host_reserve_percent <= 100,
+        "invalid `storage_config.host_reserve_percent`: {} must be in 0..=100",
+        storage.host_reserve_percent
+    );
+    for (name, value) in [
+        ("transfer_chunk_us", storage.transfer_chunk_us),
+        ("transfer_progress_ms", storage.transfer_progress_ms),
+        ("transfer_deadline_s", storage.transfer_deadline_s),
+        ("put_deadline_s", storage.put_deadline_s),
+        ("child_restart_s", storage.child_restart_s),
+        ("shoot_down_s", storage.shoot_down_s),
+    ] {
+        anyhow::ensure!(
+            value > 0,
+            "invalid `storage_config.{name}`: it must be positive"
+        );
+    }
+    anyhow::ensure!(
+        !storage.handoff_transports.is_empty(),
+        "invalid `storage_config.handoff_transports`: must name at least one transport"
+    );
+    anyhow::ensure!(
+        storage.child_restart_max_s >= storage.child_restart_s,
+        "invalid `storage_config.child_restart_max_s` ({}): must be at least \
+         `storage_config.child_restart_s` ({})",
+        storage.child_restart_max_s,
+        storage.child_restart_s
+    );
+    if let Some(bytes) = storage.peer_staging_bytes {
         anyhow::ensure!(
             bytes > 0,
             "invalid `storage_config.peer_staging_bytes`: it must be positive when set"
         );
     }
+    anyhow::ensure!(
+        config.service.server.retry_after >= Duration::from_secs(1)
+            && config.service.server.retry_after.subsec_nanos() == 0,
+        "invalid `server_config.retry_after` ({:?}): must be at least 1s in whole seconds",
+        config.service.server.retry_after
+    );
     if let Some(request_timeout) = config.service.server.request_timeout {
         anyhow::ensure!(
             !request_timeout.is_zero(),
@@ -1575,6 +1665,69 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("media_config.connect_timeout"), "{err}");
+
+        for bad_ratio in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut bad_host_ratio = valid_config();
+            bad_host_ratio.engine.kv_cache.host_ratio = bad_ratio;
+            let err = validate(&bad_host_ratio, &stated).unwrap_err().to_string();
+            assert!(err.contains("kv_cache_config.host_ratio"), "{err}");
+        }
+
+        let mut bad_reserve = valid_config();
+        bad_reserve.service.storage.host_reserve_percent = 101;
+        let err = validate(&bad_reserve, &stated).unwrap_err().to_string();
+        assert!(err.contains("storage_config.host_reserve_percent"), "{err}");
+
+        let mut zero_chunk = valid_config();
+        zero_chunk.service.storage.transfer_chunk_us = 0;
+        let err = validate(&zero_chunk, &stated).unwrap_err().to_string();
+        assert!(err.contains("storage_config.transfer_chunk_us"), "{err}");
+
+        let mut bad_restart = valid_config();
+        bad_restart.service.storage.child_restart_s = 30;
+        bad_restart.service.storage.child_restart_max_s = 10;
+        let err = validate(&bad_restart, &stated).unwrap_err().to_string();
+        assert!(err.contains("storage_config.child_restart_max_s"), "{err}");
+
+        let mut bad_block_size = valid_config();
+        bad_block_size.engine.kv_cache.block_size = std::num::NonZeroU32::new(48);
+        let err = validate(&bad_block_size, &stated).unwrap_err().to_string();
+        assert!(err.contains("kv_cache_config.block_size"), "{err}");
+
+        let mut empty_handoff = valid_config();
+        empty_handoff.service.storage.handoff_transports.clear();
+        let err = validate(&empty_handoff, &stated).unwrap_err().to_string();
+        assert!(err.contains("storage_config.handoff_transports"), "{err}");
+
+        for bad_retry in [
+            Duration::ZERO,
+            Duration::from_millis(500),
+            Duration::from_millis(1500),
+        ] {
+            let mut bad_retry_cfg = valid_config();
+            bad_retry_cfg.service.server.retry_after = bad_retry;
+            let err = validate(&bad_retry_cfg, &stated).unwrap_err().to_string();
+            assert!(err.contains("server_config.retry_after"), "{err}");
+        }
+
+        let mut bad_replica_sched = valid_config();
+        bad_replica_sched
+            .placement
+            .replicas
+            .push(proto::config::ReplicaConfig {
+                scheduler: Some(proto::config::SchedulerConfig {
+                    starvation_timeout: Some(Duration::ZERO),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        let err = validate(&bad_replica_sched, &stated)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("replicas[0].scheduler_config.starvation_timeout"),
+            "{err}"
+        );
     }
 
     #[test]

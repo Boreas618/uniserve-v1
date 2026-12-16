@@ -1242,12 +1242,7 @@ impl ChatEngine {
 
 fn read_context_length(config_text: &str) -> Option<u32> {
     let config: Value = serde_json::from_str(config_text).ok()?;
-    config
-        .get("max_position_embeddings")
-        .or_else(|| config.pointer("/text_config/max_position_embeddings"))
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
-        .filter(|&n| n > 0)
+    proto::checkpoint::context_length(&config)
 }
 
 /// Validates and lowers handler-provided opaque `(key, value)` pairs into a bounded

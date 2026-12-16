@@ -124,14 +124,20 @@ impl TryFrom<&StorageSettings> for storage::Settings {
                 ));
             }
         };
+        let host_reserve_percent = match message.host_reserve_percent {
+            None => storage::settings::DEFAULT_HOST_RESERVE_PERCENT,
+            Some(p) if p <= 100 => p as u8,
+            Some(p) => {
+                return Err(format!(
+                    "host_reserve_percent {p} exceeds valid range 0..=100"
+                ));
+            }
+        };
         Ok(Self {
             server: storage::ServerSettings {
                 tcp,
                 host_reserve_gib: message.host_reserve_gib,
-                host_reserve_percent: message
-                    .host_reserve_percent
-                    .map(|p| u8::try_from(p).unwrap_or(100))
-                    .unwrap_or(storage::settings::DEFAULT_HOST_RESERVE_PERCENT),
+                host_reserve_percent,
                 transfer_calibration: path(&message.transfer_calibration),
                 transfer_chunk_us: message.transfer_chunk_us,
                 transfer_progress_ms: message.transfer_progress_ms,
@@ -196,5 +202,18 @@ mod tests {
             storage::Settings::try_from(&StorageSettings::from(&defaults)).unwrap(),
             defaults
         );
+    }
+
+    #[test]
+    fn host_reserve_percent_above_100_is_refused_without_clamping() {
+        for bad in [101_u32, 255, 999] {
+            let mut message = StorageSettings::from(&storage::Settings::default());
+            message.host_reserve_percent = Some(bad);
+            let err = storage::Settings::try_from(&message).unwrap_err();
+            assert!(
+                err.contains("host_reserve_percent"),
+                "expected host_reserve_percent error for {bad}, got: {err}"
+            );
+        }
     }
 }

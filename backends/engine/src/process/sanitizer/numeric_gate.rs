@@ -1602,10 +1602,7 @@ pub(crate) fn agreement<'a>(
     let threads = if total_elements < 65_536 || rows.len() <= 1 {
         1
     } else {
-        std::thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
-            .clamp(1, 16)
-            .min(rows.len())
+        service::fork_join_threads().min(rows.len()).max(1)
     };
     let candidates = if threads <= 1 {
         rows.iter()

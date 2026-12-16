@@ -146,8 +146,9 @@ pub struct ServerConfig {
     pub max_request_head: usize,
     /// Largest request body of every route but the video submissions, which
     /// take what `media_config.max_request_bytes` of base64 media needs on top
-    /// of it ([`video_body_bytes`]); a larger body is responded to with 413.
-    #[serde(with = "values::byte_count")]
+    /// of it ([`video_body_bytes`]); `0` disables the body size cap, and a
+    /// larger body is responded to with 413.
+    #[serde(with = "values::byte_limit")]
     pub max_request_body: usize,
     /// Time a server-sent-events response waits for its next event, once its
     /// head is sent, before a comment keeps the connection alive; zero sends
@@ -907,6 +908,10 @@ mod tests {
 
         // No body cap stays no cap at every layer.
         assert_eq!(video_body_bytes(0, &media), 0);
+        let parsed: ServerConfig = toml::from_str("max_request_body = 0\n").unwrap();
+        assert_eq!(parsed.max_request_body, 0);
+        let parsed_text: ServerConfig = toml::from_str("max_request_body = \"0B\"\n").unwrap();
+        assert_eq!(parsed_text.max_request_body, 0);
         let uncapped = ServerConfig {
             max_request_body: 0,
             ..server

@@ -556,15 +556,8 @@ fn read_local_model_meta(dir: &Path) -> Option<LocalModelMeta> {
     if let Ok(text) = std::fs::read_to_string(dir.join("config.json"))
         && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
     {
-        if let Some(n) = val
-            .get("max_position_embeddings")
-            .or_else(|| {
-                val.get("text_config")
-                    .and_then(|t| t.get("max_position_embeddings"))
-            })
-            .and_then(serde_json::Value::as_u64)
-        {
-            max_position_embeddings = u32::try_from(n).unwrap_or(u32::MAX);
+        if let Some(n) = proto::checkpoint::context_length(&val) {
+            max_position_embeddings = n;
         }
         if val
             .get("vision_config")

@@ -3621,9 +3621,9 @@ fn decode_half_logits(bytes: &[u8], convert: impl Fn(u16) -> f32 + Sync) -> Vec<
         }
         return out;
     }
-    let threads = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .clamp(1, 8);
+    let threads = service::fork_join_threads()
+        .min(count.div_ceil(524_288).max(1))
+        .max(1);
     let chunk = count.div_ceil(threads);
     let work = std::sync::Mutex::new(out.chunks_mut(chunk).zip(pairs.chunks(chunk)));
     std::thread::scope(|scope| {

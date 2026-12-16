@@ -160,10 +160,9 @@ pub fn format_duration(value: Duration) -> String {
     parts.join(" ")
 }
 
-/// Parses a positive byte size: whole bytes or an integer with a decimal
-/// (`kB`, `MB`, `GB`, `TB`) or binary (`KiB`, `MiB`, `GiB`, `TiB`) unit,
-/// case-insensitively.
-pub fn parse_bytes(text: &str) -> Result<u64, String> {
+/// Parses a non-negative byte size (zero or positive): whole bytes or an integer with a decimal
+/// (`kB`, `MB`, `GB`, `TB`) or binary (`KiB`, `MiB`, `GiB`, `TiB`) unit, case-insensitively.
+fn parse_byte_limit(text: &str) -> Result<u64, String> {
     let text = text.trim();
     let split = text
         .find(|character: char| !character.is_ascii_digit())
@@ -179,7 +178,7 @@ pub fn parse_bytes(text: &str) -> Result<u64, String> {
             .map(|(_, scale)| *scale)
     };
 
-    let bytes = number
+    number
         .parse::<u64>()
         .ok()
         .zip(scale)
@@ -189,7 +188,14 @@ pub fn parse_bytes(text: &str) -> Result<u64, String> {
                 "invalid byte size {text:?}; a size is whole bytes or an integer with a unit, \
                  such as 512MiB or 20MB"
             )
-        })?;
+        })
+}
+
+/// Parses a positive byte size: whole bytes or an integer with a decimal
+/// (`kB`, `MB`, `GB`, `TB`) or binary (`KiB`, `MiB`, `GiB`, `TiB`) unit,
+/// case-insensitively.
+pub fn parse_bytes(text: &str) -> Result<u64, String> {
+    let bytes = parse_byte_limit(text)?;
     if bytes == 0 {
         return Err("a byte size must be positive".into());
     }
@@ -327,6 +333,30 @@ pub mod byte_count {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
         let bytes = bytes::deserialize(deserializer)?;
+        usize::try_from(bytes).map_err(|_| {
+            de::Error::custom(format!(
+                "{bytes} bytes exceed this platform's address space"
+            ))
+        })
+    }
+}
+
+/// The serde form of a byte limit held as a `usize` where `0` disables the limit.
+pub mod byte_limit {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(value: &usize, serializer: S) -> Result<S::Ok, S::Error> {
+        if *value == 0 {
+            return serializer.serialize_u64(0);
+        }
+        serialize_bytes(*value as u64, serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
+        let bytes = match NumberOrText::deserialize(deserializer)? {
+            NumberOrText::Number(bytes) => bytes,
+            NumberOrText::Text(text) => parse_byte_limit(&text).map_err(de::Error::custom)?,
+        };
         usize::try_from(bytes).map_err(|_| {
             de::Error::custom(format!(
                 "{bytes} bytes exceed this platform's address space"

@@ -149,6 +149,35 @@ pub fn architecture(directory: &Path) -> Result<String, Error> {
     RootFile::of(directory)?.architecture(directory)
 }
 
+/// Ordered JSON pointers where transformers and multimodal checkpoints declare their native
+/// maximum context length in root `config.json`.
+const CONTEXT_LENGTH_POINTERS: &[&str] = &[
+    "/max_position_embeddings",
+    "/text_config/max_position_embeddings",
+    "/text_config/model_max_length",
+    "/llm_config/max_position_embeddings",
+    "/language_config/max_position_embeddings",
+    "/max_sequence_length",
+    "/model_max_length",
+    "/n_positions",
+    "/seq_length",
+];
+
+/// Resolves a checkpoint's declared maximum sequence length from its parsed `config.json`,
+/// checking standard root and nested text/LLM sub-config keys in canonical precedence order.
+///
+/// Shared by the daemon (`prepare_engine`) and engine ingress (`Chat`) so both agree on every
+/// checkpoint family without silent fallback to an arbitrary length.
+pub fn context_length(config: &serde_json::Value) -> Option<u32> {
+    CONTEXT_LENGTH_POINTERS.iter().find_map(|pointer| {
+        config
+            .pointer(pointer)
+            .and_then(serde_json::Value::as_u64)
+            .filter(|&n| n > 0)
+            .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+    })
+}
+
 /// The source each checkpoint of a deployment resolved to, locked at the commit its resolution
 /// read, as a Nix flake's lock file records each input's `locked` reference beside the one its
 /// flake states: `hf://<owner>/<name>@<commit>[/<folder>]` for a Hugging Face checkpoint. A
@@ -269,5 +298,41 @@ mod tests {
         );
         assert_eq!(serde_json::from_str::<Locks>(&text).unwrap(), locks);
         assert!(Locks::default().is_empty());
+    }
+
+    #[test]
+    fn context_length_reads_root_and_nested_multimodal_checkpoint_keys() {
+        let parse = |json: &str| serde_json::from_str::<serde_json::Value>(json).unwrap();
+        assert_eq!(
+            context_length(&parse(r#"{"max_position_embeddings": 1048576}"#)),
+            Some(1_048_576)
+        );
+        assert_eq!(
+            context_length(&parse(
+                r#"{"text_config": {"max_position_embeddings": 262144}}"#
+            )),
+            Some(262_144)
+        );
+        assert_eq!(
+            context_length(&parse(r#"{"text_config": {"model_max_length": 1048576}}"#)),
+            Some(1_048_576)
+        );
+        assert_eq!(
+            context_length(&parse(
+                r#"{"llm_config": {"max_position_embeddings": 32768}}"#
+            )),
+            Some(32_768)
+        );
+        assert_eq!(
+            context_length(&parse(
+                r#"{"language_config": {"max_position_embeddings": 131072}}"#
+            )),
+            Some(131_072)
+        );
+        assert_eq!(
+            context_length(&parse(r#"{"max_position_embeddings": 0}"#)),
+            None
+        );
+        assert_eq!(context_length(&parse(r#"{}"#)), None);
     }
 }
