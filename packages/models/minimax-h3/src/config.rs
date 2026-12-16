@@ -819,4 +819,289 @@ mod tests {
         assert!(VsaConfig::new(64, -0.1, None).is_err());
         assert!(VsaConfig::new(64, 0.5, Some(1.1)).is_err());
     }
+
+    const DIFFUSERS_META_KEYS: &[&str] = &["_class_name", "_diffusers_version"];
+
+    const TEXT_ENCODER_NON_INFERENCE_KEYS: &[&str] = &[
+        "architectures",
+        "model_type",
+        "tie_word_embeddings",
+        "transformers_version",
+        "vision_end_token_id",
+        "vision_start_token_id",
+        "vision_config.hidden_act",
+        "vision_config.initializer_range",
+        "vision_config.model_type",
+        "text_config.attention_bias",
+        "text_config.attention_dropout",
+        "text_config.bos_token_id",
+        "text_config.dtype",
+        "text_config.eos_token_id",
+        "text_config.hidden_act",
+        "text_config.initializer_range",
+        "text_config.model_type",
+        "text_config.rope_scaling.mrope_interleaved",
+        "text_config.rope_scaling.rope_type",
+        "text_config.use_cache",
+    ];
+
+    #[test]
+    fn config_json_strict_full_key_coverage_all_subconfigs() {
+        let parse_transformer = |raw: &str| {
+            serde_json::from_str::<TransformerConfig>(raw)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+        let tx_fixture = serde_json::to_string(&valid_transformer_json()).unwrap();
+        layers::config_audit::assert_all_keys_accounted(
+            "minimax-h3-transformer-fixture",
+            &tx_fixture,
+            &[],
+            DIFFUSERS_META_KEYS,
+            parse_transformer,
+        );
+        layers::config_audit::assert_rejects_unknown_key(
+            "minimax-h3-transformer-fixture",
+            &tx_fixture,
+            None,
+            &[],
+            DIFFUSERS_META_KEYS,
+            parse_transformer,
+        );
+
+        let parse_scheduler = |raw: &str| {
+            let file: SchedulerFile = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+            file.validate("scheduler/scheduler_config.json")
+                .map_err(|e| e.to_string())
+        };
+        const SCHED_FIXTURE: &str = r#"{
+            "_class_name": "MiniMaxH3Scheduler",
+            "_diffusers_version": "0.36.0.dev0",
+            "shift": 12.0
+        }"#;
+        layers::config_audit::assert_all_keys_accounted(
+            "minimax-h3-scheduler-fixture",
+            SCHED_FIXTURE,
+            &[],
+            DIFFUSERS_META_KEYS,
+            parse_scheduler,
+        );
+        layers::config_audit::assert_rejects_unknown_key(
+            "minimax-h3-scheduler-fixture",
+            SCHED_FIXTURE,
+            None,
+            &[],
+            DIFFUSERS_META_KEYS,
+            parse_scheduler,
+        );
+
+        let parse_text = |raw: &str| {
+            crate::text::TextConfig::parse_json(raw.as_bytes(), "text_encoder/config.json")
+                .map_err(|e| e.to_string())?;
+            layers::vision::VisionConfig::from_json(raw.as_bytes(), "text_encoder/config.json")
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+        const TEXT_FIXTURE: &str = r#"{
+            "architectures": ["Qwen3VLForConditionalGeneration"],
+            "image_token_id": 151655,
+            "model_type": "qwen3_vl",
+            "tie_word_embeddings": false,
+            "transformers_version": "4.57.0",
+            "video_token_id": 151656,
+            "vision_end_token_id": 151653,
+            "vision_start_token_id": 151652,
+            "text_config": {
+                "attention_bias": false,
+                "attention_dropout": 0.0,
+                "bos_token_id": 151643,
+                "dtype": "bfloat16",
+                "eos_token_id": 151645,
+                "head_dim": 128,
+                "hidden_act": "silu",
+                "hidden_size": 5120,
+                "initializer_range": 0.02,
+                "intermediate_size": 25600,
+                "max_position_embeddings": 262144,
+                "model_type": "qwen3_vl_text",
+                "num_attention_heads": 64,
+                "num_hidden_layers": 64,
+                "num_key_value_heads": 8,
+                "rms_norm_eps": 1e-6,
+                "rope_scaling": {
+                    "mrope_interleaved": true,
+                    "mrope_section": [24, 20, 20],
+                    "rope_type": "default"
+                },
+                "rope_theta": 5000000.0,
+                "use_cache": true,
+                "vocab_size": 151936
+            },
+            "vision_config": {
+                "deepstack_visual_indexes": [8, 16, 24],
+                "depth": 27,
+                "hidden_act": "gelu_pytorch_tanh",
+                "hidden_size": 1152,
+                "in_channels": 3,
+                "initializer_range": 0.02,
+                "intermediate_size": 4304,
+                "model_type": "qwen3_vl",
+                "num_heads": 16,
+                "num_position_embeddings": 2304,
+                "out_hidden_size": 5120,
+                "patch_size": 16,
+                "spatial_merge_size": 2,
+                "temporal_patch_size": 2
+            }
+        }"#;
+        let text_nested = &["text_config", "text_config.rope_scaling", "vision_config"];
+        layers::config_audit::assert_all_keys_accounted(
+            "minimax-h3-text-encoder-fixture",
+            TEXT_FIXTURE,
+            text_nested,
+            TEXT_ENCODER_NON_INFERENCE_KEYS,
+            parse_text,
+        );
+        layers::config_audit::assert_rejects_unknown_key(
+            "minimax-h3-text-encoder-fixture",
+            TEXT_FIXTURE,
+            Some("text_config"),
+            text_nested,
+            TEXT_ENCODER_NON_INFERENCE_KEYS,
+            parse_text,
+        );
+
+        let parse_vae = |raw: &str| {
+            crate::vae::VideoVaeConfig::parse_json(raw).map_err(|e| e.to_string())?;
+            crate::encoder::EncoderConfig::parse_json(raw)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+        const VAE_FIXTURE: &str = r#"{
+            "_class_name": "AutoencoderKLMiniMaxH3",
+            "_diffusers_version": "0.36.0.dev0",
+            "in_channels": 3,
+            "out_channels": 3,
+            "latent_channels": 2,
+            "block_out_channels": [128, 256],
+            "layers_per_block": 2,
+            "spatial_downsample_factors": [2, 2],
+            "temporal_downsample_factors": [1, 2],
+            "norm_num_groups": 32,
+            "norm_eps": 1e-6,
+            "spatial_padding_mode": "reflect",
+            "decoder_num_layers": 2,
+            "decoder_num_attention_heads": 4,
+            "decoder_attention_head_dim": 64,
+            "decoder_num_register_tokens": 4,
+            "decoder_ffn_mult": 4,
+            "decoder_rope_theta": 100.0,
+            "decoder_rope_dim_ratio": 0.75,
+            "decoder_norm_eps": 1e-5,
+            "clip_length": 17,
+            "token_drop": 3,
+            "latents_mean": [0.0, 0.0],
+            "latents_std": [1.0, 1.0]
+        }"#;
+        layers::config_audit::assert_all_keys_accounted(
+            "minimax-h3-vae-fixture",
+            VAE_FIXTURE,
+            &[],
+            DIFFUSERS_META_KEYS,
+            parse_vae,
+        );
+        layers::config_audit::assert_rejects_unknown_key(
+            "minimax-h3-vae-fixture",
+            VAE_FIXTURE,
+            None,
+            &[],
+            DIFFUSERS_META_KEYS,
+            parse_vae,
+        );
+
+        let parse_audio = |raw: &str| {
+            let cfg: crate::audio::AudioVaeConfig =
+                serde_json::from_str(raw).map_err(|e| e.to_string())?;
+            cfg.validate_media_contract().map_err(|e| e.to_string())
+        };
+        const AUDIO_FIXTURE: &str = r#"{
+            "_class_name": "AutoencoderKLMiniMaxH3Audio",
+            "_diffusers_version": "0.36.0.dev0",
+            "encoder_dim": 64,
+            "encoder_rates": [2, 4],
+            "latent_dim": 128,
+            "latent_channels": 2,
+            "decoder_dim": 256,
+            "decoder_rates": [5, 5],
+            "decoder_kernel_sizes": [9, 9],
+            "num_attention_heads": 4,
+            "resblock_kernel_sizes": [3, 7],
+            "resblock_dilation_sizes": [[1, 3], [1, 3]],
+            "sample_rate": 32000,
+            "output_channel": 2,
+            "latents_mean": [0.0, 0.0],
+            "latents_std": [1.0, 1.0]
+        }"#;
+        layers::config_audit::assert_all_keys_accounted(
+            "minimax-h3-audio-vae-fixture",
+            AUDIO_FIXTURE,
+            &[],
+            DIFFUSERS_META_KEYS,
+            parse_audio,
+        );
+        layers::config_audit::assert_rejects_unknown_key(
+            "minimax-h3-audio-vae-fixture",
+            AUDIO_FIXTURE,
+            None,
+            &[],
+            DIFFUSERS_META_KEYS,
+            parse_audio,
+        );
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            layers::audit_local_models!(
+                pipeline: &[crate::ARCHITECTURE],
+                "transformer/config.json",
+                |v| layers::config_audit::has_class_name(v, &["MiniMaxH3Transformer3DModel"]),
+                &[],
+                DIFFUSERS_META_KEYS,
+                parse_transformer,
+            );
+            layers::audit_local_models!(
+                pipeline: &[crate::ARCHITECTURE],
+                "scheduler/scheduler_config.json",
+                |v| layers::config_audit::has_class_name(v, &["MiniMaxH3Scheduler"]),
+                &[],
+                DIFFUSERS_META_KEYS,
+                parse_scheduler,
+            );
+            layers::audit_local_models!(
+                pipeline: &[crate::ARCHITECTURE],
+                "text_encoder/config.json",
+                |v| {
+                    layers::config_audit::has_architecture(v, &["Qwen3VLForConditionalGeneration"])
+                },
+                text_nested,
+                TEXT_ENCODER_NON_INFERENCE_KEYS,
+                parse_text,
+            );
+            layers::audit_local_models!(
+                pipeline: &[crate::ARCHITECTURE],
+                "vae/config.json",
+                |v| layers::config_audit::has_class_name(v, &["AutoencoderKLMiniMaxH3"]),
+                &[],
+                DIFFUSERS_META_KEYS,
+                parse_vae,
+            );
+            layers::audit_local_models!(
+                pipeline: &[crate::ARCHITECTURE],
+                "audio_vae/config.json",
+                |v| layers::config_audit::has_class_name(v, &["AutoencoderKLMiniMaxH3Audio"]),
+                &[],
+                DIFFUSERS_META_KEYS,
+                parse_audio,
+            );
+        }
+    }
 }

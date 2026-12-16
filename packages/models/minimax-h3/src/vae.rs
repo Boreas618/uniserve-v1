@@ -248,6 +248,13 @@ impl VideoVaeConfig {
     pub(crate) fn read(checkpoint: &Checkpoint) -> Result<Self> {
         sidecar::<VideoVaeFile>(checkpoint, "vae/config.json")?.try_into()
     }
+
+    #[cfg(test)]
+    pub(crate) fn parse_json(raw: &str) -> Result<Self> {
+        let file: VideoVaeFile =
+            serde_json::from_str(raw).map_err(|e| Error::new(format!("vae/config.json: {e}")))?;
+        file.try_into()
+    }
 }
 
 /// The ranges of a tile split of `length` cells into `TILE`-cell tiles aligned to `alignment`:

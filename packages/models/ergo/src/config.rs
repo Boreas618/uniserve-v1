@@ -368,4 +368,86 @@ mod tests {
             );
         }
     }
+
+    /// Keys in `ErgoForCausalLM` `config.json` that are metadata, tokenizer IDs, training
+    /// load-balance hints, or checkpoint export metadata not consumed by inference.
+    const NON_INFERENCE_KEYS: &[&str] = &[
+        "architectures",
+        "bos_token_id",
+        "eos_token_id",
+        "intermediate_size",
+        "model_flavor",
+        "model_type",
+        "moe_load_balance_strategy",
+        "pad_token_id",
+        "source_tp_size",
+        "torch_dtype",
+    ];
+
+    #[test]
+    fn config_json_strict_full_key_coverage() {
+        let parse = |raw: &str| {
+            let cfg: Config = layers::config_audit::parse_json(raw)?;
+            cfg.check()
+        };
+        const FIXTURE: &str = r#"{
+            "architectures": ["ErgoForCausalLM"],
+            "bos_token_id": 2,
+            "eos_token_id": 1,
+            "first_dense_intermediate_size": 32768,
+            "global_attention_every_n_layers": 4,
+            "global_attention_scale": null,
+            "head_dim": 128,
+            "hidden_size": 8192,
+            "intermediate_size": 4096,
+            "local_attention_window": 512,
+            "max_position_embeddings": 1048576,
+            "model_flavor": "55b",
+            "model_type": "ergo",
+            "moe_expert_output_rms_norm": true,
+            "moe_intermediate_size": 4096,
+            "moe_latent_size": 0,
+            "moe_load_balance_strategy": "deepseek",
+            "moe_routed_scaling_factor": 2.8284271247461903,
+            "moe_routing_method": "sigmoid_topk",
+            "num_attention_heads": 64,
+            "num_dense_blocks": 1,
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "num_hidden_layers": 64,
+            "num_key_value_heads": 8,
+            "pad_token_id": 0,
+            "quantization_config": {"quant_method": "mxfp4"},
+            "rms_norm_eps": 1e-12,
+            "rope_theta": 1000000.0,
+            "shared_intermediate_size": 8192,
+            "source_tp_size": 1,
+            "tie_word_embeddings": false,
+            "torch_dtype": "bfloat16",
+            "vocab_size": 262144
+        }"#;
+        layers::config_audit::assert_all_keys_accounted(
+            "ergo-fixture",
+            FIXTURE,
+            &[],
+            NON_INFERENCE_KEYS,
+            parse,
+        );
+        layers::config_audit::assert_rejects_unknown_key(
+            "ergo-fixture",
+            FIXTURE,
+            None,
+            &[],
+            NON_INFERENCE_KEYS,
+            parse,
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        layers::audit_local_models!(
+            "config.json",
+            |v| layers::config_audit::has_architecture(v, &[crate::ARCHITECTURE]),
+            &[],
+            NON_INFERENCE_KEYS,
+            parse,
+        );
+    }
 }

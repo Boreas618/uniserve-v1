@@ -674,4 +674,60 @@ mod tests {
             serde_json::json!([1000, 1000, 1000, 1000, 1000]);
         assert!(parse(&too_many_engram).is_err());
     }
+
+    /// Keys in `DeepseekV41ForCausalLM` `config.json` that are metadata, training hyperparameters,
+    /// tokenizer IDs, or unused vision tower configuration (not served by this text-only package).
+    const NON_INFERENCE_KEYS: &[&str] = &[
+        "architectures",
+        "bos_token_id",
+        "dtype",
+        "eos_token_id",
+        "image_token_id",
+        "model_type",
+        "pad_token_id",
+        "transformers_version",
+        "vision_config",
+        "text_config.attention_dropout",
+        "text_config.initializer_range",
+        "text_config.model_type",
+        "text_config.use_cache",
+    ];
+
+    #[test]
+    fn config_json_strict_full_key_coverage() {
+        let nested = &[
+            "text_config",
+            "text_config.rope_scaling",
+            "quantization_config",
+        ];
+        let parse_raw = |raw: &str| {
+            Config::parse(raw.as_bytes())
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+        let fixture = serde_json::to_string(&published()).expect("serialize fixture");
+        layers::config_audit::assert_all_keys_accounted(
+            "deepseek-v41-fixture",
+            &fixture,
+            nested,
+            NON_INFERENCE_KEYS,
+            parse_raw,
+        );
+        layers::config_audit::assert_rejects_unknown_key(
+            "deepseek-v41-fixture",
+            &fixture,
+            Some("text_config"),
+            nested,
+            NON_INFERENCE_KEYS,
+            parse_raw,
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        layers::audit_local_models!(
+            "config.json",
+            |v| layers::config_audit::has_architecture(v, &[crate::ARCHITECTURE]),
+            nested,
+            NON_INFERENCE_KEYS,
+            parse_raw,
+        );
+    }
 }

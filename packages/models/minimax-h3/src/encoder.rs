@@ -39,6 +39,7 @@ enum PaddingMode {
 /// What the encoder reads of `vae/config.json`.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub(crate) struct EncoderConfig {
+    in_channels: usize,
     block_out_channels: Vec<usize>,
     layers_per_block: usize,
     #[serde(rename = "spatial_downsample_factors")]
@@ -72,8 +73,19 @@ impl EncoderConfig {
         Ok(config)
     }
 
+    #[cfg(test)]
+    pub(crate) fn parse_json(raw: &str) -> Result<Self> {
+        let config: Self =
+            serde_json::from_str(raw).map_err(|e| Error::new(format!("vae/config.json: {e}")))?;
+        config.validate()?;
+        Ok(config)
+    }
+
     /// Validates all scalar bounds, stage divisibility, and latent statistic vectors.
     fn validate(&self) -> Result<()> {
+        if self.in_channels == 0 {
+            return Err(Error::new("vae/config.json: in_channels must be positive"));
+        }
         if self.groups == 0 {
             return Err(Error::new(
                 "vae/config.json: norm_num_groups must be positive",
@@ -392,11 +404,18 @@ impl VideoEncoder {
     pub(crate) fn encode(&self, pixels: &Tensor) -> Result<Tensor> {
         let spatial = 16;
         let channels = self.config.latent_channels;
-        let &[_, frames, height, width] = pixels.shape().as_slice() else {
+        let &[in_channels, frames, height, width] = pixels.shape().as_slice() else {
             return Err(Error::new(
                 "a condition's pixels are [channels, frames, height, width]",
             ));
         };
+        if in_channels != self.config.in_channels {
+            return Err(Error::new(format!(
+                "condition pixels have {in_channels} channels, but vae/config.json declares \
+                 in_channels={}",
+                self.config.in_channels
+            )));
+        }
         let rows = tile_ranges(height, spatial, spatial);
         let columns = tile_ranges(width, spatial, spatial);
         let (rows_text, columns_text) = (ranges_text(&rows), ranges_text(&columns));
@@ -493,6 +512,7 @@ mod tests {
         temporal: Vec<usize>,
     ) -> EncoderConfig {
         EncoderConfig {
+            in_channels: 3,
             block_out_channels: channels,
             layers_per_block: 2,
             spatial_factors: spatial,

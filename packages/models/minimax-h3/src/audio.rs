@@ -36,6 +36,7 @@ pub(crate) struct AudioVaeConfig {
     pub(crate) latent_dim: u32,
     pub(crate) num_attention_heads: u32,
     pub(crate) latent_channels: u32,
+    pub(crate) decoder_dim: u32,
     #[serde(rename = "decoder_rates")]
     rates: Vec<u32>,
     #[serde(rename = "decoder_kernel_sizes")]
@@ -76,6 +77,7 @@ impl AudioVaeConfig {
             ("latent_dim", self.latent_dim),
             ("num_attention_heads", self.num_attention_heads),
             ("latent_channels", self.latent_channels),
+            ("decoder_dim", self.decoder_dim),
         ] {
             if value == 0 {
                 return Err(Error::new(format!(
@@ -446,6 +448,7 @@ mod tests {
             "latent_dim": 2048,
             "num_attention_heads": 8,
             "latent_channels": 32,
+            "decoder_dim": 1024,
             "decoder_rates": [5, 5, 2, 2, 2, 2, 2],
             "decoder_kernel_sizes": [9, 9, 4, 4, 4, 4, 4],
             "resblock_kernel_sizes": [3, 7, 11],
@@ -469,6 +472,7 @@ mod tests {
             ("sampling_rate", serde_json::json!(44100)),
             ("output_channel", serde_json::json!(1)),
             ("encoder_dim", serde_json::json!(0)),
+            ("decoder_dim", serde_json::json!(0)),
             ("num_attention_heads", serde_json::json!(7)),
             ("decoder_rates", serde_json::json!([5, 0])),
             ("resblock_dilation_sizes", serde_json::json!([[1, 3, 5]])),

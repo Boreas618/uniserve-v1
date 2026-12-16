@@ -73,7 +73,11 @@ struct RopeFile {
 impl TextConfig {
     pub(crate) fn read(checkpoint: &Checkpoint) -> Result<Self> {
         let file = "text_encoder/config.json";
-        let mut stated: Value = serde_json::from_slice(&checkpoint.file(file)?)?;
+        Self::parse_json(&checkpoint.file(file)?, file)
+    }
+
+    pub(crate) fn parse_json(bytes: &[u8], file: &str) -> Result<Self> {
+        let mut stated: Value = serde_json::from_slice(bytes)?;
         let text: TextFile = match stated.get_mut("text_config") {
             Some(nested) => serde_json::from_value(nested.take()),
             None => serde_json::from_value(stated),

@@ -156,7 +156,9 @@ impl VisionConfig {
         Self::from_json(&checkpoint.file(file)?, file)
     }
 
-    fn from_json(bytes: &[u8], file: &str) -> Result<Self> {
+    /// Parses a checkpoint configuration JSON document (`config.json` or
+    /// `text_encoder/config.json`) into a validated [`VisionConfig`].
+    pub fn from_json(bytes: &[u8], file: &str) -> Result<Self> {
         let stated: ConfigFile = serde_json::from_slice(bytes)
             .map_err(|error| Error::new(format!("{file}: {error}")))?;
         let vision = stated.vision_config;

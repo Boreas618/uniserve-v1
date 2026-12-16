@@ -5,6 +5,7 @@
 //! of `hlse`, with every layer constructor declaring its weight shapes and element types so
 //! models can open under both real (`load/safetensors`) and dummy (`load/dummy`) weight loaders.
 
+pub mod config_audit;
 pub mod nn;
 pub mod ops;
 pub mod precision;
