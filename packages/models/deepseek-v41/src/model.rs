@@ -15,8 +15,8 @@ use crate::dspark::{Captures, Dspark, ProposeStep};
 use crate::engram::{Engram, EngramPlan, Hashing, exchange_engram_lookups};
 use crate::hyper::{Connection, HcMixes, NormQuant, Streams};
 use crate::kernels::{
-    ENGRAM_LATE_LEAD, MEGA_MOE_STAGED_ACTS, MEGA_MOE_STAGED_TOPK, MegaMoeInputOffsets,
-    capability_at_least,
+    ENGRAM_LATE_LEAD, MEGA_MOE_MAX_TOKENS, MEGA_MOE_STAGED_ACTS, MEGA_MOE_STAGED_TOPK,
+    MegaMoeInputOffsets, capability_at_least, mega_moe_step_max_tokens,
 };
 use crate::linear::{BlockScaled, Head};
 use crate::moe::Experts;
@@ -60,6 +60,7 @@ struct StreamCarry {
     pre: Option<HcMixes>,
     pre_input: Option<NormQuant>,
     final_normalized: Option<Tensor>,
+    mega_max_tokens: usize,
 }
 
 impl StreamCarry {
@@ -69,6 +70,7 @@ impl StreamCarry {
             pre: None,
             pre_input: None,
             final_normalized: None,
+            mega_max_tokens: MEGA_MOE_MAX_TOKENS,
         }
     }
 
@@ -166,6 +168,7 @@ impl Block {
         engram: EngramInput<'_>,
         streams: &Streams,
         lent: &mut AttentionMetadata<'_>,
+        mega_max_tokens: usize,
     ) -> Result<AttnOut> {
         let (pre_spread, pre_input) = pre;
         let sm100 = capability_at_least(10, 0).unwrap_or(false);
@@ -215,7 +218,8 @@ impl Block {
             let rows = f.into_rows()?;
             let staged = if self.ffn.is_mega_moe() {
                 if let Some((mut sym, offsets)) =
-                    self.ffn.mega_moe_staging(h_in.len(), h_in.width())?
+                    self.ffn
+                        .mega_moe_staging(h_in.len(), h_in.width(), mega_max_tokens)?
                 {
                     let live = hlse::compute::live_rows()?;
                     let live_opt = live.is_bound().then_some(&live);
@@ -271,6 +275,7 @@ impl Block {
         attn: AttnOut,
         tail: BlockTail<'_>,
         streams: &Streams,
+        mega_max_tokens: usize,
     ) -> Result<BlockOut> {
         let sm100 = capability_at_least(10, 0).unwrap_or(false);
         let AttnOut {
@@ -293,15 +298,23 @@ impl Block {
             drop(live);
             let staged_flags =
                 MEGA_MOE_STAGED_ACTS | if topk_staged { MEGA_MOE_STAGED_TOPK } else { 0 };
-            self.ffn
-                .forward_mega_staged(&x, None, None, sym, staged_flags, move || {
-                    ffn_started.map_or(Ok(()), Started::wait)
-                })?
+            self.ffn.forward_mega_staged(
+                &x,
+                None,
+                None,
+                sym,
+                staged_flags,
+                offsets.max_tokens,
+                move || ffn_started.map_or(Ok(()), Started::wait),
+            )?
         } else {
-            self.ffn
-                .forward_quantized_local(&x, &x_codes, &x_scales, move || {
-                    ffn_started.map_or(Ok(()), Started::wait)
-                })?
+            self.ffn.forward_quantized_local_with_max_tokens(
+                &x,
+                &x_codes,
+                &x_scales,
+                mega_max_tokens,
+                move || ffn_started.map_or(Ok(()), Started::wait),
+            )?
         };
         drop((x, x_codes, x_scales));
         match tail {
@@ -354,6 +367,7 @@ impl Block {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn forward(
         &self,
         h: &Tensor,
@@ -362,9 +376,10 @@ impl Block {
         tail: BlockTail<'_>,
         streams: &Streams,
         lent: &mut AttentionMetadata<'_>,
+        mega_max_tokens: usize,
     ) -> Result<BlockOut> {
-        let attn = self.forward_attn(h, pre, engram, streams, lent)?;
-        self.forward_ffn(attn, tail, streams)
+        let attn = self.forward_attn(h, pre, engram, streams, lent, mega_max_tokens)?;
+        self.forward_ffn(attn, tail, streams, mega_max_tokens)
     }
 }
 
@@ -687,6 +702,7 @@ impl DeepseekV41 {
                 EngramInput::None,
                 &self.streams,
                 &mut lent,
+                carry.mega_max_tokens,
             )?;
             self.maybe_capture(reduce_at, cur_h, captured)?;
             lookup_started.wait()?;
@@ -700,7 +716,12 @@ impl DeepseekV41 {
                 .then(|| plan.start_wkv_publish(0, engram_layers[0].1))
                 .transpose()?;
             let tail = self.block_tail(reduce_at);
-            let out = self.blocks[reduce_at].forward_ffn(reduce_attn, tail, &self.streams)?;
+            let out = self.blocks[reduce_at].forward_ffn(
+                reduce_attn,
+                tail,
+                &self.streams,
+                carry.mega_max_tokens,
+            )?;
             carry.apply(out);
             if let Some(started) = first_started {
                 started.wait()?;
@@ -790,7 +811,8 @@ impl DeepseekV41 {
         let mut carry = StreamCarry::new(streams);
 
         let hashes = hashing.hash(ids, positions, offsets)?;
-        let lookup_all = exchange_engram_lookups(engram_layers, &hashes)?;
+        let (lookup_all, step_capacity) = exchange_engram_lookups(engram_layers, &hashes)?;
+        carry.mega_max_tokens = mega_moe_step_max_tokens(step_capacity);
         drop(hashes);
 
         let mut next_order = 0usize;
@@ -1014,6 +1036,7 @@ impl DeepseekV41 {
             tail,
             &self.streams,
             lent,
+            carry.mega_max_tokens,
         )?;
         self.maybe_capture(layer_id, cur_h, captured)?;
         carry.apply(out);

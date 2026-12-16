@@ -790,6 +790,7 @@ impl Experts {
         &self,
         tokens: usize,
         hidden: usize,
+        max_tokens: usize,
     ) -> Result<Option<(collective::Symmetric, MegaMoeInputOffsets)>> {
         let ExpertWeights::Mega(mega) = &self.weights else {
             return Ok(None);
@@ -811,7 +812,14 @@ impl Experts {
         }) else {
             return Ok(None);
         };
-        let offsets = mega_moe_input_offsets(sym.ranks as usize, held, tokens, hidden, self.top);
+        let offsets = mega_moe_input_offsets(
+            sym.ranks as usize,
+            held,
+            tokens,
+            hidden,
+            self.top,
+            max_tokens,
+        );
         Ok(Some((sym, offsets)))
     }
 
@@ -868,6 +876,7 @@ impl Experts {
     /// `sym.unicast` as indicated by `staged_flags` (`MEGA_MOE_STAGED_ACTS`,
     /// `MEGA_MOE_STAGED_TOPK`). When `MEGA_MOE_STAGED_TOPK` is unset, routes `x` into temporary
     /// `(ids, weights)` and lets `mega_moe_sm100` stage only the compact top-k metadata.
+    #[allow(clippy::too_many_arguments)]
     pub fn forward_mega_staged<F>(
         &self,
         x: &Tensor,
@@ -875,6 +884,7 @@ impl Experts {
         x_scales: Option<&Tensor>,
         mut sym: collective::Symmetric,
         staged_flags: u32,
+        max_tokens: usize,
         before_combine: F,
     ) -> Result<Partial>
     where
@@ -906,6 +916,7 @@ impl Experts {
                 live: live.is_bound().then_some(&live),
                 top,
                 staged_flags,
+                max_tokens,
                 l1_weights: &mega.l1_weights,
                 l1_scales: &mega.l1_scales,
                 l2_weights: &mega.l2_weights,
@@ -1037,8 +1048,28 @@ impl Experts {
     where
         F: FnOnce() -> Result<()>,
     {
+        self.forward_quantized_local_with_max_tokens(
+            x,
+            x_codes,
+            x_scales,
+            crate::kernels::MEGA_MOE_MAX_TOKENS,
+            before_combine,
+        )
+    }
+
+    pub fn forward_quantized_local_with_max_tokens<F>(
+        &self,
+        x: &Tensor,
+        x_codes: &Tensor,
+        x_scales: &Tensor,
+        mega_max_tokens: usize,
+        before_combine: F,
+    ) -> Result<Partial>
+    where
+        F: FnOnce() -> Result<()>,
+    {
         if self.exchanges {
-            return self.forward_exchanged(x, x_codes, x_scales, before_combine);
+            return self.forward_exchanged(x, x_codes, x_scales, mega_max_tokens, before_combine);
         }
 
         let ExpertWeights::Standard(std) = &self.weights else {
@@ -1715,6 +1746,7 @@ impl Experts {
         x: &Tensor,
         x_codes: &Tensor,
         x_scales: &Tensor,
+        mega_max_tokens: usize,
         before_combine: F,
     ) -> Result<Partial>
     where
@@ -1818,6 +1850,7 @@ impl Experts {
                         live: live.is_bound().then_some(&live),
                         top,
                         staged_flags: 0,
+                        max_tokens: mega_max_tokens,
                         l1_weights: &mega.l1_weights,
                         l1_scales: &mega.l1_scales,
                         l2_weights: &mega.l2_weights,

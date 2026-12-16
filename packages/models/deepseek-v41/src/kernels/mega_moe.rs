@@ -53,6 +53,7 @@ pub struct MegaMoeInputOffsets {
     pub shared_sf_tokens: usize,
     pub block_m: usize,
     pub sf_block_m: usize,
+    pub max_tokens: usize,
 }
 
 /// Selects the dynamic `BLOCK_M` tile height without altering numerical precision (exact BF16
@@ -109,6 +110,32 @@ const fn deep_gemm_workspace_bytes(
     )
 }
 
+/// Quantizes the rank-uniform `step_capacity` (`bucket.capacity` shared across every rank of the
+/// `Axis::Experts` union) up to the tightest DeepGEMM `kMaxTokens` binary-mantissa tier
+/// (`1.0×` / `1.5×` × `2^k` in `[512, MEGA_MOE_MAX_TOKENS]`).
+///
+/// Using a compact per-step `max_tokens` over the fixed `8192` symmetric reservation shrinks the
+/// active decode/verify `MegaMoEBuffer` 4.35× (`898.9 -> 206.4 MB` at `1536`) and `combine` slot
+/// stride 5.3× (`83.9 -> 15.7 MB`) while keeping large prefills single-chunk (`8192`) with zero
+/// extra launches and zero symmetric-heap resize.
+pub const fn mega_moe_step_max_tokens(step_capacity: usize) -> usize {
+    if step_capacity == 0 || step_capacity > MEGA_MOE_MAX_TOKENS {
+        return MEGA_MOE_MAX_TOKENS;
+    }
+    const MIN_TIER: usize = 512;
+    if step_capacity <= MIN_TIER {
+        return MIN_TIER;
+    }
+    let pow2 = step_capacity.next_power_of_two();
+    let mid = (pow2 / 4) * 3;
+    let tier = if step_capacity <= mid { mid } else { pow2 };
+    if tier > MEGA_MOE_MAX_TOKENS {
+        MEGA_MOE_MAX_TOKENS
+    } else {
+        tier
+    }
+}
+
 /// Single source of truth for `sym.unicast` input buffer byte offsets and UTCCP `shared_l1_sf`
 /// parameters shared across `hc_post_reduce_norm_quant`, `router_overlap`, and `mega_moe_sm100`.
 pub const fn mega_moe_input_offsets(
@@ -117,13 +144,14 @@ pub const fn mega_moe_input_offsets(
     tokens: usize,
     hidden: usize,
     top: usize,
+    max_tokens: usize,
 ) -> MegaMoeInputOffsets {
-    let input_token_bytes = deep_gemm_workspace_bytes(ranks, held, MEGA_MOE_MAX_TOKENS, top);
-    let input_sf_bytes = input_token_bytes + MEGA_MOE_MAX_TOKENS * hidden;
-    let input_topk_idx_bytes = input_sf_bytes + MEGA_MOE_MAX_TOKENS * (hidden / 32);
-    let input_topk_weights_bytes = input_topk_idx_bytes + MEGA_MOE_MAX_TOKENS * top * 8;
-    let shared_l1_sf_bytes = input_topk_weights_bytes + MEGA_MOE_MAX_TOKENS * top * 4;
-    let shared_sf_tokens = MEGA_MOE_MAX_TOKENS.div_ceil(8) * 128;
+    let input_token_bytes = deep_gemm_workspace_bytes(ranks, held, max_tokens, top);
+    let input_sf_bytes = input_token_bytes + max_tokens * hidden;
+    let input_topk_idx_bytes = input_sf_bytes + max_tokens * (hidden / 32);
+    let input_topk_weights_bytes = input_topk_idx_bytes + max_tokens * top * 8;
+    let shared_l1_sf_bytes = input_topk_weights_bytes + max_tokens * top * 4;
+    let shared_sf_tokens = max_tokens.div_ceil(8) * 128;
     let block_m = mega_moe_block_m(tokens, held);
     let sf_block_m = align_up(block_m, 128);
     MegaMoeInputOffsets {
@@ -135,6 +163,7 @@ pub const fn mega_moe_input_offsets(
         shared_sf_tokens,
         block_m,
         sf_block_m,
+        max_tokens,
     }
 }
 
@@ -332,6 +361,7 @@ operator! {
         staged_flags: integer,
         rank: integer,
         ranks: integer,
+        max_tokens: integer,
     }
 }
 
@@ -340,6 +370,7 @@ struct MegaMoeKernel;
 impl Kernel<MegaMoe> for MegaMoeKernel {
     fn launch(&self, a: MegaMoeOpArgs<'_>) -> Result<()> {
         let tokens = a.out.len();
+        let max_tokens = a.max_tokens;
         let hidden = a.out.width();
         let top = a.top;
         let held = a.l1_weights.shape()[0];
@@ -377,28 +408,20 @@ impl Kernel<MegaMoe> for MegaMoeKernel {
                 ));
             }
         }
-        if tokens > MEGA_MOE_MAX_TOKENS {
+        if tokens > max_tokens || max_tokens > MEGA_MOE_MAX_TOKENS {
             return Err(Error::new(format!(
-                "launch_mega_moe: tokens ({tokens}) exceed MEGA_MOE_MAX_TOKENS \
-                 ({MEGA_MOE_MAX_TOKENS})"
+                "launch_mega_moe: tokens ({tokens}) exceed step max_tokens ({max_tokens}) or \
+                 MEGA_MOE_MAX_TOKENS ({MEGA_MOE_MAX_TOKENS})"
             )));
         }
         let sms = mega_moe_sms(device_sms()?);
         let block_m = mega_moe_block_m(tokens, held);
         let num_stages = mega_moe_num_stages(block_m);
         let (ring_tokens, sf_ring_tokens, _) = mega_moe_layout(
-            ranks,
-            held,
-            MEGA_MOE_MAX_TOKENS,
-            hidden,
-            inter,
-            top,
-            shared,
-            sms,
-            false,
+            ranks, held, max_tokens, hidden, inter, top, shared, sms, false,
         );
         let constants = [
-            ("max_tokens", Value::from(MEGA_MOE_MAX_TOKENS)),
+            ("max_tokens", Value::from(max_tokens)),
             ("hidden", Value::from(hidden)),
             ("inter", Value::from(inter)),
             ("experts", Value::from(experts)),
@@ -462,6 +485,7 @@ pub struct MegaMoEArgs<'a> {
     pub live: Option<&'a Tensor>,
     pub top: usize,
     pub staged_flags: u32,
+    pub max_tokens: usize,
     pub l1_weights: &'a Tensor,
     pub l1_scales: &'a Tensor,
     pub l2_weights: &'a Tensor,
@@ -498,6 +522,7 @@ pub fn launch_mega_moe<'a>(a: MegaMoEArgs<'a>, sym: &mut collective::Symmetric) 
         staged_flags: a.staged_flags as usize,
         rank: sym.rank as usize,
         ranks: sym.ranks as usize,
+        max_tokens: a.max_tokens,
     })
 }
 
@@ -521,7 +546,34 @@ mod tests {
         assert_eq!(mega_moe_sms(148), 148);
         assert_eq!(mega_moe_sms(149), 148);
 
-        let off_dec = mega_moe_input_offsets(4, 96, 192, 5120, 6);
+        // Compact decode/verify tiers verified byte-for-byte against C++ `MegaMoEBuffer`.
+        let (ring_768, sf_ring_768, bytes_768) =
+            mega_moe_layout(4, 96, 768, 5120, 2304, 6, 1, 148, false);
+        assert_eq!((ring_768, sf_ring_768), (4_992, 9_984));
+        assert_eq!(bytes_768, align_up(126_046_592, 256));
+
+        let (ring_1536, sf_ring_1536, bytes_1536) =
+            mega_moe_layout(4, 96, 1536, 5120, 2304, 6, 1, 148, false);
+        assert_eq!((ring_1536, sf_ring_1536), (6_912, 13_824));
+        assert_eq!(bytes_1536, align_up(206_419_328, 256));
+
+        let (ring_3072, sf_ring_3072, bytes_3072) =
+            mega_moe_layout(4, 96, 3072, 5120, 2304, 6, 1, 148, false);
+        assert_eq!((ring_3072, sf_ring_3072), (10_752, 21_504));
+        assert_eq!(bytes_3072, align_up(367_141_760, 256));
+
+        assert_eq!(mega_moe_step_max_tokens(0), 8192);
+        assert_eq!(mega_moe_step_max_tokens(1), 512);
+        assert_eq!(mega_moe_step_max_tokens(512), 512);
+        assert_eq!(mega_moe_step_max_tokens(768), 768);
+        assert_eq!(mega_moe_step_max_tokens(1024), 1024);
+        assert_eq!(mega_moe_step_max_tokens(1536), 1536);
+        assert_eq!(mega_moe_step_max_tokens(2048), 2048);
+        assert_eq!(mega_moe_step_max_tokens(3072), 3072);
+        assert_eq!(mega_moe_step_max_tokens(4096), 4096);
+        assert_eq!(mega_moe_step_max_tokens(8192), 8192);
+
+        let off_dec = mega_moe_input_offsets(4, 96, 192, 5120, 6, MEGA_MOE_MAX_TOKENS);
         assert_eq!(off_dec.input_token_bytes, 36_569_984);
         assert_eq!(off_dec.input_sf_bytes, 78_513_024);
         assert_eq!(off_dec.input_topk_idx_bytes, 79_823_744);
@@ -530,6 +582,12 @@ mod tests {
         assert_eq!(off_dec.shared_sf_tokens, 131_072);
         assert_eq!(off_dec.block_m, 64);
         assert_eq!(off_dec.sf_block_m, 128);
+        assert_eq!(off_dec.max_tokens, 8192);
+
+        let off_1536 = mega_moe_input_offsets(4, 96, 288, 5120, 6, 1536);
+        assert_eq!(off_1536.max_tokens, 1536);
+        assert_eq!(off_1536.shared_sf_tokens, 24_576);
+        assert_eq!(off_1536.block_m, 64);
 
         assert_eq!(mega_moe_block_m(96, 96), 64);
         assert_eq!(mega_moe_block_m(288, 96), 64);
@@ -539,6 +597,9 @@ mod tests {
         assert_eq!(mega_moe_block_m(512, 16), 192);
         assert_eq!(mega_moe_block_m(1024, 96), 128);
         assert_eq!(mega_moe_block_m(4096, 96), 192);
-        assert_eq!(mega_moe_input_offsets(4, 96, 4096, 5120, 6).sf_block_m, 256);
+        assert_eq!(
+            mega_moe_input_offsets(4, 96, 4096, 5120, 6, MEGA_MOE_MAX_TOKENS).sf_block_m,
+            256
+        );
     }
 }

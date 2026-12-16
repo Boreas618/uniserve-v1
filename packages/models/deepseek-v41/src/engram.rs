@@ -351,9 +351,14 @@ impl Engram {
 
 /// Runs cross-rank `Axis::Experts` Engram table lookups for all Engram layers in a `DEP` step
 /// over the engine's `ExpertExchange` transport (`collective::dispatch`/`combine`), returning
-/// `[num_layers * tokens, cols * head_dim]` BF16 with layer `order` occupying rows
-/// `order * tokens .. (order + 1) * tokens`.
-pub fn exchange_engram_lookups(layers: &[(usize, &Engram)], hashes: &Tensor) -> Result<Tensor> {
+/// `(lookup_all, step_capacity)` where `lookup_all` is `[num_layers * tokens, cols * head_dim]`
+/// BF16 with layer `order` occupying rows `order * tokens .. (order + 1) * tokens`, and
+/// `step_capacity` is the rank-uniform agreed per-rank capacity (`dispatched.hidden.len() /
+/// ranks` == `bucket.capacity`) shared identically by every rank in the `Axis::Experts` union.
+pub fn exchange_engram_lookups(
+    layers: &[(usize, &Engram)],
+    hashes: &Tensor,
+) -> Result<(Tensor, usize)> {
     if layers.is_empty() || layers.len() > ENGRAM_MAX_LAYERS {
         return Err(Error::new(format!(
             "exchange_engram_lookups expects 1..={ENGRAM_MAX_LAYERS} layers, got {}",
@@ -384,13 +389,14 @@ pub fn exchange_engram_lookups(layers: &[(usize, &Engram)], hashes: &Tensor) -> 
 
     let lookup_all = Tensor::temporary(&[layers.len() * tokens, cols * dim], DType::Bf16);
     if tokens == 0 {
-        return Ok(lookup_all);
+        return Ok((lookup_all, 0));
     }
 
     let mut send_buf = Tensor::temporary(&[tokens, hidden], DType::Bf16);
     let mut ids = Tensor::temporary(&[tokens, top], DType::U32);
     let mut weights = Tensor::temporary(&[tokens, top], DType::F32);
     let mut combined = Tensor::temporary(&[tokens, hidden], DType::Bf16);
+    let mut step_capacity = 0usize;
 
     for (order, &(_, engram)) in layers.iter().enumerate() {
         let mut layer_out = lookup_all.narrow(0, order * tokens, tokens)?;
@@ -416,6 +422,7 @@ pub fn exchange_engram_lookups(layers: &[(usize, &Engram)], hashes: &Tensor) -> 
                 )?;
                 let mut dispatched =
                     collective::dispatch(Axis::Experts, &send_buf, &ids, &weights)?;
+                step_capacity = dispatched.hidden.len() / ranks;
                 let live_opt = dispatched.live.is_bound().then_some(&dispatched.live);
                 launch_lookup_dispatched_engram(
                     &dispatched.hidden,
@@ -446,7 +453,7 @@ pub fn exchange_engram_lookups(layers: &[(usize, &Engram)], hashes: &Tensor) -> 
     }
 
     drop((send_buf, ids, weights, combined));
-    Ok(lookup_all)
+    Ok((lookup_all, step_capacity))
 }
 
 /// Step-scoped Engram side-stream prefetch and TP-sharded NVSwitch mailbox plan:
