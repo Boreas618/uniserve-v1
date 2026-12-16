@@ -26,18 +26,18 @@ use crate::config::MoeConfig;
 use crate::hyper::Partial;
 pub use crate::hyper::RoutedSum;
 use crate::kernels::{
-    Align, AlignArgs, Combine, CombineArgs, DSPARK_MEGA_MOE_MAX_TOKENS, ExpertDown,
-    ExpertDownAccum, ExpertDownAccumArgs, ExpertDownArgs, ExpertUp, ExpertUpArgs, Grouping,
-    MEGA_MOE_STAGED_TOPK, MegaMoEArgs, MegaMoeInputOffsets, ROUTER_PARTIALS, Route, RouteArgs,
-    RoutedExperts, RoutedExpertsArgs, RouterOverlap, RouterOverlapArgs, RouterPhase,
-    SHARED_OVERLAP_MAX_TOKENS, SharedDownCombine, SharedDownCombineArgs, SharedOverlapArgs,
-    SharedOverlapCombine, SharedOverlapCombineArgs, SharedUpSwigluQuant, SharedUpSwigluQuantArgs,
-    SwigluQuant, SwigluQuantArgs, capability_at_least, device_sms, dspark_mega_moe_buffer,
-    expert_down_joins_before, launch_add_bf16_f32, launch_align_dispatched, launch_combine_masked,
-    launch_mega_moe, launch_pack_dispatched_routes, launch_pack_quantize_dispatched,
-    launch_remap_routes, launch_router_mega_stage, launch_unpack_routes, mega_moe_buffer,
-    mega_moe_input_offsets, routed_record_len, router_is_overlapped, router_mega_stage_fits,
-    router_records, router_route_align_is_overlapped, router_scratch, shared_down_is_overlapped,
+    Align, AlignArgs, Combine, CombineArgs, ExpertDown, ExpertDownAccum, ExpertDownAccumArgs,
+    ExpertDownArgs, ExpertUp, ExpertUpArgs, Grouping, MEGA_MOE_STAGED_TOPK, MegaMoEArgs,
+    MegaMoeInputOffsets, ROUTER_PARTIALS, Route, RouteArgs, RoutedExperts, RoutedExpertsArgs,
+    RouterOverlap, RouterOverlapArgs, RouterPhase, SHARED_OVERLAP_MAX_TOKENS, SharedDownCombine,
+    SharedDownCombineArgs, SharedOverlapArgs, SharedOverlapCombine, SharedOverlapCombineArgs,
+    SharedUpSwigluQuant, SharedUpSwigluQuantArgs, SwigluQuant, SwigluQuantArgs,
+    capability_at_least, device_sms, dspark_mega_moe_buffer, expert_down_joins_before,
+    launch_add_bf16_f32, launch_align_dispatched, launch_combine_masked, launch_mega_moe,
+    launch_pack_dispatched_routes, launch_pack_quantize_dispatched, launch_remap_routes,
+    launch_router_mega_stage, launch_unpack_routes, mega_moe_buffer, mega_moe_input_offsets,
+    routed_record_len, router_is_overlapped, router_mega_stage_fits, router_records,
+    router_route_align_is_overlapped, router_scratch, shared_down_is_overlapped,
     shared_is_overlapped, start_router, start_shared_down, start_shared_expert,
     supports_deep_gemm_mega_moe, supports_down_accum, supports_routed_experts, supports_sm100_moe,
 };
@@ -966,18 +966,13 @@ impl Experts {
         else {
             return Ok(None);
         };
-        let eff_max_tokens = if self.is_drafter {
-            DSPARK_MEGA_MOE_MAX_TOKENS
-        } else {
-            max_tokens
-        };
         let offsets = mega_moe_input_offsets(
             sym.ranks as usize,
             held,
             tokens,
             hidden,
             self.top,
-            eff_max_tokens,
+            max_tokens,
         );
         Ok(Some((sym, offsets)))
     }
@@ -1072,11 +1067,6 @@ impl Experts {
         } else {
             hlse::compute::live_rows()?
         };
-        let eff_max_tokens = if self.is_drafter {
-            DSPARK_MEGA_MOE_MAX_TOKENS
-        } else {
-            max_tokens
-        };
         let mut routed_out = x.like();
         launch_mega_moe(
             MegaMoEArgs {
@@ -1087,7 +1077,7 @@ impl Experts {
                 live: live.is_bound().then_some(&live),
                 top,
                 staged_flags,
-                max_tokens: eff_max_tokens,
+                max_tokens,
                 l1_weights: &mega.l1_weights,
                 l1_scales: &mega.l1_scales,
                 l2_weights: &mega.l2_weights,
@@ -2035,11 +2025,6 @@ impl Experts {
                 } else {
                     hlse::compute::live_rows()?
                 };
-                let eff_max_tokens = if self.is_drafter {
-                    DSPARK_MEGA_MOE_MAX_TOKENS
-                } else {
-                    mega_max_tokens
-                };
                 launch_mega_moe(
                     MegaMoEArgs {
                         x_codes: Some(x_codes),
@@ -2049,7 +2034,7 @@ impl Experts {
                         live: live.is_bound().then_some(&live),
                         top,
                         staged_flags: 0,
-                        max_tokens: eff_max_tokens,
+                        max_tokens: mega_max_tokens,
                         l1_weights: &mega.l1_weights,
                         l1_scales: &mega.l1_scales,
                         l2_weights: &mega.l2_weights,

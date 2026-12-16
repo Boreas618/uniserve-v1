@@ -36,14 +36,14 @@ use crate::attention::{MARK, PLANE_FIELDS, Rope, win_stride_bf16};
 use crate::config::{AttentionConfig, Config, MAX_DSPARK_BLOCK_SIZE};
 use crate::hyper::{Connection, HcMixes, NormQuant, Partial, Streams, lamport_reduce_argmax};
 use crate::kernels::{
-    DSPARK_MEGA_MOE_MAX_TOKENS, DsparkAttend, DsparkAttendArgs, DsparkAttentionQuant,
-    DsparkAttentionQuantArgs, DsparkBuildBlock, DsparkBuildBlockArgs, DsparkMarkovChainBf16,
-    DsparkMarkovChainBf16Args, DsparkPrepareEntries, DsparkPrepareEntriesArgs, DsparkWriteContext,
-    DsparkWriteContextAll, DsparkWriteContextAllArgs, DsparkWriteContextArgs,
-    DsparkWriteContextPacked, DsparkWriteContextPackedArgs, MEGA_MOE_STAGED_ACTS,
-    MEGA_MOE_STAGED_TOPK, Quantize, QuantizeArgs, RopeHeads, RopeHeadsArgs, RopeHeadsInvQuant,
-    RopeHeadsInvQuantArgs, SplitQKvNorm, SplitQKvNormArgs, StreamMeanCat, StreamMeanCatArgs,
-    StreamMeanQuantArgs, capability_at_least, launch_stream_mean_quant, pack_dspark_proposal,
+    DsparkAttend, DsparkAttendArgs, DsparkAttentionQuant, DsparkAttentionQuantArgs,
+    DsparkBuildBlock, DsparkBuildBlockArgs, DsparkMarkovChainBf16, DsparkMarkovChainBf16Args,
+    DsparkPrepareEntries, DsparkPrepareEntriesArgs, DsparkWriteContext, DsparkWriteContextAll,
+    DsparkWriteContextAllArgs, DsparkWriteContextArgs, DsparkWriteContextPacked,
+    DsparkWriteContextPackedArgs, MEGA_MOE_MAX_TOKENS, MEGA_MOE_STAGED_ACTS, MEGA_MOE_STAGED_TOPK,
+    Quantize, QuantizeArgs, RopeHeads, RopeHeadsArgs, RopeHeadsInvQuant, RopeHeadsInvQuantArgs,
+    SplitQKvNorm, SplitQKvNormArgs, StreamMeanCat, StreamMeanCatArgs, StreamMeanQuantArgs,
+    capability_at_least, launch_stream_mean_quant, mega_moe_step_max_tokens, pack_dspark_proposal,
     start_stream_mean_quant, supports_tcgen05_sm10x,
 };
 use crate::linear::{BlockScaled, Head, quantize_swizzled};
@@ -78,6 +78,7 @@ struct DraftStep<'a> {
     plane: &'a Tensor,
     rope: &'a Rope,
     drafts: usize,
+    mega_max_tokens: usize,
 }
 
 impl DraftAttention {
@@ -457,7 +458,7 @@ impl DraftBlock {
             let staged = if self.ffn.is_mega_moe() {
                 if let Some((mut sym, offsets)) =
                     self.ffn
-                        .mega_moe_staging(h.len(), h.width(), DSPARK_MEGA_MOE_MAX_TOKENS)?
+                        .mega_moe_staging(h.len(), h.width(), step.mega_max_tokens)?
                 {
                     streams
                         .write_and_read_norm_stage_mega(
@@ -512,14 +513,17 @@ impl DraftBlock {
                 None,
                 sym,
                 staged_flags,
-                DSPARK_MEGA_MOE_MAX_TOKENS,
+                step.mega_max_tokens,
                 move || ffn_started.map_or(Ok(()), Started::wait),
             )?
         } else {
-            self.ffn
-                .forward_quantized_local(&x, &x_codes, &x_scales, move || {
-                    ffn_started.map_or(Ok(()), Started::wait)
-                })?
+            self.ffn.forward_quantized_local_with_max_tokens(
+                &x,
+                &x_codes,
+                &x_scales,
+                step.mega_max_tokens,
+                move || ffn_started.map_or(Ok(()), Started::wait),
+            )?
         };
         drop((x, x_codes, x_scales));
         match tail {
@@ -1296,6 +1300,15 @@ impl Dspark {
         let all_greedy = greedy(step.sampling);
         let use_sampled = sampled && (self.keeps || !all_greedy);
         let use_draft_head = !use_sampled && self.draft_head.is_some();
+        // Derive rank-uniform DSpark MegaMoE active capacity from `compute::expert_capacity()`
+        // when inside an `Axis::Experts` union (`cap * num_drafts`), or from local `rows *
+        // num_drafts` outside a union (e.g. startup profiling), quantized to the tightest compact
+        // tier <= `MEGA_MOE_MAX_TOKENS`.
+        let dspark_cap = match hlse::compute::expert_capacity()? {
+            Some(cap) => cap.saturating_mul(num_drafts).min(MEGA_MOE_MAX_TOKENS),
+            None => (rows * num_drafts).min(MEGA_MOE_MAX_TOKENS),
+        };
+        let mega_max_tokens = mega_moe_step_max_tokens(dspark_cap);
         let draft_step = DraftStep {
             block_pos: &block_pos,
             anchor_pos: &anchor_pos,
@@ -1303,6 +1316,7 @@ impl Dspark {
             plane: &draft_plane,
             rope,
             drafts: num_drafts,
+            mega_max_tokens,
         };
         let mut pre = None;
         let mut pre_input = None;
