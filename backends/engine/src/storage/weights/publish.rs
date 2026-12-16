@@ -2,13 +2,14 @@
 //! allocation, and replacement publication.
 
 use std::collections::BTreeSet;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::Arc;
 
-use platform::{Background, Protection, Stream};
+use platform::{Background, HostRegistration, Protection, Stream};
 use service::lock;
 use storage::protocol::Sharing;
 use storage::{Key, Location, Mode};
-use weights::{Shape, Tensor, WeightKey};
+use weights::{Residency, Shape, Tensor, WeightKey};
 
 use super::layout::{byte_length, packed_offset, rounded_allocation_bytes, weight_name};
 use super::{
@@ -126,9 +127,15 @@ impl WeightStore {
         Ok(Some(tensor))
     }
 
-    /// The key this device's copy of `weight` is retained under.
+    /// The key this rank's retained copy of `weight` is filed under: on the GPU for device
+    /// weights, or on the GPU's host NUMA domain for zero-copy host-mapped weights.
     pub(super) fn key(&self, weight: &WeightKey) -> Key {
-        storage::key::device_weight(&storage_key(weight), &self.gpu)
+        match weight.residency {
+            Residency::Device => storage::key::device_weight(&storage_key(weight), &self.gpu),
+            Residency::HostMapped => {
+                storage::key::host_weight(&storage_key(weight), self.numa_node)
+            }
+        }
     }
 
     /// Whether a weight of `length` bytes shares an allocation with other weights rather than
@@ -283,6 +290,107 @@ impl WeightStore {
         Ok(Some(Mapping::new(storage, tensor.offset, length)))
     }
 
+    /// Resolves `weight`'s read-only mapping on the device or in zero-copy device-mapped host
+    /// memory according to `weight.residency`.
+    pub(super) fn resolve_mapping_for(
+        &self,
+        background: &Background,
+        weight: &WeightKey,
+    ) -> Result<Option<Mapping>> {
+        let key = self.key(weight);
+        if let Some(mapping) = lock(&self.state).mapped.get(&key).cloned() {
+            return Ok(Some(mapping));
+        }
+
+        let fetched = match weight.residency {
+            Residency::Device => self.fetch(background, key)?,
+            Residency::HostMapped => self.fetch_host_mapped(background, key)?,
+        };
+        let Some(fetched) = fetched else {
+            return Ok(None);
+        };
+        let fetched = self.with_live_buffer(key, fetched);
+        let (mapping, unused) = {
+            let mut state = lock(&self.state);
+            if let Some(existing) = state.mapped.get(&key) {
+                (existing.clone(), Some(fetched))
+            } else {
+                let cloned = fetched.clone();
+                state.mapped.insert(key, fetched);
+                state.metrics.from_store += 1;
+                (cloned, None)
+            }
+        };
+        drop(unused);
+        Ok(Some(mapping))
+    }
+
+    /// Maps a zero-copy host-mapped weight retained under `key` read-only into `self.device`'s
+    /// GPU address space (`Storage::map_host_device_mapped`); returns `None` when the Storage
+    /// Server holds nothing under `key`.
+    fn fetch_host_mapped(&self, background: &Background, key: Key) -> Result<Option<Mapping>> {
+        if self
+            .readonly
+            .as_ref()
+            .is_some_and(|retained| !retained.contains(&key))
+        {
+            return Ok(None);
+        }
+        let (got, descriptors) = self.client.get(
+            "taking a retained host-mapped weight",
+            vec![key],
+            Mode::Read,
+            vec![Location::Host {
+                numa_node: self.numa_node,
+            }],
+        )?;
+        let Some(tensor) = got.tensors.iter().find(|tensor| tensor.key == key) else {
+            return Ok(None);
+        };
+        if self.readonly.is_none() {
+            self.client.record_retained([key]);
+        }
+        let (record, descriptor) = got
+            .storages
+            .iter()
+            .zip(descriptors)
+            .nth(tensor.storage as usize)
+            .ok_or_else(|| {
+                Error::Interface("a retained host-mapped weight names no storage".into())
+            })?;
+
+        if !matches!(record.location, Location::Host { .. }) {
+            return Err(Error::Interface(format!(
+                "the host-mapped weight {} lies outside host storage ({:?})",
+                key.hex(),
+                record.location
+            )));
+        }
+        let storage = Storage::map_host_device_mapped(
+            background,
+            &descriptor,
+            record.bytes as usize,
+            self.device,
+        )?;
+
+        let length = tensor.shape.iter().product::<u64>();
+        let inside = tensor
+            .offset
+            .checked_add(length)
+            .is_some_and(|end| end <= storage.bytes() as u64);
+        if !inside {
+            return Err(Error::Interface(format!(
+                "the host-mapped weight {} is recorded as {length} bytes at byte {} of an \
+                 allocation of {}",
+                key.hex(),
+                tensor.offset,
+                storage.bytes()
+            )));
+        }
+
+        Ok(Some(Mapping::new(storage, tensor.offset, length)))
+    }
+
     /// Publishes the host bytes `bytes` under `key`, placed as `replaced` lies when it names a
     /// weight this rank maps.
     pub(super) fn publish_bytes(
@@ -293,6 +401,10 @@ impl WeightStore {
         bytes: &[u8],
         replaced: Option<&WeightKey>,
     ) -> Result<Tensor> {
+        if key.residency == Residency::HostMapped {
+            return self.publish_host_mapped(background, key, shape, bytes);
+        }
+
         // The key states the element type the bytes are in, so a length the shape does not
         // state would make the next load read the bytes as other numbers.
         let expected = byte_length(key, shape)?;
@@ -318,6 +430,128 @@ impl WeightStore {
                 Ok(())
             },
         )
+    }
+
+    /// Publishes `bytes` into a NUMA-affine Storage Server host `memfd` (`Location::Host`), maps
+    /// it read-only for zero-copy GPU kernel reads (`Storage::map_host_device_mapped`), and
+    /// returns the retained tensor over its device-mapped UVA pointer.
+    fn publish_host_mapped(
+        &self,
+        background: &Background,
+        key: &WeightKey,
+        shape: &Shape,
+        bytes: &[u8],
+    ) -> Result<Tensor> {
+        let expected = byte_length(key, shape)?;
+        if bytes.len() as u64 != expected {
+            return Err(Error::Invalid(format!(
+                "{:?} of {} is {expected} bytes, not {}",
+                shape.dims(),
+                ops::abi::name(key.dtype),
+                bytes.len()
+            )));
+        }
+        if bytes.is_empty() {
+            return Err(Error::Invalid(format!("the weight {key} holds no bytes")));
+        }
+        if !HostRegistration::can_map_host_memory(self.device)? {
+            return Err(Error::Unsupported(format!(
+                "{} does not support zero-copy device-mapped host memory \
+                 (CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY == 0)",
+                self.device
+            )));
+        }
+
+        let storage_key = self.key(key);
+        {
+            let mut state = lock(&self.state);
+            state.order.push((key.clone(), false));
+            if let Some(mapping) = state.mapped.get(&storage_key).cloned() {
+                drop(state);
+                return self.tensor(&mapping, key, shape);
+            }
+        }
+
+        let what = if self.readonly.is_some() {
+            "creating an ephemeral host-mapped weight's storage"
+        } else {
+            "creating a retained host-mapped weight's storage"
+        };
+        let (storage_id, record, descriptor) = self.client.allocate(
+            what,
+            Location::Host {
+                numa_node: self.numa_node,
+            },
+            bytes.len() as u64,
+            None,
+        )?;
+        let alloc_bytes = usize::try_from(record.bytes)
+            .map_err(|_| Error::Resource("host-mapped weight allocation size exceeds usize"))?;
+        if let Err(error) = write_host_memfd(&descriptor, alloc_bytes, bytes) {
+            drop(descriptor);
+            let _ = self.free_storages(vec![storage_id]);
+            return Err(error);
+        }
+
+        if self.readonly.is_some() {
+            let ro = match Storage::map_host_device_mapped(
+                background,
+                &descriptor,
+                alloc_bytes,
+                self.device,
+            ) {
+                Ok(ro) => ro,
+                Err(error) => {
+                    drop(descriptor);
+                    let _ = self.free_storages(vec![storage_id]);
+                    return Err(error);
+                }
+            };
+            drop(descriptor);
+            let mapping = Mapping::new(ro, 0, bytes.len() as u64);
+            let superseded = {
+                let mut state = lock(&self.state);
+                state.ephemeral_storages.insert(storage_key, storage_id);
+                state.mapped.insert(storage_key, mapping.clone())
+            };
+            drop(superseded);
+            return self.tensor(&mapping, key, shape);
+        }
+
+        drop(descriptor);
+        let tensor = byte_tensor(
+            storage_key,
+            weight_name(&storage_key),
+            0,
+            bytes.len() as u64,
+            Sharing::Shared,
+        );
+        if let Err(error) = self.client.put(
+            "publishing a retained host-mapped weight",
+            vec![storage_id],
+            vec![tensor],
+        ) {
+            let _ = self.free_storages(vec![storage_id]);
+            return Err(error);
+        }
+        self.client.record_retained([storage_key]);
+
+        // Map as any reader maps it: if another rank on the same NUMA node raced and published the
+        // same key first, the server kept that allocation and both ranks share one physical memfd.
+        let mapping = self
+            .fetch_host_mapped(background, storage_key)?
+            .ok_or_else(|| {
+                Error::Interface(
+                    "a published host-mapped weight was not found under its own key".into(),
+                )
+            })?;
+        let superseded = {
+            let mut state = lock(&self.state);
+            state.metrics.published += 1;
+            state.mapped.insert(storage_key, mapping.clone())
+        };
+        drop(superseded);
+        self.tensor(&mapping, key, shape)
     }
 
     /// Publishes a weight of `length` bytes under `key`, whose bytes `write` copies on the
@@ -638,11 +872,63 @@ impl WeightStore {
         key: &WeightKey,
         shape: &Shape,
     ) -> Result<Option<Tensor>> {
-        let Some(mapping) = self.resolve_mapping(background, self.key(key))? else {
+        let Some(mapping) = self.resolve_mapping_for(background, key)? else {
             return Ok(None);
         };
         let tensor = self.tensor(&mapping, key, shape)?;
         lock(&self.state).order.push((key.clone(), false));
         Ok(Some(tensor))
     }
+}
+
+/// Copies `bytes` into the start of a Storage Server host `memfd` via a temporary `MAP_SHARED`
+/// writable mapping so both hugepage-backed (`MFD_HUGETLB`, which rejects `pwrite`) and standard
+/// `memfd` allocations fault physical pages directly onto the memfd's `MPOL_PREFERRED` NUMA node.
+pub(super) fn write_host_memfd(
+    descriptor: &OwnedFd,
+    alloc_bytes: usize,
+    bytes: &[u8],
+) -> Result<()> {
+    if bytes.len() > alloc_bytes {
+        return Err(Error::Invariant(format!(
+            "host-mapped weight payload ({} bytes) exceeds allocated memfd ({alloc_bytes} bytes)",
+            bytes.len()
+        )));
+    }
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    // SAFETY: temporary `MAP_SHARED` writable view of `descriptor`, unmapped on drop below.
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            alloc_bytes,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            descriptor.as_raw_fd(),
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return Err(Error::transport_source(
+            "mapping host-mapped weight memfd for population",
+            std::io::Error::last_os_error(),
+        ));
+    }
+
+    struct UnmapGuard(*mut libc::c_void, usize);
+    impl Drop for UnmapGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was returned by `mmap` with length `self.1`.
+            unsafe { libc::munmap(self.0, self.1) };
+        }
+    }
+    let _guard = UnmapGuard(ptr, alloc_bytes);
+
+    // SAFETY: `[ptr, ptr + bytes.len())` lies inside the live `alloc_bytes`-byte writable mapping
+    // and does not overlap `bytes`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+    }
+    Ok(())
 }

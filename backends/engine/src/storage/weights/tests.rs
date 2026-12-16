@@ -14,6 +14,7 @@ fn key(directory: &std::path::Path, file: &str, dtype: DType, tensor: &str) -> W
         shape: Shape::from((4, 8)),
         regions: vec![weights::Region::whole(tensor, &[4, 8])],
         provenance: None,
+        residency: weights::Residency::Device,
     }
 }
 
@@ -332,4 +333,70 @@ fn a_remap_and_a_multi_rank_step_never_deadlock_on_the_driver_gate() {
         .recv_timeout(LONG)
         .expect("the remap proceeds once the step's hold drops");
     remapper.join().unwrap();
+}
+
+#[test]
+fn host_mapped_residency_changes_weight_key_and_separates_storage_keys() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let device = key(root, "aaa", DType::U8, "model.layers.1.engram.embed.weight");
+    let host_mapped = WeightKey {
+        residency: weights::Residency::HostMapped,
+        ..device.clone()
+    };
+
+    assert_ne!(device, host_mapped);
+    assert_ne!(storage_key(&device), storage_key(&host_mapped));
+    assert!(
+        !device.to_string().ends_with("|host_mapped"),
+        "default device residency preserves legacy key text"
+    );
+    assert!(host_mapped.to_string().ends_with("|host_mapped"));
+
+    let numa0 = storage::key::host_weight(&storage_key(&host_mapped), Some(0));
+    let numa1 = storage::key::host_weight(&storage_key(&host_mapped), Some(1));
+    let gpu0 = storage::key::device_weight(&storage_key(&device), &[0u8; 16]);
+    assert_ne!(numa0, numa1);
+    assert_ne!(numa0, gpu0);
+}
+
+#[test]
+fn load_config_host_mapped_weights_defaults_off_and_deserializes() {
+    let default = proto::config::LoadConfig::default();
+    assert!(!default.host_mapped_weights);
+    assert_eq!(default.format, "safetensors");
+
+    let enabled: proto::config::LoadConfig = toml::from_str("host_mapped_weights = true").unwrap();
+    assert!(enabled.host_mapped_weights);
+    assert_eq!(enabled.format, "safetensors");
+}
+
+#[test]
+fn write_host_memfd_populates_shared_mapping_round_trip() {
+    use std::os::fd::FromRawFd;
+
+    let name = std::ffi::CString::new("host-mapped-weight-test").unwrap();
+    // SAFETY: valid NUL-terminated name, flags = MFD_CLOEXEC.
+    let raw = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+    assert!(raw >= 0, "memfd_create failed");
+    // SAFETY: `raw` is a fresh owned fd from `memfd_create`.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let alloc_bytes = 8192usize;
+    let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+    // SAFETY: `fd` is a valid resizable memfd.
+    let rc = unsafe {
+        libc::ftruncate(
+            std::os::fd::AsRawFd::as_raw_fd(&fd),
+            alloc_bytes as libc::off_t,
+        )
+    };
+    assert_eq!(rc, 0);
+
+    super::publish::write_host_memfd(&fd, alloc_bytes, &payload).unwrap();
+
+    let mut read_back = vec![0u8; payload.len()];
+    std::fs::File::from(fd)
+        .read_exact_at(&mut read_back, 0)
+        .unwrap();
+    assert_eq!(read_back, payload);
 }

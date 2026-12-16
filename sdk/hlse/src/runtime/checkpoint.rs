@@ -123,6 +123,7 @@ impl Checkpoint {
             dtype,
             selection: None,
             layout: Layout::ROW_MAJOR,
+            host_mapped: false,
         }
     }
 }
@@ -285,6 +286,7 @@ pub struct Weights<'checkpoint> {
     dtype: DType,
     selection: Option<Vec<crate::abi::Part>>,
     layout: Layout,
+    host_mapped: bool,
 }
 
 impl<'checkpoint> Weights<'checkpoint> {
@@ -301,6 +303,7 @@ impl<'checkpoint> Weights<'checkpoint> {
             dtype: self.dtype,
             selection: None,
             layout: Layout::ROW_MAJOR,
+            host_mapped: false,
         }
     }
 
@@ -318,6 +321,20 @@ impl<'checkpoint> Weights<'checkpoint> {
     pub fn layout(&self, layout: Layout) -> Self {
         Self {
             layout,
+            ..self.clone()
+        }
+    }
+
+    /// Marks the weight at this position as sparsely accessed and eligible to reside in
+    /// NUMA-affine page-locked host memory mapped read-only into the GPU address space
+    /// (`CU_MEMHOSTREGISTER_DEVICEMAP`) when the deployment enables
+    /// `load_config.host_mapped_weights`.
+    ///
+    /// When `load_config.host_mapped_weights` is disabled (the default), the weight loads into
+    /// device memory as usual.
+    pub fn host_mapped(&self) -> Self {
+        Self {
+            host_mapped: true,
             ..self.clone()
         }
     }
@@ -362,11 +379,24 @@ impl<'checkpoint> Weights<'checkpoint> {
     /// Called by `load/safetensors` kernels; `load/dummy` kernels never invoke this method so
     /// dummy deployments never touch checkpoint weight files.
     pub fn stored(&self, parallel: Parallel, shape: &[usize], dtype: DType) -> Result<Tensor> {
-        let handle = match &self.selection {
-            Some(parts) => {
+        let handle = match (&self.selection, self.host_mapped) {
+            (Some(parts), false) => {
                 base::checkpoint_select(self.checkpoint.id, parts, (shape, dtype), self.layout)?
             }
-            None => base::checkpoint_tensor(
+            (Some(parts), true) => base::checkpoint_select_host_mapped(
+                self.checkpoint.id,
+                parts,
+                (shape, dtype),
+                self.layout,
+            )?,
+            (None, false) => base::checkpoint_tensor(
+                self.checkpoint.id,
+                &self.path,
+                parallel.shard(),
+                dtype,
+                self.layout,
+            )?,
+            (None, true) => base::checkpoint_tensor_host_mapped(
                 self.checkpoint.id,
                 &self.path,
                 parallel.shard(),
@@ -477,6 +507,8 @@ struct LoadWire {
     dtype: DType,
     selection: Option<Vec<crate::abi::Part>>,
     layout: Layout,
+    #[serde(default)]
+    host_mapped: bool,
     parallel_kind: u8,
     parallel_parts: u32,
     parallel_index: u32,
@@ -511,6 +543,7 @@ impl Op for Load {
             dtype: arguments.weights.dtype,
             selection: arguments.weights.selection.clone(),
             layout: arguments.weights.layout,
+            host_mapped: arguments.weights.host_mapped,
             parallel_kind,
             parallel_parts: split.parts,
             parallel_index: split.index,
@@ -559,6 +592,7 @@ impl Op for Load {
             dtype: wire.dtype,
             selection: wire.selection,
             layout: wire.layout,
+            host_mapped: wire.host_mapped,
         };
         let split = Split {
             parts: wire.parallel_parts,

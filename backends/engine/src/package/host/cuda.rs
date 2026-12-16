@@ -5,7 +5,7 @@ use hlse::mesh::{Axis, Split};
 use platform::nccl::{Fill, Reservation};
 use registry::{Access, Argument, Handles, ObjectEntry, Objects, koid};
 use tensor::{DType, Device, Shape, Tensor};
-use weights::{CheckpointLoader, WeightKey, WeightLoader as _};
+use weights::{CheckpointLoader, Residency, WeightKey, WeightLoader as _};
 
 use super::super::compute::{Issue, Reach};
 use super::derived::{self, RecordedArg, RecordedSource, ViewOp, bytes_origin};
@@ -31,13 +31,16 @@ fn fill_of(code: (u32, u32)) -> Result<Fill, String> {
     }
 }
 
-fn cache_key(name: String, pinned: Option<DType>, layout: Layout) -> String {
+fn cache_key(name: String, pinned: Option<DType>, layout: Layout, residency: Residency) -> String {
     let mut key = name;
     if let Some(dtype) = pinned {
         key = format!("{key} as {dtype:?}");
     }
     if layout != Layout::ROW_MAJOR {
         key = format!("{key} in {layout:?}");
+    }
+    if residency == Residency::HostMapped {
+        key = format!("{key} [host_mapped]");
     }
     key
 }
@@ -69,12 +72,14 @@ impl Runtime {
         (axis, split): (u32, Split),
         dtype: DType,
         layout: Layout,
+        host_mapped: bool,
     ) -> Result<u32, String> {
         if self.files.load_format() == "dummy" {
             return Err(format!(
                 "load_format = \"dummy\" does not read checkpoint weight `{name}`"
             ));
         }
+        let residency = self.resolved_residency(host_mapped);
         let read_name = match split.parts {
             1 => name.to_owned(),
             parts => format!("{name} axis {axis} part {} of {parts}", split.index),
@@ -83,6 +88,7 @@ impl Runtime {
             read_name,
             (None, dtype),
             layout,
+            residency,
             |checkpoint| match split.parts {
                 1 => files::extents(checkpoint, name)
                     .ok_or_else(|| format!("the checkpoint holds no tensor `{name}`")),
@@ -96,9 +102,9 @@ impl Runtime {
                     Ok((dims, stored))
                 }
             },
-            |loader, pinned, _shape, layout| match split.parts {
-                1 => files::read_tensor(loader, name, pinned, layout),
-                _ => files::read_shard(loader, name, (axis, split), pinned, layout),
+            |loader, pinned, _shape, layout, residency| match split.parts {
+                1 => files::read_tensor(loader, name, pinned, layout, residency),
+                _ => files::read_shard(loader, name, (axis, split), pinned, layout, residency),
             },
         )?;
         let slot = match origin {
@@ -114,15 +120,18 @@ impl Runtime {
         parts: &[hlse::base::Part],
         (shape, dtype): (&[usize], DType),
         layout: Layout,
+        host_mapped: bool,
     ) -> Result<u32, String> {
         if self.files.load_format() == "dummy" {
             return Err("load_format = \"dummy\" does not read checkpoint shards".to_owned());
         }
+        let residency = self.resolved_residency(host_mapped);
         let stated = Some(shape).filter(|shape| !shape.is_empty());
         let (tensor, origin) = self.load_cached(
             format!("{parts:?}"),
             (stated, dtype),
             layout,
+            residency,
             |checkpoint| {
                 let (stage, staged_parts) = files::staged(checkpoint, parts)?;
                 let (dims, _) = files::concatenated(&staged_parts, |name| {
@@ -133,8 +142,8 @@ impl Runtime {
                     .ok_or_else(|| format!("the checkpoint holds no tensor `{first}`"))?;
                 Ok((dims, stored))
             },
-            |loader, pinned, shape, layout| {
-                files::read_select(loader, parts, pinned, (shape, layout))
+            |loader, pinned, shape, layout, residency| {
+                files::read_select(loader, parts, pinned, (shape, layout), residency)
             },
         )?;
         let slot = match origin {
@@ -144,17 +153,27 @@ impl Runtime {
         Ok(adopt_slot(handles, slot, Access::Read))
     }
 
+    fn resolved_residency(&self, host_mapped: bool) -> Residency {
+        if host_mapped && self.files.host_mapped_weights() {
+            Residency::HostMapped
+        } else {
+            Residency::Device
+        }
+    }
+
     fn load_cached(
         &mut self,
         read_name: String,
         (shape, dtype): (Option<&[usize]>, DType),
         layout: Layout,
+        residency: Residency,
         extents_fn: impl FnOnce(&weights::Checkpoint) -> Result<(Vec<usize>, DType), String>,
         read_fn: impl FnOnce(
             &CheckpointLoader<'_>,
             Option<DType>,
             &[usize],
             Layout,
+            Residency,
         ) -> Result<(Tensor, WeightKey), String>,
     ) -> Result<(Tensor, Option<[u8; 32]>), String> {
         let (dims, stored) = if let Some(found) = self.weights.extents.get(&read_name) {
@@ -171,7 +190,7 @@ impl Runtime {
         let shape = shape.map_or(dims, <[usize]>::to_vec);
         let held = layout.extents(&shape);
 
-        let key = cache_key(read_name, pinned, layout);
+        let key = cache_key(read_name, pinned, layout, residency);
         let (tensor, origin) = if let Some(tensor) = self.weights.tensors.get(&key) {
             let origin = self
                 .opening
@@ -179,7 +198,7 @@ impl Runtime {
                 .and_then(|opening| opening.origins.get(&key).copied());
             (tensor.clone(), origin)
         } else {
-            let (tensor, weight_key) = read_fn(self.loader()?, pinned, &shape, layout)?;
+            let (tensor, weight_key) = read_fn(self.loader()?, pinned, &shape, layout, residency)?;
             let origin = derived::weight_origin(&weight_key);
             self.weights.tensors.insert(key.clone(), tensor.clone());
             if let Some(opening) = self.opening.as_mut() {

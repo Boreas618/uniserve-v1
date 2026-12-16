@@ -155,7 +155,11 @@ impl Plan {
         let mut candidates: Vec<(&WeightKey, String, usize, u64)> = Vec::new();
         let mut seen = HashSet::new();
         for (key, writable, length) in loads {
-            if *writable || *length == 0 || !is_offloadable_rank(key) {
+            if *writable
+                || *length == 0
+                || key.residency == weights::Residency::HostMapped
+                || !is_offloadable_rank(key)
+            {
                 continue;
             }
             if !key.tensors.iter().all(|name| scope.holds(name)) {
@@ -871,6 +875,7 @@ mod tests {
                 &dims.iter().map(|extent| *extent as u64).collect::<Vec<_>>(),
             )],
             provenance: None,
+            residency: weights::Residency::Device,
         };
         let length = 2 * dims.iter().product::<usize>() as u64;
         (key, false, length)
@@ -1080,6 +1085,7 @@ mod tests {
                     weights::Region::whole(&t1, &[256, 256]),
                 ],
                 provenance: None,
+                residency: weights::Residency::Device,
             };
             let concat_len = 2 * 2 * 256 * 256_u64;
             concat_keys.push(concat_key.clone());

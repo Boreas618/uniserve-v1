@@ -5,7 +5,9 @@ use std::path::PathBuf;
 
 use hlse::mesh::Split;
 use tensor::{DType, Shape, Tensor};
-use weights::{CheckpointLoader, Layout, PartBlock, WeightKey, WeightLoader as _, WeightSource};
+use weights::{
+    CheckpointLoader, Layout, PartBlock, Residency, WeightKey, WeightLoader as _, WeightSource,
+};
 
 /// Where a model reads its checkpoint's files from: the checkpoint's own directory, each
 /// component's directory wherever its source put it (an export reads the components it omits
@@ -22,6 +24,9 @@ pub(crate) struct Files {
     hidden: BTreeSet<String>,
     /// Deployment weight load format (`"safetensors"` or `"dummy"`).
     load_format: String,
+    /// Whether read-only weights marked `Weights::host_mapped` reside in NUMA-affine
+    /// device-mapped host memory instead of device HBM (`load_config.host_mapped_weights`).
+    host_mapped_weights: bool,
 }
 
 impl Files {
@@ -40,6 +45,13 @@ impl Files {
         self
     }
 
+    /// Sets deployment checkpoint loading options (`load_config`).
+    pub(crate) fn with_load(mut self, load: &proto::config::LoadConfig) -> Self {
+        self.load_format = load.format.clone();
+        self.host_mapped_weights = load.host_mapped_weights;
+        self
+    }
+
     /// The weight load format (`"safetensors"` by default).
     pub(crate) fn load_format(&self) -> &str {
         if self.load_format.is_empty() {
@@ -47,6 +59,11 @@ impl Files {
         } else {
             &self.load_format
         }
+    }
+
+    /// Whether `load_config.host_mapped_weights` is enabled for this deployment.
+    pub(crate) fn host_mapped_weights(&self) -> bool {
+        self.host_mapped_weights
     }
 
     /// The files of `checkpoint`: its own directory's, each of its components', and those of
@@ -140,10 +157,11 @@ pub(super) fn read_tensor(
     name: &str,
     pinned: Option<DType>,
     layout: Layout,
+    residency: Residency,
 ) -> Result<(Tensor, WeightKey), String> {
     let checkpoint = loader.checkpoint();
     if holds_own(checkpoint, name) {
-        return read_stored(loader, name, pinned, layout)
+        return read_stored(loader, name, pinned, layout, residency)
             .map_err(|error| format!("loading `{name}`: {error}"));
     }
 
@@ -162,7 +180,7 @@ pub(super) fn read_tensor(
         .reborrow(stage)
         .map_err(|error| format!("loading `{name}`: {error}"))?;
 
-    read_stored(&loader, tensor, pinned, layout)
+    read_stored(&loader, tensor, pinned, layout, residency)
         .map_err(|error| format!("loading `{name}`: {error}"))
 }
 
@@ -244,6 +262,7 @@ pub(super) fn read_stored(
     name: &str,
     pinned: Option<DType>,
     layout: Layout,
+    residency: Residency,
 ) -> Result<(Tensor, WeightKey), weights::Error> {
     if let Some(stored) = loader.checkpoint().tensor(name) {
         let shape = stored.shape.clone();
@@ -252,7 +271,9 @@ pub(super) fn read_stored(
             start: 0,
             shape: shape.clone(),
         };
-        return pin(loader.root(), pinned).load_with_key(name, &source, layout, &shape, false);
+        return pin(loader.root(), pinned)
+            .with_residency(residency)
+            .load_with_key(name, &source, layout, &shape, false);
     }
 
     if layout != Layout::ROW_MAJOR {
@@ -307,6 +328,7 @@ pub(super) fn read_shard(
     part: (u32, Split),
     pinned: Option<DType>,
     layout: Layout,
+    residency: Residency,
 ) -> Result<(Tensor, WeightKey), String> {
     let (stage, named) = staged(loader.checkpoint(), &[(name.to_owned(), Vec::new())])?;
     let (tensor, _) = named.first().ok_or("a read of no parts")?;
@@ -322,6 +344,7 @@ pub(super) fn read_shard(
         .map_err(|error| format!("reading a component's tensor: {error}"))?;
 
     pin(loader.root(), pinned)
+        .with_residency(residency)
         .load_with_key(
             tensor,
             &WeightSource::Blocks {
@@ -343,6 +366,7 @@ pub(super) fn read_select(
     parts: &[hlse::base::Part],
     pinned: Option<DType>,
     (shape, layout): (&[usize], Layout),
+    residency: Residency,
 ) -> Result<(Tensor, WeightKey), String> {
     // A pipeline's tensor names its component first, whose stage holds it.
     let (stage, parts) = staged(loader.checkpoint(), parts)?;
@@ -358,6 +382,7 @@ pub(super) fn read_select(
     let name = parts.first().map_or("", |(name, _)| name.as_str());
 
     pin(loader.root(), pinned)
+        .with_residency(residency)
         .load_with_key(
             name,
             &WeightSource::Blocks {

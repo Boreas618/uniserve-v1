@@ -33,6 +33,7 @@ fn a_model_opened_again_reads_its_weights_without_a_loader() {
             (0, Split::WHOLE),
             DType::BF16,
             ROW_MAJOR,
+            false,
         )
         .expect("a weight the first open read");
     assert_eq!(host.tensor(&handles, handle).unwrap().dims(), [2, 3]);
@@ -44,6 +45,7 @@ fn a_model_opened_again_reads_its_weights_without_a_loader() {
         (0, Split::WHOLE),
         DType::BF16,
         ROW_MAJOR,
+        false,
     );
     assert!(refused.is_err());
 }
@@ -186,7 +188,7 @@ fn a_read_in_another_floating_type_publishes_the_converted_weight_alone() {
         ..super::Opening::default()
     });
     let read = |host: &mut Runtime, handles: &mut Handles<_>, name: &str, dtype| {
-        host.checkpoint_tensor(handles, name, (0, Split::WHOLE), dtype, ROW_MAJOR)
+        host.checkpoint_tensor(handles, name, (0, Split::WHOLE), dtype, ROW_MAJOR, false)
             .unwrap()
     };
     let cast = read(&mut host, &mut handles, "cast.weight", DType::F16);
@@ -316,8 +318,15 @@ fn a_drafter_released_apart_is_read_as_a_component_of_the_models_checkpoint() {
         ..super::Opening::default()
     });
     let mut read = |name: &str| {
-        host.checkpoint_tensor(&mut handles, name, (0, Split::WHOLE), DType::F32, ROW_MAJOR)
-            .unwrap()
+        host.checkpoint_tensor(
+            &mut handles,
+            name,
+            (0, Split::WHOLE),
+            DType::F32,
+            ROW_MAJOR,
+            false,
+        )
+        .unwrap()
     };
     let drafted = read(&format!("{DRAFTER}.layers.0.input_layernorm.weight"));
     let own = read("model.norm.weight");
@@ -960,6 +969,7 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
                     (0, Split::WHOLE),
                     DType::F32,
                     ROW_MAJOR,
+                    false,
                 )
                 .unwrap();
 

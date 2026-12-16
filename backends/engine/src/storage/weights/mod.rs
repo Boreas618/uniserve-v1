@@ -347,6 +347,9 @@ pub struct WeightStore {
     device: DeviceId,
     /// The UUID of the device's GPU, where its retained and ephemeral weight allocations live.
     gpu: [u8; 16],
+    /// The host NUMA node local to `device`, queried once at store creation for zero-copy
+    /// host-mapped weights (`Location::Host { numa_node }`).
+    numa_node: Option<u32>,
     /// The granularity the Storage Server imports a retained allocation in, on the device.
     granularity: usize,
     /// The stream the store's copies run on, beside the streams the rank serves on.
@@ -373,6 +376,7 @@ impl WeightStore {
     /// stream.
     pub fn new(client: Arc<StorageClient>, device: DeviceId) -> Result<Self> {
         let gpu = client.gpu(device)?;
+        let numa_node = device.host_numa_node()?;
         let granularity = HandleType::Descriptor.granularity(device)?;
         if granularity == 0 {
             return Err(Error::Invariant(format!(
@@ -384,6 +388,7 @@ impl WeightStore {
             client,
             device,
             gpu,
+            numa_node,
             granularity,
             stream: Stream::with_transfer_priority(device)?,
             offload: OnceLock::new(),
@@ -725,7 +730,10 @@ impl WeightStore {
                 let mut listed = BTreeSet::new();
                 let mut retained = Vec::new();
                 for (key, writable) in &order {
-                    if *writable || self.offloaded(key).is_some() {
+                    if *writable
+                        || self.offloaded(key).is_some()
+                        || key.residency == weights::Residency::HostMapped
+                    {
                         continue;
                     }
                     let record = self.key(key);
@@ -1094,8 +1102,9 @@ impl WeightStore {
         let alignment = ops::allocator::ALIGNMENT;
         let (mut own, mut packed) = (0_u64, 0_u64);
         for (key, writable, length) in weights {
-            // An offloaded weight lies in host storage and takes no device storage of its own.
-            if self.offloaded(key).is_some() {
+            // An offloaded or zero-copy host-mapped weight lies in host storage and takes no
+            // device HBM of its own.
+            if self.offloaded(key).is_some() || key.residency == weights::Residency::HostMapped {
                 continue;
             }
             if *writable {

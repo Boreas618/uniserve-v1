@@ -355,6 +355,7 @@ mod tests {
                 })
                 .collect(),
             provenance: None,
+            residency: weights::Residency::Device,
         };
         (key, false)
     }

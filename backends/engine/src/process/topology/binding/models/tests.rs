@@ -149,6 +149,7 @@ fn key(directory: &Path, file: &str, tensor: &str) -> WeightKey {
             &[ROWS as u64, COLUMNS as u64],
         )],
         provenance: None,
+        residency: weights::Residency::Device,
     }
 }
 

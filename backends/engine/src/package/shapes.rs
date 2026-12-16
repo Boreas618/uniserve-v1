@@ -53,7 +53,7 @@ pub(super) fn lend_checkpoint(
 pub(super) fn cached_probe(
     (builtins, module): (&Module, Option<&Module>),
     architecture: &str,
-    ((checkpoint, load_format), mesh, (blocks, unread), order): Placement<'_>,
+    ((checkpoint, load), mesh, (blocks, unread), order): Placement<'_>,
     (drafts, acceptance): (u32, &hlse::progress::Acceptance),
 ) -> weights::Result<ProbedShapes> {
     let placement = service::msgpack::encode(&(mesh, blocks))
@@ -66,7 +66,7 @@ pub(super) fn cached_probe(
         placement,
         unread: unread.to_vec(),
         order: order.clone(),
-        load_format: load_format.to_owned(),
+        load_format: load.format.clone(),
         drafts,
         acceptance_rule: acceptance.rule.code(),
         acceptance_drafting: match acceptance.drafting {
@@ -79,7 +79,7 @@ pub(super) fn cached_probe(
         probe_shapes(
             (builtins, module),
             architecture,
-            ((checkpoint, load_format), mesh, (blocks, unread), order),
+            ((checkpoint, load), mesh, (blocks, unread), order),
             (drafts, acceptance),
         )
     })?;
@@ -196,14 +196,14 @@ fn shape_registry() -> &'static ShapeRegistry {
 fn probe_shapes(
     (builtins, module): (&Module, Option<&Module>),
     architecture: &str,
-    ((checkpoint, load_format), mesh, (blocks, unread), order): Placement<'_>,
+    ((checkpoint, load), mesh, (blocks, unread), order): Placement<'_>,
     (drafts, acceptance): (u32, &hlse::progress::Acceptance),
 ) -> weights::Result<ProbedShapes> {
     // The shapes are read over the checkpoint the caller opened, composed with the base it
     // continues where it is an export of one.
     let opened = Arc::clone(checkpoint);
     let meta = Meta::new(Arc::clone(&opened))
-        .with_format(load_format)
+        .with_format(&load.format)
         .with_drafts(drafts)
         .with_acceptance(acceptance.clone())
         .ordered(order.clone());

@@ -332,7 +332,7 @@ fn rank_storages(
     let mut records = Vec::new();
     for (key, writable, _) in planned.into_loads() {
         let record = storage_key(&key);
-        if writable || !seen.insert(record) {
+        if writable || key.residency == weights::Residency::HostMapped || !seen.insert(record) {
             continue;
         }
         // A weight whose layout the copy manifest cannot state is read from the checkpoint

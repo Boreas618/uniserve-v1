@@ -469,6 +469,23 @@ pub fn checkpoint_select(
     )
 }
 
+/// As [`checkpoint_select`], marking the read-only weight eligible for zero-copy device-mapped
+/// host residency when the deployment enables `load_config.host_mapped_weights`.
+pub fn checkpoint_select_host_mapped(
+    checkpoint: u32,
+    parts: &[Part],
+    (shape, dtype): (&[usize], DType),
+    layout: Layout,
+) -> Result<u32> {
+    let shape = extents(shape);
+    Proxy::<dyn Checkpoint>::new(checkpoint).select_host_mapped(
+        parts,
+        &shape,
+        crate::abi::dtype_code(dtype),
+        layout,
+    )
+}
+
 /// Whether the checkpoint stores a tensor named `name`.
 pub fn checkpoint_holds(checkpoint: u32, name: &str) -> Result<bool> {
     Proxy::<dyn Checkpoint>::new(checkpoint).holds(name)
@@ -489,6 +506,24 @@ pub fn checkpoint_tensor(
     layout: Layout,
 ) -> Result<u32> {
     Proxy::<dyn Checkpoint>::new(checkpoint).tensor(
+        name,
+        axis,
+        split,
+        crate::abi::dtype_code(dtype),
+        layout,
+    )
+}
+
+/// As [`checkpoint_tensor`], marking the read-only weight eligible for zero-copy device-mapped
+/// host residency when the deployment enables `load_config.host_mapped_weights`.
+pub fn checkpoint_tensor_host_mapped(
+    checkpoint: u32,
+    name: &str,
+    (axis, split): (u32, Split),
+    dtype: DType,
+    layout: Layout,
+) -> Result<u32> {
+    Proxy::<dyn Checkpoint>::new(checkpoint).tensor_host_mapped(
         name,
         axis,
         split,

@@ -408,8 +408,19 @@ fn row_major_boxes(extents: &[u64], first: u64, last: u64) -> Vec<(Vec<u64>, Vec
     boxes
 }
 
+/// Where a retained read-only weight resides while served.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
+pub enum Residency {
+    /// Device HBM (default).
+    #[default]
+    Device,
+    /// NUMA-affine page-locked host memory mapped read-only into the GPU address space
+    /// (`CU_MEMHOSTREGISTER_DEVICEMAP`), read directly by GPU kernels over coherent interconnect.
+    HostMapped,
+}
+
 /// What retained storage files a weight under: its logical identity (files, tensors, element
-/// type, layout, provenance) and its regions.
+/// type, layout, provenance, residency) and its regions.
 ///
 /// Its text ([`fmt::Display`]) is the name the store keeps the bytes by, so a field's spelling
 /// there is fixed for as long as stored weights are to be found again.
@@ -443,6 +454,9 @@ pub struct WeightKey {
     /// computed it and a digest of the numbers it produced, so two producers that compute
     /// different tables under one name cannot share retained bytes.
     pub provenance: Option<Provenance>,
+    /// Where the retained read-only bytes reside (`Device` HBM by default, or `HostMapped`
+    /// NUMA-affine page-locked host memory mapped read-only into the GPU address space).
+    pub residency: Residency,
 }
 
 impl PartialEq for WeightKey {
@@ -456,6 +470,7 @@ impl PartialEq for WeightKey {
             && self.shape == other.shape
             && self.regions == other.regions
             && self.provenance == other.provenance
+            && self.residency == other.residency
     }
 }
 
@@ -472,6 +487,7 @@ impl std::hash::Hash for WeightKey {
         self.shape.dims().hash(state);
         self.regions.hash(state);
         self.provenance.hash(state);
+        self.residency.hash(state);
     }
 }
 
@@ -595,6 +611,9 @@ impl fmt::Display for WeightKey {
 
         if let Some(provenance) = &self.provenance {
             write!(formatter, "|{provenance}")?;
+        }
+        if self.residency == Residency::HostMapped {
+            formatter.write_str("|host_mapped")?;
         }
         Ok(())
     }

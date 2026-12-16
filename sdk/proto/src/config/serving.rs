@@ -216,12 +216,21 @@ pub struct LoadConfig {
     /// `"dummy"`, etc.).
     #[serde(default = "default_load_format")]
     pub format: String,
+    /// Places read-only weights a model marks as sparsely accessed (`Weights::host_mapped`) in
+    /// NUMA-affine page-locked host memory mapped read-only into the GPU address space
+    /// (`CU_MEMHOSTREGISTER_DEVICEMAP`) instead of device HBM.
+    ///
+    /// Off by default so deployments on hosts without high-bandwidth coherent host-GPU links or
+    /// spare host RAM keep every weight in device memory.
+    #[serde(default)]
+    pub host_mapped_weights: bool,
 }
 
 impl Default for LoadConfig {
     fn default() -> Self {
         Self {
             format: default_load_format(),
+            host_mapped_weights: false,
         }
     }
 }

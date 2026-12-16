@@ -633,7 +633,7 @@ pub(crate) fn serves(
 /// (`load.format`: `auto`, `safetensors`, `dummy`, ...), the mesh of its ranks, each block's mesh
 /// with the weights no block reads, and the order of its experts.
 pub(crate) type Placement<'a> = (
-    (&'a Arc<weights::Checkpoint>, &'a str),
+    (&'a Arc<weights::Checkpoint>, &'a proto::config::LoadConfig),
     DeviceMesh,
     (&'a BTreeMap<String, DeviceMesh>, &'a [String]),
     &'a ExpertOrder,
@@ -669,7 +669,7 @@ pub(crate) fn load_with_format(
     background: &Background,
     (builtins, module): (&Module, Option<&Module>),
     architecture: &str,
-    ((checkpoint, load_format), mesh, (blocks, unread), order): Placement<'_>,
+    ((checkpoint, load), mesh, (blocks, unread), order): Placement<'_>,
     loader: &CheckpointLoader<'_>,
     bracketed: &[String],
     (drafts, acceptance): (u32, &hlse::progress::Acceptance),
@@ -686,7 +686,7 @@ pub(crate) fn load_with_format(
     } = shapes::cached_probe(
         (builtins, module),
         architecture,
-        ((checkpoint, load_format), mesh, (blocks, unread), order),
+        ((checkpoint, load), mesh, (blocks, unread), order),
         (drafts, acceptance),
     )?;
     let Opened {
@@ -702,7 +702,7 @@ pub(crate) fn load_with_format(
         background,
         (builtins, module),
         architecture,
-        ((checkpoint, load_format), mesh, (blocks, unread), order),
+        ((checkpoint, load), mesh, (blocks, unread), order),
         loader,
         bracketed,
         (drafts, acceptance),
@@ -734,10 +734,13 @@ pub(crate) fn load_with_format(
     } else {
         "the model package serves the checkpoint's architecture"
     };
+    let load_format = load.format.as_str();
+    let host_mapped_weights = load.host_mapped_weights;
     tracing::info!(
         %architecture,
         ?mesh,
         %load_format,
+        host_mapped_weights,
         ?contexts,
         "{message}"
     );
@@ -811,7 +814,7 @@ pub(crate) fn open_with_format(
     background: &Background,
     (builtins, module): (&Module, Option<&Module>),
     architecture: &str,
-    ((checkpoint, load_format), mesh, (blocks, unread), order): Placement<'_>,
+    ((checkpoint, load), mesh, (blocks, unread), order): Placement<'_>,
     loader: &CheckpointLoader<'_>,
     bracketed: &[String],
     (drafts, acceptance): (u32, &hlse::progress::Acceptance),
@@ -843,9 +846,7 @@ pub(crate) fn open_with_format(
     // The kernels the base's calls on the model's behalf resolve in, from its open on: the
     // conversions and copies its loading asks the base for are kernels of these modules.
     let kernels = Arc::new(dispatch::Kernels::new(builtins, served.as_ref())?);
-    let files = Files::of(checkpoint)
-        .with_format(load_format)
-        .without(unread);
+    let files = Files::of(checkpoint).with_load(load).without(unread);
     let tensor_host = Runtime::new(files.clone())
         .with_drafts(drafts)
         .with_acceptance(acceptance.clone())
@@ -2232,7 +2233,7 @@ mod tests {
                 (builtins, Some(&deployment)),
                 "TestkitPlannedMedia",
                 (
-                    (&checkpoint, "safetensors"),
+                    (&checkpoint, &proto::config::LoadConfig::default()),
                     hlse::mesh::DeviceMesh::WHOLE,
                     (&blocks, &[]),
                     &ops::family::ExpertOrder::new(),

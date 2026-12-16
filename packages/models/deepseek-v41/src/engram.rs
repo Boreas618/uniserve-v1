@@ -255,11 +255,16 @@ impl Engram {
             table: embed
                 .with_dtype(DType::Fp8)
                 .at("weight")
+                .host_mapped()
                 .select(&[held.len(), head_dim], &[(0, std::slice::from_ref(&held))])?,
-            scale: embed.with_dtype(DType::E8m0).at("scale").select(
-                &[held.len(), head_dim / 32],
-                &[(0, std::slice::from_ref(&held))],
-            )?,
+            scale: embed
+                .with_dtype(DType::E8m0)
+                .at("scale")
+                .host_mapped()
+                .select(
+                    &[held.len(), head_dim / 32],
+                    &[(0, std::slice::from_ref(&held))],
+                )?,
             first: held.start,
             hidden: config.hidden_size,
             experts: config.moe.routed.num_experts,

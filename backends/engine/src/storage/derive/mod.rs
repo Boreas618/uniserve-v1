@@ -204,7 +204,7 @@ pub(crate) fn derive(
     let mut seen = BTreeSet::new();
     let mut targets: Vec<(&WeightKey, Key, storage::manifest::Storage)> = Vec::new();
     for (key, writable, _) in loads {
-        if *writable || store.is_offloaded(key) {
+        if *writable || store.is_offloaded(key) || key.residency == weights::Residency::HostMapped {
             continue;
         }
         let record = store.record(key);

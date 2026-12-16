@@ -296,19 +296,26 @@ impl ObjectWire {
                     Target::Meta(m) => reply::<bool>(Ok(lock(m).checkpoint_holds(name))),
                 }
             }
-            <dyn Checkpoint>::TENSOR => {
+            <dyn Checkpoint>::TENSOR | <dyn Checkpoint>::TENSOR_HOST_MAPPED => {
+                let host_mapped = method == <dyn Checkpoint>::TENSOR_HOST_MAPPED;
                 let (name, axis, split, element, layout): (&str, u32, Split, u32, Layout) =
                     decode_borrowed(input)?;
                 reply(dtype(element).and_then(|dtype| match &self.target {
-                    Target::Runtime(r) => {
-                        lock(r).checkpoint_tensor(handles, name, (axis, split), dtype, layout)
-                    }
+                    Target::Runtime(r) => lock(r).checkpoint_tensor(
+                        handles,
+                        name,
+                        (axis, split),
+                        dtype,
+                        layout,
+                        host_mapped,
+                    ),
                     Target::Meta(m) => {
                         lock(m).checkpoint_tensor(handles, name, (axis, split), dtype, layout)
                     }
                 }))
             }
-            <dyn Checkpoint>::SELECT => {
+            <dyn Checkpoint>::SELECT | <dyn Checkpoint>::SELECT_HOST_MAPPED => {
+                let host_mapped = method == <dyn Checkpoint>::SELECT_HOST_MAPPED;
                 let (parts, shape, element, layout): (
                     Vec<hlse::base::Part>,
                     Vec<u64>,
@@ -317,9 +324,13 @@ impl ObjectWire {
                 ) = hlse::abi::decode(input)?;
                 let shape: Vec<usize> = shape.into_iter().map(|extent| extent as usize).collect();
                 reply(dtype(element).and_then(|dtype| match &self.target {
-                    Target::Runtime(r) => {
-                        lock(r).checkpoint_select(handles, &parts, (&shape, dtype), layout)
-                    }
+                    Target::Runtime(r) => lock(r).checkpoint_select(
+                        handles,
+                        &parts,
+                        (&shape, dtype),
+                        layout,
+                        host_mapped,
+                    ),
                     Target::Meta(m) => {
                         lock(m).checkpoint_select(handles, &parts, (&shape, dtype), layout)
                     }

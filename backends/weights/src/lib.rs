@@ -28,7 +28,7 @@ pub use error::{Error, Result};
 pub use layout::{Runs, arrange, arrange_runs, canonical, canonical_runs, check_arrange, convert};
 pub use loader::{CheckpointLoader, VarBuilder, WeightLoader};
 pub use store::{
-    Layout, MetaWeights, Padding, PartBlock, Provenance, Region, RetainedWeights, Rows, Tiles,
-    WeightKey, WeightSource,
+    Layout, MetaWeights, Padding, PartBlock, Provenance, Region, Residency, RetainedWeights, Rows,
+    Tiles, WeightKey, WeightSource,
 };
 pub use tensor::{DType, Device, Shape, Tensor};

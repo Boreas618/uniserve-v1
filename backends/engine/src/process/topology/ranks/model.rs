@@ -706,7 +706,8 @@ impl ModelRunner {
             (u32, &hlse::progress::Acceptance),
         ) -> weights::Result<T>,
     ) -> Result<T> {
-        let load_format = self.engine_config().load.format.as_str();
+        let load = &self.engine_config().load;
+        let load_format = load.format.as_str();
         let opened = Arc::new(self.checkpoint_read()?);
 
         // The model the deployment's module or a built-in package registers for the
@@ -756,7 +757,7 @@ impl ModelRunner {
             (&built, module.as_ref()),
             &architecture,
             (
-                (&opened, load_format),
+                (&opened, load),
                 mesh,
                 (&self.member.blocks, &unread),
                 experts,

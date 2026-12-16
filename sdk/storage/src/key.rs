@@ -243,3 +243,46 @@ pub fn exclusive(scope: &crate::Scope, name: &str, bytes: u64, gpu: &[u8; 16], e
         epoch,
     )
 }
+
+/// The Storage Server key of a zero-copy host-mapped read-only weight whose logical key is
+/// `weight`, placed on `numa_node` (when known).
+///
+/// Distinct from [`device_weight`] (device HBM) and [`weight`] (`weights = "host"` streaming), so
+/// ranks on the same NUMA node, hot-update successors, and in-process shadow sandboxes share one
+/// physical `memfd` mapping with zero host-RAM duplication while ranks on distinct NUMA nodes keep
+/// local NUMA-affine copies.
+#[must_use]
+pub fn host_weight(weight: &Key, numa_node: Option<u32>) -> Key {
+    let mut digest = Digest::new(b"hlse.host-weight");
+    digest.bytes(&weight.0);
+    match numa_node {
+        Some(node) => {
+            digest.number(1);
+            digest.number(u64::from(node));
+        }
+        None => {
+            digest.number(0);
+        }
+    }
+    Key(digest.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_weight_separates_numa_nodes_and_device_keys() {
+        let logical = weight("model.layers.1.engram.embed.weight|host_mapped");
+        let numa0 = host_weight(&logical, Some(0));
+        let numa1 = host_weight(&logical, Some(1));
+        let no_numa = host_weight(&logical, None);
+        let gpu0 = device_weight(&logical, &[0u8; 16]);
+
+        assert_ne!(numa0, numa1);
+        assert_ne!(numa0, no_numa);
+        assert_ne!(numa0, logical);
+        assert_ne!(numa0, gpu0);
+        assert_eq!(numa0, host_weight(&logical, Some(0)));
+    }
+}

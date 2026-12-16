@@ -2238,7 +2238,6 @@ impl Storage {
     /// The returned storage exposes the driver's device-mapped address (`cuMemHostGetDevicePointer_v2`)
     /// through [`Self::address`], [`Self::range`], and [`Self::lease`], and records the range as
     /// read-only in the live device ledger.
-    #[allow(dead_code)]
     pub(crate) fn map_host_device_mapped(
         background: &Background,
         descriptor: &OwnedFd,

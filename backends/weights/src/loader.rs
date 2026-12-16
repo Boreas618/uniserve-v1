@@ -13,8 +13,8 @@ use crate::layout::{
 };
 use crate::shards::{dim, last, numel};
 use crate::store::{
-    ElementRun, Layout, PartBlock, Provenance, Region, RetainedWeights, WeightKey, WeightSource,
-    regions, stored_bytes,
+    ElementRun, Layout, PartBlock, Provenance, Region, Residency, RetainedWeights, WeightKey,
+    WeightSource, regions, stored_bytes,
 };
 
 /// Contract for loading, converting, and publishing weights from a checkpoint into retained
@@ -45,6 +45,21 @@ pub trait WeightLoader {
         pinned: Option<DType>,
         nonzero: bool,
     ) -> Result<(Tensor, WeightKey)>;
+
+    /// As [`Self::load_with_key`], filing the retained weight with `residency` (`Device` HBM or
+    /// `HostMapped` zero-copy NUMA host memory).
+    fn load_with_residency(
+        &self,
+        name: &str,
+        source: &WeightSource,
+        (layout, residency): (Layout, Residency),
+        shape: &Shape,
+        pinned: Option<DType>,
+        nonzero: bool,
+    ) -> Result<(Tensor, WeightKey)> {
+        let _ = residency;
+        self.load_with_key(name, source, layout, shape, pinned, nonzero)
+    }
 
     /// Publishes the weight-normalized form of `v` and `g` as one weight, returning both its
     /// tensor and the retained [`WeightKey`].
@@ -341,6 +356,25 @@ impl WeightLoader for CheckpointLoader<'_> {
         pinned: Option<DType>,
         nonzero: bool,
     ) -> Result<(Tensor, WeightKey)> {
+        self.load_with_residency(
+            name,
+            source,
+            (layout, Residency::Device),
+            shape,
+            pinned,
+            nonzero,
+        )
+    }
+
+    fn load_with_residency(
+        &self,
+        name: &str,
+        source: &WeightSource,
+        (layout, residency): (Layout, Residency),
+        shape: &Shape,
+        pinned: Option<DType>,
+        nonzero: bool,
+    ) -> Result<(Tensor, WeightKey)> {
         self.check_policy(self.checkpoint)?;
         let names = source_names(source);
         if let WeightSource::Parts { shape: fused, .. } | WeightSource::Blocks { shape: fused, .. } =
@@ -388,6 +422,7 @@ impl WeightLoader for CheckpointLoader<'_> {
             shape: shape.clone(),
             regions: run_regions(&runs)?,
             provenance: None,
+            residency,
         };
         if source_dtype != dtype {
             conversion(source_dtype, dtype, name)?;
@@ -514,6 +549,7 @@ impl WeightLoader for CheckpointLoader<'_> {
                 &extents(&value.shape),
             )],
             provenance: None,
+            residency: Residency::Device,
         };
         if let Some(weight) = self.retained(&key, &value.shape)? {
             return Ok((weight, key));
@@ -699,6 +735,7 @@ fn computed_key(name: &str, dtype: DType, shape: &Shape) -> WeightKey {
         shape: shape.clone(),
         regions: vec![Region::whole(name, &extents(shape))],
         provenance: None,
+        residency: Residency::Device,
     }
 }
 
@@ -1072,6 +1109,8 @@ pub struct VarBuilder<'l> {
     path: String,
     /// The element type every tensor under this builder is read as, when the module pins one.
     dtype: Option<DType>,
+    /// Where retained weights loaded through this builder reside (`Device` by default).
+    residency: Residency,
 }
 
 impl<'l> VarBuilder<'l> {
@@ -1081,6 +1120,7 @@ impl<'l> VarBuilder<'l> {
             loader,
             path: String::new(),
             dtype: None,
+            residency: Residency::Device,
         }
     }
 
@@ -1104,6 +1144,7 @@ impl<'l> VarBuilder<'l> {
             loader: self.loader,
             path: self.name(&prefix.to_string()),
             dtype: self.dtype,
+            residency: self.residency,
         }
     }
 
@@ -1117,6 +1158,17 @@ impl<'l> VarBuilder<'l> {
             loader: self.loader,
             path: self.path.clone(),
             dtype: Some(dtype),
+            residency: self.residency,
+        }
+    }
+
+    /// This builder with retained weights placed according to `residency`.
+    pub fn with_residency(&self, residency: Residency) -> Self {
+        Self {
+            loader: self.loader,
+            path: self.path.clone(),
+            dtype: self.dtype,
+            residency,
         }
     }
 
@@ -1184,8 +1236,8 @@ impl<'l> VarBuilder<'l> {
         shape: &Shape,
         nonzero: bool,
     ) -> Result<Tensor> {
-        self.loader
-            .load(name, source, layout, shape, self.dtype, nonzero)
+        self.load_with_key(name, source, layout, shape, nonzero)
+            .map(|(tensor, _)| tensor)
     }
 
     /// As [`Self::load`], also returning the retained [`WeightKey`].
@@ -1197,8 +1249,14 @@ impl<'l> VarBuilder<'l> {
         shape: &Shape,
         nonzero: bool,
     ) -> Result<(Tensor, WeightKey)> {
-        self.loader
-            .load_with_key(name, source, layout, shape, self.dtype, nonzero)
+        self.loader.load_with_residency(
+            name,
+            source,
+            (layout, self.residency),
+            shape,
+            self.dtype,
+            nonzero,
+        )
     }
 
     /// This module's weight-normalized `name`, stored as `<name>_v` and `<name>_g`, as one
@@ -1324,6 +1382,7 @@ mod tests {
                 Region::whole("gate", &[2, 32, 64]),
             ],
             provenance: None,
+            residency: Residency::Device,
         };
 
         assert_eq!(
@@ -1359,6 +1418,7 @@ mod tests {
             shape: Shape::from((2, 2)),
             regions: vec![Region::whole("w", &[2, 2])],
             provenance: None,
+            residency: Residency::Device,
         };
         let key_f32 = WeightKey {
             stored: DType::F32,

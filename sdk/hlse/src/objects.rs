@@ -112,6 +112,31 @@ pub trait Checkpoint: Send {
     fn generation_config(&self) -> Vec<u8> {
         Vec::new()
     }
+
+    /// As [`Self::tensor`], marking the read-only weight eligible for zero-copy device-mapped host
+    /// residency when the deployment enables `load_config.host_mapped_weights`.
+    fn tensor_host_mapped(
+        &self,
+        name: &str,
+        axis: u32,
+        split: Split,
+        dtype: u32,
+        layout: Layout,
+    ) -> Result<u32> {
+        self.tensor(name, axis, split, dtype, layout)
+    }
+
+    /// As [`Self::select`], marking the read-only weight eligible for zero-copy device-mapped host
+    /// residency when the deployment enables `load_config.host_mapped_weights`.
+    fn select_host_mapped(
+        &self,
+        parts: &[Part],
+        shape: &[u64],
+        dtype: u32,
+        layout: Layout,
+    ) -> Result<u32> {
+        self.select(parts, shape, dtype, layout)
+    }
 }
 
 /// A rank's device capability: allocating tensors, compiling kernel modules, declaring routed
