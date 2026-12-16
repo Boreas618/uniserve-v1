@@ -197,6 +197,48 @@ def compile(request):
         )
         return
 
+    if kernel == "attend_h64_k64_cuda":
+        if not request.target.tensor_memory:
+            raise SystemExit(
+                f"attend_h64_k64_cuda requires a Blackwell target with tcgen05 "
+                f"tensor memory, not {request.target.name}"
+            )
+        cluster_reduce = bool(request.fields.get("CLUSTER_REDUCE", False))
+        parts = base_defs["DSV41_PARTS"]
+        if not fuse_quant or base_defs["DSV41_HEADS"] != 64:
+            raise SystemExit(
+                "attend_h64_k64_cuda requires FUSE_QUANT=True and HEADS=64, "
+                f"got FUSE_QUANT={fuse_quant}, HEADS={base_defs['DSV41_HEADS']}"
+            )
+        if cluster_reduce and parts not in (2, 4):
+            raise SystemExit(
+                "attend_h64_k64_cuda CLUSTER_REDUCE requires PARTS in (2, 4), "
+                f"got PARTS={parts}"
+            )
+        unit = cuda.Unit(
+            source=source,
+            standard="c++20",
+            definitions={
+                **base_defs,
+                "DSV41_CLUSTER_REDUCE": 1 if cluster_reduce else 0,
+                "HLSE_KERNEL_ATTEND_H64_K64": 1,
+            },
+        )
+        signature = _attend_signature(fuse_quant, rope_q, False)
+        cuda.cubin(
+            request,
+            unit,
+            cuda.Kernel(
+                "dsv41_attend_h64_k64_cuda",
+                13,
+                signature,
+                shared=225280,
+                pdl=True,
+                num_ctas=parts if cluster_reduce else 1,
+            ),
+        )
+        return
+
     if kernel == "attend_h16_lean_cuda":
         unit = cuda.Unit(
             source=source,

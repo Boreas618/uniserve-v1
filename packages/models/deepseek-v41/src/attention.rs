@@ -629,7 +629,9 @@ impl Attention {
                 },
             )?;
             drop(projections);
-            let g4_heads = heads >= 16 && heads.is_multiple_of(16);
+            // Unsharded 64-head MQA (`TP=1`/`DEP`) uses 1-token x 64-head `attend_h64_k64_cuda`
+            // directly over each token's own 512 selection, skipping 4-token `SelectionUnion`.
+            let g4_heads = heads >= 16 && heads != 64 && heads.is_multiple_of(16);
             let g4_sparse_tokens = if heads > 16 { 32 } else { 128 };
             if tcgen05
                 && dim == 512
@@ -714,7 +716,9 @@ impl Attention {
                 codes: &mut att_codes,
                 scales: &mut att_scales,
             };
-            let g4_heads = heads >= 16 && heads.is_multiple_of(16);
+            // Unsharded 64-head MQA (`TP=1`/`DEP`) uses 1-token x 64-head `attend_h64_k64_cuda`
+            // directly over each token's own 512 selection, skipping 4-token `SelectionUnion`.
+            let g4_heads = heads >= 16 && heads != 64 && heads.is_multiple_of(16);
             let g4_sparse_tokens = if heads > 16 { 32 } else { 128 };
             let prededup = match (fuse_rope_q, source, batch.dedup.as_ref()) {
                 (true, Some(s), Some((d_ratio, d_window, meta, upack)))

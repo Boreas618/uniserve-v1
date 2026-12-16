@@ -680,7 +680,12 @@ fn launch_attend_inv_quant(
         //   `launch_dependents`) + 4-warp `attend_reduce_inv_quant_cuda` (early PDL overlapping
         //   `wo_a`), beating 8-CTA cluster `h16_8w` by `-8.2 us/L` (BS=1) and `-4.8 us/L` (BS=8).
         let head_groups = heads / 16;
-        let use_g4 = heads >= 16
+        // Under unsharded heads (`heads == 64`, `TP=1`/`DEP`), all 64 MQA heads of a single token
+        // fill Blackwell's `M=64` UMMA natively (`attend_h64_k64_cuda`), sharing one KV load and
+        // dequantization across all 64 heads without 4-token union bloat or `dedup_selection_g4`.
+        let use_h64 = heads == 64 && (topk == 0 || topk == 512);
+        let use_g4 = !use_h64
+            && heads >= 16
             && heads.is_multiple_of(16)
             && ((topk == 512 && tokens >= if head_groups > 1 { 32 } else { 128 })
                 || (topk == 0 && tokens >= if head_groups > 1 { 64 } else { 256 }));
@@ -688,8 +693,16 @@ fn launch_attend_inv_quant(
         // `h16_8w` (`PARTS=8` Cluster) passes the Shadow Sandbox (`l_inf <= 0.25`).
         let use_lean = false;
         let prededup = if use_g4 && topk == 512 { dedup } else { None };
-        let use_h32 = !rope_q && !use_g4 && !use_lean && heads == 32 && tokens >= 9;
-        let parts = if use_g4 {
+        let use_h32 = !rope_q && !use_h64 && !use_g4 && !use_lean && heads == 32 && tokens >= 9;
+        let parts = if use_h64 {
+            // Keep `h64_k64` on exact FP32 cluster DSMEM (`parts == 2`) rather than FP16
+            // `parts == 4`, which accumulates >0.25 nat drift across 40 layers on DEP4.
+            if (topk == 512 || tokens < 32) && tokens * 2 <= sms {
+                2
+            } else {
+                1
+            }
+        } else if use_g4 {
             let ng = tokens.div_ceil(4) * head_groups;
             if head_groups == 1 && topk == 512 && ng * 4 <= sms {
                 4
@@ -720,7 +733,9 @@ fn launch_attend_inv_quant(
             1
         };
         let list_arg = if topk == 0 { a.place.positions } else { a.list };
-        let kernel_name = if use_g4 {
+        let kernel_name = if use_h64 {
+            "attend_h64_k64_cuda"
+        } else if use_g4 {
             "attend_g4_k64_cuda"
         } else if use_lean {
             "attend_h16_lean_cuda"
@@ -731,13 +746,23 @@ fn launch_attend_inv_quant(
         };
         // Fuse split-K reduction + inverse RoPE + MXFP8 quantization directly in Blackwell
         // thread-block cluster DSMEM (`num_ctas = parts`):
+        // - `h64_k64`: `parts in {2, 4}` for unsharded 64-head MQA (`TP=1`/`DEP`).
         // - `g4_k64`: `parts in {2, 4}` for `heads == 16`, or exact FP32 `parts == 2` for
-        //   multi-head-group `DEP` (`heads == 64`, `head_groups == 4`).
+        //   multi-head-group batches.
         // - `h16_8w`: `parts in {2, 4, 8}` for `heads == 16`.
-        let cluster_reduce = (use_g4
-            && ((head_groups == 1 && matches!(parts, 2 | 4)) || (head_groups > 1 && parts == 2)))
+        let cluster_reduce = (use_h64 && matches!(parts, 2 | 4))
+            || (use_g4
+                && ((head_groups == 1 && matches!(parts, 2 | 4))
+                    || (head_groups > 1 && parts == 2)))
             || (heads == 16 && !use_g4 && !use_lean && !use_h32 && matches!(parts, 2 | 4 | 8));
-        let grid_blocks = if use_g4 {
+        let grid_blocks = if use_h64 {
+            let cap = if cluster_reduce {
+                (sms / parts) * parts
+            } else {
+                sms
+            };
+            [(tokens * parts).min(cap), 1, 1]
+        } else if use_g4 {
             let cap = if cluster_reduce {
                 (sms / parts) * parts
             } else {
