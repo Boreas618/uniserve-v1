@@ -8,7 +8,7 @@ verus! {
 
 impl Scheduler {
     /// Counts an input that answered or reported nothing the scheduler asked for.
-    pub(super) fn refuse(&mut self)
+    pub(crate) fn refuse(&mut self)
         requires
             old(self).inv(),
         ensures
@@ -208,6 +208,24 @@ impl Scheduler {
             Self::spec_dropped(*old(self), *final(self), request),
     {
         self.remove_request(request);
+    }
+
+    /// Checks that `batches` satisfies [`Scheduler::spec_batches_formed`] inside `verus!` before
+    /// delegating to [`Self::apply`], refusing malformed answers cleanly without trusting an
+    /// unverified caller-side precondition.
+    pub(crate) fn apply_checked(&mut self, batches: Vec<Batch>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_decided(*old(self), *final(self), batches@)
+                || Self::spec_refused_input(*old(self), *final(self)),
+    {
+        if !self.formed(&batches) {
+            self.refuse();
+            return;
+        }
+        self.apply(batches);
     }
 
     /// Applies `batches`, the answer of the step's decision ([`Scheduler::dispatch`]), whose form

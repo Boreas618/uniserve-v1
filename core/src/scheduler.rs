@@ -1778,26 +1778,60 @@ impl Scheduler {
     }
 }
 
+impl Batch {
+    /// Total tokens this batch computes across all requests in [`Self::work`] (saturating at
+    /// `u32::MAX`).
+    pub fn tokens(&self) -> (res: u32)
+        ensures
+            res as int == Self::spec_tokens_sat(self.work@),
+    {
+        let mut total: u32 = 0;
+        let mut i: usize = 0;
+        while i < self.work.len()
+            invariant
+                i <= self.work@.len(),
+                total as int == Self::spec_tokens_sat(self.work@.take(i as int)),
+            decreases self.work@.len() - i,
+        {
+            let t = self.work[i].tokens;
+            let next = if u32::MAX - total < t { u32::MAX } else { total + t };
+            proof {
+                assert(self.work@.take((i + 1) as int) =~= self.work@.take(i as int).push(self.work@[i as int]));
+                assert(self.work@.take((i + 1) as int).drop_last() =~= self.work@.take(i as int));
+            }
+            total = next;
+            i += 1;
+        }
+        proof {
+            assert(self.work@.take(self.work@.len() as int) =~= self.work@);
+        }
+        total
+    }
+
+    /// Recursive specification of saturating token sum over a batch's work entries.
+    pub open spec fn spec_tokens_sat(work: Seq<Work>) -> int
+        decreases work.len(),
+    {
+        if work.len() == 0 {
+            0
+        } else {
+            let prev = Self::spec_tokens_sat(work.drop_last());
+            let sum = prev + work.last().tokens as int;
+            if sum > u32::MAX as int { u32::MAX as int } else { sum }
+        }
+    }
+}
+
 } // verus!
 
 /// An answer of the step's decision: each batch's group, and the requests it computes with their
 /// tokens, every one a pick of the decision.
 pub type Answer<'s> = Vec<(Pick<'s, GroupId>, Vec<(Pick<'s, RequestId>, NonZeroU32)>)>;
 
-// The step's decision. It is outside `verus!` because what makes the precondition of `apply` and
-// `check` hold is the decision's brand, and Verus erases lifetimes: `answered` turns an answer
-// made of picks of `self.runnable()` back into the requests and groups they name (`Brand::integer`
-// gives each pick's index, its `spec_index`), and the compiler admits no other answer.
-//
-// - Every group of the answer is one `candidates` lent, so it has room for a batch; its pick is
-//   not `Copy` and splitting the candidates gave one pick per group, so no group is named twice.
-// - Every request of the answer is one `candidates` lent, so it is ready: active, with a step to
-//   spare in its window; for the same reason no request is named twice.
-// - Every count of tokens is a `NonZeroU32`.
-// - Nothing changes the scheduler between `candidates` and `apply`: `decide` holds it exclusively,
-//   `answered` borrows it shared, and the answer's function cannot reach it.
-//
-// That is `spec_batches_formed`, so `apply` and `check` judge only what no type states.
+// The step's decision closure bridge. Only the `for<'s>` GhostCell brand scope lives outside
+// `verus!` because Verus erases lifetimes; [`Scheduler::runnable`], [`Scheduler::formed`], and
+// [`Scheduler::apply_checked`] are all verified inside `verus!`, so no unverified precondition
+// crosses the `verus!` boundary.
 impl Scheduler {
     /// Lends the step's decision to `decide`, the schedule mounted at the scheduler's decision
     /// point: the ready requests and the groups with room ([`Scheduler::runnable`]), as the
@@ -1810,20 +1844,7 @@ impl Scheduler {
         F: for<'s> FnOnce(Candidates<'s, RequestId>, Candidates<'s, GroupId>) -> Answer<'s>,
     {
         let batches = self.answered(decide);
-        self.apply(batches);
-    }
-
-    /// The candidates of the step's decision, each ascending: the ready requests (stated positions
-    /// waiting, a step to spare in their window, room on the group their next step may run on)
-    /// and the groups with room for a batch. Which of them compute, and how much, is the
-    /// schedule's answer ([`Scheduler::dispatch`]).
-    pub fn runnable(&self) -> (Vec<RequestId>, Vec<GroupId>) {
-        // Verified: every request is ready and lent once, every group has room, groups ascend.
-        let (mut requests, groups) = self.candidates();
-        // The request table's dense order carries no meaning; a schedule is lent the ready
-        // requests in id order.
-        requests.sort_unstable();
-        (requests, groups)
+        self.apply_checked(batches);
     }
 
     /// The batches `decide` answers the step's decision with, each pick read back as the request
@@ -1855,16 +1876,7 @@ impl Scheduler {
     }
 }
 
-// Plain-Rust helpers and diagnostic checks outside `verus!` (zero `external_body`).
-impl Batch {
-    /// Total tokens this batch computes across all requests in [`Self::work`].
-    pub fn tokens(&self) -> u32 {
-        self.work
-            .iter()
-            .map(|work| work.tokens)
-            .fold(0u32, u32::saturating_add)
-    }
-}
+// Diagnostic invariant check outside `verus!` (read-only string formatting, zero `external_body`).
 
 impl Scheduler {
     /// Structural invariant check verified after every transition.

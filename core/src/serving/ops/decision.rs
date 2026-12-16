@@ -599,6 +599,26 @@ impl Serving {
     // The step's decision: reserve, place, launch
     // -----------------------------------------------------------------------
 
+    /// Checks that `batches` satisfies [`Scheduler::spec_batches_formed`] inside `verus!` before
+    /// delegating to [`Self::reserve`], so no unverified precondition crosses the `verus!`
+    /// boundary from [`Self::dispatch`].
+    pub(crate) fn reserve_checked(&mut self, batches: Vec<Batch>)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        if !self.scheduler.formed(&batches) {
+            self.scheduler.refuse();
+            proof {
+                lemma_same_links(pre, *self, Set::empty());
+            }
+            return;
+        }
+        self.reserve(batches);
+    }
+
     /// Reserves the positions of an answer of the step's decision, which has the form the
     /// decision's brand gives it. An answer the scheduler refuses, or one that names a request
     /// whose positions cannot be reserved, changes nothing and leaves as a fault.

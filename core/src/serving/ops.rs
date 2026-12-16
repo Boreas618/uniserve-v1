@@ -871,7 +871,7 @@ impl Serving {
             return;
         }
         let batches = self.scheduler.answered(decide);
-        self.reserve(batches);
+        self.reserve_checked(batches);
     }
 
     /// Whether an accepted answer waits for the pool to place its reservations.

@@ -438,6 +438,270 @@ impl Scheduler {
 
         (requests, groups)
     }
+
+    /// The candidates of the step's decision, each strictly ascending: the ready requests (stated
+    /// positions waiting, a step to spare in their window, room on the group their next step may
+    /// run on) and the groups with room for a batch. Which of them compute, and how much, is the
+    /// schedule's answer ([`Scheduler::dispatch`]).
+    pub fn runnable(&self) -> (res: (Vec<RequestId>, Vec<GroupId>))
+        requires
+            self.inv(),
+        ensures
+            forall|i: int| 0 <= i < res.0@.len() ==> self.spec_ready(#[trigger] res.0@[i]),
+            forall|i: int, j: int| 0 <= i < j < res.0@.len() ==> res.0@[i].0 < res.0@[j].0,
+            forall|i: int| 0 <= i < res.1@.len() ==> self.spec_group_free(#[trigger] res.1@[i]),
+            forall|i: int, j: int| 0 <= i < j < res.1@.len() ==> res.1@[i] < res.1@[j],
+    {
+        let (requests, groups) = self.candidates();
+        let sorted = sort_distinct_requests(requests);
+        proof {
+            assert forall|i: int| 0 <= i < sorted@.len() implies self.spec_ready(#[trigger] sorted@[i]) by {
+                assert(sorted@.to_set().contains(sorted@[i]));
+                assert(requests@.to_set().contains(sorted@[i]));
+                let k = choose|k: int| 0 <= k < requests@.len() && requests@[k] == sorted@[i];
+                assert(self.spec_ready(requests@[k]));
+            };
+        }
+        (sorted, groups)
+    }
+}
+
+/// Verified O(n log n) merge sort for distinct [`RequestId`] slices, preserving set membership
+/// and proving strict ascending order.
+fn sort_distinct_requests(requests: Vec<RequestId>) -> (res: Vec<RequestId>)
+    requires
+        forall|i: int, j: int|
+            0 <= i < requests@.len() && 0 <= j < requests@.len() && i != j ==> requests@[i] != requests@[j],
+    ensures
+        res@.len() == requests@.len(),
+        res@.to_set() =~= requests@.to_set(),
+        forall|i: int, j: int| 0 <= i < j < res@.len() ==> res@[i].0 < res@[j].0,
+    decreases requests@.len(),
+{
+    let n = requests.len();
+    if n <= 1 {
+        return requests;
+    }
+    let mid = n / 2;
+    let mut left: Vec<RequestId> = Vec::with_capacity(mid);
+    let mut right: Vec<RequestId> = Vec::with_capacity(n - mid);
+    let mut i: usize = 0;
+    while i < mid
+        invariant
+            i <= mid,
+            mid < n,
+            n == requests@.len(),
+            left@.len() == i,
+            forall|k: int| 0 <= k < i ==> left@[k] == requests@[k],
+        decreases mid - i,
+    {
+        left.push(requests[i]);
+        i += 1;
+    }
+    while i < n
+        invariant
+            mid <= i <= n,
+            n == requests@.len(),
+            right@.len() == i - mid,
+            forall|k: int| 0 <= k < right@.len() ==> right@[k] == requests@[mid as int + k],
+        decreases n - i,
+    {
+        right.push(requests[i]);
+        i += 1;
+    }
+    proof {
+        assert forall|a: int, b: int|
+            0 <= a < left@.len() && 0 <= b < left@.len() && a != b implies left@[a] != left@[b]
+        by {
+            assert(left@[a] == requests@[a]);
+            assert(left@[b] == requests@[b]);
+        };
+        assert forall|a: int, b: int|
+            0 <= a < right@.len() && 0 <= b < right@.len() && a != b implies right@[a] != right@[b]
+        by {
+            assert(right@[a] == requests@[mid as int + a]);
+            assert(right@[b] == requests@[mid as int + b]);
+        };
+    }
+    let sl = sort_distinct_requests(left);
+    let sr = sort_distinct_requests(right);
+    proof {
+        assert forall|a: int, b: int| 0 <= a < sl@.len() && 0 <= b < sr@.len() implies sl@[a] != sr@[b] by {
+            assert(sl@.to_set().contains(sl@[a]));
+            assert(left@.to_set().contains(sl@[a]));
+            let la = choose|k: int| 0 <= k < left@.len() && left@[k] == sl@[a];
+            assert(sr@.to_set().contains(sr@[b]));
+            assert(right@.to_set().contains(sr@[b]));
+            let rb = choose|k: int| 0 <= k < right@.len() && right@[k] == sr@[b];
+            assert(requests@[la] == sl@[a]);
+            assert(requests@[mid as int + rb] == sr@[b]);
+            assert(la != mid as int + rb);
+        };
+    }
+    let merged = merge_disjoint_sorted(sl, sr);
+    proof {
+        assert(merged@.to_set() =~= requests@.to_set()) by {
+            assert forall|x: RequestId| merged@.to_set().contains(x) <==> requests@.to_set().contains(x) by {
+                if merged@.to_set().contains(x) {
+                    if sl@.to_set().contains(x) {
+                        assert(left@.to_set().contains(x));
+                        let k = choose|k: int| 0 <= k < left@.len() && left@[k] == x;
+                        assert(requests@[k] == x);
+                    } else {
+                        assert(sr@.to_set().contains(x));
+                        assert(right@.to_set().contains(x));
+                        let k = choose|k: int| 0 <= k < right@.len() && right@[k] == x;
+                        assert(requests@[mid as int + k] == x);
+                    }
+                }
+                if requests@.to_set().contains(x) {
+                    let k = choose|k: int| 0 <= k < requests@.len() && requests@[k] == x;
+                    if k < mid as int {
+                        assert(left@[k] == x);
+                        assert(left@.to_set().contains(x));
+                        assert(sl@.to_set().contains(x));
+                    } else {
+                        assert(right@[k - mid as int] == x);
+                        assert(right@.to_set().contains(x));
+                        assert(sr@.to_set().contains(x));
+                    }
+                }
+            };
+        };
+    }
+    merged
+}
+
+/// Merges two disjoint strictly-ascending [`RequestId`] vectors into one strictly-ascending vector.
+fn merge_disjoint_sorted(a: Vec<RequestId>, b: Vec<RequestId>) -> (res: Vec<RequestId>)
+    requires
+        a@.len() + b@.len() <= usize::MAX,
+        forall|i: int, j: int| 0 <= i < j < a@.len() ==> a@[i].0 < a@[j].0,
+        forall|i: int, j: int| 0 <= i < j < b@.len() ==> b@[i].0 < b@[j].0,
+        forall|i: int, j: int| 0 <= i < a@.len() && 0 <= j < b@.len() ==> a@[i] != b@[j],
+    ensures
+        res@.len() == a@.len() + b@.len(),
+        res@.to_set() =~= a@.to_set().union(b@.to_set()),
+        forall|i: int, j: int| 0 <= i < j < res@.len() ==> res@[i].0 < res@[j].0,
+{
+    let na = a.len();
+    let nb = b.len();
+    let mut out: Vec<RequestId> = Vec::with_capacity(na + nb);
+    let mut ia: usize = 0;
+    let mut ib: usize = 0;
+    while ia < na || ib < nb
+        invariant
+            ia <= na,
+            ib <= nb,
+            na == a@.len(),
+            nb == b@.len(),
+            out@.len() == ia + ib,
+            forall|i: int, j: int| 0 <= i < j < a@.len() ==> a@[i].0 < a@[j].0,
+            forall|i: int, j: int| 0 <= i < j < b@.len() ==> b@[i].0 < b@[j].0,
+            forall|i: int, j: int| 0 <= i < a@.len() && 0 <= j < b@.len() ==> a@[i] != b@[j],
+            forall|i: int, j: int| 0 <= i < j < out@.len() ==> out@[i].0 < out@[j].0,
+            forall|k: int, r: int| 0 <= k < out@.len() && ia <= r < na ==> out@[k].0 < a@[r].0,
+            forall|k: int, r: int| 0 <= k < out@.len() && ib <= r < nb ==> out@[k].0 < b@[r].0,
+            out@.to_set() =~= a@.subrange(0, ia as int).to_set().union(b@.subrange(0, ib as int).to_set()),
+        decreases (na - ia) + (nb - ib),
+    {
+        let take_a = if ia < na && ib < nb {
+            a[ia].0 < b[ib].0
+        } else {
+            ia < na
+        };
+        let ghost pre_out = out@;
+        if take_a {
+            let x = a[ia];
+            out.push(x);
+            ia += 1;
+            proof {
+                assert(a@.subrange(0, ia as int) =~= a@.subrange(0, (ia - 1) as int).push(x));
+                assert(out@.to_set() =~= a@.subrange(0, ia as int).to_set().union(b@.subrange(0, ib as int).to_set())) by {
+                    assert forall|v: RequestId| out@.to_set().contains(v) <==>
+                        (a@.subrange(0, ia as int).to_set().contains(v) || b@.subrange(0, ib as int).to_set().contains(v))
+                    by {
+                        if v == x {
+                            assert(out@[out@.len() - 1] == x);
+                            assert(a@.subrange(0, ia as int)[(ia - 1) as int] == x);
+                        } else {
+                            assert(out@.to_set().contains(v) <==> pre_out.to_set().contains(v)) by {
+                                if out@.to_set().contains(v) {
+                                    let k = choose|k: int| 0 <= k < out@.len() && out@[k] == v;
+                                    assert(k < pre_out.len());
+                                    assert(pre_out[k] == v);
+                                }
+                                if pre_out.to_set().contains(v) {
+                                    let k = choose|k: int| 0 <= k < pre_out.len() && pre_out[k] == v;
+                                    assert(out@[k] == v);
+                                }
+                            };
+                            assert(a@.subrange(0, ia as int).to_set().contains(v) <==> a@.subrange(0, (ia - 1) as int).to_set().contains(v)) by {
+                                let sub_new = a@.subrange(0, ia as int);
+                                let sub_old = a@.subrange(0, (ia - 1) as int);
+                                if sub_new.to_set().contains(v) {
+                                    let k = choose|k: int| 0 <= k < sub_new.len() && sub_new[k] == v;
+                                    assert(k < sub_old.len());
+                                    assert(sub_old[k] == v);
+                                }
+                                if sub_old.to_set().contains(v) {
+                                    let k = choose|k: int| 0 <= k < sub_old.len() && sub_old[k] == v;
+                                    assert(sub_new[k] == v);
+                                }
+                            };
+                        }
+                    };
+                };
+            }
+        } else {
+            let x = b[ib];
+            out.push(x);
+            ib += 1;
+            proof {
+                assert(b@.subrange(0, ib as int) =~= b@.subrange(0, (ib - 1) as int).push(x));
+                assert(out@.to_set() =~= a@.subrange(0, ia as int).to_set().union(b@.subrange(0, ib as int).to_set())) by {
+                    assert forall|v: RequestId| out@.to_set().contains(v) <==>
+                        (a@.subrange(0, ia as int).to_set().contains(v) || b@.subrange(0, ib as int).to_set().contains(v))
+                    by {
+                        if v == x {
+                            assert(out@[out@.len() - 1] == x);
+                            assert(b@.subrange(0, ib as int)[(ib - 1) as int] == x);
+                        } else {
+                            assert(out@.to_set().contains(v) <==> pre_out.to_set().contains(v)) by {
+                                if out@.to_set().contains(v) {
+                                    let k = choose|k: int| 0 <= k < out@.len() && out@[k] == v;
+                                    assert(k < pre_out.len());
+                                    assert(pre_out[k] == v);
+                                }
+                                if pre_out.to_set().contains(v) {
+                                    let k = choose|k: int| 0 <= k < pre_out.len() && pre_out[k] == v;
+                                    assert(out@[k] == v);
+                                }
+                            };
+                            assert(b@.subrange(0, ib as int).to_set().contains(v) <==> b@.subrange(0, (ib - 1) as int).to_set().contains(v)) by {
+                                let sub_new = b@.subrange(0, ib as int);
+                                let sub_old = b@.subrange(0, (ib - 1) as int);
+                                if sub_new.to_set().contains(v) {
+                                    let k = choose|k: int| 0 <= k < sub_new.len() && sub_new[k] == v;
+                                    assert(k < sub_old.len());
+                                    assert(sub_old[k] == v);
+                                }
+                                if sub_old.to_set().contains(v) {
+                                    let k = choose|k: int| 0 <= k < sub_old.len() && sub_old[k] == v;
+                                    assert(sub_new[k] == v);
+                                }
+                            };
+                        }
+                    };
+                };
+            }
+        }
+    }
+    proof {
+        assert(a@.subrange(0, na as int) =~= a@);
+        assert(b@.subrange(0, nb as int) =~= b@);
+    }
+    out
 }
 
 /// Whether piece `w` of batch `i` comes before piece `wn` of batch `bn` in the answer's order.
