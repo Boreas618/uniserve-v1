@@ -437,12 +437,13 @@ impl LoadedRank {
 
         let inputs = step::ModelRunner::input_bytes(&text.config, text.model.as_ref())?;
         let partitionings = self.model_runner.partitionings(&text.block_axes);
+        let experts_group = ModelRunner::union_experts_group(&text.block_axes);
         let (reached, state) = size_sanitizer_workspaces(
             background,
             &self.model_runner,
             (&text.model, &text.config, &text.cache),
             (device, &self.kernels),
-            (text.group.as_ref(), &text.union),
+            ((text.group.as_ref(), experts_group.as_ref()), &text.union),
             (text.has_content, &partitionings, inputs),
         )?;
         text.profiles.plan_peaks(&reached, state);
@@ -1879,6 +1880,7 @@ fn load_rank(
         let inputs = step::ModelRunner::input_bytes(&meta_config, meta.as_ref())?;
         crate::modules::kernels::ensure_base();
         let unserved = Arc::new(crate::modules::kernels::generation(0));
+        let experts_group = ModelRunner::union_experts_group(&groups_guard.block_axes);
         let mut profiled = model_runner.runner(
             background,
             Arc::clone(&meta),
@@ -1886,7 +1888,7 @@ fn load_rank(
             Graphs::meta(Arc::clone(&unserved), inputs),
             None,
             &meta_cache,
-            groups_guard.group.clone(),
+            (groups_guard.group.clone(), experts_group.clone()),
             meta_member,
             &unserved,
         )?;
@@ -2038,7 +2040,11 @@ fn load_rank(
                     &model_runner,
                     (&meta, &layout),
                     &unserved,
-                    (device, groups_guard.group.as_ref(), union.as_ref()),
+                    (
+                        device,
+                        (groups_guard.group.as_ref(), experts_group.as_ref()),
+                        union.as_ref(),
+                    ),
                     has_content,
                 )
                 .context("profiling the widest buckets the deployment's options allow")?,
@@ -2628,6 +2634,7 @@ fn load_rank(
     // How the rank partitions each function's forwards over its block groups, which the
     // planning runners take as the serving runner does.
     let partitionings = model_runner.partitionings(&groups_guard.block_axes);
+    let experts_group = ModelRunner::union_experts_group(&groups_guard.block_axes);
     let planning = if computes_tokens {
         let profiled = peaks.graph;
         let pass = plan_load(
@@ -2635,7 +2642,10 @@ fn load_rank(
             &model_runner,
             (&model, &meta_config, &meta_cache),
             (device, &kernels),
-            (groups_guard.group.as_ref(), &union),
+            (
+                (groups_guard.group.as_ref(), experts_group.as_ref()),
+                &union,
+            ),
             (has_content, &partitionings, &profiles),
             None,
         )?;
@@ -2781,7 +2791,10 @@ fn load_rank(
                 &model_runner,
                 (&model, &meta_config, &meta_cache),
                 (device, &kernels),
-                (groups_guard.group.as_ref(), &union),
+                (
+                    (groups_guard.group.as_ref(), experts_group.as_ref()),
+                    &union,
+                ),
                 (has_content, &partitionings, &profiles),
                 Some(held.region),
             )?;
@@ -2869,6 +2882,9 @@ struct LoadPass {
 /// # Errors
 ///
 /// What the runner, a walk or a plan entry fails with; a settled region a walk reaches past.
+/// Worker-group tensor communicator and optional expert-union `Axis::Experts` communicator.
+type RankGroups<'a> = (Option<&'a Arc<ops::Group>>, Option<&'a Arc<ops::Group>>);
+
 fn plan_load(
     background: &Background,
     model_runner: &ModelRunner,
@@ -2878,7 +2894,7 @@ fn plan_load(
         &Arc<Mutex<KvStorage>>,
     ),
     (device, kernels): (DeviceId, &Arc<Generation>),
-    (group, union): (Option<&Arc<ops::Group>>, &Option<UnionMember>),
+    ((group, experts_group), union): (RankGroups<'_>, &Option<UnionMember>),
     (content, partitionings, profiles): (
         bool,
         &BTreeMap<String, crate::process::topology::ranks::Partitioning>,
@@ -2918,7 +2934,7 @@ fn plan_load(
         graphs,
         None,
         cache,
-        group.cloned(),
+        (group.cloned(), experts_group.cloned()),
         member,
         kernels,
     )?;
@@ -3046,7 +3062,7 @@ fn size_sanitizer_workspaces(
         &Arc<Mutex<KvStorage>>,
     ),
     (device, kernels): (DeviceId, &Arc<Generation>),
-    (group, union): (Option<&Arc<ops::Group>>, &Option<UnionMember>),
+    ((group, experts_group), union): (RankGroups<'_>, &Option<UnionMember>),
     (content, partitionings, inputs): (
         bool,
         &BTreeMap<String, crate::process::topology::ranks::Partitioning>,
@@ -3075,7 +3091,7 @@ fn size_sanitizer_workspaces(
         graphs,
         None,
         cache,
-        group.cloned(),
+        (group.cloned(), experts_group.cloned()),
         member,
         kernels,
     )?;
@@ -3287,7 +3303,7 @@ fn widest_peaks(
     model_runner: &ModelRunner,
     (meta, layout): (&Arc<crate::package::PackageModel>, &Arc<CacheLayout>),
     unserved: &Arc<Generation>,
-    (device, group, union): (DeviceId, Option<&Arc<ops::Group>>, Option<&UnionMember>),
+    (device, (group, experts_group), union): (DeviceId, RankGroups<'_>, Option<&UnionMember>),
     content: bool,
 ) -> Result<Option<(Peaks, Vec<ops::collective::DeferredSymmetric>)>> {
     let Some(widest) = widest_runner(model_runner) else {
@@ -3313,7 +3329,7 @@ fn widest_peaks(
         Graphs::meta(Arc::clone(unserved), inputs),
         None,
         &cache,
-        group.cloned(),
+        (group.cloned(), experts_group.cloned()),
         member,
         unserved,
     )?;
@@ -3362,7 +3378,7 @@ fn profile_instances(
             Graphs::meta(Arc::clone(unserved), inputs),
             None,
             &cache,
-            group.cloned(),
+            (group.cloned(), None),
             None,
             unserved,
         )?;

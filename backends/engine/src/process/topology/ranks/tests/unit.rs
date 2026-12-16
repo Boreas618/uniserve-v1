@@ -469,6 +469,17 @@ mod widest_unit {
             assert_eq!(pg.member, None);
         }
 
+        // Every member of the expert union also emits the `Axis::Experts` collective covering the
+        // union's ranks so models can reserve symmetric memory and launch collectives along it.
+        for (i, runner) in runners.iter().enumerate() {
+            let bc = runner.block_collectives().unwrap();
+            assert_eq!(bc.len(), 1);
+            assert_eq!(bc[0].block, proto::config::DEFAULT_BLOCK);
+            assert_eq!(bc[0].axis, hlse::mesh::Axis::Experts);
+            assert_eq!(bc[0].collective.groups, vec![vec![0, 1, 2, 3]]);
+            assert_eq!(bc[0].collective.member, Some((0, i)));
+        }
+
         // Misordered groups (`experts` before `attention`) are rejected explicitly.
         let mut misordered = launch.clone();
         misordered.engine_config.parallel.worker_groups.reverse();

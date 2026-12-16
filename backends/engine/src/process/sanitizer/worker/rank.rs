@@ -396,6 +396,8 @@ fn open_sanitizer_rank(
         )?,
         None => None,
     };
+    let experts_group =
+        crate::process::topology::ranks::ModelRunner::union_experts_group(&text.block_axes);
     let runner = model_runner.runner(
         background,
         Arc::clone(&text.model),
@@ -403,7 +405,7 @@ fn open_sanitizer_rank(
         graphs,
         Some(stream.clone()),
         &cache,
-        text.group.clone(),
+        (text.group.clone(), experts_group),
         member,
         kernels,
     )?;

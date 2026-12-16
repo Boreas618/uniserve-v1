@@ -727,6 +727,7 @@ fn open_rank(
             rank.media = Some(runner);
             return Ok(created);
         }
+        let experts_group = ModelRunner::union_experts_group(&rank.block_axes);
         let mut runner = model_runner.runner(
             background,
             Arc::clone(&rank.model),
@@ -734,7 +735,7 @@ fn open_rank(
             Graphs::meta(Arc::clone(kernels), inputs),
             None,
             &cache,
-            None,
+            (None, experts_group),
             member,
             kernels,
         )?;
@@ -884,6 +885,7 @@ fn open_rank(
         graphs.hold_planning(plan);
     }
     check_open_alive()?;
+    let experts_group = ModelRunner::union_experts_group(&rank.block_axes);
     let runner = model_runner.runner(
         background,
         Arc::clone(&rank.model),
@@ -891,7 +893,7 @@ fn open_rank(
         graphs,
         Some(stream.clone()),
         &cache,
-        rank.group.clone(),
+        (rank.group.clone(), experts_group),
         member,
         kernels,
     )?;

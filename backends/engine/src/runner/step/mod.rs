@@ -481,6 +481,9 @@ pub struct ModelRunner {
     /// runner binds its worker group's one axis once.
     partitionings:
         std::collections::BTreeMap<String, crate::process::topology::ranks::Partitioning>,
+    /// Default axis order bound onto every `PackageModel` of a whole-model runner when it carries
+    /// multiple collective axes (such as `[Axis::Tensor, Axis::Experts]` in an expert union).
+    default_axes: Option<Vec<hlse::mesh::Axis>>,
     /// The model's appended contexts, as the arena lends them, in class order: each one's page
     /// tables `[layers, slots + 1, width]` with their writable bits.
     cache: Vec<Blocks>,
@@ -739,18 +742,27 @@ impl ModelRunner {
         self.partitionings = partitionings;
     }
 
+    /// Sets the default axis order for a whole-model runner whose contexts hold multiple axes
+    /// (such as `[Axis::Tensor, Axis::Experts]` in an expert union) and binds it onto the active
+    /// model immediately.
+    pub(crate) fn set_default_axes(&mut self, axes: Vec<hlse::mesh::Axis>) {
+        self.active.model.partition(Some(axes.clone()));
+        self.default_axes = Some(axes);
+    }
+
     /// Binds the partitioning of `function`'s forwards, when the model's blocks state one: the
     /// graphs' contexts take the block's groups along its axes and the model host the axes'
     /// order, so the model's collectives along an axis resolve to that axis's group.
     pub(super) fn partition(&self, function: &str) -> Result<()> {
-        let Some(partitioning) = self.partitionings.get(function) else {
-            return Ok(());
-        };
-        self.active
-            .graphs
-            .set_axes(partitioning.members.clone())
-            .map_err(|error| Error::Invariant(format!("binding {function}'s axes: {error}")))?;
-        self.active.model.partition(Some(partitioning.axes.clone()));
+        if let Some(partitioning) = self.partitionings.get(function) {
+            self.active
+                .graphs
+                .set_axes(partitioning.members.clone())
+                .map_err(|error| Error::Invariant(format!("binding {function}'s axes: {error}")))?;
+            self.active.model.partition(Some(partitioning.axes.clone()));
+        } else if let Some(axes) = &self.default_axes {
+            self.active.model.partition(Some(axes.clone()));
+        }
         Ok(())
     }
 }
@@ -968,6 +980,7 @@ impl ModelRunner {
                 state,
             },
             partitionings: std::collections::BTreeMap::new(),
+            default_axes: None,
             cache,
             extent,
             arena: None,
@@ -1404,6 +1417,7 @@ impl ModelRunner {
             active: shape,
             // A capturer partitions each function's forwards as its runner does.
             partitionings: self.partitionings.clone(),
+            default_axes: self.default_axes.clone(),
             cache: self.cache.clone(),
             extent: self.extent.clone(),
             arena: None,

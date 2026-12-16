@@ -67,10 +67,11 @@ impl ModelRunner {
         graphs: Graphs,
         stream: Option<Stream>,
         cache: &Arc<Mutex<KvStorage>>,
-        group: Option<Arc<ops::Group>>,
+        groups: (Option<Arc<ops::Group>>, Option<Arc<ops::Group>>),
         union_member: Option<Member>,
         kernels: &Generation,
     ) -> Result<step::ModelRunner> {
+        let (group, experts_group) = groups;
         // A serving runner counts the tokens each routed layer's experts take. The ranks of a
         // tensor group route the same tokens, so its first rank counts them for the group;
         // pipeline stages and sequence members route tokens or layers of their own and each
@@ -86,11 +87,25 @@ impl ModelRunner {
             step::ModelRunner::over_cache(background, model, config, graphs, stream.clone(), cache)
                 .context("building the rank's causal runner")?;
 
-        // The group's one axis is its whole width: a member's split is its position in the
-        // group's member order. The meta contexts take the split alone: a profile run issues no
-        // collective.
+        // Bind the worker group's axis (`Axis::Tensor`), plus `Axis::Experts` when this rank
+        // belongs to a whole-model expert union so models can address both axes' communicators and
+        // symmetric heaps (`collective::symmetric`, `collective::launch_along`). The meta contexts
+        // take the splits alone: a profile run issues no collective, while still observing every
+        // axis's symmetric heap capability.
         let (rank, ranks) = member(self.member.position as usize, self.world_size);
-        crate::runner::Forward::graphs(&runner).set_group(group, rank, ranks)?;
+        if let (Some(experts_group), Some(union_ranks)) = (experts_group, self.union) {
+            crate::runner::Forward::graphs(&runner).set_axes(vec![
+                ops::Member::new(group, rank, ranks),
+                ops::Member::new(
+                    Some(experts_group),
+                    u64::from(self.member.union_rank),
+                    u64::from(union_ranks),
+                ),
+            ])?;
+            runner.set_default_axes(vec![hlse::mesh::Axis::Tensor, hlse::mesh::Axis::Experts]);
+        } else {
+            crate::runner::Forward::graphs(&runner).set_group(group, rank, ranks)?;
+        }
 
         if !expert_layers.is_empty() {
             crate::runner::Forward::graphs(&runner)

@@ -357,14 +357,25 @@ impl ModelRunner {
     }
 
     /// The collective groups of the deployment's blocks, with this rank's place in each
-    /// ([`blocks::collectives`]), in the order every rank forms them; none for a model that is
-    /// one whole block, whose group's communicator is [`Self::parallel_groups`].
+    /// ([`blocks::collectives`]), in the order every rank forms them; for a whole-model expert
+    /// union, the `Axis::Experts` group spanning the union's ranks so models can reserve
+    /// symmetric memory and issue collective kernels along `Axis::Experts`.
     ///
     /// # Errors
     ///
     /// A rank no group places, or blocks [`blocks::collectives`] refuses.
     pub(crate) fn block_collectives(&self) -> Result<Vec<BlockCollective>> {
         let Some(declared) = &self.declared else {
+            if let Some(union_ranks) = self.union {
+                return Ok(vec![BlockCollective {
+                    block: proto::config::DEFAULT_BLOCK.to_owned(),
+                    axis: hlse::mesh::Axis::Experts,
+                    collective: Collective {
+                        groups: vec![(0..union_ranks as usize).collect()],
+                        member: Some((0, self.member.union_rank as usize)),
+                    },
+                }]);
+            }
             return Ok(Vec::new());
         };
         let groups = &self.engine_config().parallel.worker_groups;
@@ -374,6 +385,17 @@ impl ModelRunner {
             })?;
 
         blocks::collectives(declared, groups, own)
+    }
+
+    /// The `Axis::Experts` communicator formed for a whole-model expert union, if present in
+    /// `formed` (`block_axes`).
+    pub(crate) fn union_experts_group(
+        formed: &[(String, hlse::mesh::Axis, Arc<ops::Group>)],
+    ) -> Option<Arc<ops::Group>> {
+        formed.iter().find_map(|(block, axis, group)| {
+            (block == proto::config::DEFAULT_BLOCK && *axis == hlse::mesh::Axis::Experts)
+                .then(|| Arc::clone(group))
+        })
     }
 
     /// How this rank partitions the forwards of each function of a model of blocks
